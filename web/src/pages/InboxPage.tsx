@@ -45,7 +45,7 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
@@ -148,6 +148,9 @@ const INTERRUPTED_RUN_HOST_OFFLINE_DETAIL =
 type ResumeStatus =
   { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
 
+// The per-item fallback lists only unread items to mark read.
+const UNREAD_ONLY = ["unread"] as const;
+
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "awaiting", label: "Awaiting response" },
@@ -242,9 +245,6 @@ export function InboxPage() {
   const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
-  // Where a capped advisor walk stopped, per agent, so the next click continues
-  // from there instead of rescanning other agents' newer items.
-  const advisorWalkCursors = useRef(new Map<string, string>());
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -343,64 +343,75 @@ export function InboxPage() {
     .join(" · ");
   const emptyState = EMPTY_STATES[filter];
 
-  // "Mark all as read" covers every open suggestion the current tab lists —
-  // unread and read alike; they are dismissed, so they leave the list.
-  // Approvals stay, since only an answer clears them.
+  // "Mark all as read" covers every open suggestion on the current tab when
+  // the server can dismiss them in batches — unread and read alike, including
+  // the pages it holds past the loaded ones. Without that it marks the unread
+  // ones read the old way, and they stay listed. Approvals stay, since only
+  // an answer clears them.
   // A run whose Resume is sending stays: a failed send hands it back.
   const interruptedToDismiss = visibleInterrupted.filter(
     (item) => resumeStatuses[interruptedRunKey(item)]?.state !== "sending",
   );
-  // More pages may hold open suggestions no count from the server covers
-  // (the unread total stops at read ones), so a next page counts as one more.
+  const unreadSuggestions = visibleSuggestions.filter((item) => item.status === "unread");
+  const batchSuggestions = proactiveInbox.canDismissAll || proactiveInbox.canMarkAllRead;
+  // Older servers count only what the loaded pages hold; the server's unread
+  // total covers the pages past them.
+  const unloadedUnreadSuggestions =
+    !batchSuggestions && showSuggestions && proactiveInbox.hasNextPage && !advisorOnly
+      ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
+      : 0;
   const markAllReadCount =
     visibleComments.length +
     visibleAutomations.length +
     interruptedToDismiss.length +
-    visibleSuggestions.length +
-    (showSuggestions && proactiveInbox.hasNextPage ? 1 : 0);
+    (proactiveInbox.canDismissAll
+      ? visibleSuggestions.length
+      : unreadSuggestions.length + unloadedUnreadSuggestions);
   // Tabs stay switchable while a click is still marking, but Awaiting response
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
-  const dismissSuggestions = async () => {
-    // List open suggestions before dismissing them, with a 20-page cap. On the
-    // advisor tab the walk resumes where a capped run stopped: without the
-    // cursor, other agents' newer items would be rescanned on every click and
-    // older items of this agent never reached.
-    const agentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
-    let cursor = agentId !== null ? (advisorWalkCursors.current.get(agentId) ?? null) : null;
-    // A resumed run owes one more pass from the newest before it may report
-    // done: items above where it stopped may have changed since.
-    let restartOwed = cursor !== null;
-    const targets = new Set(visibleSuggestions.map((item) => item.id));
+  const markSuggestionsRead = async () => {
+    const advisorAgentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
+    // The server closes or reads the items in bounded batches, and each write
+    // only touches items still open, so a response recorded meanwhile — in
+    // this tab or another — keeps its resolution.
+    if (proactiveInbox.canDismissAll) {
+      if (advisorOnly && advisorSettings === undefined) return;
+      const outcome = await proactiveInbox.markAllRead(advisorAgentId, true);
+      if (outcome === "failed") showToast("Couldn’t dismiss every suggestion. Try again.");
+      else if (outcome === "partial") {
+        showToast(MARK_ALL_STOPPED_PARTWAY);
+      }
+      return;
+    }
+    if (proactiveInbox.canMarkAllRead) {
+      if (advisorOnly && advisorSettings === undefined) return;
+      const outcome = await proactiveInbox.markAllRead(advisorAgentId, false);
+      if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
+      else if (outcome === "partial") {
+        showToast(MARK_ALL_STOPPED_PARTWAY);
+      }
+      return;
+    }
+    // Servers without a batch call mark one suggestion at a time, so list
+    // those past the loaded pages. Items are only ever marked read here — a
+    // server that cannot dismiss in batches is never asked to.
+    const targets = new Set(unreadSuggestions.map((item) => item.id));
     let listingFailed = false;
     let listingCapped = false;
     if (showSuggestions && proactiveInbox.hasNextPage) {
       try {
+        let cursor: string | null = null;
         for (let pages = 0; pages < MARK_ALL_SUGGESTION_PAGES; pages += 1) {
           // oxlint-disable-next-line no-await-in-loop -- Each page's cursor comes from the one before.
-          const page = await listSuggestions(cursor, OPEN_SUGGESTION_STATUSES);
+          const page = await listSuggestions(cursor, UNREAD_ONLY);
           for (const item of page.data) {
             if (!advisorOnly || isAdvisorItem(item)) targets.add(item.id);
           }
           cursor = page.nextCursor;
-          if (cursor === null) {
-            if (restartOwed) {
-              restartOwed = false;
-              if (pages === MARK_ALL_SUGGESTION_PAGES - 1) {
-                // The budget ran out before the owed newest-first pass; report
-                // partial and let the next click start from the newest.
-                if (agentId !== null) advisorWalkCursors.current.delete(agentId);
-                listingCapped = true;
-                break;
-              }
-              continue;
-            }
-            if (agentId !== null) advisorWalkCursors.current.delete(agentId);
-            break;
-          }
-          if (agentId !== null) advisorWalkCursors.current.set(agentId, cursor);
+          if (cursor === null) break;
         }
-        listingCapped = listingCapped || cursor !== null;
+        listingCapped = cursor !== null;
       } catch {
         listingFailed = true;
       }
@@ -410,19 +421,14 @@ export function InboxPage() {
       failures += 1;
     };
     await Promise.all(
-      [...targets].map((id) =>
-        // onlyIfOpen keeps a bulk dismissal from superseding a response the
-        // viewer makes, or made, while the walk runs; skipped items are not
-        // failures.
-        proactiveInbox.update(id, DISMISS_WITHOUT_REASON, { onError, onlyIfOpen: true }),
-      ),
+      [...targets].map((id) => proactiveInbox.update(id, { status: "read" }, { onError })),
     );
     if (failures > 0) {
       showToast(
-        `Couldn’t dismiss ${failures === 1 ? "1 suggestion" : `${failures} suggestions`}. Try again.`,
+        `Couldn’t mark ${failures === 1 ? "1 suggestion" : `${failures} suggestions`} as read. Try again.`,
       );
     } else if (listingFailed) {
-      showToast("Couldn’t load every suggestion, so some are still listed. Try again.");
+      showToast("Couldn’t load every unread suggestion, so some are still unread. Try again.");
     } else if (listingCapped) {
       showToast(MARK_ALL_STOPPED_PARTWAY);
     }
@@ -431,9 +437,14 @@ export function InboxPage() {
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
     for (const item of interruptedToDismiss) dismissInterruptedRun(item);
-    if (visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
+    const suggestionWork = proactiveInbox.canDismissAll
+      ? visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)
+      : unreadSuggestions.length > 0 ||
+        unloadedUnreadSuggestions > 0 ||
+        (showSuggestions && proactiveInbox.hasNextPage);
+    if (suggestionWork) {
       setMarkingAll(true);
-      void dismissSuggestions().finally(() => setMarkingAll(false));
+      void markSuggestionsRead().finally(() => setMarkingAll(false));
     }
   };
 

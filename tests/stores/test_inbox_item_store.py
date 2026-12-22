@@ -363,6 +363,121 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     assert _status(store, bobs.id, "bob") == "unread"
 
 
+def test_dismiss_batch_closes_every_open_item_with_not_now(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    unread = store.create(_new(dedupe_key="v1:unread"))
+    read = store.create(_new(dedupe_key="v1:read"))
+    store.update(read.id, "alice", status="read", now=100)
+    acted = store.create(_new(dedupe_key="v1:acted"))
+    store.update(
+        acted.id, "alice", status="done", resolution="action_taken", resolution_action=1, now=101
+    )
+    bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
+
+    marked, cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+
+    # Every open (unread or read) item closes with the no-reason dismissal; a
+    # resolved item and another owner's item are untouched.
+    assert sorted(marked) == sorted([unread.id, read.id])
+    assert cursor is None
+    closed = store.get(unread.id, "alice")
+    assert closed is not None
+    assert (closed.status, closed.resolution, closed.resolved_at) == ("dismissed", "not_now", 200)
+    read_back = store.get(read.id, "alice")
+    assert read_back is not None
+    assert (read_back.status, read_back.resolution, read_back.resolved_at) == (
+        "dismissed",
+        "not_now",
+        200,
+    )
+    acted_back = store.get(acted.id, "alice")
+    assert acted_back is not None
+    assert (
+        acted_back.status,
+        acted_back.resolution,
+        acted_back.resolution_action,
+        acted_back.resolved_at,
+    ) == ("done", "action_taken", 1, 101)
+    assert _status(store, bobs.id, "bob") == "unread"
+
+
+def test_dismiss_batch_leaves_a_stale_target_resolved(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    # A client lists the item open, an action is accepted through an
+    # independent request, and the client's dismiss batch runs after: the
+    # stored response must survive.
+    stale = store.create(
+        _new(dedupe_key="v1:stale", actions=[{"label": "Ramp", "prompt": "Ramp it"}])
+    )
+    store.update(
+        stale.id, "alice", status="done", resolution="action_taken", resolution_action=0, now=100
+    )
+
+    marked, cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+
+    assert marked == []
+    assert cursor is None
+    resolved = store.get(stale.id, "alice")
+    assert resolved is not None
+    assert (
+        resolved.status,
+        resolved.resolution,
+        resolved.resolution_action,
+        resolved.resolved_at,
+    ) == ("done", "action_taken", 0, 100)
+
+
+def test_dismiss_batch_agent_filter_cursor_and_limit(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    agent = "b" * 32
+    theirs = [store.create(_new(dedupe_key=f"v1:o{n}", agent_id=agent)) for n in range(3)]
+    other_agent_item = store.create(_new(dedupe_key="v1:other", agent_id="c" * 32))
+
+    # One matching item per batch; the cursor walks past the other agent's
+    # newer item without closing it.
+    empty, cursor = store.mark_read_batch(
+        "alice", agent_id=agent, after=None, limit=1, dismiss=True, now=200
+    )
+    assert empty == []
+    assert cursor is not None
+    closed: list[list[str]] = []
+    expected = [[theirs[2].id], [theirs[1].id], [theirs[0].id]]
+    for wanted, tick in zip(expected, (201, 202, 203), strict=True):
+        marked, cursor = store.mark_read_batch(
+            "alice", agent_id=agent, after=cursor, limit=1, dismiss=True, now=tick
+        )
+        assert marked == wanted
+        closed.append(marked)
+    assert closed == expected
+    assert cursor is None
+    for item in theirs:
+        got = store.get(item.id, "alice")
+        assert got is not None
+        assert (got.status, got.resolution) == ("dismissed", "not_now")
+    # The other agent's open item is neither closed nor listed as closed.
+    assert _status(store, other_agent_item.id) == "unread"
+
+
+def test_dismiss_batch_without_the_field_still_marks_read(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    unread = store.create(_new(dedupe_key="v1:unread"))
+    read = store.create(_new(dedupe_key="v1:read"))
+    store.update(read.id, "alice", status="read", now=100)
+
+    marked, cursor = store.mark_read_batch("alice", limit=10, now=200)
+
+    # The default mode only marks the unread item read; the read one stays.
+    assert marked == [unread.id]
+    assert cursor is None
+    assert _status(store, unread.id) == "read"
+    assert _status(store, read.id) == "read"
+
+
 def test_update_records_the_answer_and_when_it_was_given(
     store: SqlAlchemyInboxItemStore,
 ) -> None:

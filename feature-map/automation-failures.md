@@ -31,7 +31,10 @@ and Kanban card instead.
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.
 - **Inbox header:** on All, Mark all as read dismisses every listed
-  failure along with the tab's other unread items.
+  failure along with the tab's other unread items. Agent-posted suggestions
+  the server can dismiss in batches are closed too — unread and read-but-open
+  alike, and they leave the list; on older servers the unread ones are marked
+  read and stay listed.
 - **Command palette:** open Search or press Cmd+K (Mac) / Ctrl+K (Linux/Windows),
   then choose Go to Inbox or Go to Automations.
 - **Narrow screens / embedded UI:** the same Automations and Inbox pages are

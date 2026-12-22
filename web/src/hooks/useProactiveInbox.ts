@@ -14,8 +14,11 @@ import {
   applySuggestionUpdate,
   listSuggestions,
   locateSuggestion,
+  markAllSuggestionsRead,
+  reconcileMarkAllRead,
   reconcileSuggestion,
   updateSuggestion,
+  type MarkReadBatchResult,
   type SuggestionPage,
   type SuggestionStatus,
   type SuggestionUpdate,
@@ -52,11 +55,13 @@ interface ScopeState {
    */
   resolved: Set<string>;
   /**
-   * Items whose resolution the server accepted here, so a later bulk dismissal
-   * cannot supersede it. A failed response records nothing, leaving the still
-   * open item open to a retry; a `"none"` resolution (reopen) clears the entry.
+   * Where one agent's Mark all as read left off, keyed by agent id, when it
+   * stopped before the oldest item. That run skips other agents' items without
+   * closing them, so restarting from the newest would close the same batches
+   * again on every click. A run for every agent closes all it reads, so it
+   * always starts from the newest and keeps no cursor.
    */
-  locallyResolved: Set<string>;
+  markAllCursors: Map<string, string>;
   /**
    * The status the server last agreed to for each pending item, so a list
    * whose loaded pages never reach the item still moves its total the same way.
@@ -78,6 +83,12 @@ interface ScopeState {
 
 const scopes = new WeakMap<QueryClient, Map<string, ScopeState>>();
 
+/** Most server batches one Mark all as read runs; each reads up to 100 items. */
+export const MARK_ALL_READ_BATCHES = 20;
+
+/** How a Mark all as read ended: all closed, stopped at the batch cap, or a request failed. */
+export type MarkAllReadOutcome = "done" | "partial" | "failed";
+
 function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState {
   let byKey = scopes.get(queryClient);
   if (!byKey) {
@@ -91,7 +102,7 @@ function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState 
       inFlight: 0,
       chain: Promise.resolve(),
       resolved: new Set(),
-      locallyResolved: new Set(),
+      markAllCursors: new Map(),
       confirmed: new Map(),
       started: new Map(),
       listeners: new Set(),
@@ -212,40 +223,20 @@ export function useProactiveInbox(
    * it, once its PATCH has settled, so a caller can keep its own view of the
    * item until then. A failed PATCH shows a toast unless *onError* takes it,
    * so a bulk caller can report many failures once.
-   *
-   * With `onlyIfOpen`, a bulk caller's change applies only while the item is
-   * still open from this viewer's point of view: it is skipped, not failed,
-   * when the viewer resolved it here, when one of their changes for it is
-   * pending or already ran, or when the server last reported it done or
-   * dismissed. The check runs at enqueue time and again when the queued PATCH
-   * takes its turn, so an explicit response made meanwhile is never superseded.
    */
   const update = useCallback(
     (
       id: string,
       change: SuggestionUpdate,
-      { onError, onlyIfOpen }: { onError?: () => void; onlyIfOpen?: boolean } = {},
+      { onError }: { onError?: () => void } = {},
     ): Promise<boolean> => {
       const scope = scopeState(queryClient, scopeKeyText);
       const notify = () => scope.listeners.forEach((listener) => listener());
       const key = JSON.parse(scopeKeyText) as unknown[];
-      /** Whether the viewer's own response or the server's state closes the item. */
-      const closed = () => {
-        if (scope.resolved.has(id) || scope.locallyResolved.has(id)) return true;
-        const known = scope.confirmed.get(id) ?? cachedStatus(queryClient, key, id);
-        return known === "done" || known === "dismissed";
-      };
-      if (onlyIfOpen && closed()) return Promise.resolve(false);
       if ("status" in change && scope.resolved.has(id)) return Promise.resolve(false);
       if ("resolution" in change) {
-        if (change.resolution === "none") {
-          scope.resolved.delete(id);
-          scope.locallyResolved.delete(id);
-        } else if (!onlyIfOpen) {
-          // An explicit response holds the item against read/unread marks and
-          // later bulk runs while its PATCH is pending.
-          scope.resolved.add(id);
-        }
+        if (change.resolution === "none") scope.resolved.delete(id);
+        else scope.resolved.add(id);
       }
       // The first unconfirmed change on an item records what the server last
       // agreed to and each list's data version; later changes build on that.
@@ -260,26 +251,11 @@ export function useProactiveInbox(
       void queryClient.cancelQueries({ queryKey: key });
       const request: Promise<boolean> = scope.chain
         .then(async () => {
-          // An explicit response may have been made after this change was
-          // enqueued; it occupies the item's pending slot and must win.
-          if (onlyIfOpen) {
-            const pending = scope.pending.get(id);
-            const known = scope.confirmed.get(id) ?? cachedStatus(queryClient, key, id);
-            if (
-              scope.resolved.has(id) ||
-              scope.locallyResolved.has(id) ||
-              (pending !== undefined && pending !== change) ||
-              known === "done" ||
-              known === "dismissed"
-            ) {
-              return false;
-            }
-          }
           let saved: SuggestionUpdateResult | null = null;
           try {
             saved = await updateSuggestion(id, change);
           } catch {
-            if ("resolution" in change && change.resolution !== "none" && !onlyIfOpen) {
+            if ("resolution" in change && change.resolution !== "none") {
               scope.resolved.delete(id);
             }
             if (onError) onError();
@@ -295,12 +271,6 @@ export function useProactiveInbox(
               data ? { ...data, pages: reconcileSuggestion(data.pages, reply) } : data,
             );
             scope.confirmed.set(id, reply.item.status);
-            // Only a response the server accepted pins the item against later
-            // bulk runs; a failed one rolls back, leaving the item open to
-            // retry.
-            if ("resolution" in change && change.resolution !== "none" && !onlyIfOpen) {
-              scope.locallyResolved.add(id);
-            }
             carryStartedVersions(scope, before, dataVersions(queryClient, key), id);
           }
           return saved !== null;
@@ -314,6 +284,79 @@ export function useProactiveInbox(
           }
           scope.inFlight -= 1;
           notify();
+          if (scope.inFlight === 0) void queryClient.invalidateQueries({ queryKey: key });
+        });
+      scope.chain = request;
+      return request;
+    },
+    [queryClient, scopeKeyText],
+  );
+
+  /**
+   * Mark all open suggestions read — or, with *dismiss*, close them with the
+   * ``not_now`` resolution — one bounded server batch at a time, for
+   * *agentId*'s items only when set. It waits behind any update in flight,
+   * like they wait for each other, and the server's write re-checks each
+   * item's status, so a response recorded meanwhile keeps its resolution.
+   * Resolves to `"done"`, `"partial"` when it stopped after
+   * {@link MARK_ALL_READ_BATCHES} batches, or `"failed"`; the caller reports
+   * it. An agent's run that stops early leaves its cursor for that agent's
+   * next run. A run picked up that way still has to start over from the
+   * newest once it reaches the oldest, since items above the cursor may have
+   * changed since; only a pass from the newest to the oldest reports `"done"`.
+   */
+  const markAllRead = useCallback(
+    (agentId: string | null, dismiss: boolean): Promise<MarkAllReadOutcome> => {
+      const scope = scopeState(queryClient, scopeKeyText);
+      const key = JSON.parse(scopeKeyText) as unknown[];
+      scope.inFlight += 1;
+      void queryClient.cancelQueries({ queryKey: key });
+      const applyBatch = (reply: MarkReadBatchResult) => {
+        const before = dataVersions(queryClient, key);
+        queryClient.setQueriesData<Pages>({ queryKey: key }, (data) =>
+          data ? { ...data, pages: reconcileMarkAllRead(data.pages, reply, dismiss) } : data,
+        );
+        // A change queued behind this batch builds on the status the server
+        // now holds, so lists that never loaded the item move their total right.
+        for (const id of reply.markedIds) {
+          if (scope.confirmed.has(id)) scope.confirmed.set(id, dismiss ? "dismissed" : "read");
+        }
+        carryStartedVersions(scope, before, dataVersions(queryClient, key));
+      };
+      const request: Promise<MarkAllReadOutcome> = scope.chain
+        .then(async () => {
+          let cursor = agentId === null ? null : (scope.markAllCursors.get(agentId) ?? null);
+          let restarted = !cursor;
+          for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
+            let reply: MarkReadBatchResult;
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- Each batch starts at the cursor the one before returned.
+              reply = await markAllSuggestionsRead(agentId, cursor, dismiss);
+            } catch {
+              // The caller reports the failure; the refetch below restores the list.
+              return "failed";
+            }
+            // oxlint-disable-next-line no-await-in-loop -- Drop a fetch that may predate this batch.
+            await queryClient.cancelQueries({ queryKey: key });
+            applyBatch(reply);
+            cursor = reply.nextCursor;
+            if (agentId !== null) {
+              if (cursor === null) scope.markAllCursors.delete(agentId);
+              else scope.markAllCursors.set(agentId, cursor);
+            }
+            if (cursor === null) {
+              if (restarted) return "done";
+              // A resumed pass reached the oldest; items above where it
+              // stopped may have changed, so make one pass from the newest
+              // before reporting done.
+              restarted = true;
+            }
+          }
+          return "partial";
+        })
+        .finally(() => {
+          scope.inFlight -= 1;
+          scope.listeners.forEach((listener) => listener());
           if (scope.inFlight === 0) void queryClient.invalidateQueries({ queryKey: key });
         });
       scope.chain = request;
@@ -346,5 +389,10 @@ export function useProactiveInbox(
     fetchNextPage: query.fetchNextPage,
     refetch: query.refetch,
     update,
+    /** Whether {@link markAllRead} is available; older servers mark one item at a time. */
+    canMarkAllRead: enabled && info.inbox_mark_all_read === true,
+    /** Whether {@link markAllRead} can close open items; older servers cannot. */
+    canDismissAll: enabled && info.inbox_dismiss_all === true,
+    markAllRead,
   };
 }

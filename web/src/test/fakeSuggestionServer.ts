@@ -1,0 +1,231 @@
+// A fake suggestion server for the Inbox tests, installed at the
+// `authenticatedFetch` boundary so tests run the real request adapter and the
+// real hook on top of it. Stateful: `state` holds each item's current record;
+// responses are wire-shaped snapshots built per request, never shared
+// references. `failures` reject that many next calls of each kind; the hold
+// helpers keep exactly one call pending until released, so a test can resolve
+// responses in its own order.
+import { vi } from "vitest";
+
+import type { Suggestion } from "@/lib/proactiveInbox";
+
+export type FakeSuggestionRecord = Suggestion & { resolutionAction?: number };
+
+export interface FakeSuggestionRequest {
+  method: string;
+  url: string;
+  body?: Record<string, unknown>;
+}
+
+type FakeSuggestionResponse = Response;
+type AuthedFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export function fakeSuggestionServer(
+  records: Suggestion[],
+  authedFetch: AuthedFetch,
+  options: { pageSize?: number; markReadLimit?: number } = {},
+) {
+  const state = new Map<string, FakeSuggestionRecord>(
+    records.map((record) => [record.id, { ...record }]),
+  );
+  const patches: { id: string; body: Record<string, unknown> }[] = [];
+  const requests: FakeSuggestionRequest[] = [];
+  const failures = { list: 0, patch: 0, markRead: 0 };
+  let holdingList = false;
+  let listHoldsLeft = 0;
+  let holdingPatch = false;
+  let patchHoldsLeft = 0;
+  let holdingMarkRead = false;
+  const heldLists: (() => void)[] = [];
+  const heldPatches: (() => void)[] = [];
+  const heldMarkReads: (() => void)[] = [];
+  const pageSize = options.pageSize ?? 50;
+  const markReadLimit = options.markReadLimit ?? 100;
+  const unreadTotal = () =>
+    [...state.values()].filter((record) => record.status === "unread").length;
+
+  const wireItem = (record: FakeSuggestionRecord) => ({
+    id: record.id,
+    kind: record.kind,
+    title: record.title,
+    body_md: record.bodyMd,
+    links: record.links,
+    actions: record.actions,
+    media: record.media,
+    source_session_id: record.sourceSessionId,
+    agent_id: record.agentId,
+    status: record.status,
+    resolution: record.resolution,
+    created_at: record.createdAt,
+  });
+
+  const respond = (body: unknown): FakeSuggestionResponse =>
+    ({ ok: true, status: 200, json: async () => body }) as FakeSuggestionResponse;
+
+  const listPage = (url: URL): FakeSuggestionResponse => {
+    const wanted = url.searchParams.getAll("status");
+    const statuses = wanted.length > 0 ? wanted : ["unread", "read"];
+    const after = url.searchParams.get("after");
+    const open = [...state.values()]
+      .filter((record) => statuses.includes(record.status))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const start = after === null ? 0 : open.findIndex((record) => record.id === after) + 1;
+    const data = open.slice(start, start + pageSize);
+    const nextCursor = start + pageSize < open.length ? data[data.length - 1].id : null;
+    return respond({
+      data: data.map(wireItem),
+      next_cursor: nextCursor,
+      unread_count: Math.min(unreadTotal(), 100),
+      unread_count_capped: false,
+    });
+  };
+
+  const patchItem = (id: string, body: Record<string, unknown>): FakeSuggestionResponse => {
+    const record = state.get(id);
+    if (!record) throw new Error(`no such suggestion ${id}`);
+    if (typeof body.status === "string") {
+      record.status = body.status as Suggestion["status"];
+    } else {
+      const resolution = String(body.resolution);
+      record.status =
+        resolution === "none"
+          ? "read"
+          : resolution === "action_taken" || resolution === "already_done"
+            ? "done"
+            : "dismissed";
+      record.resolution = resolution as Suggestion["resolution"];
+      if (resolution === "action_taken") {
+        record.resolutionAction = Number(body.resolution_action);
+      }
+    }
+    patches.push({ id, body });
+    return respond({
+      ...wireItem(record),
+      unread_count: Math.min(unreadTotal(), 100),
+      unread_count_capped: false,
+    });
+  };
+
+  const markReadBatch = (body: Record<string, unknown>): FakeSuggestionResponse => {
+    const dismiss = body.dismiss === true;
+    const statuses = dismiss ? ["unread", "read"] : ["unread"];
+    const open = [...state.values()]
+      .filter((record) => statuses.includes(record.status))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const after = typeof body.after === "string" ? body.after : null;
+    const start = after === null ? 0 : open.findIndex((record) => record.id === after) + 1;
+    const rows = open.slice(start, start + markReadLimit + 1);
+    const read = rows.slice(0, markReadLimit);
+    const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
+    const ids = read
+      .filter((record) => agentId === null || record.agentId === agentId)
+      .map((record) => record.id);
+    for (const id of ids) {
+      const record = state.get(id);
+      // The write re-checks each item's status: an item resolved meanwhile
+      // keeps its resolution.
+      if (record === undefined || !["unread", "read"].includes(record.status)) continue;
+      if (dismiss) {
+        record.status = "dismissed";
+        record.resolution = "not_now";
+      } else if (record.status === "unread") {
+        record.status = "read";
+      }
+    }
+    const nextCursor = rows.length > markReadLimit ? read[read.length - 1].id : null;
+    return respond({
+      marked_ids: ids,
+      next_cursor: nextCursor,
+      unread_count: Math.min(unreadTotal(), 100),
+      unread_count_capped: false,
+    });
+  };
+
+  vi.mocked(authedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "http://localhost");
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body =
+      init?.body === undefined ? {} : (JSON.parse(String(init.body)) as Record<string, unknown>);
+    if (method === "GET") {
+      requests.push({ method, url: `${url.pathname}${url.search}` });
+      if (failures.list > 0) {
+        failures.list -= 1;
+        throw new Error("listing failed");
+      }
+      if (holdingList) {
+        listHoldsLeft -= 1;
+        if (listHoldsLeft <= 0) holdingList = false;
+        return new Promise((resolve) => {
+          heldLists.push(() => resolve(listPage(url)));
+        });
+      }
+      return listPage(url);
+    }
+    if (url.pathname.endsWith("/inbox/items/mark-read")) {
+      requests.push({ method, url: url.pathname, body });
+      if (failures.markRead > 0) {
+        failures.markRead -= 1;
+        throw new Error("mark-read failed");
+      }
+      if (holdingMarkRead) {
+        return new Promise((resolve) => {
+          heldMarkReads.push(() => resolve(markReadBatch(body)));
+        });
+      }
+      return markReadBatch(body);
+    }
+    const id = url.pathname.split("/").pop() ?? "";
+    requests.push({ method, url: url.pathname, body });
+    if (failures.patch > 0) {
+      failures.patch -= 1;
+      throw new Error("patch failed");
+    }
+    if (holdingPatch) {
+      patchHoldsLeft -= 1;
+      if (patchHoldsLeft <= 0) holdingPatch = false;
+      return new Promise((resolve) => {
+        heldPatches.push(() => resolve(patchItem(id, body)));
+      });
+    }
+    return patchItem(id, body);
+  });
+
+  return {
+    state,
+    patches,
+    requests,
+    failures,
+    get heldListCount() {
+      return heldLists.length;
+    },
+    get heldPatchCount() {
+      return heldPatches.length;
+    },
+    /** Hold exactly the next list call; later ones answer right away. */
+    holdNextList() {
+      holdingList = true;
+      listHoldsLeft = 1;
+    },
+    /** Answer every held list call from the state at release time. */
+    releaseHeldLists() {
+      while (heldLists.length > 0) heldLists.shift()!();
+    },
+    /** Hold exactly the next PATCH call; later ones commit right away. */
+    holdNextPatch() {
+      holdingPatch = true;
+      patchHoldsLeft = 1;
+    },
+    /** Commit every held PATCH. */
+    releaseHeldPatches() {
+      while (heldPatches.length > 0) heldPatches.shift()!();
+    },
+    /** Hold every mark-read call until `releaseHeldMarkReads`. */
+    holdMarkReads() {
+      holdingMarkRead = true;
+    },
+    releaseHeldMarkReads() {
+      holdingMarkRead = false;
+      while (heldMarkReads.length > 0) heldMarkReads.shift()!();
+    },
+  };
+}

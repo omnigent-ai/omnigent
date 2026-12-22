@@ -910,6 +910,81 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
     assert (await client.get("/v1/info")).json()["inbox_mark_all_read"] is True
 
 
+async def test_mark_read_dismisses_open_items_only_when_asked(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    headers = _from(_session(stores))
+    acted = (
+        await client.post(
+            "/v1/inbox/items",
+            json=_body(
+                topic="acted",
+                actions=[
+                    {"label": "Ramp to 50%", "prompt": "Ramp the flag to 50%"},
+                    {"label": "Check metrics", "prompt": "Check the metrics"},
+                ],
+            ),
+            headers=headers,
+        )
+    ).json()["item"]["id"]
+    read = (
+        await client.post("/v1/inbox/items", json=_body(topic="read-item"), headers=headers)
+    ).json()["item"]["id"]
+    unread = (
+        await client.post("/v1/inbox/items", json=_body(topic="unread-item"), headers=headers)
+    ).json()["item"]["id"]
+    # An independent request accepts A's action while the item is open.
+    accepted = await client.patch(
+        f"/v1/inbox/items/{acted}",
+        json={"resolution": "action_taken", "resolution_action": 1},
+    )
+    assert accepted.json()["status"] == "done"
+    await client.patch(f"/v1/inbox/items/{read}", json={"status": "read"})
+
+    with capture_debug_rows("server") as rows:
+        marked = (await client.post("/v1/inbox/items/mark-read", json={"dismiss": True})).json()
+    [event] = [row for row in rows if row["event_name"] == "inbox_item_updated"]
+    assert (
+        event["attributes"].items()
+        >= {
+            "operation": "mark_read_batch",
+            "resolution": "not_now",
+            "action_index": "none",
+            "status": "dismissed",
+            "item_count": "2",
+        }.items()
+    )
+    # The accepted action is not in the batch and keeps its stored response.
+    assert sorted(marked["marked_ids"]) == sorted([read, unread])
+    persisted = (await client.get("/v1/inbox/items", params={"status": "done"})).json()["data"]
+    assert [entry["id"] for entry in persisted] == [acted]
+    assert (persisted[0]["resolution"], persisted[0]["resolution_action"]) == (
+        "action_taken",
+        1,
+    )
+    closed = (await client.get("/v1/inbox/items", params={"status": "dismissed"})).json()["data"]
+    assert sorted(entry["id"] for entry in closed) == sorted([read, unread])
+    assert all(entry["resolution"] == "not_now" for entry in closed)
+    assert marked["unread_count"] == 0
+
+    # Without the field, the call still only marks read.
+    again = (
+        await client.post("/v1/inbox/items", json=_body(topic="again"), headers=headers)
+    ).json()["item"]["id"]
+    plain = (await client.post("/v1/inbox/items/mark-read", json={})).json()
+    assert plain["marked_ids"] == [again]
+    [persisted] = (await client.get("/v1/inbox/items", params={"status": "read"})).json()["data"]
+    assert persisted["id"] == again
+
+
+async def test_inbox_info_advertises_batch_dismiss(
+    client: httpx.AsyncClient,
+) -> None:
+    info = (await client.get("/v1/info")).json()
+    assert info["inbox_mark_all_read"] is True
+    assert info["inbox_dismiss_all"] is True
+
+
 async def test_telemetry_failure_does_not_change_successful_writes(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:

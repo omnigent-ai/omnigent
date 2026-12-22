@@ -186,21 +186,31 @@ class InboxItemStore(ABC):
         agent_id: str | None = None,
         after: tuple[int, str] | None = None,
         limit: int,
+        dismiss: bool = False,
+        now: int | None = None,
     ) -> tuple[list[str], tuple[int, str] | None]:
-        """Mark read one bounded batch of the owner's unread items, newest first.
+        """Mark read — or, with *dismiss*, close — one bounded batch of the
+        owner's open items, newest first.
 
-        Reads at most *limit* unread items after *after*, over the owner's
-        status index, and marks read those *agent_id* posted (all of them when
-        ``None``). Only unread items change, so a resolved item stays closed.
-        Call again with the returned cursor until it is ``None``.
+        Reads at most *limit* items after *after*, over the owner's status
+        index, and marks read those *agent_id* posted (all of them when
+        ``None``). With *dismiss*, the batch covers every open (unread or
+        read) item and closes them with the ``not_now`` resolution; a write
+        re-checks each item's status, so an item resolved concurrently keeps
+        its resolution, action index, and status. Call again with the returned
+        cursor until it is ``None``.
 
         :param user_id: The owner.
         :param agent_id: Hex UUID of the posting agent to limit it to, or
             ``None`` for every agent.
         :param after: Cursor ``(created_at, id)`` from the previous batch.
-        :param limit: Most unread items to read in this batch.
-        :returns: The ids it marked read, and the cursor for the next batch or
-            ``None`` once no unread item is left past this one.
+        :param limit: Most items to read in this batch.
+        :param dismiss: Close open items with the ``not_now`` resolution
+            instead of marking them read.
+        :param now: Current epoch seconds, stamped on dismissed items'
+            ``resolved_at``; defaults to the store's clock.
+        :returns: The ids it changed, and the cursor for the next batch or
+            ``None`` once no item is left past this one.
         """
 
     @abstractmethod

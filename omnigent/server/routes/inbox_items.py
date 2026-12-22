@@ -150,12 +150,18 @@ class MarkAllReadRequest(BaseModel):
     ``agent_id`` limits the mark to one posting agent's items, as the web
     Inbox does on that agent's tab. Each call marks one bounded batch; pass the
     reply's ``next_cursor`` as ``after`` until it is ``null``.
+
+    ``dismiss`` closes the batch's open (unread or read) items with the
+    ``not_now`` resolution instead of marking them read. The write re-checks
+    each item's status, so an item resolved concurrently keeps its resolution,
+    action index, and status.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     agent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     after: str | None = Field(default=None, max_length=64)
+    dismiss: bool = False
 
 
 def _item_json(item: InboxItem) -> dict[str, Any]:
@@ -362,12 +368,19 @@ def create_inbox_items_router(
 
     @router.post("/inbox/items/mark-read")
     async def mark_inbox_items_read(request: Request, body: MarkAllReadRequest) -> dict[str, Any]:
-        """Mark one batch of the caller's unread items read, and report the unread total after."""
+        """Mark one batch of the caller's unread items read — or, with
+        ``dismiss``, close its open items with the ``not_now`` resolution — and
+        report the unread total after."""
         owner = _owner(request)
         cursor = _parse_cursor(body.after)
         marked, next_cursor = await asyncio.to_thread(
             lambda: store.mark_read_batch(
-                owner, agent_id=body.agent_id, after=cursor, limit=MARK_READ_BATCH_LIMIT
+                owner,
+                agent_id=body.agent_id,
+                after=cursor,
+                limit=MARK_READ_BATCH_LIMIT,
+                dismiss=body.dismiss,
+                now=int(time.time()),
             )
         )
         if marked:
@@ -378,9 +391,9 @@ def create_inbox_items_router(
                         "inbox_item_updated",
                         user_id=owner,
                         operation="mark_read_batch",
-                        resolution="mark_read",
+                        resolution="not_now" if body.dismiss else "mark_read",
                         action_index="none",
-                        status="read",
+                        status="dismissed" if body.dismiss else "read",
                         item_count=len(marked),
                     ),
                 )

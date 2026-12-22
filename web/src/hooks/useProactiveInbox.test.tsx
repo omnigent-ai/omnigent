@@ -14,7 +14,9 @@ import {
   type SuggestionUpdateResult,
 } from "@/lib/proactiveInbox";
 import type * as ProactiveInboxModule from "@/lib/proactiveInbox";
+import * as identityModule from "@/lib/identity";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
+import { fakeSuggestionServer } from "@/test/fakeSuggestionServer";
 import { useProactiveInbox } from "./useProactiveInbox";
 
 vi.mock("@/lib/proactiveInbox", async (importActual) => ({
@@ -22,23 +24,40 @@ vi.mock("@/lib/proactiveInbox", async (importActual) => ({
   listSuggestions: vi.fn(),
   updateSuggestion: vi.fn(),
 }));
+vi.mock("@/lib/identity", async (importActual) => ({
+  ...(await importActual<typeof identityModule>()),
+  authenticatedFetch: vi.fn(),
+}));
 vi.mock("./useViewerId", () => ({ useViewerId: () => "alice" }));
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 
 let client: QueryClient;
 let enabled = true;
+// `undefined` leaves the capability out, as an older server does.
+let markAllAvailable: boolean | undefined;
+let dismissAllAvailable: boolean | undefined;
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>
     <CapabilitiesProvider
       info={{
         ...FALLBACK_SERVER_INFO,
         inbox_items_available: enabled,
+        ...(markAllAvailable === undefined ? {} : { inbox_mark_all_read: markAllAvailable }),
+        ...(dismissAllAvailable === undefined ? {} : { inbox_dismiss_all: dismissAllAvailable }),
       }}
     >
       <RoutingProvider value={basenamedRouting("/")}>{children}</RoutingProvider>
     </CapabilitiesProvider>
   </QueryClientProvider>
 );
+
+/** The real request adapter behind the module mocks, for fetch-boundary tests. */
+const realAdapter = await vi.importActual<typeof ProactiveInboxModule>("@/lib/proactiveInbox");
+
+function useRealAdapter() {
+  vi.mocked(listSuggestions).mockImplementation(realAdapter.listSuggestions);
+  vi.mocked(updateSuggestion).mockImplementation(realAdapter.updateSuggestion);
+}
 
 const item: Suggestion = {
   id: "sug",
@@ -77,6 +96,8 @@ function deferred<T>() {
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity, retry: false } } });
   enabled = true;
+  markAllAvailable = undefined;
+  dismissAllAvailable = undefined;
   setOmnigentHostConfig({ serverIdentity: "server-a" });
   vi.mocked(listSuggestions)
     .mockReset()
@@ -297,89 +318,193 @@ it("hands a failed update to the caller's onError instead of the toast", async (
   expect(showToast).not.toHaveBeenCalled();
 });
 
-it("skips a bulk dismissal for an item the viewer already resolved here", async () => {
-  // The explicit resolution settled, so no pending-change trace is left; the
-  // bulk run must still not replace it.
+it("keeps a response the server accepted when a batch dismiss runs", async () => {
+  // The batch write is open-only on the server, so a response recorded before
+  // the click — in this tab or another — keeps its resolution.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const fake = fakeSuggestionServer([item], identityModule.authenticatedFetch);
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toEqual([item]));
-  // The recovery fetch after the PATCH sees the item resolved on the server.
-  vi.mocked(listSuggestions).mockResolvedValue(page([], 0));
-  vi.mocked(updateSuggestion).mockResolvedValueOnce(
-    saved({ ...item, status: "dismissed", resolution: "useful" }),
-  );
   await act(async () => {
     await result.current.update("sug", { resolution: "useful" });
   });
   await waitFor(() => expect(result.current.items).toEqual([]));
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "useful" });
 
-  let accepted: boolean | undefined;
-  await act(async () => {
-    accepted = await result.current.update("sug", { resolution: "not_now" }, { onlyIfOpen: true });
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
   });
-
-  expect(accepted).toBe(false);
-  expect(updateSuggestion).toHaveBeenCalledOnce();
-  expect(vi.mocked(updateSuggestion).mock.calls[0][1]).toEqual({ resolution: "useful" });
+  await expect(outcome).resolves.toBe("done");
+  expect(fake.requests.some((request) => request.body?.dismiss === true)).toBe(true);
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "useful" });
 });
 
-it("lets a bulk dismissal retry an item whose explicit response failed", async () => {
-  // A failed response must not pin the item: the optimistic change rolls
-  // back, the item returns, and a later bulk dismissal goes through.
+it("lets a batch dismissal close an item whose explicit response failed", async () => {
+  // A rejected explicit response rolls back to open; the batch closes it.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const fake = fakeSuggestionServer([item], identityModule.authenticatedFetch);
+  fake.failures.patch = 1;
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toEqual([item]));
-  vi.mocked(updateSuggestion).mockRejectedValueOnce(new Error("offline"));
-
-  let accepted: boolean | undefined;
   await act(async () => {
-    accepted = await result.current.update("sug", { resolution: "useful" });
+    await result.current.update("sug", { resolution: "useful" });
   });
-  expect(accepted).toBe(false);
   expect(showToast).toHaveBeenCalledOnce();
   await waitFor(() => expect(result.current.items).toEqual([item]));
-  expect(result.current.unreadCount).toBe(1);
 
-  // The recovery fetch after the bulk dismissal sees the item dismissed.
-  vi.mocked(listSuggestions).mockResolvedValue(page([], 0));
-  vi.mocked(updateSuggestion).mockResolvedValueOnce(
-    saved({ ...item, status: "dismissed", resolution: "not_now" }, 0),
-  );
-  await act(async () => {
-    accepted = await result.current.update("sug", { resolution: "not_now" }, { onlyIfOpen: true });
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
   });
-  expect(accepted).toBe(true);
-  expect(updateSuggestion).toHaveBeenCalledTimes(2);
+  await expect(outcome).resolves.toBe("done");
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
   await waitFor(() => expect(result.current.items).toEqual([]));
   expect(result.current.unreadCount).toBe(0);
 });
 
-it("skips a queued bulk dismissal once an explicit response is enqueued for the item", async () => {
-  // The bulk PATCH for "other" waits in the chain behind "sug"'s; the viewer's
-  // explicit response lands meanwhile and must win when the turn comes.
+it("sends the batch dismiss only after an in-flight explicit response settles", async () => {
+  // The batch waits behind the viewer's queued PATCH, and the server's
+  // open-only write keeps the accepted response while closing the rest.
+  dismissAllAvailable = true;
+  useRealAdapter();
   const other: Suggestion = { ...item, id: "other", createdAt: 0 };
-  vi.mocked(listSuggestions).mockResolvedValue(page([item, other], 2));
+  const fake = fakeSuggestionServer([item, other], identityModule.authenticatedFetch);
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toEqual([item, other]));
-  const held = deferred<SuggestionUpdateResult>();
-  vi.mocked(updateSuggestion).mockImplementationOnce(() => held.promise);
-
-  let bulkOther: Promise<boolean> = Promise.resolve(true);
+  fake.holdNextPatch();
   act(() => {
-    void result.current.update("sug", { resolution: "not_now" }, { onlyIfOpen: true });
-    bulkOther = result.current.update("other", { resolution: "not_now" }, { onlyIfOpen: true });
+    void result.current.update("sug", { resolution: "action_taken", resolutionAction: 1 });
   });
-  act(() => {
-    void result.current.update("other", { resolution: "useful" });
-  });
-  await act(async () => {
-    held.resolve(saved({ ...item, status: "dismissed", resolution: "not_now" }));
-  });
+  await waitFor(() => expect(fake.heldPatchCount).toBe(1));
 
-  await expect(bulkOther).resolves.toBe(false);
-  expect(vi.mocked(updateSuggestion).mock.calls.map((call) => [call[0], call[1]])).toEqual([
-    ["sug", { resolution: "not_now" }],
-    ["other", { resolution: "useful" }],
-  ]);
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
+  });
+  // The batch waits for the viewer's PATCH; nothing is on the wire yet.
+  expect(fake.requests.some((request) => request.url.endsWith("/mark-read"))).toBe(false);
+
+  fake.releaseHeldPatches();
+  await expect(outcome).resolves.toBe("done");
+  const batch = fake.requests.find((request) => request.url.endsWith("/mark-read"));
+  expect(batch?.body).toEqual({ dismiss: true });
+  // The accepted action stands, with its action index.
+  expect(fake.state.get("sug")).toMatchObject({
+    status: "done",
+    resolution: "action_taken",
+    resolutionAction: 1,
+  });
+  expect(fake.state.get("other")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  await waitFor(() => expect(result.current.items).toEqual([]));
+  expect(result.current.unreadCount).toBe(0);
 });
+
+it("marks every open suggestion dismissed batch by batch when the server offers it", async () => {
+  // WHY: a dismiss batch covers read-but-open items too, and they leave the list.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const read = { ...item, id: "read", status: "read" as const, createdAt: 0 };
+  const fake = fakeSuggestionServer([item, read], identityModule.authenticatedFetch);
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toEqual([item, read]));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
+  });
+  await expect(outcome).resolves.toBe("done");
+  expect(fake.requests.some((request) => request.body?.dismiss === true)).toBe(true);
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  expect(fake.state.get("read")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  await waitFor(() => expect(result.current.items).toEqual([]));
+  expect(result.current.unreadCount).toBe(0);
+});
+
+it("stops after the batch cap and reports it as partial", async () => {
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const fake = fakeSuggestionServer(
+    Array.from({ length: 25 }, (_, index) => ({
+      ...item,
+      id: `sug_${index + 1}`,
+      createdAt: 100 - index,
+    })),
+    identityModule.authenticatedFetch,
+    { markReadLimit: 1 },
+  );
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toHaveLength(25));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(null, true);
+  });
+  await expect(outcome).resolves.toBe("partial");
+  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
+  expect(batches).toHaveLength(20);
+  expect(batches[0]?.body).toEqual({ dismiss: true });
+  expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
+});
+
+it("resumes a capped agent run where it stopped, then starts over before it reports done", async () => {
+  // WHY: an agent's capped run leaves its cursor, so the next click continues
+  // instead of closing the same batches again; a resumed pass reaching the
+  // oldest makes one more pass from the newest before reporting done.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const agentId = "b".repeat(32);
+  const fake = fakeSuggestionServer(
+    Array.from({ length: 41 }, (_, index) => ({
+      ...item,
+      id: `sug_${index + 1}`,
+      agentId,
+      createdAt: 100 - index,
+    })),
+    identityModule.authenticatedFetch,
+    { markReadLimit: 2 },
+  );
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toHaveLength(41));
+
+  let outcome: Promise<string> = Promise.resolve("");
+  act(() => {
+    outcome = result.current.markAllRead(agentId, true);
+  });
+  await expect(outcome).resolves.toBe("partial");
+  expect(fake.state.get("sug_41")).toMatchObject({ status: "unread" });
+
+  act(() => {
+    outcome = result.current.markAllRead(agentId, true);
+  });
+  await expect(outcome).resolves.toBe("done");
+
+  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
+  // 20 batches on the first click, the 41st item's batch plus the empty
+  // restart pass on the second.
+  expect(batches).toHaveLength(22);
+  expect(batches[20]?.body).toEqual({
+    agent_id: agentId,
+    dismiss: true,
+    after: "sug_40",
+  });
+  for (let index = 1; index <= 41; index += 1) {
+    expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "dismissed" });
+  }
+});
+
+it.each([undefined, false])(
+  "offers the batches only on servers that advertise them (%s)",
+  (flag) => {
+    markAllAvailable = flag;
+    dismissAllAvailable = flag;
+    const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+    expect(result.current.canMarkAllRead).toBe(false);
+    expect(result.current.canDismissAll).toBe(false);
+  },
+);
 
 it("keeps the item when the update and the recovery fetch both fail", async () => {
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });

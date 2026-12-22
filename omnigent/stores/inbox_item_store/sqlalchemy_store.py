@@ -379,22 +379,26 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         agent_id: str | None = None,
         after: tuple[int, str] | None = None,
         limit: int,
+        dismiss: bool = False,
+        now: int | None = None,
     ) -> tuple[list[str], tuple[int, str] | None]:
         """See base class.
 
         The read seeks ``ix_inbox_items_user_status_created`` and stops after
         ``limit + 1`` rows, so a sparse agent match costs more batches, not a
         longer scan. It locks what it read, so the ids it returns are the ones
-        the update changed.
+        the update changed; the update re-checks each item's status, so an
+        item resolved meanwhile keeps its resolution.
         """
         unread = encode_inbox_item_status("unread")
+        open_statuses = _OPEN_STATUS_CODES if dismiss else frozenset({unread})
 
         def write(session: Session) -> tuple[list[str], tuple[int, str] | None]:
             require_active_account(session, user_id)
             stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == user_id,
-                SqlInboxItem.status == unread,
+                SqlInboxItem.status.in_(open_statuses),
             )
             if after is not None:
                 stmt = stmt.where(self._before_cursor(after))
@@ -407,15 +411,24 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             read = rows[:limit]
             ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
             if ids:
+                values: dict[str, Any] = {"status": encode_inbox_item_status("read")}
+                if dismiss:
+                    values = {
+                        "status": encode_inbox_item_status("dismissed"),
+                        "resolved_at": now if now is not None else now_epoch(),
+                        "resolution": _resolution_envelope("not_now", None, None),
+                    }
                 session.execute(
                     sql_update(SqlInboxItem)
                     .where(
                         SqlInboxItem.workspace_id == current_workspace_id(),
                         SqlInboxItem.id.in_(ids),
                         SqlInboxItem.user_id == user_id,
-                        SqlInboxItem.status == unread,
+                        # Re-checked in the write: an item resolved between the
+                        # read and this update keeps its resolution.
+                        SqlInboxItem.status.in_(open_statuses),
                     )
-                    .values(status=encode_inbox_item_status("read"))
+                    .values(**values)
                     .execution_options(synchronize_session=False)
                 )
             next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
