@@ -721,7 +721,7 @@ def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
 
     # No seeded row belongs to agent b, so the batch matches nothing and
     # must still stop after one batch of the owner's unread range.
-    (marked, cursor), plans = _explained_reads(
+    batch, plans = _explained_reads(
         store,
         partial(
             store.mark_read_batch,
@@ -731,7 +731,7 @@ def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
             limit=50,
         ),
     )
-    assert marked == [] and cursor is not None
+    assert batch.ids == [] and batch.next_cursor is not None
     _assert_one_bounded_read(plans)
 
 
@@ -759,7 +759,7 @@ def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
 
     # No seeded row belongs to agent b, so the batch matches nothing and must
     # still stop after one bounded read of the owner's creation range.
-    (marked, cursor), plans = _explained_reads(
+    batch, plans = _explained_reads(
         store,
         partial(
             store.mark_read_batch,
@@ -770,7 +770,7 @@ def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
             dismiss=True,
         ),
     )
-    assert marked == [] and cursor is not None
+    assert batch.ids == [] and batch.next_cursor is not None
     # One bounded read over the immutable owner/creation index: a sparse page
     # costs more batches, never a longer scan.
     assert len(plans) == 1, plans
