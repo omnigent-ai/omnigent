@@ -1274,7 +1274,12 @@ function stopReconnect(win) {
   });
   // An in-flight attempt may have re-pinned the window; hold it for setup again.
   databricksAuth?.rejectConnection(win);
-  showConnectFailure(win, state.serverUrl, state.finalMessage);
+  showConnectFailure(
+    win,
+    state.serverUrl,
+    state.finalMessage,
+    serverRoutePath(state.serverUrl, state.returnUrl),
+  );
 }
 
 /**
@@ -2439,17 +2444,27 @@ function missingHostCliErrorParts(serverUrl) {
 }
 
 /**
- * The server URL a setup-page connect targets: a managed choice exactly as
- * configured (it may name a workspace mount), else normalized; workspace roots
- * then expand to their mount. Throws on an invalid URL.
+ * The server a setup-page connect starts from: a managed choice exactly as
+ * configured (it may name a workspace mount), else normalized. Throws on an
+ * invalid URL.
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+function connectBaseUrl(url) {
+  return managedServerUrls().find((candidate) => candidate === url) ?? normalizeUrl(url);
+}
+
+/**
+ * The server URL a setup-page connect targets: its connectBaseUrl, with
+ * workspace roots expanded to their mount.
  *
  * @param {string} url
  * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<string>}
  */
 function resolveConnectTarget(url, options) {
-  const managedTarget = managedServerUrls().find((candidate) => candidate === url);
-  return expandDatabricksWorkspaceUrl(managedTarget ?? normalizeUrl(url), options);
+  return expandDatabricksWorkspaceUrl(connectBaseUrl(url), options);
 }
 
 /**
@@ -2803,13 +2818,15 @@ function hardenOauthPopup(child) {
  * slash, append the path. The SPA's react-router basename then matches
  * ``${mount}/c/:id``. Shared by createWindow (cold open) and loadServerUrl
  * (re-pointing an existing window) so the mount-aware join is in one place.
+ * A bare workspace root's pages live under its UI mount.
  *
  * @param {string} serverUrl A normalized server URL (origin or origin+mount).
  * @param {string} routePath An absolute in-app path beginning with ``/``.
  * @returns {string}
  */
 function resolveServerPath(serverUrl, routePath) {
-  return serverUrl.replace(/\/+$/, "") + (routePath.startsWith("/") ? routePath : "/" + routePath);
+  const base = (databricksWorkspaceUiUrl(serverUrl) ?? serverUrl).replace(/\/+$/, "");
+  return base + (routePath.startsWith("/") ? routePath : "/" + routePath);
 }
 
 /** ``url``'s in-app route on ``serverUrl`` (see resolveServerPath), or null. */
@@ -5281,7 +5298,10 @@ function registerIpc() {
         saveSettings(settings);
       }
       const setupReturn = windows.get(win)?.setupReturn;
-      const routePath = setupReturn?.serverUrl === url ? setupReturn.routePath : undefined;
+      const routePath =
+        setupReturn && connectBaseUrl(setupReturn.serverUrl) === connectBaseUrl(url)
+          ? setupReturn.routePath
+          : undefined;
       const resolvedServerUrl = await loadServerUrl(win, target, routePath, {
         interactive: true,
         attempt,
