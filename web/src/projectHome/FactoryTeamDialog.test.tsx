@@ -2492,7 +2492,7 @@ function OwnershipProbe() {
 
 describe("Factory routing and opt-in", () => {
   /** Opens Config → Agent teams → Routing and returns its single Reviewer section. */
-  async function openReviewerSection() {
+  async function openReviewerSection(owner = true) {
     const editor = await openTeam();
     pick(editor, "Routing");
     const sections = within(editor).getAllByRole("group", { name: "Reviewer" });
@@ -2500,7 +2500,9 @@ describe("Factory routing and opt-in", () => {
     expect(within(editor).queryByRole("region", { name: "Reviewer setup" })).toBeNull();
     expect(
       within(sections[0]).getByText(
-        "A reviewer is an agent that checks a ticket's change before it's approved. Without one, you review changes yourself.",
+        owner
+          ? "A reviewer is an agent that checks a ticket's change before it's approved. Without one, you review changes yourself."
+          : "A reviewer is an agent that checks a ticket's change before it's approved. Without one, the project owner reviews changes.",
       ),
     ).toBeInTheDocument();
     return sections[0];
@@ -2575,20 +2577,35 @@ describe("Factory routing and opt-in", () => {
     },
   );
 
-  it("lets a Manager edit the existing Reviewer section", async () => {
+  it.each(
+    [
+      { viewer: "a Manager", level: MANAGER, canManage: true },
+      { viewer: "a Viewer", level: VIEWER, canManage: false },
+    ].flatMap((viewer) => [
+      { ...viewer, mode: "ordered" },
+      { ...viewer, mode: "scalar" },
+    ]),
+  )("shows owner-aware Reviewer copy to $viewer ($mode)", async ({ level, canManage, mode }) => {
+    const ordered = mode === "ordered";
     serve({
       owned: false,
-      level: MANAGER,
+      level,
       betaAvailable: true,
-      reviewerIds: [],
+      identities: [LEAD, { ...REVIEWER, reviewer: false }, DESIGNER],
+      ...(ordered && { reviewerIds: [] }),
       reviewStage: "open",
     });
     renderHome();
-    const section = await openReviewerSection();
+    const section = await openReviewerSection(false);
     expect(
-      within(section).getByText("No reviewer: you review changes yourself."),
+      within(section).getByText("No reviewer: the project owner reviews changes."),
     ).toBeInTheDocument();
-    expect(within(section).getByRole("combobox", { name: "Add reviewer" })).toBeEnabled();
+    expect(section).not.toHaveTextContent("you review changes yourself");
+    const picker = within(section).getByRole("combobox", {
+      name: ordered ? "Add reviewer" : "Reviewer",
+    });
+    if (canManage) expect(picker).toBeEnabled();
+    else expect(picker).toBeDisabled();
   });
 
   it("leaves Reviewer setup out of project settings", async () => {

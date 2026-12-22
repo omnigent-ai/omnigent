@@ -8,6 +8,7 @@ import {
   getFactorySettings,
   listSharedFactoryProjects,
   type FactoryStage,
+  type FactoryWorkRules,
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
@@ -107,6 +108,8 @@ export function useFactoryProject(projectName: string): {
   permissionLevel: number | null;
   /** Whether tickets go to a reviewer on entering a review stage, from the same read. */
   reviewWorkflow: boolean;
+  /** Work rules from the existing settings observer, withheld when access is refused. */
+  workRules?: FactoryWorkRules | null;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -172,6 +175,7 @@ export function useFactoryProject(projectName: string): {
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
     reviewWorkflow: featureOn && !denied && hasReviewWorkflow(settings.data?.review_stage),
+    workRules: featureOn && !denied ? settings.data?.work_rules : undefined,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

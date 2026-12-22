@@ -562,8 +562,16 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-const REVIEWER_DESCRIPTION =
-  "A reviewer is an agent that checks a ticket's change before it's approved. Without one, you review changes yourself.";
+function ReviewerDescription({ owner }: { owner: boolean }) {
+  return (
+    <p className="text-muted-foreground">
+      A reviewer is an agent that checks a ticket's change before it's approved.{" "}
+      {owner
+        ? "Without one, you review changes yourself."
+        : "Without one, the project owner reviews changes."}
+    </p>
+  );
+}
 const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
 
 function TeamRoutingSummary({
@@ -642,8 +650,10 @@ export function reviewerAssignmentSupported(page: IdentityPage | undefined): boo
   );
 }
 
-export function reviewerEmptyStateText(): string {
-  return "No reviewer: you review changes yourself.";
+export function reviewerEmptyStateText(owner: boolean): string {
+  return owner
+    ? "No reviewer: you review changes yourself."
+    : "No reviewer: the project owner reviews changes.";
 }
 
 export function useTeamCache(projectId: string) {
@@ -1591,13 +1601,14 @@ function RoutingChoices({
           identities={identities}
           identityIds={reviewerIdentityIds}
           canManage={access.canManage}
+          owner={access.owner}
         />
       ) : (
         reviewerSupported && (
           <fieldset className="flex flex-col gap-2">
             <legend className="mb-1">Reviewer</legend>
-            <p className="text-muted-foreground">{REVIEWER_DESCRIPTION}</p>
-            {reviewerIdentityId === null && <ReviewerEmptyState />}
+            <ReviewerDescription owner={access.owner} />
+            {reviewerIdentityId === null && <ReviewerEmptyState owner={access.owner} />}
             <TeamRoleSelect
               label="Reviewer"
               value={reviewerIdentityId ?? ""}
@@ -1624,11 +1635,13 @@ function ReviewerChoices({
   identities,
   identityIds,
   canManage,
+  owner,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   identityIds: string[];
   canManage: boolean;
+  owner: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1670,14 +1683,14 @@ function ReviewerChoices({
   return (
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviewer</legend>
-      <p className="text-muted-foreground">{REVIEWER_DESCRIPTION}</p>
+      <ReviewerDescription owner={owner} />
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to every selected role.
         Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
         person.
       </p>
       {identityIds.length === 0 ? (
-        <ReviewerEmptyState />
+        <ReviewerEmptyState owner={owner} />
       ) : (
         <ol className="flex flex-col gap-2">
           {identityIds.map((id, index) => {
@@ -1728,6 +1741,6 @@ function ReviewerChoices({
   );
 }
 
-function ReviewerEmptyState() {
-  return <p className="text-muted-foreground">{reviewerEmptyStateText()}</p>;
+function ReviewerEmptyState({ owner }: { owner: boolean }) {
+  return <p className="text-muted-foreground">{reviewerEmptyStateText(owner)}</p>;
 }

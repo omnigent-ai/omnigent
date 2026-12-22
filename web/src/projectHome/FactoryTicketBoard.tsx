@@ -755,7 +755,7 @@ function FactoryProjectHome({
     sessionPanelId,
     closeSessionPanel,
   ]);
-  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner);
+  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner, settings.data?.work_rules);
   // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
   const setupEligible =
     settings.data?.beta_available === true &&
@@ -808,7 +808,7 @@ function FactoryProjectHome({
       attention={{
         team: [
           teamNeedsResponse && "Needs response",
-          reviewerSetupNeeded && reviewerEmptyStateText(),
+          reviewerSetupNeeded && reviewerEmptyStateText(owner),
         ]
           .filter(Boolean)
           .join(", "),

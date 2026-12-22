@@ -7236,6 +7236,39 @@ describe("Factory project tools", () => {
       approvals: [{ ...REQUIRED_REVIEW_RULES.approvals![0], enabled: false }],
     },
     {
+      viewer: "the owner, with technical review delegated to a person",
+      owned: true,
+      stage: "open",
+      ids: [],
+      marked: false,
+      approvals: [
+        {
+          ...REQUIRED_REVIEW_RULES.approvals![0],
+          approvers: { roles: [], members: ["reviewer@example.com"] },
+        },
+      ],
+    },
+    {
+      viewer: "the owner, with technical review delegated to a human access role",
+      owned: true,
+      stage: "open",
+      ids: [],
+      marked: false,
+      approvals: [
+        { ...REQUIRED_REVIEW_RULES.approvals![0], approvers: { roles: ["manager"], members: [] } },
+      ],
+    },
+    {
+      viewer: "the owner, with an empty technical-review approvers list",
+      owned: true,
+      stage: "open",
+      ids: [],
+      marked: true,
+      approvals: [
+        { ...REQUIRED_REVIEW_RULES.approvals![0], approvers: { roles: [], members: [] } },
+      ],
+    },
+    {
       viewer: "the owner, with only required product approval",
       owned: true,
       stage: "open",

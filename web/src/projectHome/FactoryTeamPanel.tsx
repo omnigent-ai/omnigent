@@ -239,7 +239,7 @@ export function FactoryTeamPanel({
   onOpenSession,
 }: {
   projectId: string;
-  /** Whether required technical review has no configured reviewer. */
+  /** Owner-only notice when required technical review has no configured reviewer. */
   reviewerSetupNeeded: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
@@ -295,7 +295,7 @@ export function FactoryTeamPanel({
             <AttentionDot className="mt-1.5" />
             <div className="flex min-w-0 flex-col items-start gap-2">
               <p>
-                <span className="font-medium">{reviewerEmptyStateText()}</span>
+                <span className="font-medium">{reviewerEmptyStateText(true)}</span>
               </p>
               <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
                 Choose reviewer
