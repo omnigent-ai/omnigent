@@ -1997,6 +1997,7 @@ def _build_session_response(
     agent_cache: AgentCache | None = None,
     agent: Agent | None = None,
     background_agents: list[BackgroundTaskInfo] | None = None,
+    waiting: bool = False,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
 ) -> SessionResponse:
     """
@@ -2020,6 +2021,8 @@ def _build_session_response(
     :param background_agents: Background agents a finished claude-native turn
         left running while its session waits on them (the snapshot *status*
         still reads ``"running"``). ``None`` otherwise.
+    :param waiting: Whether the session's turn has ended while it waits on
+        background work, though the snapshot *status* still reads ``"running"``.
     :param permission_level: The requesting user's numeric level
         on this session (1=read, 2=edit, 3=manage), or ``None``
         when permissions are disabled.
@@ -2139,6 +2142,7 @@ def _build_session_response(
         agent_name=agent_name,
         status=status,
         background_agents=background_agents or None,
+        waiting=waiting,
         background_task_count=background_task_count,
         background_tasks=background_tasks,
         created_at=conv.created_at,
@@ -5046,6 +5050,10 @@ def _split_saved_echo_waits(
     return awaiting, others
 
 
+# Stages at which the runner reported the turn carrying a queued input as failed.
+_FAILED_TURN_DELIVERY_STAGES = frozenset({"native_turn_failed", "rejected_before_handoff"})
+
+
 def _build_skipped_native_items(
     session_id: str,
     conv: Conversation,
@@ -5076,6 +5084,7 @@ def _build_skipped_native_items(
             "Kiro did not accept this web message into its structured session "
             "transcript. The native terminal may have shown the underlying error."
         )
+        failed_turn_message = message
     else:
         native_agent = _native_coding_agent_for_session(conv)
         display_name = native_agent.display_name if native_agent is not None else "The agent"
@@ -5086,8 +5095,14 @@ def _build_skipped_native_items(
             "accepting a later one, so it was not delivered. The native terminal may "
             "have shown the underlying error."
         )
+        # A message whose own turn failed was not dropped in favour of the later one.
+        failed_turn_message = (
+            f"{display_name} never recorded this message because the turn that carried "
+            "it failed, so it was not delivered. That turn's error says why."
+        )
     items: list[NewConversationItem] = []
     for skipped in skipped_entries:
+        turn_failed = skipped.last_delivery_stage in _FAILED_TURN_DELIVERY_STAGES
         turn_id = generate_task_id()
         items.append(
             NewConversationItem(
@@ -5108,7 +5123,11 @@ def _build_skipped_native_items(
             NewConversationItem(
                 type="error",
                 response_id=turn_id,
-                data=ErrorData(source="execution", code=code, message=message),
+                data=ErrorData(
+                    source="execution",
+                    code=code,
+                    message=failed_turn_message if turn_failed else message,
+                ),
                 stable_id=uuid.uuid5(
                     uuid.NAMESPACE_URL,
                     f"omnigent-skipped-{harness_key}-error:{session_id}:{skipped.pending_id}",
@@ -9907,9 +9926,9 @@ async def _forward_event_to_runner(
             # The router may land this session on any auto-routing harness, so
             # every one of them must be gateway-backed for the workspace router
             # to serve the pick; otherwise the built-in judge does.
-            _auto_backed = _gateway_backed(
-                await _session_routing_host(conv, host_store), _AUTO_ROUTING_HARNESSES
-            )
+            _auto_host = await _session_routing_host(conv, host_store)
+            _auto_backed = _gateway_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
+            _auto_static = _static_table_backed(_auto_host, _AUTO_ROUTING_HARNESSES)
             # For a forced-auto child, route against the parent's catalog (full
             # spawnable-worker map) rather than the child's leaf "self" catalog.
             _auto_harness, _auto_model, _auto_verdict, _auto_error = await route_session_harness(
@@ -9918,7 +9937,7 @@ async def _forward_event_to_runner(
                 catalog_session_id=conv.parent_conversation_id,
                 runner_client=runner_client,
                 gateway_backed=_auto_backed,
-                allow_static_fallback=_auto_backed,
+                allow_static_fallback=_auto_static,
             )
             try:
                 # Always clear the "auto" sentinel even when routing
@@ -10057,6 +10076,7 @@ async def _forward_event_to_runner(
                 if _child_host is None and _parent_conv is not None:
                     _child_host = await _session_routing_host(_parent_conv, host_store)
                 _child_backed = _gateway_backed(_child_host, _child_gateway_harnesses)
+                _child_static = _static_table_backed(_child_host, _child_gateway_harnesses)
                 # Route against the PARENT's catalog: it enumerates the
                 # spawnable workers (claude_code/codex/pi) with full model
                 # lists, whereas this child's own leaf catalog is "self"-only
@@ -10069,7 +10089,7 @@ async def _forward_event_to_runner(
                     allowed_family=_child_family,
                     harness_candidates=_child_candidates,
                     gateway_backed=_child_backed,
-                    allow_static_fallback=_child_backed,
+                    allow_static_fallback=_child_static,
                 )
                 if _routed_model is not None:
                     effective_runner_override = _routed_model
@@ -10113,9 +10133,9 @@ async def _forward_event_to_runner(
                 _harness = _resolve_harness(conv)
                 # A turn cannot change harness, so only this session's own
                 # family has to be gateway-backed for the workspace router.
-                _turn_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
-                )
+                _turn_host = await _session_routing_host(conv, host_store)
+                _turn_backed = _gateway_backed(_turn_host, (_harness or "",))
+                _turn_static = _static_table_backed(_turn_host, (_harness or "",))
                 # ``_or_decline``: a routing outage returns an error string
                 # rather than raising. Raised here it became a 500 on the
                 # events POST, so a router that was merely down cost the user
@@ -10127,7 +10147,7 @@ async def _forward_event_to_runner(
                     runner_client=runner_client,
                     catalog=await _native_turn_catalog(session_id, conv, runner_client),
                     gateway_backed=_turn_backed,
-                    allow_static_fallback=_turn_backed,
+                    allow_static_fallback=_turn_static,
                 )
                 if _turn_route_err is not None:
                     # Not routed, and visibly so — the turn runs on the
@@ -13877,6 +13897,15 @@ def _gateway_backed(host: Host | None, harnesses: Sequence[str]) -> bool:
     return not _ungatewayed_native_harnesses(host, harnesses)
 
 
+def _static_table_backed(host: Host | None, harnesses: Sequence[str]) -> bool:
+    """Whether *host* may fill a routing menu from the gateway-only static ``databricks-*`` table.
+    Stricter than :func:`_gateway_backed`; :func:`gateway_backs_static_table` holds the rule."""
+    from omnigent.gateway_inference import gateway_backs_static_table
+    from omnigent.server.routing_backend import reported_gateway_inference
+
+    return gateway_backs_static_table(reported_gateway_inference(host), harnesses)
+
+
 def _oss_routing_available(caps: Any = None) -> bool:  # type: ignore[explicit-any]
     """Whether the built-in judge can answer for a harness off the gateway.
 
@@ -13962,20 +13991,15 @@ async def _session_routing_host(
         return None
 
 
-async def _spawn_gateway_backed(
+async def _spawn_routing_backing(
     request: Request,
     conv: Conversation,
     harnesses: Sequence[str],
-) -> bool:
-    """Whether the workspace router can serve a spawn over *harnesses*.
-
-    :param request: Used to reach the app's host store.
-    :param conv: The parent session row.
-    :param harnesses: Every harness family the spawn may land on.
-    :returns: ``True`` unless the host explicitly reports one as not backed.
-    """
+) -> tuple[bool, bool]:
+    """``(gateway_backed, allow_static_fallback)`` for a spawn, from a single host read."""
     host_store = getattr(request.app.state, "host_store", None)
-    return _gateway_backed(await _session_routing_host(conv, host_store), harnesses)
+    host = await _session_routing_host(conv, host_store)
+    return _gateway_backed(host, harnesses), _static_table_backed(host, harnesses)
 
 
 def _harness_labels(harnesses: Sequence[str]) -> str:
@@ -18412,12 +18436,20 @@ async def _get_session_snapshot(
         if status == "running" and _session_status_cache.get(session_id) == "waiting"
         else None
     )
+    # Any turn parked on background work (sub-agents or workers it started) reads
+    # ``running`` the same way; ``waiting`` tells clients that know it the turn has ended.
+    cached_status = _session_status_cache.get(session_id)
+    waiting = (
+        status == "running"
+        and (conv.live_status if cached_status is None else cached_status) == "waiting"
+    )
     response = _build_session_response(
         conv,
         items,
         status,
         permission_level,
         background_agents=background_agents,
+        waiting=waiting,
         background_task_count=_session_background_task_count_cache.get(session_id),
         background_tasks=_session_background_tasks_cache.get(session_id),
         llm_model=llm_model,
@@ -18588,9 +18620,9 @@ __all__ = [
     "_runner_reject_detail",
     "_schedule_deferred_elicitation_clear",
     "_spawn_archive_stop",
-    "_spawn_gateway_backed",
     "_spawn_native_approval_popup_forward",
     "_spawn_native_blocked_notice_forward",
+    "_spawn_routing_backing",
     "_stop_host_runner_intentionally",
     "_wait_for_host_bound_runner_client",
     "_wait_for_host_reconnect",

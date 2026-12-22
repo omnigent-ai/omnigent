@@ -113,20 +113,12 @@ export function ProjectSettingsDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** First-class project id, or `null` for a label-only folder (promoted on
-   *  save — a row is created under `projectName` so its config can be stored). */
-  projectId: string | null;
+  projectId: string;
   projectName: string;
 }) {
-  // A label-only folder has no row to read; its config starts empty and the
-  // save promotes it. Fetch only runs for a first-class project.
   const { data: stored, isLoading, isError } = useProjectConfig(open ? projectId : null);
-  // A failed config GET for a first-class project must NOT be treated as "no
-  // config" — saving the resulting blank draft would send `{}` and wipe the
-  // project's stored defaults. Block Save (and surface the error) until the
-  // fetch succeeds. A label-only folder (no id) has nothing to load, so it's
-  // never in this state.
-  const loadFailed = projectId !== null && isError;
+  // A failed read must not turn a config replacement into an accidental reset.
+  const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until
   // the stored settings are edited after it; saving makes it the stored settings.
   const launch = useMemo(
@@ -936,11 +928,14 @@ export function ProjectSettingsDialog({
             </Field>
           )}
 
-          {supportsProjectModes && permissionModes.length === 0 && permissionMode !== NONE && (
-            <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
-              Clear saved permission mode
-            </Button>
-          )}
+          {supportsProjectModes &&
+            roleModes !== undefined &&
+            permissionModes.length === 0 &&
+            permissionMode !== NONE && (
+              <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
+                Clear saved permission mode
+              </Button>
+            )}
 
           {supportsModelDefault && (
             <Field

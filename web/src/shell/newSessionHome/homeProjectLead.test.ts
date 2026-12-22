@@ -8,8 +8,7 @@ describe("homeProjectLeadIssue", () => {
     permissionMode: string | undefined,
     modesSaved = true,
     agentName = "the agent",
-    roleModes: Record<string, string> = {},
-  ) => homeProjectLeadIssue({ harness, agentName, permissionMode, modesSaved, roleModes });
+  ) => homeProjectLeadIssue({ harness, agentName, permissionMode, modesSaved, roleModes: {} });
 
   it.each([
     ["a harness with a role default", "claude-native", undefined],
@@ -18,10 +17,6 @@ describe("homeProjectLeadIssue", () => {
     ["an agent that isn't native", null, undefined],
   ])("lets the Lead start with %s", (_case, harness, mode, modesSaved = true) => {
     expect(issue(harness, mode, modesSaved)).toBeNull();
-  });
-
-  it("lets the Lead start on a harness whose role mode the server declares", () => {
-    expect(issue("pi-native", undefined, true, "Pi", { "pi-native": "ask" })).toBeNull();
   });
 
   it.each(["pi-native", "antigravity-native"])(

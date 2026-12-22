@@ -3699,6 +3699,19 @@ async def test_watch_injections_marks_ambiguous_delivery_consumed(
     assert finished == [logged]
     markers = [event for event in ctx.emitted if isinstance(event, InjectionConsumedEvent)]
     assert [marker.injection_id for marker in markers] == (["inj_x"] if consumed else [])
+    # The runner tells the person about a steer the harness may not have taken.
+    assert [marker.delivery_unconfirmed for marker in markers] == (
+        [outcome is None] if consumed else []
+    )
+    # Nobody sees an ambiguous steer, so it is logged, by type only: its text can quote the screen.
+    ambiguous_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "InjectionDeliveryAmbiguous" in record.getMessage()
+    ]
+    assert bool(ambiguous_warnings) is (outcome is None)
+    assert not [record for record in caplog.records if "reply lost" in record.getMessage()]
 
 
 @pytest.mark.asyncio

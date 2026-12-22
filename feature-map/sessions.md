@@ -183,11 +183,13 @@ the header menu), and each place is a separate entry point.
   New session. Each opens the folder menu's own dialog. A rename keeps the
   folder expanded, and the new-session view follows a rename or leaves once the
   project is deleted. A session filed in a project the viewer doesn't have,
-  such as a shared one, offers none, and a session's project label counts only
-  on the viewer's own session. Owned project homes offer these actions; shared
+  such as a shared one, offers none. Membership uses the session's project id.
+  Owned project homes offer these actions; shared
   Factory homes and homes with unresolved access offer no project commands.
-  A confirmed new personal project name can offer New session. Cached ownership
-  keeps owner commands available during a refresh.
+  A confirmed new personal project name can offer New session; submitting the
+  composer creates its project first and files the new session by id. A failed
+  session create reuses that project on retry. Cached ownership keeps owner
+  commands available during a refresh.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
@@ -939,10 +941,14 @@ browser.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. Role and linked-session cards open the full session
-  page at every screen size through **Open chat** or **Respond**; browser Back
-  returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
-  the project side pane; Escape or **Close** returns to the ticket. The link button
+  sessions from ticket detail. In narrow layouts, role and linked-session rows show
+  the status on the name's line, with the description below. Wide layouts use name,
+  description, and right-aligned status columns. **Needs response** means a real
+  question or approval is waiting; **May need input** means a wait
+  inferred only from the terminal. Clicking the whole row opens the full session
+  page at every screen size; browser Back returns to the selected ticket. A
+  `?ticket=<ticket-id>&chat=<session-id>` URL opens the project side pane; Escape or
+  **Close** returns to the ticket. The link button
   copies the ticket's URL. Long labels stay on one line, with the full text on hover or
   focus. Editors use **+** after the labels to open a checklist with separate key
   and value columns; long values show their full text on hover. Checking or
@@ -1665,9 +1671,12 @@ shrinks it back on close. It moves left or caps at the screen edge, leaves
 maximized and full-screen windows alone (closing there shrinks once restored),
 and does not apply to the grid's shared panel. Covered by
 `web/electron/e2e/desktop_right_sidebar_widens_window.e2e.js`.
-While a side chat works, typing a follow-up turns Interrupt into Send, which
-queues or steers it as the main composer does; Escape still interrupts. Its queue
-strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or
+While a side chat's own turn runs, typing a follow-up turns Interrupt into Send,
+which queues or steers it as the main composer does; Escape still interrupts.
+After that turn ends with only sub-agents or workers it started still running, a
+generic side chat keeps its working indicator but shows Send, and Escape does not
+interrupt, including after a reload; a native Codex side chat still shows
+Interrupt. Its queue strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or
 queues the draft when Always steer is on.
 Closing the side chat discards the follow-ups queued on that device. Other
 devices keep their tabs and queued work. Closing still stops the chat's running

@@ -21,6 +21,7 @@ import omnigent.harnesses.antigravity_native.bridge as _mod
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+    AgyMessageNotSentError,
     AntigravityNativeBridgeState,
     agy_gemini_dir,
     agy_home_dir,
@@ -830,6 +831,7 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_VERIFY_PROBE_TIMEOUT_S", 0.05)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.05)
 
 
 def test_inject_user_message_via_tui_happy_path(
@@ -871,11 +873,9 @@ def test_inject_user_message_via_tui_happy_path(
     monkeypatch.setattr("subprocess.run", _fake_run)
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
-    # C-a, C-k (clear), load-buffer, paste-buffer, Enter.
-    assert len(captured) == 5, f"expected 5 delivery calls, got {captured}"
-    clear_home, clear_kill, load, paste, submit = captured
-    assert clear_home[-1] == "C-a"
-    assert clear_kill[-1] == "C-k"
+    # The box is empty, so nothing clears it: load-buffer, paste-buffer, Enter.
+    assert len(captured) == 3, f"expected 3 delivery calls, got {captured}"
+    load, paste, submit = captured
     assert loaded == [b"Reply with exactly WORKING\r"]
     assert load == [
         "tmux",
@@ -1170,10 +1170,12 @@ def test_inject_user_message_via_tui_raises_when_session_dead(
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
 
+@pytest.mark.parametrize("alive_checks", [1, 2], ids=["at-submit-guard", "at-first-attempt"])
 def test_inject_user_message_via_tui_raises_when_session_dies_before_submit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
+    alive_checks: int,
 ) -> None:
     """
     A TUI that exits between the readiness check and the submit fails fast.
@@ -1181,29 +1183,36 @@ def test_inject_user_message_via_tui_raises_when_session_dies_before_submit(
     The entry liveness check passes, but ``_submit_and_verify`` re-checks before
     each Enter — so a pane that dies after the paste raises the specific
     "exited before the message could be submitted" error instead of spinning the
-    full submit budget and then blaming paste-coalescing.
+    full submit budget and then blaming paste-coalescing. No Enter went out, so
+    the message is reported as one agy never got.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
     has_session_calls = {"n": 0}
     tui = {"pane": "> \n? for shortcuts"}
+    enters: list[str] = []
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """Alive at the entry check; dead by the time the submit re-checks."""
+        """Alive for the entry gate, then (at-first-attempt) the submit guard; dead after."""
         del kwargs
         if "has-session" in cmd:
             has_session_calls["n"] += 1
-            # 1st call = entry gate (alive); later calls = per-submit re-check (dead).
-            return SimpleNamespace(returncode=0 if has_session_calls["n"] == 1 else 1, stdout="")
+            alive = has_session_calls["n"] <= alive_checks
+            return SimpleNamespace(returncode=0 if alive else 1, stdout="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
             tui["pane"] = "> draft message\n? for shortcuts"
+        if cmd[-1] == "Enter":
+            enters.append("Enter")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    with pytest.raises(RuntimeError, match="exited before the message could be submitted"):
+    with pytest.raises(
+        AgyMessageNotSentError, match="exited before the message could be submitted"
+    ):
         inject_user_message_via_tui(bridge_dir, content="draft message", timeout_s=0.5)
+    assert enters == []
 
 
 @pytest.mark.parametrize("background_widget", [False, True])
@@ -1234,9 +1243,36 @@ def test_inject_user_message_via_tui_raises_when_paste_never_renders(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+    with pytest.raises(AgyMessageNotSentError, match="did not render the pasted message"):
         inject_user_message_via_tui(bridge_dir, content="draft message", timeout_s=0.5)
     assert not enters
+
+
+def test_paste_that_never_renders_while_agy_starts_a_turn_may_have_been_sent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """agy may have taken the paste as a submit, so a turn it started is not a message it lacks."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    captures_after_paste = {"n": 0}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Idle with no draft on the first look after the paste; running from then on."""
+        if "capture-pane" in cmd and any("paste-buffer" in typed for typed in agy_pane.typed):
+            captures_after_paste["n"] += 1
+            if captures_after_paste["n"] > 1:
+                agy_pane.screen = _AGY_RUNNING_PANE
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(RuntimeError, match="started a turn") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert not isinstance(raised.value, AgyMessageNotSentError)
+    assert not [typed for typed in agy_pane.typed if typed[-1] in {"Enter", "M-m"}]
 
 
 @pytest.mark.parametrize("wrapped_tail", [False, True])
@@ -1288,8 +1324,11 @@ def test_inject_user_message_via_tui_raises_when_turn_never_starts(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    with pytest.raises(RuntimeError, match="draft is still visible"):
+    with pytest.raises(RuntimeError, match="draft is still visible") as raised:
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+    # agy may still read an Enter it was sent; a resend stops at the draft left behind.
+    assert not isinstance(raised.value, AgyMessageNotSentError)
+    assert "check the Terminal before resending" in str(raised.value)
     assert enters
 
 
@@ -1424,7 +1463,9 @@ def test_inject_user_message_via_tui_stops_at_workspace_trust_menu(
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = menu_pane
     started = time.monotonic()
-    with pytest.raises(RuntimeError, match="agy is asking whether to trust /work/repo") as raised:
+    with pytest.raises(
+        AgyMessageNotSentError, match="agy is asking whether to trust /work/repo"
+    ) as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=timeout_s)
     assert time.monotonic() - started < 2.0
     assert "Yes, I trust this folder" in str(raised.value)
@@ -1463,9 +1504,13 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
     [
         f"{_QUOTED_FOOTERS}\n{_AGY_TOOL_APPROVAL_PANE}",
         f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+        # Framed by agy's rules like an input box, but its cursor row is a numbered choice.
         f"{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}{'─' * 60}\nesc to cancel",
         f"{_AGY_IDLE_COMPOSER_PANE}\n{_AGY_TOOL_APPROVAL_PANE}",
         "Run `npm test`?\n  1. Yes\n  2. Yes, and don't ask again\n> 4. No\nesc to cancel",
+        # Drawn under an input box that is still on screen, so the menu has the keys.
+        f"{'─' * 60}\n>\n{'─' * 60}\n{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+        f"{'─' * 60}\n>\n{'─' * 60}\nAllow edit?\n  Yes\n  No\n  ↑/↓ Navigate · enter Confirm",
     ],
     ids=[
         "under-quoted-footers",
@@ -1473,6 +1518,8 @@ def test_agy_pane_that_cannot_be_read_is_never_typed_into(
         "boxed",
         "below-old-composer",
         "last-option-above-running-footer",
+        "under-the-input-box",
+        "key-hints-under-the-input-box",
     ],
 )
 def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
@@ -1489,17 +1536,315 @@ def test_inject_user_message_via_tui_types_nothing_without_agy_composer(
     assert agy_pane.typed == []
 
 
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        f"{'─' * 60}\n> typed by hand\n{'─' * 60}\n? for shortcuts",
+        f"{'─' * 60}\n> earlier message\n\n{'─' * 60}\n? for shortcuts",
+        f"{'─' * 60}\n> [Pasted text #1 +17 lines]\n{'─' * 60}\n? for shortcuts",
+        # An input box drawn without rules: the prompt row and the rows below it.
+        "earlier answer\n> earlier message\n\n? for shortcuts",
+        "earlier answer\n>\n  second row of an earlier draft\n? for shortcuts",
+        # A tall draft scrolled its prompt row out of the box.
+        f"{'─' * 60}\n  ↑ 3 more lines\n  fourth row of a tall draft\n{'─' * 60}\n? for shortcuts",
+    ],
+    ids=[
+        "single-line",
+        "text-above-the-cursor-row",
+        "paste-placeholder",
+        "unframed-prompt-row",
+        "unframed-row-below-the-prompt",
+        "prompt-row-scrolled-away",
+    ],
+)
+def test_draft_left_in_agy_input_box_is_never_pasted_onto(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, leftover: str
+) -> None:
+    """agy would record the draft and this message as one, and clearing keys can approve."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = leftover
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
+@pytest.mark.parametrize(
+    ("screen", "error"),
+    [
+        (
+            f"{'─' * 60}\n  half-written draft\n{'─' * 60}\n? for shortcuts",
+            "input box is not showing",
+        ),
+        (
+            f"{'─' * 60}\n❯ half-written draft\n{'─' * 60}\n? for shortcuts",
+            "input box is not showing",
+        ),
+        ("earlier answer\n\n? for shortcuts", "input box is off screen"),
+        # agy not redrawn after a resize: transcript rows run into the idle footer.
+        (
+            "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
+            f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high",
+            "input box is off screen",
+        ),
+    ],
+    ids=[
+        "draft-rows-without-a-glyph",
+        "another-prompt-glyph",
+        "footer-only",
+        "stale-after-resize",
+    ],
+)
+def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    screen: str,
+    error: str,
+) -> None:
+    """
+    Without agy's prompt row the bridge cannot tell an empty box from a half-written draft.
+
+    With no rule either, agy's screen is likely stale, so the error says how to redraw it.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+
+    with pytest.raises(AgyMessageNotSentError, match=error):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
+def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """agy still draws a just-sent draft for a moment; once the box is empty, the paste goes in."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = f"{'─' * 60}\n> typed by hand\n{'─' * 60}\n? for shortcuts"
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+    reads = {"n": 0}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """The first two reads still show the draft; the third shows the empty box."""
+        if "capture-pane" in cmd:
+            reads["n"] += 1
+            if reads["n"] == 3:
+                agy_pane.screen = _AGY_IDLE_COMPOSER_PANE
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+
+
+@pytest.mark.parametrize(
+    ("activity", "footer", "key"),
+    [
+        ("▸ earlier steer (alt+m to send immediately)", "esc to cancel", "M-m"),
+        ("⎿  Sending to agent...", "esc to cancel", "M-m"),
+        ("Thinking... (Enter/Esc to cancel)", "esc to cancel", "M-m"),
+        (
+            "▸ a queued message long enough that agy wraps it\n"
+            "  onto a second row (alt+m to send immediately)",
+            "esc to cancel",
+            "M-m",
+        ),
+        # Queued messages wait in an idle box after a failed turn.
+        ("▸ queued message", "? for shortcuts", "Enter"),
+        ("Interrupted", "? for shortcuts", "Enter"),
+    ],
+    ids=[
+        "queued-chip",
+        "sending-to-agent",
+        "thinking",
+        "wrapped-queued-chip",
+        "chip-without-hint",
+        "interrupted",
+    ],
+)
+def test_agy_activity_row_in_the_input_box_is_not_an_earlier_draft(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    activity: str,
+    footer: str,
+    key: str,
+) -> None:
+    """agy draws status rows above the prompt row inside the box; they hold no draft."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    rule = "─" * 60
+    agy_pane.screen = f"{rule}\n{activity}\n>\n{rule}\n{footer}"
+    agy_pane.reactions = {
+        "paste-buffer": f"{rule}\n{activity}\n> hi\n{rule}\n{footer}",
+        key: agy_pane.screen,
+    }
+
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed[-1][-1] == key
+
+
+def test_message_agy_queues_as_a_chip_above_the_prompt_was_taken(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """A status line hides the running footer; agy shows the queued message above the prompt."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    rule = "─" * 60
+    content = "do the thing please and report back when done"
+    agy_pane.screen = f"{rule}\n>\n{rule}\n  Hindsight"
+    agy_pane.reactions = {
+        "paste-buffer": f"{rule}\n> {content}\n{rule}\n  Hindsight",
+        "Enter": (
+            f"{rule}\n▸ do the thing please and report back\n"
+            f"  when done (alt+m to send immediately)\n>\n{rule}\n  Hindsight"
+        ),
+    }
+
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+
+
+_DATABRICKS_TOKEN = "dapi" + "0123456789abcdef" * 2
+
+
+@pytest.mark.parametrize(
+    ("draft", "opening", "secrets"),
+    [
+        (f"> deploy with ghp_{'a' * 24}\n  then tell me", "deploy", ["ghp_", "aaaa"]),
+        # agy wraps a long draft onto more rows, splitting a secret from its label or itself.
+        ("> deploy it, the db password:\n  hunter2-prod-xyz then restart", "deploy", ["hunter2"]),
+        (
+            f"> deploy with ghp_{'a' * 12}\n  {'b' * 12} then go",
+            "deploy",
+            ["ghp_", "aaaa", "bbbb"],
+        ),
+        (f"> {_DATABRICKS_TOKEN} is the token", "[REDACTED]", ["dapi", "0123456789"]),
+        # A token of a shape the patterns do not know, long enough to be one.
+        ("> use Zq8Rk2vLx9TmW4pNs7Yb3Hc6 for now", "use", ["Zq8Rk2vL"]),
+    ],
+    ids=["one-row", "label-and-value-wrapped", "token-wrapped", "databricks-token", "long-run"],
+)
+def test_refused_draft_is_quoted_in_the_error_with_secrets_redacted(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    draft: str,
+    opening: str,
+    secrets: list[str],
+) -> None:
+    """The person needs to see which draft to clear, but never a secret it holds."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    rule = "─" * 60
+    agy_pane.screen = f"{rule}\n{draft}\n{rule}\n? for shortcuts"
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert f"It shows: {opening}" in str(raised.value)
+    assert [secret for secret in secrets if secret in str(raised.value)] == []
+    assert agy_pane.typed == []
+
+
+def test_unreadable_pane_after_the_paste_says_the_draft_may_still_be_there(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """The screen is lost once the submit starts; the pasted draft is still in agy's input box."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Lose the screen at the submit's liveness check, after the paste rendered."""
+        if "has-session" in cmd and any("paste-buffer" in typed for typed in agy_pane.typed):
+            agy_pane.capture_fault = "exit_status"
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(AgyMessageNotSentError, match="after pasting the message") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert "after clearing" not in str(raised.value)
+    assert "paste-buffer" in agy_pane.typed[-1]
+
+
+def test_first_submit_key_that_is_never_typed_leaves_the_message_unsent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A trust-menu note that cannot be dropped stops the first Enter before tmux types it."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
+    submitting = {"started": False}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Mark the submit as started at its liveness check, after the paste."""
+        if "has-session" in cmd and any("paste-buffer" in typed for typed in agy_pane.typed):
+            submitting["started"] = True
+        return agy_pane.run(cmd, **kwargs)
+
+    def _drop_note(_bridge_dir: Path) -> None:
+        if submitting["started"]:
+            raise RuntimeError(f"could not clear the agy trust-menu note in {_bridge_dir}")
+
+    monkeypatch.setattr("subprocess.run", _run)
+    monkeypatch.setattr(_mod, "_drop_agy_trust_note", _drop_note)
+    with pytest.raises(AgyMessageNotSentError, match="trust-menu note"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if typed[-1] in {"Enter", "M-m"}]
+
+
+def test_paste_file_that_cannot_be_written_leaves_the_message_unsent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A full disk stops the paste before anything reaches agy's input box."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+
+    def _no_space(*_args: object, **_kwargs: object) -> object:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(_mod.tempfile, "NamedTemporaryFile", _no_space)
+    with pytest.raises(AgyMessageNotSentError, match="No space left on device"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert agy_pane.typed == []
+
+
 _AGY_RUNNING_DRAFT_PANE = f"{'─' * 60}\n> hi\n{'─' * 60}\nesc to cancel"
 
 
 @pytest.mark.parametrize(
-    ("screen", "draft", "key", "error"),
+    ("screen", "draft", "key", "presses"),
     [
-        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "C-k", "the message was not sent"),
-        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", "check the Terminal before"),
-        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m", "check the Terminal before"),
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", 1),
+        (_AGY_RUNNING_PANE, _AGY_RUNNING_DRAFT_PANE, "M-m", 1),
+        # agy takes the last Enter, but the screen is lost before the bridge sees the box empty.
+        (_AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE, "Enter", 3),
     ],
-    ids=["after-clear", "after-enter", "after-alt-m"],
+    ids=["after-enter", "after-alt-m", "after-final-enter"],
 )
 def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
     tmp_path: Path,
@@ -1509,27 +1854,33 @@ def test_unreadable_pane_after_omnigent_typed_says_what_was_sent(
     screen: str,
     draft: str,
     key: str,
-    error: str,
+    presses: int,
 ) -> None:
     """After a submit key the message may be sent, so the error must not invite a resend."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = screen
     agy_pane.reactions = {"paste-buffer": draft}
+    pressed = {"n": 0}
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """Lose the pane's screen once *key* has been typed; the draft stays in place."""
+        """Lose the pane's screen once *key* has been typed *presses* times."""
         result = agy_pane.run(cmd, **kwargs)
         if cmd[-1] == key:
-            agy_pane.capture_fault = "exit_status"
+            pressed["n"] += 1
+            if pressed["n"] == presses:
+                agy_pane.screen = _AGY_RUNNING_PANE
+                agy_pane.capture_fault = "exit_status"
         return result
 
     monkeypatch.setattr("subprocess.run", _run)
-    with pytest.raises(RuntimeError, match=error) as raised:
+    with pytest.raises(RuntimeError, match="check the Terminal before") as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert "typed nothing" not in str(raised.value)
+    assert not isinstance(raised.value, AgyMessageNotSentError)
     assert agy_pane.typed[-1][-1] == key
+    assert pressed["n"] == presses
 
 
 def test_trust_note_written_while_omnigent_types_is_dropped(
@@ -1578,6 +1929,223 @@ def test_submit_stops_at_menu_shown_after_the_paste(
 
     assert agy_pane.typed == []
     assert (bridge_dir / "trust_pending.json").exists() == (screen == _AGY_TRUST_MENU_PANE)
+
+
+# A redraw frame whose only non-blank row is agy's right-aligned model footer.
+_AGY_FOOTER_ONLY_PANE = "\n" * 20 + " " * 40 + "Gemini 4 Neon · high"
+
+
+def _show_frames_once_submit_starts(
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    frames: list[str],
+    *,
+    on_frame: Callable[[], None] | None = None,
+) -> None:
+    """
+    Show each of *frames* to one capture once the submit starts, after the paste.
+
+    The last frame stays on screen until a typed key's reaction replaces it.
+    """
+    pending = list(frames)
+    submitting = {"started": False}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "has-session" in cmd and any("paste-buffer" in typed for typed in agy_pane.typed):
+            submitting["started"] = True
+        if "capture-pane" in cmd and submitting["started"] and pending:
+            agy_pane.screen = pending.pop(0)
+            if on_frame is not None:
+                on_frame()
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [_AGY_FOOTER_ONLY_PANE, _AGY_DRAFT_PANE],
+        [_AGY_FOOTER_ONLY_PANE, _AGY_FOOTER_ONLY_PANE, _AGY_DRAFT_PANE],
+        [_AGY_FOOTER_ONLY_PANE, _AGY_IDLE_COMPOSER_PANE, _AGY_DRAFT_PANE],
+    ],
+    ids=["one-blank-frame", "two-blank-frames", "box-back-before-its-draft"],
+)
+def test_submit_waits_out_a_blank_frame_after_a_seen_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    frames: list[str],
+) -> None:
+    """agy can redraw a blank screen just after showing the draft; the box comes back."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    # The frames end on the draft, so a long window costs nothing and cannot flake.
+    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 30.0)
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+    _show_frames_once_submit_starts(monkeypatch, agy_pane, frames)
+
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+
+
+@pytest.mark.parametrize(
+    "after_blank",
+    [_AGY_FOOTER_ONLY_PANE, _AGY_IDLE_COMPOSER_PANE],
+    ids=["box-still-hidden", "box-back-before-its-draft"],
+)
+def test_slow_capture_of_a_blank_frame_still_leaves_re_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    after_blank: str,
+) -> None:
+    """A capture that stalls past the window still leaves re-reads for the box to come back."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.01)
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+    _show_frames_once_submit_starts(
+        monkeypatch,
+        agy_pane,
+        [_AGY_FOOTER_ONLY_PANE, after_blank, _AGY_DRAFT_PANE],
+        on_frame=lambda: time.sleep(0.05),
+    )
+
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+
+
+@pytest.mark.parametrize(
+    "interrupting_frame",
+    [_AGY_TOOL_APPROVAL_PANE, _AGY_IDLE_COMPOSER_PANE],
+    ids=["approval-menu", "box-without-the-draft"],
+)
+def test_recovered_draft_must_show_on_back_to_back_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    interrupting_frame: str,
+) -> None:
+    """Two draft reads with another frame between them are not a confirmed box."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    # Long enough that the frame between the drafts never lands past the deadline.
+    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.5)
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
+    _show_frames_once_submit_starts(
+        monkeypatch,
+        agy_pane,
+        [
+            _AGY_FOOTER_ONLY_PANE,
+            _AGY_DRAFT_PANE,
+            interrupting_frame,
+            _AGY_DRAFT_PANE,
+            _AGY_TOOL_APPROVAL_PANE,
+        ],
+    )
+
+    with pytest.raises(AgyMessageNotSentError) as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert str(raised.value).startswith(_mod._NO_INPUT_BOX_AFTER_PASTE)
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
+@pytest.mark.parametrize(
+    ("frames", "error"),
+    [
+        ([_AGY_FOOTER_ONLY_PANE], AgyMessageNotSentError),
+        ([_AGY_FOOTER_ONLY_PANE, _AGY_TOOL_APPROVAL_PANE], AgyMessageNotSentError),
+        # The box comes back for one read before a menu finishes drawing over it.
+        (
+            [_AGY_FOOTER_ONLY_PANE, _AGY_DRAFT_PANE, _AGY_TOOL_APPROVAL_PANE],
+            AgyMessageNotSentError,
+        ),
+        (
+            [
+                _AGY_FOOTER_ONLY_PANE,
+                _AGY_RUNNING_DRAFT_PANE,
+                f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+            ],
+            AgyMessageNotSentError,
+        ),
+        ([_AGY_FOOTER_ONLY_PANE, _AGY_IDLE_COMPOSER_PANE], _mod._AgyMessageMaybeSentError),
+    ],
+    ids=[
+        "blank-past-the-window",
+        "approval-menu-in-the-window",
+        "approval-menu-after-the-box-came-back",
+        "approval-menu-after-the-box-came-back-mid-turn",
+        "box-back-without-the-draft",
+    ],
+)
+def test_submit_key_is_held_back_when_the_box_does_not_return_with_the_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    frames: list[str],
+    error: type[RuntimeError],
+) -> None:
+    """A screen without agy's box, or a box the draft left, never gets a submit key."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
+    _show_frames_once_submit_starts(monkeypatch, agy_pane, frames)
+
+    with pytest.raises(error) as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    if error is AgyMessageNotSentError:
+        assert str(raised.value).startswith(_mod._NO_INPUT_BOX_AFTER_PASTE)
+    else:
+        assert "left agy's input box before Omnigent sent it" in str(raised.value)
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
+@pytest.mark.parametrize(
+    ("draft_seen", "screen", "error"),
+    [
+        (False, _AGY_FOOTER_ONLY_PANE, "input box is not showing after the paste"),
+        (True, _AGY_IDLE_COMPOSER_PANE, "left agy's input box before Omnigent sent it"),
+    ],
+    ids=["steer-whose-draft-never-showed", "draft-gone-without-a-blank-frame"],
+)
+def test_post_paste_check_reads_once_without_a_blank_frame_to_wait_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    draft_seen: bool,
+    screen: str,
+    error: str,
+) -> None:
+    """Only a seen draft whose box a frame hid is waited for; anything else fails at once."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 30.0)
+    agy_pane.screen = screen
+    captures: list[list[str]] = []
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd:
+            captures.append(cmd)
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(RuntimeError, match=error):
+        _mod._submit_and_verify(
+            bridge_dir, _AGY_SOCKET, "main", needle="hi", draft_seen=draft_seen, pasted="hi"
+        )
+
+    assert len(captures) == 1
+    assert agy_pane.typed == []
 
 
 def test_inject_user_message_via_tui_rejects_empty_content(tmp_path: Path) -> None:
@@ -1790,6 +2358,407 @@ def test_inject_user_message_via_tui_raises_when_account_verification_never_clea
     monkeypatch.setattr("subprocess.run", _fake_run)
     with pytest.raises(RuntimeError, match="still verifying the Antigravity account"):
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+
+def test_redelivery_stopped_before_its_submit_may_still_have_reached_agy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """agy already took the first submit while verifying, so the message is not known unsent."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    attempts: list[str] = []
+
+    def _paste_and_submit(*_args: object, **_kwargs: object) -> None:
+        attempts.append("paste")
+        if len(attempts) > 1:
+            raise AgyMessageNotSentError("agy's input box is not showing")
+
+    monkeypatch.setattr(_mod, "_paste_and_submit", _paste_and_submit)
+    monkeypatch.setattr(_mod, "_account_verification_rejected", lambda *_args: True)
+
+    with pytest.raises(RuntimeError, match="input box is not showing") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert attempts == ["paste", "paste"]
+    assert not isinstance(raised.value, AgyMessageNotSentError)
+
+
+_RULE = "─" * 60
+_IDLE = f"{_RULE}\n>\n{_RULE}\n? for shortcuts"
+_IDLE_DRAFT = f"{_RULE}\n> do the thing\n{_RULE}\n? for shortcuts"
+_RUNNING = f"{_RULE}\n>\n{_RULE}\nesc to cancel"
+_RUNNING_DRAFT = f"{_RULE}\n> do the thing\n{_RULE}\nesc to cancel"
+
+
+@pytest.mark.parametrize(
+    ("start", "script"),
+    [
+        (_IDLE, [("paste-buffer", _IDLE_DRAFT), ("Enter", _RUNNING)]),
+        (_RUNNING, [("paste-buffer", _RUNNING_DRAFT), ("M-m", _RUNNING)]),
+        (_IDLE, [("paste-buffer", _IDLE_DRAFT), ("Enter", _IDLE_DRAFT), ("Enter", _RUNNING)]),
+        (
+            _IDLE,
+            [
+                ("paste-buffer", _IDLE_DRAFT),
+                ("Enter", _VERIFYING_PANE),
+                ("paste-buffer", _IDLE_DRAFT),
+                ("Enter", _RUNNING),
+            ],
+        ),
+        (_IDLE_DRAFT, []),
+    ],
+    ids=["first-turn", "mid-turn-steer", "enter-resent", "verification-redelivery", "draft-left"],
+)
+def test_delivery_types_only_the_paste_and_its_submit_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    start: str,
+    script: list[tuple[str, str]],
+) -> None:
+    """
+    Every other key is bound to something in agy, e.g. Ctrl+K to approving a sub-agent's step.
+
+    Menu answers go through :func:`send_interaction_keys_via_tui`, only once agy's RPC reports
+    the menu, so they are not message delivery.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = start
+    steps = list(script)
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Move agy's screen to the next scripted state as its key is typed."""
+        result = agy_pane.run(cmd, **kwargs)
+        if steps and steps[0][0] in cmd:
+            agy_pane.screen = steps.pop(0)[1]
+        return result
+
+    monkeypatch.setattr("subprocess.run", _run)
+    if script:
+        inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
+    else:
+        with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+            inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
+
+    assert steps == []
+    tmux = ["tmux", "-S", _AGY_SOCKET]
+    for typed in agy_pane.typed:
+        assert typed[:3] == tmux
+        assert typed[3] in {"load-buffer", "paste-buffer", "send-keys"}, typed
+        if typed[3] == "send-keys":
+            assert typed[4:] in (["-t", "main", "Enter"], ["-t", "main", "M-m"]), typed
+
+
+_TOOL_MENU = "Run `rm -rf build`?\n> 1. Yes\n  2. Yes, and don't ask again\n  3. No\n"
+
+
+@pytest.mark.parametrize(
+    ("start", "pasted", "menu", "menu_after", "submit_keys"),
+    [
+        (_RUNNING, _RUNNING, _TOOL_MENU, "paste-buffer", []),
+        (_IDLE, _IDLE_DRAFT, _TOOL_MENU, "paste-buffer", []),
+        (_RUNNING, _RUNNING_DRAFT, f"{_TOOL_MENU}esc to cancel", "paste-buffer", []),
+        (_RUNNING, _RUNNING_DRAFT, f"{_TOOL_MENU}esc to cancel", "M-m", ["M-m"]),
+        (_IDLE, _IDLE_DRAFT, _TOOL_MENU, "Enter", ["Enter"]),
+        # The menu drawn under agy's input box, which still shows the draft.
+        (
+            _IDLE,
+            _IDLE_DRAFT,
+            f"{_RULE}\n> do the thing\n{_RULE}\n{_TOOL_MENU}",
+            "paste-buffer",
+            [],
+        ),
+        (
+            _RUNNING,
+            _RUNNING_DRAFT,
+            f"{_RULE}\n> do the thing\n{_RULE}\n{_TOOL_MENU}esc to cancel",
+            "M-m",
+            ["M-m"],
+        ),
+    ],
+    ids=[
+        "steer-never-shown",
+        "after-paste",
+        "over-running-footer",
+        "before-enter-after-alt-m",
+        "before-resent-enter",
+        "under-the-box-after-paste",
+        "under-the-box-before-enter-after-alt-m",
+    ],
+)
+def test_submit_key_is_never_typed_into_a_menu_shown_after_the_paste(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    start: str,
+    pasted: str,
+    menu: str,
+    menu_after: str,
+    submit_keys: list[str],
+) -> None:
+    """A tool-approval menu in place of agy's input box would take Enter as its "1. Yes"."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    # agy has not taken a submit key yet when the bridge next looks.
+    monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(_mod, "_STEER_VERIFY_TIMEOUT_S", 0.0)
+    agy_pane.screen = start
+    agy_pane.reactions = {"paste-buffer": pasted}
+    if menu_after != "paste-buffer":
+        agy_pane.reactions[menu_after] = menu
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Show the menu once the submit starts, after the paste."""
+        if (
+            menu_after == "paste-buffer"
+            and "has-session" in cmd
+            and any("paste-buffer" in typed for typed in agy_pane.typed)
+        ):
+            agy_pane.screen = menu
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(RuntimeError, match="input box is not showing") as raised:
+        inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == submit_keys
+    assert isinstance(raised.value, AgyMessageNotSentError) == (not submit_keys)
+
+
+_THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
+_WRAPPED_CHIP = (
+    "▸ a queued message long enough that agy wraps it\n"
+    "  onto a second row (alt+m to send immediately)"
+)
+
+
+@pytest.mark.parametrize(
+    ("content", "start", "drawn", "key"),
+    [
+        (
+            "1. run the tests\n2. fix lint",
+            _IDLE,
+            f"{_RULE}\n> 1. run the tests\n  2. fix lint\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        ("2. sounds good", _IDLE, f"{_RULE}\n> 2. sounds good\n{_RULE}\n? for shortcuts", "Enter"),
+        # Rows shaped like an approval's "> 1. Yes" and "2. No" choices.
+        (
+            "1. Yes, do it\n2. No tests",
+            _IDLE,
+            f"{_RULE}\n> 1. Yes, do it\n  2. No tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        # A steer under agy's status row, so the numbered row is not the box's first row.
+        (
+            "1. also check lint",
+            f"{_RULE}\n{_THINKING_ROW}\n>\n{_RULE}\nesc to cancel",
+            f"{_RULE}\n{_THINKING_ROW}\n> 1. also check lint\n{_RULE}\nesc to cancel",
+            "M-m",
+        ),
+        # agy's rows left above the prompt after a cancelled or failed turn.
+        (
+            "1. run the tests",
+            f"{_RULE}\nInterrupted\n>\n{_RULE}\n? for shortcuts",
+            f"{_RULE}\nInterrupted\n> 1. run the tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        (
+            "1. run the tests",
+            f"{_RULE}\n▸ queued message\n>\n{_RULE}\n? for shortcuts",
+            f"{_RULE}\n▸ queued message\n> 1. run the tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        (
+            "1. also check lint",
+            f"{_RULE}\n{_WRAPPED_CHIP}\n>\n{_RULE}\nesc to cancel",
+            f"{_RULE}\n{_WRAPPED_CHIP}\n> 1. also check lint\n{_RULE}\nesc to cancel",
+            "M-m",
+        ),
+        # agy's input box drawn without rules.
+        ("1. run the tests", ">\n? for shortcuts", "> 1. run the tests\n? for shortcuts", "Enter"),
+        (
+            "1. also check lint",
+            "> earlier prompt\n\n>\nesc to cancel",
+            "> earlier prompt\n\n> 1. also check lint\nesc to cancel",
+            "M-m",
+        ),
+        (
+            "1. run the tests and then report every failure",
+            ">\n? for shortcuts",
+            "> 1. run the tests and then\n  report every failure\n? for shortcuts",
+            "Enter",
+        ),
+    ],
+    ids=[
+        "numbered-list",
+        "numbered-reply",
+        "numbered-yes-and-no",
+        "numbered-steer-under-a-status-row",
+        "numbered-under-interrupted",
+        "numbered-under-chip-without-hint",
+        "numbered-steer-under-wrapped-chip",
+        "numbered-unframed",
+        "numbered-steer-unframed",
+        "numbered-unframed-wrapped",
+    ],
+)
+def test_message_starting_with_a_number_is_delivered(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    content: str,
+    start: str,
+    drawn: str,
+    key: str,
+) -> None:
+    """agy's prompt row then reads ``> 1. run the tests``, shaped like a menu's cursor row."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = start
+    agy_pane.reactions = {"paste-buffer": drawn, key: start if key == "M-m" else _RUNNING}
+
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == [key]
+    assert all(
+        typed[3] in {"load-buffer", "paste-buffer", "send-keys"} for typed in agy_pane.typed
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "menu"),
+    [
+        ("1. Yes", "Run `echo ok`?\n> 1. Yes\n  2. No\n? for shortcuts"),
+        ("1. Allow once", "> 1. Allow once\n  2. Always allow\nesc to cancel"),
+        ("1. Allow once", "> 1. Allow once\n  ↑/↓ Navigate · enter Confirm\n? for shortcuts"),
+    ],
+    ids=["approval-over-idle-footer", "other-choice-over-running-footer", "key-hints"],
+)
+def test_unframed_menu_whose_cursor_shows_the_pasted_line_gets_no_submit_key(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    content: str,
+    menu: str,
+) -> None:
+    """Without rules, a numbered row is agy's prompt only with the footer right under it."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = ">\n? for shortcuts"
+    agy_pane.reactions = {"paste-buffer": menu}
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
+def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A numbered row opening agy's box reads as its prompt, so Enter also needs the draft."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _IDLE
+    agy_pane.reactions = {"paste-buffer": _IDLE_DRAFT}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Draw a boxed menu in place of the draft once the submit starts."""
+        if "has-session" in cmd and any("paste-buffer" in typed for typed in agy_pane.typed):
+            # Not a Yes/No approval, which agy's composer check already refuses.
+            agy_pane.screen = (
+                f"{_RULE}\n> 1. Allow once\n  2. Always allow\n{_RULE}\nesc to cancel"
+            )
+        return agy_pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(RuntimeError, match="left agy's input box") as raised:
+        inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+    assert not isinstance(raised.value, AgyMessageNotSentError)
+
+
+def test_matching_draft_on_unframed_approval_menu_is_not_submitted(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A menu replacing a matching draft gets no Enter or Alt+M."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _IDLE
+    agy_pane.reactions = {"paste-buffer": "Run `echo ok`?\n> 1. Yes\n  2. No\n"}
+
+    with pytest.raises(RuntimeError, match="input box is not showing"):
+        inject_user_message_via_tui(bridge_dir, content="1. Yes", timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
+@pytest.mark.parametrize(
+    ("content", "start", "reactions"),
+    [
+        (
+            "do the thing",
+            f"{_RULE}\nRun `echo ok`?\n> 1. Yes\n  2. No\n{_RULE}\n? for shortcuts",
+            {},
+        ),
+        (
+            "1. Yes",
+            _IDLE,
+            {
+                "paste-buffer": (
+                    f"{_RULE}\nRun `echo ok`?\n> 1. Yes\n  2. No\n{_RULE}\n? for shortcuts"
+                )
+            },
+        ),
+    ],
+    ids=["without-matching-draft", "matching-pasted-draft"],
+)
+def test_title_row_before_numbered_menu_is_not_the_composer(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    content: str,
+    start: str,
+    reactions: dict[str, str],
+) -> None:
+    """A ruled menu title and matching cursor never become an input box."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = start
+    agy_pane.reactions = reactions
+
+    with pytest.raises(RuntimeError, match=r"input box is not showing|menu"):
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
+def test_leftover_draft_starting_with_a_number_is_quoted_as_an_earlier_draft(
+    tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None
+) -> None:
+    """The person must be told which draft to clear, not that agy's input box is missing."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = f"{_RULE}\n> 1. run the tests\n  2. fix lint\n{_RULE}\n? for shortcuts"
+
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft") as raised:
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert "It shows: 1. run the tests…" in str(raised.value)
+    assert agy_pane.typed == []
 
 
 def test_inject_user_message_via_tui_does_not_redeliver_an_accepted_turn(
@@ -2037,9 +3006,11 @@ def test_format_pane_debug_tail_redacts_email_and_secrets() -> None:
         "key sk-ABCDEF0123456789ABCDEF\n"
         "export GH=ghp_ABCDEFGHIJ0123456789ABCDEFGHIJ\n"
         "Authorization: Bearer abcdef123456\n"
+        f"DATABRICKS_HOST_TOKEN {_DATABRICKS_TOKEN}\n"
         "> draft text"
     )
     out = _mod._format_pane_debug_tail(pane)
+    assert _DATABRICKS_TOKEN[:12] not in out
     assert "alice@example.com" not in out
     assert "sk-ABCDEF0123456789ABCDEF" not in out
     assert "ghp_ABCDEFGHIJ0123456789ABCDEFGHIJ" not in out

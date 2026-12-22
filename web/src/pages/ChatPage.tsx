@@ -78,7 +78,8 @@ import {
   ComposerWorkspaceBar,
   ComposerPermissionPicker,
 } from "@/components/composer/ComposerControls";
-import { useAppName } from "@/lib/branding";
+import { useDocumentTitle, useTabAppName } from "@/lib/documentTitle";
+import { useFactoryRoleTabTitle } from "@/projectHome/useFactorySessionRole";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
 import { cn } from "@/lib/utils";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
@@ -111,7 +112,6 @@ import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
 import { SideChatAnchorsProvider } from "@/components/chat/sideChatAnchors";
 import { getProject } from "@/lib/projectsApi";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
@@ -559,7 +559,6 @@ export function ChatPage() {
   const sessionConvId = isTempConvId(effectiveConvId) ? undefined : effectiveConvId;
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
-  const appName = useAppName();
   const {
     data: agents,
     error: agentsError,
@@ -933,18 +932,22 @@ export function ChatPage() {
     launchedAt: runnerLaunchedAt,
   });
 
-  // Browser tab title mirrors the header; "● " flags main-session work in background tabs.
-  // Sessions missing from the loaded sidebar rows use their snapshot (sub-agent name for
-  // children), and untitled sessions read "New session" to match their sidebar row.
+  // The tab mirrors the header ("● " = background work). Role sessions use their project,
+  // sessions missing from the sidebar their snapshot, untitled ones "New session", and "/"
+  // the app name.
+  const factoryRoleTabTitle = useFactoryRoleTabTitle(activeSession);
   const sessionTabTitle =
     activeSession?.parentSessionId != null
       ? (boundAgentBySession?.name ?? boundAgentName ?? subAgentLabel ?? null)
       : (activeSession?.title ?? null);
-  useEffect(() => {
-    const fallback = effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName;
-    const base = truncateTitle(activeConv?.title || sessionTabTitle || fallback);
-    document.title = showsWorking ? `● ${base}` : base;
-  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName]);
+  const appName = useTabAppName();
+  const tabTitle = truncateTitle(
+    factoryRoleTabTitle ||
+      activeConv?.title ||
+      sessionTabTitle ||
+      (effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName),
+  );
+  useDocumentTitle(showsWorking ? `● ${tabTitle}` : tabTitle);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
   const fallbackPickerKind = modelPickerKindForConv({
@@ -1284,12 +1287,11 @@ export function ChatPage() {
 
   const newSessionProjectId =
     activeConv?.project_id !== undefined ? activeConv.project_id : activeSession?.projectId;
-  const newSessionProjectLabel = (activeConv?.labels ?? activeSession?.labels)?.[PROJECT_LABEL_KEY];
   const openNewSession = useCallback(async () => {
     try {
       const projectName = newSessionProjectId
         ? (await getProject(newSessionProjectId)).name
-        : newSessionProjectLabel;
+        : undefined;
       navigate(projectName ? `/?project=${encodeURIComponent(projectName)}` : "/");
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -1298,7 +1300,7 @@ export function ChatPage() {
       }
       toast.error("Couldn't open a new session in this project. Please try again.");
     }
-  }, [newSessionProjectId, newSessionProjectLabel, navigate]);
+  }, [newSessionProjectId, navigate]);
 
   // Loading + error gates for `/c/:id` hydration. Placed after all hooks so the
   // early return can't change the hook order between renders.
