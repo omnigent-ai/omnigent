@@ -1613,7 +1613,9 @@ class SessionEventInput(BaseModel):
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    question_wake: ChildQuestionWake | None = None
+    question_wake: ChildQuestionWake | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("data")
     @classmethod

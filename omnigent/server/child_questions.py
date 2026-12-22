@@ -768,6 +768,9 @@ async def register_child_question(
         or not _matches_question(session_id, elicitation_id, handoff)
     ):
         return
+    if _transition(handoff, "check") is not None:
+        await _publish_assignment(session_id, elicitation_id, handoff)
+        return
     payload = {
         "type": "child_question",
         **child_questions_turn_flag(),

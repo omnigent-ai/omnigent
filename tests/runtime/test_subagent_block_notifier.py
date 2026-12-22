@@ -1723,12 +1723,16 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
 
 
 @pytest.mark.asyncio
-async def test_replaced_question_is_not_republished_by_assignment_worker(db_uri: str) -> None:
+@pytest.mark.parametrize("change", ["replaced", "disabled"])
+async def test_replaced_question_is_not_republished_by_assignment_worker(
+    db_uri: str, change: str
+) -> None:
     import threading
 
     from omnigent.runtime import session_stream
     from omnigent.server.child_questions import register_child_question
     from omnigent.server.routes._sessions.helpers import _publish_elicitation_request_to_ancestors
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
     from tests._helpers.child_questions import question_event, question_family
 
     entered, release = threading.Event(), threading.Event()
@@ -1747,23 +1751,42 @@ async def test_replaced_question_is_not_republished_by_assignment_worker(db_uri:
         registration = asyncio.create_task(
             register_child_question(family.child_id, original, "claude-native", family.store, None)
         )
+        current = original
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            replacement = question_event("claude-native", "Shape?", ["Circle"])
-            session_stream.publish(family.child_id, replacement)
+            if change == "disabled":
+                family.flags[0] = False
+            else:
+                current = question_event("claude-native", "Shape?", ["Circle"])
+                session_stream.publish(family.child_id, current)
         finally:
             release.set()
             await asyncio.wait_for(registration, 5)
-        await asyncio.to_thread(
-            _publish_elicitation_request_to_ancestors,
-            family.store,
-            family.child_id,
-            replacement,
-        )
+        if change == "replaced":
+            await asyncio.to_thread(
+                _publish_elicitation_request_to_ancestors,
+                family.store,
+                family.child_id,
+                current,
+            )
         assert family.deliveries == []
         for session_id in (family.child_id, family.parent_id):
             pending = pending_elicitations.lookup("question", conversation_id=session_id)
-            assert pending is not None and pending[1]["params"]["message"] == "Shape?"
+            assert pending is not None
+            assert pending[1]["params"]["message"] == (
+                "Color?" if change == "disabled" else "Shape?"
+            )
+            assert "assigned_parent" not in pending[1]["params"]
+        if change == "disabled":
+            await _resolve_elicitation(
+                family.child_id,
+                {"elicitation_id": "question", "action": "accept", "content": {"Color?": "Green"}},
+                None,
+                family.store,
+            )
+            assert family.answer_deliveries[-1]["data"]["content"] == {"Color?": "Green"}
+            for session_id in (family.child_id, family.parent_id):
+                assert pending_elicitations.lookup("question", conversation_id=session_id) is None
 
 
 @pytest.mark.asyncio
