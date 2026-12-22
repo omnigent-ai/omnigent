@@ -486,6 +486,13 @@ async def _set_stages(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     assert isinstance(arguments, StageEdit)
 
     def edit() -> dict[str, Any]:
+        project = call.caller.project
+        asker = call.factory.project_level(project, call.caller.user_id)
+        if asker is None or asker < LEVEL_MANAGE:
+            raise OmnigentError(
+                "Changing the project's stages needs a Manager or the owner to ask",
+                code=ErrorCode.FORBIDDEN,
+            )
         with call.factory.bounded_session_reads(COORDINATION_LABEL_KEYS):
             return set_stages(call.factory, call.caller, arguments, conversation=call.conversation)
 
