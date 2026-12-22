@@ -1,6 +1,6 @@
 // Guards Factory roster sharing, role visibility and session-state reconciliation.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
@@ -13,6 +13,7 @@ import {
   useFactorySessionTeam,
   useSidebarSharedTeamSessions,
   useSidebarTeamSessions,
+  useSidebarProjectRunning,
 } from "./useFactorySessionRole";
 import { useFactoryLead } from "./useFactoryLead";
 
@@ -20,6 +21,69 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("drops cached running summaries when the project leaves the owned team watch", () => {
+  const projectId = "example-project";
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+  const roles = [
+    {
+      id: "builder",
+      active_session_id: "builder-session",
+      active_session: {
+        id: "builder-session",
+        title: "Builder",
+        state: "running",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+      },
+    },
+  ];
+  client.setQueryData(factoryKeys.identities(projectId), { data: roles, next_cursor: null });
+  const row: Conversation = {
+    id: "lead",
+    object: "conversation",
+    title: "Lead",
+    created_at: 1,
+    updated_at: 1,
+    permission_level: 4,
+    project_id: projectId,
+    status: "idle",
+    labels: { "omnigent.project_identity_id": "orchestrator" },
+  };
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+    requests.push(String(input));
+    return Promise.resolve(Response.json({ data: roles, next_cursor: null }));
+  });
+  function Activity({ rows }: { rows: Conversation[] }) {
+    useSidebarTeamSessions(rows);
+    const running = useSidebarProjectRunning(projectId, rows);
+    return <output aria-label="Project activity">{running ? "Working" : null}</output>;
+  }
+  function App({ rows }: { rows: Conversation[] }) {
+    return (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
+        >
+          <Activity rows={rows} />
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+  }
+  const view = render(<App rows={[row]} />);
+  expect(screen.getByLabelText("Project activity")).toHaveTextContent("Working");
+  view.rerender(<App rows={[]} />);
+  expect(screen.getByLabelText("Project activity")).toBeEmptyDOMElement();
+  expect(
+    client.getQueryData<{ data: typeof roles }>(factoryKeys.identities(projectId))?.data,
+  ).toEqual(roles);
+  expect(requests).toEqual([]);
+  view.unmount();
+  client.clear();
 });
 
 it("shares one summary-enabled roster request between the reader and board", async () => {

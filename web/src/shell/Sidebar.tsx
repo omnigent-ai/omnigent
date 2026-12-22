@@ -2342,7 +2342,7 @@ function ProjectFolder({
   shared,
 }: {
   /** Shared folders use the roster summaries and keep their existing link and menu. */
-  shared?: { ownerId: string | null; header: ReactNode };
+  shared?: { ownerId: string | null; header: (running: boolean) => ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2450,7 +2450,11 @@ function ProjectFolder({
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
   const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
-  const factoryRunning = useSidebarProjectRunning(projectId, mergedRows);
+  const factoryRunning = useSidebarProjectRunning(
+    projectId,
+    mergedRows,
+    shared ? expanded : undefined,
+  );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
@@ -2715,7 +2719,7 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            shared?.header ??
+            shared?.header(factoryRunning) ??
             (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
@@ -2727,9 +2731,7 @@ function ProjectFolder({
             ) : undefined)
           }
           icon={
-            factoryRunning ? (
-              <SessionStateBadge state={{ kind: "running" }} inSidebar />
-            ) : icon ? (
+            icon ? (
               <span className="text-[14px] leading-none">{icon}</span>
             ) : expanded ? (
               <FolderOpenIcon
@@ -2752,7 +2754,8 @@ function ProjectFolder({
             )
           }
           active={headerActive}
-          marker={factoryRunning && marker?.kind === "running" ? null : marker}
+          marker={marker ?? (factoryRunning ? { kind: "running" } : null)}
+          markerAlwaysVisible={factoryRunning}
           muted={menuActions.mute?.muted}
           conversations={folderRows}
           familyConversations={conversations}
@@ -2856,10 +2859,9 @@ function SharedProjectFolder({
     () => toggleExpanded(`shared-project:${project.id}`),
     [toggleExpanded, project.id],
   );
-  const factoryRunning = useSidebarProjectRunning(project.id, props.windowConversations);
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
-    const projectLink = (
+    const projectLink = (running: boolean) => (
       <Link
         key={project.id}
         to={projectHomePath(project.name, project.id)}
@@ -2882,26 +2884,29 @@ function SharedProjectFolder({
         }}
       >
         <span className="truncate">{project.name}</span>
-        {factoryRunning && <SessionStateBadge state={{ kind: "running" }} inSidebar />}
         {project.owner_id && (
           <span className="truncate text-ui-xs text-muted-foreground">
             {personName(project.owner_id)}
           </span>
         )}
-        {!temporary && (
+        {running ? (
+          <span className="ml-auto mr-7 flex w-6 shrink-0 items-center justify-center transition-opacity mobile-app:mr-0 mobile-app:opacity-100 md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0">
+            <SessionStateBadge state={{ kind: "running" }} inSidebar />
+          </span>
+        ) : !temporary ? (
           <UsersIcon
             aria-label="Shared project"
             className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
           />
-        )}
+        ) : null}
       </Link>
     );
-    const header = (
+    const header = (running: boolean) => (
       <div
         key={project.id}
         className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
       >
-        {projectLink}
+        {projectLink(running)}
         <button
           type="button"
           aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}
@@ -2957,7 +2962,6 @@ function SharedProjectFolder({
     project.id,
     project.name,
     project.owner_id,
-    factoryRunning,
     temporary,
     expanded,
     homeActive,
@@ -5343,6 +5347,7 @@ function SectionHeader({
   status,
   icon,
   marker,
+  markerAlwaysVisible,
   muted,
   active = false,
   hasAction,
@@ -5360,6 +5365,8 @@ function SectionHeader({
   status?: ReactNode;
   icon?: ReactNode;
   marker?: SessionState | null;
+  /** Project activity stays visible while the folder is expanded. */
+  markerAlwaysVisible?: boolean;
   /** Shows the muted bell in the trailing badge slot. */
   muted?: boolean;
   /** Whether this header represents the current page context. */
@@ -5388,7 +5395,7 @@ function SectionHeader({
   /** Suppresses the header context menu while another interaction owns it. */
   contextMenuDisabled?: boolean;
 }) {
-  const showsMarker = collapsed && marker != null;
+  const showsMarker = (collapsed || markerAlwaysVisible) && marker != null;
   // The muted bell shares the collapsed badge's trailing slot and layout.
   const hasTrailingBadge = showsMarker || muted;
   // Touch and narrow layouts reserve space for the visible controls. On hover
@@ -6030,6 +6037,7 @@ function ConversationSection({
   title,
   icon,
   marker,
+  markerAlwaysVisible,
   muted,
   active,
   conversations,
@@ -6068,6 +6076,7 @@ function ConversationSection({
   icon?: ReactNode;
   /** When collapsed, the aggregate marker of hidden rows (same badge as a row). */
   marker?: SessionState | null;
+  markerAlwaysVisible?: boolean;
   /** Whether the header's project is muted (bell pinned to the trailing slot). */
   muted?: boolean;
   /** Whether this section header represents the current page context. */
@@ -6249,7 +6258,7 @@ function ConversationSection({
   );
   // Collapsed badges and the muted bell share the header's right edge with the
   // absolutely-positioned controls, so both need the same click-through gate.
-  const protectsTrailingBadge = (isCollapsed && marker != null) || muted;
+  const protectsTrailingBadge = ((isCollapsed || markerAlwaysVisible) && marker != null) || muted;
   return (
     <section className="group/section relative">
       {title && headerEditor}
@@ -6268,6 +6277,7 @@ function ConversationSection({
             status={headerStatus}
             icon={icon}
             marker={marker}
+            markerAlwaysVisible={markerAlwaysVisible}
             muted={muted}
             active={active}
             hasAction={headerAction != null}

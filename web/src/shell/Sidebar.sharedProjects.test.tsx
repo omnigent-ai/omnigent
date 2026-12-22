@@ -324,13 +324,29 @@ it.each(["shared", "owned"] as const)(
     };
     const activityReads = () =>
       sharing.requests.filter((path) => /\/(identities|factory|sessions)(\?|$)/.test(path));
-    const before = activityReads();
+    sharing.identities = [lead];
+    sharing.ownedFactory = true;
+    sharing.ownedIdentities = [lead];
     act(() => {
       client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
       client.setQueryData(rosterKey, { data: [lead], next_cursor: null });
     });
+    if (scope === "shared") {
+      fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
+    } else {
+      sharing.loadedOwnedSessions = [
+        wireListRow("lead-child", {
+          project_id: projectId,
+          owner: mine.owner,
+          parent_session_id: "lead",
+        }) as Conversation,
+      ];
+      await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+    }
     await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
     expect(within(header).getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(within(header).getByTestId("running-dot").closest(".w-6")).not.toBeNull();
+    const before = activityReads();
     const idleLead = { ...lead, active_session: { ...lead.active_session, state: "idle" } };
     act(() => client.setQueryData(rosterKey, { data: [idleLead], next_cursor: null }));
     await waitFor(() => expect(within(header).queryByTestId("running-dot")).toBeNull());
@@ -345,11 +361,42 @@ it.each(["shared", "owned"] as const)(
     };
     act(() => client.setQueryData(rosterKey, { data: [idleLead, worker], next_cursor: null }));
     await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
+    if (scope === "shared") {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Collapse shared project ${other.name}` }),
+      );
+      expect(within(header).queryByTestId("running-dot")).toBeNull();
+      expect(client.getQueryData<IdentityPage>(rosterKey)?.data[1].active_session?.state).toBe(
+        "running",
+      );
+    }
     updateFeatures({ factory: false });
     expect(within(header).queryByTestId("running-dot")).toBeNull();
     expect(activityReads()).toEqual(before);
   },
 );
+
+it("uses loaded role rows for project activity without a roster", async () => {
+  const { mine, namesake, sharing } = renderSharedProjects("all", true);
+  await screen.findByText(mine.title);
+  const header = screen.getByRole("button", { name: namesake.name });
+  const row = wireListRow("loaded-lead", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    labels: { "omnigent.project_identity_id": "orchestrator" },
+    status: "running",
+  }) as Conversation;
+  sharing.ownedFactory = true;
+  sharing.loadedOwnedSessions = [row];
+  await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+  await waitFor(() => expect(within(header).getByLabelText("Session running")).toBeVisible());
+  expect(
+    client.getQueryData<IdentityPage>(factoryKeys.identities(namesake.id))?.data ?? [],
+  ).toEqual([]);
+  sharing.loadedOwnedSessions = [{ ...row, status: "idle" }];
+  await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
+  await waitFor(() => expect(within(header).queryByTestId("running-dot")).toBeNull());
+});
 
 it.each(["shared", "owned"] as const)(
   "updates off-window %s role summaries, including failed ones, through the existing session watch",
