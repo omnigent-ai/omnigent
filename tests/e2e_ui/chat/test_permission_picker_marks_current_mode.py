@@ -14,10 +14,10 @@ menu renders plain ``menuitem`` rows with no checked state at all, so the
 ``aria-checked`` expectation on the current row is the failing assertion.
 
 The claude-native precondition is established with real server data: the
-session row gets the same ``omnigent.wrapper`` / permission-mode labels the
-``omnigent claude`` wrapper stamps (via the public ``PATCH /v1/sessions/{id}``
-labels upsert), so the SPA renders the picker from an unpatched snapshot --
-no browser route interception.
+session row gets the ``omnigent.wrapper`` label the ``omnigent claude`` wrapper
+stamps and an owner-chosen ``--permission-mode`` launch arg (via the public
+``PATCH /v1/sessions/{id}``), so the SPA renders the picker from an unpatched
+snapshot -- no browser route interception.
 """
 
 from __future__ import annotations
@@ -41,10 +41,9 @@ _CHECKED_TIMEOUT_MS = 8_000
 def _stamp_claude_native_labels(base_url: str, session_id: str, mode: str) -> None:
     """Label the session as a claude-native wrapper session in *mode*.
 
-    Uses the sessions API's labels upsert to stamp the same two labels the
-    ``omnigent claude`` wrapper writes: the wrapper marker that makes the SPA
-    treat the session as claude-native, and the permission-mode label the
-    server re-stamps after every confirmed mode switch.
+    Stamps the wrapper marker that makes the SPA treat the session as
+    claude-native and sets the mode as the owner's launch arg. The live
+    permission-mode label is server-owned, so a client cannot write it.
 
     :param base_url: Live server base URL.
     :param session_id: Session to label.
@@ -53,10 +52,8 @@ def _stamp_claude_native_labels(base_url: str, session_id: str, mode: str) -> No
     resp = httpx.patch(
         f"{base_url}/v1/sessions/{session_id}",
         json={
-            "labels": {
-                "omnigent.wrapper": "claude-code-native-ui",
-                "omnigent.claude_native.permission_mode": mode,
-            }
+            "labels": {"omnigent.wrapper": "claude-code-native-ui"},
+            "terminal_launch_args": ["--permission-mode", mode],
         },
         timeout=10.0,
     )

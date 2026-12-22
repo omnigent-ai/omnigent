@@ -118,6 +118,8 @@ const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  createOmnigentPortsReader,
+  createOwnAddressesReader,
   isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
@@ -1661,6 +1663,16 @@ function applyDockIcon() {
  * @type {Map<BrowserWindow, WindowState>}
  */
 const windows = new Map();
+// Agent browser views could load the desktop's own Omnigent servers over loopback. Loopback URLs
+// on those servers' ports are refused under each loopback name in embedded views; other loopback ports stay open.
+const omnigentPorts = createOmnigentPortsReader({
+  // Only windows pinned to a server; one sent back to setup no longer holds its URLs.
+  serverUrls: () =>
+    [...windows.values()].filter((state) => state?.origin).map((state) => state.serverUrl),
+  readPidfile: () => omnigentCli.readLocalServerPidfile(),
+});
+// This machine's non-loopback interface addresses, which agent browser views refuse like internal ones.
+const ownAddresses = createOwnAddressesReader();
 
 /**
  * Live OAuth popup child windows (see hardenOauthPopup). Tracked apart
@@ -4825,12 +4837,6 @@ function hardenAgentPartition(partition, win, canPrompt, getAnchorBounds) {
 // the registry attribute each request to its view.
 const guardedAgentSessions = new WeakSet();
 
-/** Whether an agent's page in `win` may open localhost: its in-app browser's rule, which Mac Chrome follows too. */
-function windowAllowsLocalhost(win, context) {
-  if (!win || win.isDestroyed()) return false;
-  return windows.get(win)?.browserRegistry?.allowsLocalhost(context) === true;
-}
-
 /** Enforce the agent network policy on documents, subresources, and workers. */
 function guardAgentPartitionRequests(partition, registry) {
   const ses = session.fromPartition(partition);
@@ -4980,6 +4986,10 @@ function createBrowserRegistryForWindow(win) {
       if (suppressed) browserPermissionPrompt.dismiss(win);
       sharedDesignTools().visibilityChanged(win);
     },
+    omnigentPorts,
+    ownAddresses,
+    onRefusedOmnigentPort: (port, source) =>
+      console.log(`[omnigent] browser view refused loopback port ${port} (${source})`),
     allowsLocalhost: (context) => {
       if (context?.revoked || win.isDestroyed() || !pinnedOrigin(win)) return false;
       const target = windowArcaServerUrl(win);
@@ -6085,9 +6095,9 @@ function registerIpc() {
       throw new Error("get-cli-status is only available to the setup page");
     }
     // Concurrent: the setup page holds its first paint on this.
-    const [status, localUrl] = await Promise.all([
+    const [status, localServerRunning] = await Promise.all([
       omnigentCli.getCliStatus(loadSettings().omnigent_path),
-      omnigentCli.localServerHealthy(),
+      omnigentCli.localServerRunningForSetup(resolvedCliPath()),
     ]);
     return {
       ...status,
@@ -6096,7 +6106,7 @@ function registerIpc() {
       // through an install step on platforms where it can't run.
       installSupported: process.platform === "darwin",
       // start-local's own reuse test, so "Open" vs "Start Omnigent" matches it.
-      localServerRunning: localUrl !== null,
+      localServerRunning,
     };
   });
 
@@ -6698,8 +6708,7 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
-  // Who an agent's page may reach, and how a refused localhost preview recovers: the in-app
-  // browser's rules, which Mac Chrome follows too.
+  // Who an agent's page may reach, and how a refused localhost preview recovers.
   const browserAgentHooks = {
     getAgentContextForEvent: (event, opts) => {
       const win = BrowserWindow.fromWebContents(event.sender);
@@ -6869,7 +6878,7 @@ function registerIpc() {
     const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
     macChromeHost = createMacChromeHost({
       userDataPath: app.getPath("userData"),
-      showConsentDialog: macChromeConsentDialog(dialog),
+      showConsentDialog: macChromeConsentDialog(dialog, { app }),
       isServerSender: isPinnedOriginSender,
       log: macChromeLog,
     });
@@ -6883,12 +6892,6 @@ function registerIpc() {
         return endpoints.map((endpoint) => endpoint.address);
       },
       resolveProxy: (url) => session.defaultSession.resolveProxy(url),
-      // The in-app browser's localhost rule and recovery, from the sender's window.
-      localhost: {
-        ...browserAgentHooks,
-        allowsLocalhost: (event, context) =>
-          windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
-      },
       log: macChromeLog,
     });
     registerMacChromeViewerIpc(macChromeHost, {
@@ -6897,6 +6900,7 @@ function registerIpc() {
       dialog,
       BrowserWindow,
       log: macChromeLog,
+      openExternal: (url) => shell.openExternal(url),
     });
   }
   registerBrowserIpc({
@@ -6911,7 +6915,6 @@ function registerIpc() {
     routeViewForEvent: browserTabs.route, // a tab's one page, in its window
     whileOpeningView: browserTabs.whileOpening,
     refuseCloseForEvent: browserTabs.refuseClose,
-    // The in-app browser's agent context and localhost recovery, shared with Mac Chrome.
     ...browserAgentHooks,
   });
 }

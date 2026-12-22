@@ -81,6 +81,14 @@ describe("a space's link", () => {
     expect(getSpaceContent).toHaveBeenCalledWith("board", expect.anything());
   });
 
+  it("titles the tab with the space's name while it opens", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(() => neverAnswers());
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    await waitFor(() => expect(document.title).toBe("Launch board · Spaces"));
+  });
+
   it("opens the space full screen on a fresh tab when nothing is remembered", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>

@@ -27,7 +27,12 @@ import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import {
+  askAttentionText,
+  askAudience,
+  askNeedsViewer,
+  waitingOnText,
+} from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
 import { useFactoryIdentities } from "./FactoryTicketRoles";
@@ -122,11 +127,11 @@ function waitText(
   ask: TicketAsk | null | undefined,
 ): string {
   if (wait.kind === "person") {
-    const audience = askAudience(
-      ask ?? { reason: "question", question: null, responders: wait.responders },
-      viewerId,
-    );
-    return audience.kind === "none" ? "Waiting on a response" : waitingOnText(audience);
+    const personAsk = ask ?? { reason: "question", question: null, responders: wait.responders };
+    const audience = askAudience(personAsk, viewerId);
+    return audience.kind === "none"
+      ? askAttentionText(personAsk, viewerId)
+      : waitingOnText(audience);
   }
   if (wait.kind === "sign_off") {
     if (wait.reason === "product-ok") return "Waiting on product approval";
@@ -251,9 +256,11 @@ function StalledNote({
   const routerId = defaultAssigneeRoleId(identities.data?.router_identity_id);
   // A comment @mentions the router by its role name, so Wake waits for that name to load.
   // A failed refresh may leave an old router cached, so Wake stays off until a read works.
-  const routerName = identities.isError
+  const router = identities.isError
     ? null
-    : (identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null);
+    : identities.data?.data.find((identity) => identity.id === routerId);
+  const routerName = router?.name ?? null;
+  const noSession = router?.active_session_id === null;
   const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
   // Another role whose name the matcher can't tell apart would take the router's mention.
   const shared =
@@ -285,7 +292,9 @@ function StalledNote({
       <span className="min-w-0 flex-1 truncate font-medium text-amber-800 dark:text-amber-300">
         {`Stalled · no one on this for ${idleFor}`}
       </span>
-      {wake.isSuccess ? (
+      {noSession ? (
+        <span className="text-muted-foreground">{routerName} has no active session</span>
+      ) : wake.isSuccess ? (
         <span className="text-muted-foreground">{`Wake sent to ${who}`}</span>
       ) : (
         <Button
@@ -332,7 +341,7 @@ function StalledNote({
           </Button>
         </span>
       )}
-      {routerName !== null && !mentionable && (
+      {!noSession && routerName !== null && !mentionable && (
         <span className="w-full text-muted-foreground">
           Wake is unavailable: a comment can't @-mention this router's name.
         </span>
