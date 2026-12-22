@@ -148,6 +148,8 @@ async def _answer_interrupt(
         "remote-unreachable",
         "remote-timeout",
         "remote-unsupported",
+        "remote-read-denied",
+        "remote-foreign",
         "ask-accept",
         "ask-decline",
         "ask-moved",
@@ -159,6 +161,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     state: str,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The real runner's cancellation floor and both input stores must match the human route.
     client, project, lead = await _board(
@@ -176,7 +179,14 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "remote-unreachable",
         "remote-timeout",
         "remote-unsupported",
+        "remote-read-denied",
+        "remote-foreign",
     )
+    refusal_message = {
+        "remote-default": "running on another server",
+        "remote-read-denied": "Conversation not found",
+        "remote-foreign": "Only the project's router can interrupt its sessions",
+    }.get(state)
     target_client = client_for("factory") if remote else client
     target_app = target_client._transport.app
     if remote:
@@ -186,7 +196,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     async def remote_interrupt(request):
         plane_calls.append(request)
         if state == "remote-timeout":
-            raise TimeoutError("Stop acknowledgement lost")
+            await asyncio.Event().wait()
         if state == "remote-unsupported":
             return SimpleNamespace(result="unsupported")
         return await target_app.state.turn_delivery.interrupt(request)
@@ -204,6 +214,14 @@ async def test_lead_interrupt_matches_a_persons_stop(
     await manager.start()
     receiver = create_runner_app(server_client=target_client, process_manager=manager)
     outcomes = []
+    published = []
+    publish = session_stream.publish
+
+    def record_publish(session_id, event):
+        published.append((session_id, event.get("type")))
+        return publish(session_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", record_publish)
     source = lead[ORCHESTRATION_SOURCE_HEADER]
     spec = AgentSpec(
         spec_version=1,
@@ -299,13 +317,27 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     headers=client.headers,
                     first=False,
                 )
+                if state == "remote-read-denied":
+                    app.state.factory_sharing_mode = target_app.state.factory_sharing_mode = (
+                        lambda: "off"
+                    )
+                    assert app.state.permission_store.revoke(HEADERS["X-Forwarded-Email"], target)
+                elif state == "remote-foreign":
+                    store.set_conversation_project(target, await _project(client, db_uri))
                 turn = asyncio.create_task(asyncio.Event().wait())
                 receiver.state.active_turns[target] = turn
                 try:
                     if as_tool:
                         schemas = await proxy.schemas_for(spec)
                         assert name in schemas.tool_names
-                        if state == "remote-default":
+                        if refusal_message:
+                            if state == "remote-read-denied":
+                                local = await target_client.post(
+                                    f"/v1/sessions/{target}/events",
+                                    headers=lead,
+                                    json={"type": "interrupt", "data": {}},
+                                )
+                                assert local.status_code == 404 and refusal_message in local.text
                             # The added preflight must not introduce unbounded label reads.
                             request = Request(
                                 {
@@ -331,7 +363,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     {"run_as": HEADERS["X-Forwarded-Email"]},
                                     request,
                                 )
-                            assert "running on another server" in error
+                            assert refusal_message in error
                             # Key filters bound label work even when a session has many labels.
                             label_reads = [
                                 " ".join(sql.lower().split()).replace('"', "").replace("`", "")
@@ -359,8 +391,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             assert response.status_code == 200, response.text
                             result = response.json()["result"]
                             assert result.get("isError"), result
-                            assert "running on another server" in result["content"][0]["text"]
+                            assert refusal_message in result["content"][0]["text"]
                             assert not pending_elicitations.snapshot_for(source)
+                            assert plane_calls == []
                             assert not turn.done()
                             assert store.get_item(target, saved.id) == saved
                             assert pending_inputs.has_pending(target)
@@ -380,6 +413,11 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             if no_stop:
                                 if state in ("remote-unreachable", "remote-timeout"):
                                     assert "Couldn't confirm the stop" in result.get("error", "")
+                                    assert (
+                                        "queued messages may already be cancelled"
+                                        in result["error"]
+                                    )
+                                    assert (target, "session.interrupted") not in published
                                     error_type = (
                                         "TimeoutError"
                                         if state == "remote-timeout"

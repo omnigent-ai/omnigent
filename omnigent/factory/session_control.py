@@ -85,16 +85,23 @@ async def interrupt_session(
             or getattr(delivery, "interrupt_reaches_other_replicas", False) is not True
         ):
             raise refusal from exc
+        from omnigent.server.agent_session_scope import require_session_events
+        from omnigent.server.schemas import SessionEventInput
+
+        await require_session_events(
+            request, target_id, [SessionEventInput(type="interrupt", data={})]
+        )
         if route_only:
             return {}
         try:
-            reply = await interrupt(
-                SessionInterruptRequest(
-                    workspace_id=current_workspace_id(),
-                    project_id=project_id,
-                    session_id=target_id,
+            async with asyncio.timeout(5):
+                reply = await interrupt(
+                    SessionInterruptRequest(
+                        workspace_id=current_workspace_id(),
+                        project_id=project_id,
+                        session_id=target_id,
+                    )
                 )
-            )
         except Exception as remote_error:
             _logger.warning(
                 "Couldn't confirm stop for session %s (%s)",
@@ -103,7 +110,8 @@ async def interrupt_session(
             )
             raise OmnigentError(
                 "Couldn't confirm the stop on the server running this session; "
-                "check the session before stopping it again.",
+                "its queued messages may already be cancelled. "
+                "Check the session before stopping it again.",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from remote_error
         if getattr(reply, "result", None) != "stopped":

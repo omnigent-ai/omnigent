@@ -89,19 +89,10 @@ class WithdrawForwardsReply(BaseModel):
 class TurnDelivery(Protocol):
     """Accept a turn without exposing session storage to its caller."""
 
-    # Set interrupt_reaches_other_replicas = True when routing by host to the runner's replica.
-
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for saved, False to drop, or None to retry.
 
         Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
-        """
-        ...
-
-    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
-        """Return stopped when Stop reached the runner, or unsupported for an older plane.
-
-        Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
 
@@ -111,6 +102,19 @@ class TurnDelivery(Protocol):
         """Drop the session's unclaimed forwards through a removed link; how many.
 
         A session plane that predates this request drops nothing, which is logged.
+        """
+        ...
+
+
+class CrossReplicaInterrupt(Protocol):
+    """A delivery that can reach the replica holding the session's runner implements this."""
+
+    interrupt_reaches_other_replicas: bool
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        """Return stopped when Stop reached the runner, or unsupported for an older plane.
+
+        Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
 
