@@ -127,6 +127,7 @@ from omnigent.harnesses.claude_native.status_file import (
     find_background_holder,
     session_has_live_process,
 )
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     daemon_poll_intervals,
     error_text,
@@ -4391,7 +4392,6 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
@@ -4399,9 +4399,14 @@ def _run_with_local_server(
 
     startup_profiler = startup_profiler or StartupProfiler(name="omnigent claude", enabled=False)
     startup_profiler.mark("local server selecting port")
-    port = _find_free_port()
+    port, listener = local_server.reserve_local_server_port()
     startup_profiler.mark("local server port selected", detail=f"port={port}")
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     startup_profiler.mark("local server process started")
     base_url = f"http://127.0.0.1:{port}"
     try:
@@ -6122,6 +6127,15 @@ async def _resolve_cold_resume_args(
         _logger.warning(message)
         return ()
     resume_session_id = _claude_resume_session_id(external_session_id, session_id=session_id)
+    # Same fence as the runner path (runner/native/orchestration.py): a side
+    # chat's copied parent history is reference context only, so the rebuilt
+    # transcript must carry the boundary after it.
+    from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+
+    reference_boundary = (
+        SIDE_REFERENCE_ONLY_INSTRUCTIONS if labels.get(SIDE_CHAT_LABEL_KEY) == "1" else None
+    )
     transcript = await _ensure_local_claude_resume_transcript(
         client,
         session_id=session_id,
@@ -6130,6 +6144,7 @@ async def _resolve_cold_resume_args(
         bridge_dir=bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
         resume_copy=resume_session_id != external_session_id,
         resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
+        reference_boundary=reference_boundary,
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or

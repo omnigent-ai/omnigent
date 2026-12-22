@@ -292,7 +292,11 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
   ),
   "shortcuts.show": {
     mount: () => {
-      render(<KeyboardShortcutsDialog />);
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeyboardShortcutsDialog />
+        </QueryClientProvider>,
+      );
       return () => screen.queryByRole("dialog") !== null;
     },
   },
