@@ -17,13 +17,14 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
-import type { ChildSessionsResponse } from "@/hooks/useChildSessions";
+import { childSessionInfoFromWire, type ChildSessionsResponse } from "@/hooks/useChildSessions";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
 import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { authenticatedFetch } from "@/lib/identity";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
+import { setSessionParent } from "@/lib/sessionHost";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { childStatus } from "@/shell/subagentStatus";
 import { AttentionDot } from "./FactoryAttentionBadges";
@@ -340,7 +341,10 @@ async function fetchTeamWorkers(sessionId: string, signal: AbortSignal) {
   );
   if ([401, 403, 404].includes(response.status)) return null;
   if (!response.ok) throw new Error("Couldn’t load workers.");
-  return (await response.json()) as ChildSessionsResponse;
+  const page = (await response.json()) as ChildSessionsResponse;
+  // Workers run on this session's runner: route their requests by it before their snapshot loads.
+  for (const row of page.data) setSessionParent(row.id, sessionId);
+  return { workers: page.data.map(childSessionInfoFromWire), hasMore: page.has_more ?? false };
 }
 
 /** Mounted only with the open Team panel; one page, with no background refresh. */
@@ -362,17 +366,12 @@ function TeamWorkers({ sessionId, roleName }: { sessionId: string; roleName: str
     );
   if (!workers.data) return null;
   const page = workers.data;
-  if (!page.data.length && !page.has_more) return null;
+  if (!page.workers.length && !page.hasMore) return null;
   return (
     <ul aria-label={`${roleName} workers`} className="ml-8 flex flex-col gap-1">
-      {page.data.slice(0, 20).map((worker) => {
-        const pending = worker.pending_elicitations_count ?? 0;
-        const status = childStatus({
-          ...worker,
-          task_summary: worker.task_summary ?? null,
-          last_message_preview: worker.last_message_preview ?? null,
-          pending_elicitations_count: pending,
-        });
+      {page.workers.map((worker) => {
+        const pending = worker.pending_elicitations_count;
+        const status = childStatus(worker);
         return (
           <li key={worker.id}>
             <Link
@@ -391,13 +390,13 @@ function TeamWorkers({ sessionId, roleName }: { sessionId: string; roleName: str
           </li>
         );
       })}
-      {page.has_more && (
+      {page.hasMore && (
         <li>
           <Link
             to={`/c/${encodeURIComponent(sessionId)}`}
             className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
           >
-            More workers…
+            All workers in {roleName}
           </Link>
         </li>
       )}

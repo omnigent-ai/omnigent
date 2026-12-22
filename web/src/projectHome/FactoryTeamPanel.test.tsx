@@ -224,7 +224,7 @@ it("reads only one page of twenty workers and links more workers to the main ses
   renderTeam();
   const workers = within(await screen.findByRole("list", { name: "Reviewer workers" }));
   expect(workers.getAllByRole("link")).toHaveLength(21);
-  expect(workers.getByRole("link", { name: "More workers…" })).toHaveAttribute(
+  expect(workers.getByRole("link", { name: /^All workers in / })).toHaveAttribute(
     "href",
     "/c/reviewer-1",
   );
