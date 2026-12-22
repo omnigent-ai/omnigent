@@ -47,7 +47,6 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.server.mcp_identity import session_turn_user
-from omnigent.server.permissions import session_owner_id
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import (
@@ -426,7 +425,12 @@ class InProcessTurnDelivery:
     async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
         from omnigent.server.feature_flags import factory_may_be_enabled
 
-        if not factory_may_be_enabled(self._app.state.feature_flags) or self._inputs is None:
+        handler = getattr(self._app.state, "session_interrupt", None)
+        if (
+            not factory_may_be_enabled(self._app.state.feature_flags)
+            or self._inputs is None
+            or handler is None
+        ):
             raise OmnigentError("Interrupt is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
         if request.workspace_id != current_workspace_id() or not await asyncio.to_thread(
             session_in_project,
@@ -440,16 +444,20 @@ class InProcessTurnDelivery:
         )
         if conversation is None:
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
-        owner = await asyncio.to_thread(
-            session_owner_id,
-            self._inputs.conversations,
-            self._app.state.permission_store,
-            conversation,
-        )
-        context = StartupInputContext(self._app, Headers(), owner, "")
-        await self._app.state.session_interrupt(
-            context, request.session_id, require_confirmed_stop=True
-        )
+        owner_id = None
+        if self._app.state.permission_store is not None:
+            owner = await asyncio.to_thread(
+                self._inputs.conversations.get_session_owner_bounded,
+                conversation.root_conversation_id,
+            )
+            if not owner.complete:
+                raise OmnigentError(
+                    "The session owner cannot be resolved within the grant limit",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            owner_id = owner.user_id
+        context = StartupInputContext(self._app, Headers(), owner_id, "")
+        await handler(context, request.session_id, require_confirmed_stop=True)
         return SessionInterruptReply(result="stopped")
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:

@@ -144,14 +144,13 @@ async def _answer_interrupt(
         "configured-router",
         "inherited",
         "remote",
+        "remote-inherited",
         "remote-default",
-        "remote-decline",
         "remote-unreachable",
         "remote-timeout",
         "remote-unsupported",
         "remote-read-denied",
         "remote-read-only",
-        "remote-foreign",
         "remote-runner-hangs",
         "ask-accept",
         "ask-decline",
@@ -178,20 +177,17 @@ async def test_lead_interrupt_matches_a_persons_stop(
     no_stop = state in (
         "ask-decline",
         "ask-moved",
-        "remote-decline",
         "remote-unreachable",
         "remote-timeout",
         "remote-unsupported",
         "remote-read-denied",
         "remote-read-only",
-        "remote-foreign",
         "remote-runner-hangs",
     )
     refusal_message = {
         "remote-default": "running on another server",
         "remote-read-denied": "Conversation not found",
         "remote-read-only": "needs edit permission",
-        "remote-foreign": "Only the project's router can interrupt its sessions",
     }.get(state)
     target_client = client_for("factory") if remote else client
     target_app = target_client._transport.app
@@ -310,7 +306,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
-                if state in ("inherited", "remote-default"):
+                if state in ("inherited", "remote-inherited", "remote-default"):
                     assert store.replace_runner_id(target, runner_id)
                     target = store.create_conversation(parent_conversation_id=target).id
                 set_session_host(target, None)
@@ -344,8 +340,6 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         assert app.state.permission_store.revoke(
                             HEADERS["X-Forwarded-Email"], target
                         )
-                elif state == "remote-foreign":
-                    store.set_conversation_project(target, await _project(client, db_uri))
                 turn = asyncio.create_task(asyncio.Event().wait())
                 receiver.state.active_turns[target] = turn
                 try:
@@ -433,7 +427,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     store.set_host_id(target, host_id, workspace="/work/target")
                                     app.state.tunnel_registry.deregister(runner_id)
 
-                            accept = not state.endswith("decline")
+                            accept = state != "ask-decline"
                             result = await _answer_interrupt(
                                 client, proxy, spec, source, target, accept, before_answer
                             )
