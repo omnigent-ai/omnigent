@@ -321,9 +321,11 @@ function onboardingMockSearch() {
  * (seen in dev when BOTH the server and the Vite dev server are down). Letting
  * the failing load settle first makes the fallback land every time.
  */
-function loadSetupPage(win, search = "") {
+function loadSetupPage(win, search = "", setupReturn = null) {
   cancelReconnect(win);
   abortConnectionAttempt(win);
+  const windowState = windows.get(win);
+  if (windowState) windowState.setupReturn = setupReturn;
   // Fold in the dev-only onboarding mock (env-driven); caller params win on
   // conflict. No-op in packaged builds / when the mock is off.
   const mock = onboardingMockSearch();
@@ -1252,14 +1254,14 @@ function cancelReconnect(win) {
   reconnectOverlay.hide(win);
 }
 
-/** Return to setup with a pre-filled server and an optional error message. */
-function showConnectFailure(win, url, message) {
+/** Return to setup with a pre-filled server, an optional error, and a route to reopen. */
+function showConnectFailure(win, url, message, routePath) {
   const params = new URLSearchParams({ url });
   if (message) params.set("error", message);
   else params.set("step", "server");
   if (windows.get(win)?.ephemeral) params.set("ephemeral", "1");
   pinWindow(win, null); // back on the setup page → no trusted origin
-  void loadSetupPage(win, params.toString());
+  void loadSetupPage(win, params.toString(), routePath ? { serverUrl: url, routePath } : null);
 }
 
 /** Cancel on the overlay: stop reconnecting and show the final message. */
@@ -1453,7 +1455,10 @@ function showDatabricksAuthRequired(
       blocked,
       interactive,
     });
-  if (!retrying) showConnectFailure(win, serverUrl, message);
+  if (!retrying) {
+    const routePath = failedReturnUrl && serverRoutePath(failedUrl, failedReturnUrl);
+    showConnectFailure(win, serverUrl, message, routePath);
+  }
 }
 
 function getDatabricksAuth() {
@@ -1656,6 +1661,8 @@ function applyDockIcon() {
  *   desktopCommands.js); absent until a supporting web bundle reports.
  * @property {string | null} [shownConversationId] The conversation this window's
  *   page reported it has loaded; absent or null until it does.
+ * @property {{ serverUrl: string, routePath: string } | null} [setupReturn] The
+ *   in-app route a Connect to the setup page's pre-filled server reopens.
  *
  * @type {Map<BrowserWindow, WindowState>}
  */
@@ -2805,6 +2812,19 @@ function resolveServerPath(serverUrl, routePath) {
   return serverUrl.replace(/\/+$/, "") + (routePath.startsWith("/") ? routePath : "/" + routePath);
 }
 
+/** ``url``'s in-app route on ``serverUrl`` (see resolveServerPath), or null. */
+function serverRoutePath(serverUrl, url) {
+  // A bare workspace root's pages live under its UI mount.
+  for (const base of [databricksWorkspaceUiUrl(serverUrl), serverUrl]) {
+    const prefix = base?.replace(/\/+$/, "");
+    if (prefix && `${url}/`.startsWith(`${prefix}/`)) {
+      const route = url.slice(prefix.length);
+      return route.length > 1 ? route : null;
+    }
+  }
+  return null;
+}
+
 /**
  * Pin an existing window to a server origin and load a (optionally
  * path-suffixed) URL. Shared by the deep-link reuse/reload paths so the
@@ -2897,8 +2917,9 @@ async function loadServerUrl(
         }
         assertCurrent();
         if (resolvedOrigin !== entered.origin) {
+          const route = serverRoutePath(serverUrl, target);
           serverUrl = databricksWorkspaceUiUrl(resolvedOrigin);
-          target = serverUrl;
+          target = route ? resolveServerPath(serverUrl, route) : serverUrl;
           pinWindow(win, resolvedOrigin, attempt);
           setWindowServerUrl(win, serverUrl);
           const settings = loadSettings();
@@ -5259,7 +5280,9 @@ function registerIpc() {
         settings.server_url = target;
         saveSettings(settings);
       }
-      const resolvedServerUrl = await loadServerUrl(win, target, undefined, {
+      const setupReturn = windows.get(win)?.setupReturn;
+      const routePath = setupReturn?.serverUrl === url ? setupReturn.routePath : undefined;
+      const resolvedServerUrl = await loadServerUrl(win, target, routePath, {
         interactive: true,
         attempt,
       });

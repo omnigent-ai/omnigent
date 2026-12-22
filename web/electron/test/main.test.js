@@ -5966,21 +5966,27 @@ describe("Databricks reconnect overlay (src/main.js)", () => {
     });
   }
 
-  it("does not retry credential failures", async (t) => {
+  it("does not retry credential failures, then Connect reopens the page", async (t) => {
+    let expired = true;
     const h = browserHarness(t, [25], {
-      ensureSession: async () => {
+      ensureSession: async (_ses, sessionOrigin) => {
+        if (!expired) return sessionOrigin;
         throw Object.assign(new Error("expired with no refresh token"), {
           errorCode: "NO_REFRESH_TOKEN",
         });
       },
     });
-    await assert.rejects(h.api.loadServerUrl(h.win, workspace));
+    h.api.registerIpc();
+    await assert.rejects(h.api.loadServerUrl(h.win, workspace, undefined, { loadUrl: page }));
     await wait(50);
     assert.equal(h.calls.auth.length, 1);
     assert.deepEqual(setupParams(h), {
       error: "Session expired. Connect to sign in again.",
       url: workspace,
     });
+    expired = false;
+    await h.ipc.get("omnigent:set-server-url")(setupEvent(h), setupParams(h).url);
+    assert.deepEqual(h.calls.loadURL, [[page]]);
   });
 
   it("goes straight to setup for other windows and non-network errors", async (t) => {
@@ -6265,6 +6271,97 @@ describe("VPN drop and reconnect against faked workspace responses (src/main.js)
     assert.equal(h.overlay.hint, null);
     assert.equal(network.browserSignIns, 0);
   });
+
+  // [Connect target (null: the pre-filled server), page loaded, window server,
+  //  browser sign-ins, which mount probes find the account host's UI mount]
+  for (const [label, connectTo, landing, windowServer, signIns, mountFound] of [
+    ["the linked account host", null, `${workspace}/c/conv_1`, workspace, 1, () => true],
+    [
+      "the linked account host without its mount",
+      null,
+      `${workspace}/c/conv_1`,
+      workspace,
+      1,
+      () => false,
+    ],
+    [
+      "the linked account host once Connect finds its mount",
+      null,
+      `${workspace}/c/conv_1`,
+      workspace,
+      1,
+      (probe) => probe > 1,
+    ],
+    [
+      "a workspace on the account host",
+      "https://accounts.cloud.databricks.com/omnigent?o=123",
+      workspace,
+      workspace,
+      1,
+      () => true,
+    ],
+    [
+      "another server",
+      "https://server.example/",
+      "https://server.example/",
+      "https://server.example/",
+      0,
+      () => true,
+    ],
+  ]) {
+    it(`opens Connect to ${label} after an account-host deep link needs sign-in`, async (t) => {
+      const accountOrigin = "https://accounts.cloud.databricks.com";
+      const network = createWorkspaceNetwork(origin, {
+        oauth: {
+          // Tokens are stored per workspace, never under the account origin.
+          getValidStoredToken: async () => {
+            throw Object.assign(new Error("no stored token"), { errorCode: "NO_STORED_TOKEN" });
+          },
+          runInteractiveLogin: async () => {
+            network.browserSignIns++;
+            return { tokens: { access_token: "token" }, issuerOrigin: accountOrigin };
+          },
+        },
+        account: {
+          parseAccountFromToken: () => ({ accountOrigin, accountId: "account" }),
+          listRunningWorkspaces: async () => [
+            { workspaceId: "123", fqdn: new URL(origin).hostname },
+          ],
+        },
+      });
+      let probes = 0;
+      const h = loadNavigationHarness({
+        serverUrl: workspace,
+        databricksMode: "browser",
+        network,
+        deepLinks: require("../src/deepLink"),
+        normalizeServer: urlHelpers.normalizeUrl,
+        expandWorkspace: async (url) =>
+          mountFound(++probes) && new URL(url).origin === accountOrigin
+            ? `${accountOrigin}/omnigent${new URL(url).search}`
+            : url,
+      });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      h.electron.dialog.showMessageBox = async () => ({ response: 1 }); // Open
+      await h.api.handleDeepLink("omnigent://accounts.cloud.databricks.com/c/conv_1");
+      await until(() => h.calls.loadFile.length === 1, "the sign-in fallback");
+      const { url } = shown(h);
+      assert.equal(url, mountFound(1) ? `${accountOrigin}/omnigent` : accountOrigin);
+      const connecting = h.ipc.get("omnigent:set-server-url")(
+        { sender: h.webContents, senderFrame: { url: `file://${h.api.SETUP_PAGE}` } },
+        connectTo ?? url,
+      );
+      if (!connectTo) {
+        await until(() => h.pickers.length === 1, "the workspace picker");
+        h.ipc.get("workspacePicker:choose")({ sender: h.pickers[0].webContents }, "123");
+      }
+      await connecting;
+      assert.deepEqual(h.calls.loadURL, [[landing]]);
+      assert.equal(h.api.windows.get(h.win).serverUrl, windowServer);
+      assert.equal(network.browserSignIns, signIns);
+    });
+  }
 
   it("does not retry an account URL whose workspace listing failed", async (t) => {
     const accountUrl = "https://spog.cloud.databricks.com/";
