@@ -4747,12 +4747,13 @@ def create_app(
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
-        # A rate limit says when to retry, as the server's own 429s do. It relays a
-        # limit that work for this request hit, not a server budget, so it names no
-        # ``error.limit``.
+        # Relay a rate limit's hint without claiming a server budget. Parent answers
+        # use a short retry delay while their delivery attempt finishes.
         headers = (
             {"Retry-After": str(_rate_limited_retry_after_s(exc))}
             if exc.code == ErrorCode.RATE_LIMITED
+            else {"Retry-After": "2"}
+            if exc.code == ErrorCode.PARENT_ANSWER_IN_FLIGHT
             else None
         )
         return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)

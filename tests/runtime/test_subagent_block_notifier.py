@@ -1317,6 +1317,7 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
         "ancestor_failure",
         "worker_unanswered",
         "replaced_during_cancel",
+        "rejected_claim",
     ],
 )
 async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome: str) -> None:
@@ -1361,6 +1362,30 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             "action": "accept",
             "content": {"Color?": "Green"},
         }
+        if outcome == "rejected_claim":
+            from omnigent.errors import OmnigentError
+            from omnigent.server.child_questions import _transition
+
+            assert _transition(handoff, "answering") is None
+            with pytest.raises(OmnigentError, match="claim was rejected"):
+                await _resolve_elicitation(
+                    family.child_id,
+                    {**verdict, "content": {"Color?": {"invalid": True}}},
+                    None,
+                    family.store,
+                    question_claim=handoff.generation,
+                )
+            assert handoff.state == "unavailable"
+            pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+            assert pending is not None and "assigned_parent" not in pending[1]["params"]
+            response = await family.client.post(
+                f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                json={"action": "accept", "content": {"Color?": "Green"}},
+            )
+            assert response.status_code == 202, response.text
+            assert family.answer_deliveries[-1]["data"] == verdict
+            assert await family.answer() == {"error": "stale"}
+            return
         if outcome == "replaced_during_cancel":
             from dataclasses import replace
 
@@ -1499,7 +1524,11 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             answering = asyncio.create_task(family.answer())
             try:
                 await asyncio.wait_for(family.answer_started.wait(), 3)
-                await _resolve_elicitation(family.child_id, verdict, None, family.store)
+                from omnigent.errors import OmnigentError
+
+                with pytest.raises(OmnigentError) as conflict:
+                    await _resolve_elicitation(family.child_id, verdict, None, family.store)
+                assert conflict.value.code == "parent_answer_in_flight"
                 assert len(family.answer_deliveries) == 1
             finally:
                 answer_gate.set()

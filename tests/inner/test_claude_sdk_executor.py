@@ -10131,6 +10131,7 @@ async def test_parent_answer_reaches_sdk_question_hook(
                         json={"action": "accept", "content": {"Color?": "Green"}},
                     )
                 assert response.status_code == 409, response.text
+                assert response.headers["retry-after"] == "2"
                 error = response.json()["error"]
                 assert error["code"] == "parent_answer_in_flight" and error["retryable"] is True
                 assert "retry" in error["message"].lower()

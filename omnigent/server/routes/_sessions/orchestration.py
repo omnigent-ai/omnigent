@@ -3455,15 +3455,23 @@ async def _resolve_elicitation(
         claim_question_resolution,
         pending_child_question,
         question_publication_condition,
+        release_question_claim,
     )
 
     question_event = pending_child_question(session_id, elicitation_id)
     publication_condition = question_publication_condition(session_id, elicitation_id)
-    resolution_claim = claim_question_resolution(session_id, elicitation_id, question_claim, data)
+    resolution_claim = claim_question_resolution(
+        session_id, elicitation_id, question_claim, data, commit=False
+    )
     if resolution_claim is False:
+        if question_claim is not None:
+            await release_question_claim(session_id, elicitation_id, question_claim)
+            raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
         return
     registration_tasks: tuple[asyncio.Task[None], ...] = ()
-    server_verdict_committed = False
+    verdict_delivered_to_hook = False
+    question_resolution_complete = False
+    written_tombstone: _PreResolvedHarnessElicitation | None = None
     try:
         if isinstance(elicitation_id, str):
             registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
@@ -3514,6 +3522,7 @@ async def _resolve_elicitation(
         if isinstance(elicitation_id, str) and await _resolve_native_delivery(
             session_id, elicitation_id, data, conversation_store, pending_event=question_event
         ):
+            question_resolution_complete = True
             return
         # Claude's hook IDs are unique per prompt. A late duplicate must not
         # replace the verdict a severed poll will recover on its next retry.
@@ -3527,6 +3536,7 @@ async def _resolve_elicitation(
                     raise OmnigentError(
                         "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
                     )
+                question_resolution_complete = True
                 return
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
@@ -3545,7 +3555,7 @@ async def _resolve_elicitation(
                     )
                 else:
                     harness_future.set_result(verdict_result)
-                    server_verdict_committed = True
+                    verdict_delivered_to_hook = True
                     # The waiter may be a zombie: a proxy can sever the
                     # long-poll client-side while holding the backend
                     # connection open, so the verdict set above is written to
@@ -3599,16 +3609,38 @@ async def _resolve_elicitation(
                     except ValidationError:
                         gap_fingerprint = None
                 _prune_pre_resolved_harness_elicitations()
-                _harness_pre_resolved_elicitations[elicitation_id] = (
-                    _PreResolvedHarnessElicitation(
-                        session_id=session_id,
-                        created_at=time.time(),
-                        result=pre_resolved,
-                        request_fingerprint=gap_fingerprint,
-                    )
+                written_tombstone = _PreResolvedHarnessElicitation(
+                    session_id=session_id,
+                    created_at=time.time(),
+                    result=pre_resolved,
+                    request_fingerprint=gap_fingerprint,
                 )
-                server_verdict_committed = True
+                _harness_pre_resolved_elicitations[elicitation_id] = written_tombstone
                 _prune_pre_resolved_harness_elicitations()
+        if question_claim is not None:
+            # A tombstone is not delivery: keep the human card until the runner confirms.
+            if not verdict_delivered_to_hook and not runner_forwarded:
+                runner_forwarded = await _forward_approval_to_runner(
+                    session_id,
+                    data,
+                    runner_router,
+                    resolved_by=resolved_by,
+                    conversation=conversation,
+                )
+                if not runner_forwarded:
+                    raise OmnigentError(
+                        "The runner did not receive the parent answer.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+            if (
+                claim_question_resolution(session_id, elicitation_id, question_claim, data)
+                is False
+            ):
+                await release_question_claim(session_id, elicitation_id, question_claim)
+                raise OmnigentError(
+                    "The parent answer claim was rejected.", code=ErrorCode.CONFLICT
+                )
+            question_resolution_complete = True
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
         # Future: setting the Future alone races the sever/re-park cycle and the
         # ASK-gated call hangs. Set the event directly; the signal helper's
@@ -3660,7 +3692,7 @@ async def _resolve_elicitation(
                     conversation=conversation,
                 )
             except Exception:
-                if question_claim is None or not server_verdict_committed:
+                if question_claim is None or not verdict_delivered_to_hook:
                     raise
                 _logger.warning(
                     "Native question answered; secondary runner notification failed for %r",
@@ -3670,7 +3702,17 @@ async def _resolve_elicitation(
     finally:
         from omnigent.server.child_questions import finish_child_question
 
-        if isinstance(resolution_claim, str):
+        if (
+            question_claim is not None
+            and not runner_forwarded
+            and written_tombstone is not None
+            and written_tombstone.session_id == session_id
+            and _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone
+        ):
+            _harness_pre_resolved_elicitations.pop(elicitation_id, None)
+        if isinstance(resolution_claim, str) and (
+            question_claim is None or question_resolution_complete
+        ):
             finish_child_question(
                 session_id,
                 {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},

@@ -14,11 +14,12 @@ import httpx
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import _globals, pending_elicitations, session_stream
 from omnigent.server import child_questions, feature_flags
 from omnigent.server._elicitation_registry import reset_for_tests
+from omnigent.server.mcp_registry import McpRegistry
 from omnigent.server.routes._sessions.common import (
     get_server_runner_router,
     set_server_runner_router,
@@ -104,6 +105,7 @@ async def question_family(
     delivery_cancel_gate: asyncio.Event | None = None,
     answer_errors: list[BaseException] | None = None,
     runner_router: RunnerRouter | None = None,
+    mcp_registry: McpRegistry | None = None,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -127,9 +129,13 @@ async def question_family(
         return JSONResponse(
             status_code=error.http_status,
             content={"error": {**error.fields, "code": error.code, "message": error.message}},
+            headers={"Retry-After": "2"}
+            if error.code == ErrorCode.PARENT_ANSWER_IN_FLIGHT
+            else None,
         )
 
     app.state.runner_tunnel_tokens = None
+    app.state.mcp_registry = mcp_registry
     router = APIRouter(prefix="/v1")
     agents = SqlAlchemyAgentStore(db_uri)
     register_hooks_routes(router, conversation_store=store, agent_store=agents)
@@ -191,10 +197,10 @@ async def question_family(
             await answer_gate.wait()
         if answer_errors:
             raise answer_errors.pop(0)
+        status = answer_statuses.pop(0) if answer_statuses else 200
+        if status != 200:
+            return httpx.Response(status)
         if child_client is not None:
-            status = answer_statuses.pop(0) if answer_statuses else 200
-            if status != 200:
-                return httpx.Response(status)
             return await child_client.post(
                 request.url.path, json={"type": "approval", **payload["data"]}
             )

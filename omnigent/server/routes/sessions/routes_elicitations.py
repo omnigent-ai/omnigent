@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import Any
 
 from fastapi import (
@@ -226,21 +227,29 @@ def register_elicitations_routes(
         if child is not None and runner_router is not None and child.runner_id:
             from omnigent.host.frames import CAP_MCP_REGISTRY
             from omnigent.mcp_selection import MCP_SELECTION_PREFIX
-            from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
-            from omnigent.server.runtime_compatibility import registry_services
+
+            authorized_child = child
+            child_runner_id = child.runner_id
 
             def runtime_selection_labels() -> dict[str, str]:
-                if runner_router.runner_has_capability(child.runner_id, CAP_MCP_REGISTRY):
+                if runner_router.runner_has_capability(child_runner_id, CAP_MCP_REGISTRY):
                     return {}
-                spec = _load_agent_spec_for_session(child, agent_store)
-                services = registry_services(spec)
                 registry = getattr(request.app.state, "mcp_registry", None)
-                if registry is not None:
-                    services.update(registry.services)
-                keys = tuple(MCP_SELECTION_PREFIX + service for service in sorted(services))
-                return conversation_store.get_labels(child.id, keys) if keys else {}
+                keys = (
+                    tuple(MCP_SELECTION_PREFIX + service for service in sorted(registry.services))
+                    if registry is not None
+                    else ()
+                )
+                return conversation_store.get_labels(authorized_child.id, keys) if keys else {}
 
-            child.labels.update(await asyncio.to_thread(runtime_selection_labels))
+            child = replace(
+                authorized_child,
+                labels={
+                    **authorized_child.labels,
+                    **await asyncio.to_thread(runtime_selection_labels),
+                },
+            )
+            family = (child, parent)
         return await answer_child_question(
             caller, body, conversation_store, runner_router, family=family
         )

@@ -392,8 +392,10 @@ def claim_question_resolution(
     elicitation_id: str,
     claim: str | None = None,
     verdict: dict[str, Any] | None = None,
+    *,
+    commit: bool = True,
 ) -> bool | str:
-    """Let the shared resolver accept only the winning human or parent verdict."""
+    """Accept the winning verdict; ``commit=False`` keeps a parent claim reserved."""
     handoff = _handoffs.get((session_id, elicitation_id))
     observed = (
         _question_observations.get(session_id, elicitation_id)
@@ -419,7 +421,8 @@ def claim_question_resolution(
     if claim is not None:
         if handoff.generation != claim or handoff.state != "answering":
             return False
-        handoff.state = "answered"
+        if commit:
+            handoff.state = "answered"
         return handoff.generation
     if handoff.state == "answering":
         raise OmnigentError(
@@ -428,6 +431,14 @@ def claim_question_resolution(
             fields={"retryable": True},
         )
     return handoff.generation if _transition(handoff, "human") is None else False
+
+
+async def release_question_claim(session_id: str, elicitation_id: str, claim: str) -> None:
+    """Release only the rejected parent's reservation, retaining the human card."""
+    handoff = _handoffs.get((session_id, elicitation_id))
+    if handoff is not None and handoff.generation == claim and handoff.state == "answering":
+        handoff.state = "unavailable"
+        await _publish_assignment(session_id, elicitation_id, handoff)
 
 
 def finish_child_question(
@@ -837,7 +848,7 @@ async def answer_child_question(
             runner_forwarded=runner_forwarded,
         )
         return {"status": "answered"}
-    except BaseException:
+    except BaseException as error:
         if _handoffs.get((child_id, elicitation_id)) is handoff and handoff.state in (
             "answering",
             "answered",
@@ -845,4 +856,6 @@ async def answer_child_question(
             handoff.state = "unavailable"
             with contextlib.suppress(BaseException):
                 await _publish_assignment(child_id, elicitation_id, handoff)
+        if isinstance(error, OmnigentError):
+            return {"error": "delivery_failed"}
         raise
