@@ -356,6 +356,7 @@ from omnigent.server.session_sharing import (
     CONTINUATION_MAX_GRANTS,
     drop_disallowed_continuation_grants,
     factory_project_ids,
+    factory_projects,
     factory_session_policy_enabled,
     project_policy_read_scope,
     project_uses_factory,
@@ -390,6 +391,7 @@ from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
@@ -480,7 +482,7 @@ def _filter_project_session_grants(
             )
         )
     ]
-    enabled_projects = factory_project_ids(
+    enabled_projects = factory_projects(
         permission_store.storage_location,
         [root.project_id for root in candidates if root.project_id],
     )
@@ -489,12 +491,21 @@ def _filter_project_session_grants(
         for conv in conversations
         if (root := roots.get(conv.id)) is not None and root.project_id in enabled_projects
     }
-    missing_grants = list(
-        dict.fromkeys(root.id for root in governed.values() if root.id not in perms_by_conv)
-    )
-    if missing_grants:
-        perms_by_conv.update(permission_store.list_for_sessions(missing_grants))
-    for root in {root.id: root for root in governed.values()}.values():
+    governing_roots = {root.id: root for root in governed.values()}
+    missing_grants = [root_id for root_id in governing_roots if root_id not in perms_by_conv]
+    grantee_roots = {user_id: missing_grants, RESERVED_USER_PUBLIC: missing_grants}
+    for root_id in missing_grants:
+        root = governing_roots[root_id]
+        assert root.project_id is not None
+        owner_id = enabled_projects[root.project_id].user_id
+        if owner_id is not None and owner_id not in (user_id, RESERVED_USER_PUBLIC):
+            grantee_roots.setdefault(owner_id, []).append(root_id)
+    for grantee, root_ids in grantee_roots.items():
+        for chunk in batched(root_ids, MAX_LEVELS_BATCH):
+            grants_by_root = permission_store.list_for_sessions(list(chunk), user_id=grantee)
+            for root_id, grants in grants_by_root.items():
+                perms_by_conv.setdefault(root_id, []).extend(grants)
+    for root in governing_roots.values():
         grants = perms_by_conv.get(root.id, [])
         access = permission_store.filter_session_access(
             user_id,
@@ -5626,7 +5637,7 @@ def register_core_routes(
             )
             snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
             return snapshot
-        # Last check before the first write, so the validations above reject first.
+        # Validate membership and nesting before runner or session writes.
         role_checked_family = (
             await _refuse_role_project_move(
                 request,
@@ -5640,6 +5651,110 @@ def register_core_routes(
             if set_project
             else None
         )
+        if set_project or family_pin_value is not None:
+            members = (
+                role_checked_family
+                if role_checked_family is not None
+                else await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            )
+            if family_pin_value is not None and (conv is None or conv.family_id is None):
+                raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
+            active = [member for member in members if not member.archived]
+            if members and (active or members)[0].id != session_id:
+                raise OmnigentError(
+                    "Only the family representative can move or pin the family",
+                    code=ErrorCode.CONFLICT,
+                )
+            if set_project:
+                # The role check already confirmed the caller owns every member it read.
+                for member in members if role_checked_family is None else []:
+                    await _require_access(
+                        user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
+                    )
+                if body.project_id is None:
+                    raise OmnigentError(
+                        'project_id must be a project id or "" to unfile; '
+                        "omit the field to leave membership unchanged",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                target_factory = False
+                if body.project_id:
+                    if project_store is None:
+                        raise OmnigentError(
+                            "Filing a session into a project is not supported by this server",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    owned = await asyncio.to_thread(
+                        project_store.get, body.project_id, user_id=user_id
+                    )
+                    if owned is None:
+                        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                    target_factory = project_uses_factory(owned)
+                moving = [
+                    member
+                    for member in [pre_write_conv, *members]
+                    if member is not None and member.project_id != (body.project_id or None)
+                ]
+                if moving and (
+                    target_factory
+                    or await asyncio.to_thread(
+                        factory_project_ids,
+                        conversation_store.storage_location,
+                        [member.project_id for member in moving if member.project_id],
+                    )
+                ):
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project. "
+                        "Create a new session in the project instead.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+        if set_nest:
+            from omnigent.server.session_orchestration import require_owned_session
+
+            if user_id is None or permission_store is None:
+                raise OmnigentError("Moving sessions requires an owner", code=ErrorCode.FORBIDDEN)
+            if body.nest_source_id is not None and not request.app.state.feature_flags.enabled(
+                Feature.SIBLING_SESSIONS
+            ):
+                raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
+            nest_rows: dict[str, Conversation] = {}
+            for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
+                if participant_id is None:
+                    continue
+                nest_rows[participant_id] = await asyncio.to_thread(
+                    require_owned_session,
+                    participant_id,
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                )
+            factory = getattr(request.app.state, "factory", None)
+            nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
+            if (
+                nest_source is not None
+                and body.nest_source_id != session_id
+                and factory is not None
+                and factory.may_be_enabled()
+            ):
+                # Joining a nest copies the source's project onto the joining session.
+                await _require_role_sessions_stay(
+                    factory, project_store, [nest_rows[session_id]], nest_source.project_id
+                )
+            nest_session = nest_rows[session_id]
+            if nest_source is not None and nest_source.project_id != nest_session.project_id:
+                if await asyncio.to_thread(
+                    factory_project_ids,
+                    conversation_store.storage_location,
+                    [
+                        project_id
+                        for project_id in (nest_session.project_id, nest_source.project_id)
+                        if project_id
+                    ],
+                ):
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -6007,110 +6122,7 @@ def register_core_routes(
                 request, conv, conversation_store, runner_router
             )
 
-        if set_project or family_pin_value is not None:
-            members = (
-                role_checked_family
-                if role_checked_family is not None
-                else await asyncio.to_thread(conversation_store.get_session_family, session_id)
-            )
-            if family_pin_value is not None and (conv is None or conv.family_id is None):
-                raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
-            active = [member for member in members if not member.archived]
-            if members and (active or members)[0].id != session_id:
-                raise OmnigentError(
-                    "Only the family representative can move or pin the family",
-                    code=ErrorCode.CONFLICT,
-                )
-            if set_project:
-                # The role check already confirmed the caller owns every member it read.
-                for member in members if role_checked_family is None else []:
-                    await _require_access(
-                        user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
-                    )
-                if body.project_id is None:
-                    raise OmnigentError(
-                        'project_id must be a project id or "" to unfile; '
-                        "omit the field to leave membership unchanged",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                target_factory = False
-                if body.project_id:
-                    if project_store is None:
-                        raise OmnigentError(
-                            "Filing a session into a project is not supported by this server",
-                            code=ErrorCode.INVALID_INPUT,
-                        )
-                    owned = await asyncio.to_thread(
-                        project_store.get, body.project_id, user_id=user_id
-                    )
-                    if owned is None:
-                        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-                    target_factory = project_uses_factory(owned)
-                moving = [
-                    member
-                    for member in [pre_write_conv, *members]
-                    if member is not None and member.project_id != (body.project_id or None)
-                ]
-                if moving and (
-                    target_factory
-                    or await asyncio.to_thread(
-                        factory_project_ids,
-                        conversation_store.storage_location,
-                        [member.project_id for member in moving if member.project_id],
-                    )
-                ):
-                    raise OmnigentError(
-                        "Sessions cannot move into or out of a Factory project. "
-                        "Create a new session in the project instead.",
-                        code=ErrorCode.FORBIDDEN,
-                    )
         if set_nest:
-            from omnigent.server.session_orchestration import require_owned_session
-
-            if user_id is None or permission_store is None:
-                raise OmnigentError("Moving sessions requires an owner", code=ErrorCode.FORBIDDEN)
-            if body.nest_source_id is not None and not request.app.state.feature_flags.enabled(
-                Feature.SIBLING_SESSIONS
-            ):
-                raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
-            nest_rows: dict[str, Conversation] = {}
-            for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
-                if participant_id is None:
-                    continue
-                nest_rows[participant_id] = await asyncio.to_thread(
-                    require_owned_session,
-                    participant_id,
-                    user_id,
-                    conversation_store,
-                    permission_store,
-                )
-            factory = getattr(request.app.state, "factory", None)
-            nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
-            if (
-                nest_source is not None
-                and body.nest_source_id != session_id
-                and factory is not None
-                and factory.may_be_enabled()
-            ):
-                # Joining a nest copies the source's project onto the joining session.
-                await _require_role_sessions_stay(
-                    factory, project_store, [nest_rows[session_id]], nest_source.project_id
-                )
-            nest_session = nest_rows[session_id]
-            if nest_source is not None and nest_source.project_id != nest_session.project_id:
-                if await asyncio.to_thread(
-                    factory_project_ids,
-                    conversation_store.storage_location,
-                    [
-                        project_id
-                        for project_id in (nest_session.project_id, nest_source.project_id)
-                        if project_id
-                    ],
-                ):
-                    raise OmnigentError(
-                        "Sessions cannot move into or out of a Factory project.",
-                        code=ErrorCode.FORBIDDEN,
-                    )
             await asyncio.to_thread(
                 conversation_store.set_session_nest,
                 session_id,

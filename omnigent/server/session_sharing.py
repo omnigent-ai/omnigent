@@ -211,19 +211,24 @@ def project_activity(
         return reads.active[key]
 
 
-def factory_project_ids(storage_location: str, project_ids: list[str]) -> set[str]:
-    """Projects governed by the live Factory policy, with one read per operation."""
+def factory_projects(storage_location: str, project_ids: list[str]) -> dict[str, Project]:
+    """Project facts governed by live Factory policy, read once per operation."""
     if not project_ids or not factory_session_policy_enabled():
-        return set()
+        return {}
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     return {
-        project.id
+        project.id: project
         for project in session_policy_projects(
             SqlAlchemyProjectStore(storage_location), project_ids
         ).values()
         if project_uses_factory(project)
     }
+
+
+def factory_project_ids(storage_location: str, project_ids: list[str]) -> set[str]:
+    """Projects governed by the live Factory policy, with one read per operation."""
+    return set(factory_projects(storage_location, project_ids))
 
 
 def require_session_share_allowed(storage_location: str, project_id: str | None) -> None:

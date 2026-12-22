@@ -349,6 +349,8 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
 async def test_session_lists_ask_the_provider_in_bounded_batches(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
     monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
     app, provider = _app(db_uri, tmp_path, "factory")
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -369,11 +371,65 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
         provider.calls.clear()
         alice_rows = (await client.get("/v1/sessions", headers=AS_ALICE)).json()["data"]
 
-    assert sorted(row["id"] for row in bob_rows) == sorted(session_ids)
-    assert {row["permission_level"] for row in bob_rows} == {LEVEL_EDIT}
-    assert asked == [2, 2, 1]
-    # The owner's rows already hold more than a project confers, so nothing is asked.
-    assert len(alice_rows) == 5 and provider.calls == []
+        assert sorted(row["id"] for row in bob_rows) == sorted(session_ids)
+        assert {row["permission_level"] for row in bob_rows} == {LEVEL_EDIT}
+        assert asked == [2, 2, 1]
+        # The owner's rows already hold more than a project confers, so nothing is asked.
+        assert len(alice_rows) == 5 and provider.calls == []
+
+        monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", MAX_LEVELS_BATCH)
+        root_ids = session_ids + [
+            sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id).id
+            for _ in range(501 - len(session_ids))
+        ]
+        child_ids = []
+        for root_id in root_ids:
+            permissions.grant(ALICE, root_id, LEVEL_OWNER)
+            permissions.grant(RESERVED_USER_PUBLIC, root_id, LEVEL_READ)
+            child = sessions.create_conversation(
+                agent_id=AGENT_ID, parent_conversation_id=root_id, kind="sub_agent"
+            )
+            permissions.grant(ALICE, child.id, LEVEL_OWNER)
+            permissions.grant(BOB, child.id, LEVEL_READ)
+            child_ids.append(child.id)
+
+        roots = set(root_ids)
+        root_reads = []
+
+        def record_root_grants(_conn, _cursor, sql, parameters, *_args):
+            if "FROM session_permissions" not in sql:
+                return
+            values = list(parameters.values()) if isinstance(parameters, dict) else parameters
+            keys = [
+                bytes(value).hex()
+                if isinstance(value, (bytes, bytearray, memoryview))
+                else str(value).replace("-", "")
+                for value in values
+            ]
+            count = sum(key in roots for key in keys)
+            if count:
+                root_reads.append((count, sql, values))
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record_root_grants)
+        try:
+            page = await client.get("/v1/sessions?kind=sub_agent&limit=1000", headers=AS_BOB)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record_root_grants)
+        assert page.status_code == 200, page.text
+        children = page.json()["data"]
+        assert {row["id"] for row in children} == set(child_ids)
+        assert {row["permission_level"] for row in children} == {LEVEL_EDIT}
+        assert {row["owner"] for row in children} == {ALICE}
+        expected_batches = [MAX_LEVELS_BATCH] * (len(root_ids) // MAX_LEVELS_BATCH)
+        if remainder := len(root_ids) % MAX_LEVELS_BATCH:
+            expected_batches.append(remainder)
+        assert sorted(count for count, _, _ in root_reads) == sorted(expected_batches * 3)
+        assert all("session_permissions.user_id =" in sql for _, sql, _ in root_reads)
+        assert all(
+            len({ALICE, BOB, RESERVED_USER_PUBLIC}.intersection(values)) == 1
+            for _, _, values in root_reads
+        )
 
 
 @pytest.mark.asyncio
