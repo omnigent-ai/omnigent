@@ -60,7 +60,7 @@ from omnigent.native.input_diagnostics import (
     input_delivery_scope,
     log_input_event,
 )
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
@@ -1222,7 +1222,7 @@ class ExecutorAdapter(HarnessApp):
         ctx = self._current_ctx
         if ctx is None:
             # Orphaned callback — fail closed for tool-call phases; ALLOW for advisory ones.
-            fail_closed = phase in FAIL_CLOSED_PHASES
+            fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
             action = "POLICY_ACTION_DENY" if fail_closed else "POLICY_ACTION_ALLOW"
             self._orphan_callback_count += 1
             _logger.error(
