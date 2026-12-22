@@ -51,12 +51,11 @@ AGENT_ID = generate_agent_id()
 OTHER_ROLE_ID = "role-other"
 _BACKGROUND_TASK_PREFIXES = ("project-text-refresh:", "relaunch-stale-runner:")
 MakeApp = Callable[[str], Awaitable[tuple[httpx.AsyncClient, Any]]]
-# Measured on one page of matches: the edit and its refresh reads, then the statements one
-# refresh-only request costs. Flat in the number of runners; a project with no candidates
-# costs the edit alone (18 statements).
-FIXED_STATEMENTS = 28
+# One page: edit and refresh reads include a fresh project and Lead witness per pass.
+# Each push rechecks the Lead; every SQLite read includes two connection PRAGMAs.
+FIXED_STATEMENTS = 34
 _UNLABELLED_PAST_CAP = 60
-PUSH_STATEMENTS = 9
+PUSH_STATEMENTS = 3
 
 
 @pytest_asyncio.fixture

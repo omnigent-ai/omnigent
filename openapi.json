@@ -13417,7 +13417,6 @@
         "properties": {
           "factory_enabled": {
             "default": false,
-            "description": "Whether the project's config enables Factory.",
             "title": "Factory Enabled",
             "type": "boolean"
           },

@@ -46,7 +46,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle, register_test_runner
-from tests.server.test_factory_access import _app, _set_opt_in
+from tests.server.test_factory_access import _app, _set_opt_in, _shares
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 
@@ -801,6 +801,7 @@ async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
         session = (await create_test_session(client))["id"]
         store.set_conversation_project(session, conv.project_id)
         SqlAlchemyPermissionStore(db_uri).grant(BOB, session, LEVEL_EDIT)
+        _shares(db_uri, conv.project_id, LEVEL_EDIT)
         assert store.set_runner_id(session, token_bound_runner_id("runner-token"))
         as_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
         posts = f"/v1/sessions/{session}/events"
