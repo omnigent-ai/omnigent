@@ -457,6 +457,13 @@ class StartupInputContext:
         )
 
 
+@dataclass(kw_only=True)
+class InterruptContext(StartupInputContext):
+    """Rows loaded while checking project membership for this interrupt."""
+
+    ancestry: dict[str, Conversation | None]
+
+
 StartupDispatch = Callable[
     [StartupInputContext, str, SessionEventInput], Coroutine[Any, Any, dict[str, bool | str]]
 ]

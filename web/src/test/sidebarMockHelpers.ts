@@ -3,7 +3,6 @@ import { vi } from "vitest";
 import { fireEvent, screen } from "@testing-library/react";
 import type { Conversation, ProjectSummary, useConversations } from "@/hooks/useConversations";
 import type { SidebarListQuery } from "@/hooks/useSidebarData";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 
 /** Records the row menu's mute/unmute writes. */
@@ -65,7 +64,6 @@ export function conversationHooksMock() {
     useProjectConfig: () => ({ data: undefined, isLoading: false }),
     useUpdateProjectConfig: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     fetchProjectSessionIds: () => Promise.resolve([]),
-    PROJECT_LABEL_KEY,
   };
 }
 

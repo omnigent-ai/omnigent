@@ -41,7 +41,6 @@ CONVERSATION_READS = frozenset(
         "list_conversations",
         "search",
         "get_labels",
-        "list_projects",
         "get_session_family",
         "get_session_families",
         "get_daily_cost",
