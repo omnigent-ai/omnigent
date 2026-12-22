@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -17,6 +17,7 @@ import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferenc
 import { useFeatureFlagsPickerStore } from "@/store/featureFlagsPicker";
 import { wireListRow } from "@/test/sessionListWire";
 import { ChatHeader } from "./ChatHeader";
+import { MobileHeaderButtonGroup, MobileHeaderLink } from "./MobileHeaderButton";
 import { claimChatPaneViewToggleHost, releaseChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import {
   TerminalFirstContextProvider,
@@ -471,7 +472,8 @@ describe("ChatHeader — conversation breadcrumb", () => {
         projectLinkTo: "/projects/Example%20Factory?projectId=example",
         serverInfo: { ...SERVER_INFO_OFFLINE_FALLBACK, factory_available: true },
       });
-      const viewBoard = screen.getByRole("button", { name: "View board" });
+      const viewBoard = screen.getByRole("link", { name: "View board" });
+      expect(viewBoard).toHaveAttribute("href", "/projects/Example%20Factory?projectId=example");
       if (mobile) expect(viewBoard).not.toHaveTextContent(/\S/);
       else expect(viewBoard).toHaveTextContent("View board");
       fireEvent.click(viewBoard);
@@ -485,6 +487,26 @@ describe("ChatHeader — conversation breadcrumb", () => {
         );
     },
   );
+  it("keeps the phone header group visible when View board is its only control", () => {
+    isMobileMock.mockReturnValue(true);
+    render(
+      <MemoryRouter>
+        <MobileHeaderButtonGroup>
+          <MobileHeaderLink
+            to="/projects/Example%20Factory?projectId=example"
+            aria-label="View board"
+          />
+        </MobileHeaderButtonGroup>
+      </MemoryRouter>,
+    );
+    const viewBoard = screen.getByRole("link", { name: "View board" });
+    const group = viewBoard.closest<HTMLElement>("[data-mobile-header-group]")!;
+    expect(within(group).queryByRole("button")).toBeNull();
+    expect(within(group).getAllByRole("link")).toEqual([viewBoard]);
+    expect(group).toHaveClass("[&:not(:has(button,a))]:hidden");
+    expect(group).toBeVisible();
+    expect(viewBoard).toBeVisible();
+  });
   it.each([
     { factoryAvailable: true, projectLinkTo: undefined },
     {
@@ -503,7 +525,7 @@ describe("ChatHeader — conversation breadcrumb", () => {
         factory_available: scenario.factoryAvailable,
       },
     });
-    expect(screen.queryByRole("button", { name: "View board" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "View board" })).toBeNull();
   });
   it("renders nothing in the breadcrumb without a resolved title", () => {
     // Landing composer (no conversationId) / snapshot still loading.

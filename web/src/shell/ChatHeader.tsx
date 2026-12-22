@@ -64,7 +64,6 @@ import type { Conversation } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useNavigate } from "@/lib/routing";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { activeUiFeatureOverrides } from "@/lib/uiFeatureOverrides";
 import { openFeatureFlagsPicker } from "@/store/featureFlagsPicker";
@@ -75,7 +74,11 @@ import { TerminalSplitControls } from "./TerminalSplitControls";
 import { ViewModeMenuItems, ViewModeToggle } from "./ViewModeToggle";
 import { useChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import { SidebarOpenButton } from "./SidebarOpenButton";
-import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
+import {
+  MobileHeaderButton,
+  MobileHeaderButtonGroup,
+  MobileHeaderLink,
+} from "./MobileHeaderButton";
 import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
 
@@ -425,7 +428,6 @@ export function ChatHeader({
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
   const factoryEnabled = useFactoryFeature();
-  const navigate = useNavigate();
   const overrides = activeUiFeatureOverrides(info);
   const overrideNames = overrides.map(({ label, value }) => `${label} ${value ? "On" : "Off"}`);
   const overrideLabel = `UI feature flags overridden: ${overrideNames.join(", ")}`;
@@ -755,18 +757,17 @@ export function ChatHeader({
 
       <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden md:group-has-[[data-factory-project-header]]/project-header:shrink-0">
         {!pending && conversationId && !isChildSession && factoryEnabled && projectLinkTo && (
-          <MobileHeaderButton
-            type="button"
+          <MobileHeaderLink
+            to={projectLinkTo}
             variant="outline"
             size="sm"
             aria-label="View board"
             title="View board"
             className="shrink-0 gap-1.5 whitespace-nowrap"
-            onClick={() => navigate(projectLinkTo)}
           >
             <KanbanIcon aria-hidden className="size-4" />
             {!isMobile && <span>View board</span>}
-          </MobileHeaderButton>
+          </MobileHeaderLink>
         )}
         {overrides.length > 0 && (
           <Tooltip>
