@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -44,7 +45,6 @@ import os
 import queue
 import re
 import secrets
-import select
 import selectors
 import shlex
 import socket
@@ -10186,7 +10186,8 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
-            self._proxy_parked_request(payload, "/policies/evaluate")
+            # A hook that gave up re-POSTs at once; drop its abandoned upstream.
+            self._proxy_parked_request(payload, "/policies/evaluate", watch_disconnect=True)
 
         def _handle_pi_extension_ui(self, payload: _JsonObject) -> None:
             self._proxy_parked_request(payload, "/hooks/pi-extension-ui", watch_disconnect=True)
@@ -10201,24 +10202,14 @@ def _tool_relay_handler_factory(
             url = f"/v1/sessions/{session_component}{path}"
             future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
             try:
-                if watch_disconnect:
-                    deadline = time.monotonic() + 86400.0
-                    while not future.done():
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Dialog wait expired")
-                        try:
-                            readable, _, _ = select.select([self.connection], [], [], 0.1)
-                            if readable:
-                                # EOF or pipelined bytes end this single-request wait.
-                                return
-                        except OSError:
-                            return
+                if watch_disconnect and self._client_left_before(future):
+                    return
                 resp = future.result(timeout=86400.0)
             except Exception as exc:  # noqa: BLE001
                 self._send_policy_proxy_error(exc)
                 return
             finally:
-                # Closing a dialog releases the upstream parked card.
+                # A client that left releases the upstream parked card.
                 future.cancel()
             raw = resp.content
             self.send_response(resp.status_code)
@@ -10230,6 +10221,27 @@ def _tool_relay_handler_factory(
                 self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _client_left_before(self, future: concurrent.futures.Future[Any]) -> bool:
+            """Wait for *future*, returning ``True`` if this request's client leaves first.
+
+            A selector, unlike ``select.select``, takes descriptors above 1023.
+            """
+            deadline = time.monotonic() + 86400.0
+            with selectors.DefaultSelector() as connection_monitor:
+                try:
+                    connection_monitor.register(self.connection, selectors.EVENT_READ)
+                except (OSError, ValueError):
+                    return True
+                while not future.done():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Parked request wait expired")
+                    # EOF or pipelined bytes end this single-request wait.
+                    if connection_monitor.select(0):
+                        return True
+                    # Returns as soon as the upstream answers.
+                    concurrent.futures.wait((future,), timeout=0.1)
+            return False
 
         def _send_policy_proxy_error(self, exc: Exception) -> None:
             """Return a 502 whose body names why the upstream forward failed.
