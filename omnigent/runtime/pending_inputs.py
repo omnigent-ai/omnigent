@@ -1212,15 +1212,17 @@ def has_pending(conversation_id: str) -> bool:
 
 def images_only_input_files(conversation_id: str, image_count: int) -> list[list[str]]:
     """
-    The image file ids of each pending message that holds *image_count* images and no text.
+    The image file ids of each pending message that holds *image_count* images and nothing else.
 
     In memory, so an image-only echo can be compared with the queued chat messages it may
-    settle without a read.
+    settle without a read. These are the entries :func:`resolve_matching_text` would match
+    the echo with: held ones are left out, interrupted ones count. A message with a
+    document is left out: its echo has a marker line.
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param image_count: Images the echo carried, e.g. ``1``.
-    :returns: One list of file ids per live, uninterrupted matching entry, e.g.
-        ``[["file_a"]]``; entries whose images carry no file id are left out.
+    :returns: One list of file ids per matching entry, e.g. ``[["file_a"]]``; an entry
+        with an image that carries no file id gets ``[]``.
     """
     if image_count <= 0:
         return []
@@ -1229,18 +1231,21 @@ def images_only_input_files(conversation_id: str, image_count: int) -> list[list
         _evict_stale_locked(conversation_id, now)
         matches: list[list[str]] = []
         for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
-            if entry.interrupted or _content_text(entry.content).strip():
+            if (
+                entry.held
+                or _content_text(entry.content).strip()
+                or _attachment_shape(entry.content) != (image_count, image_count)
+            ):
                 continue
-            images = [
-                block
+            file_ids = [
+                block.get("file_id")
                 for block in entry.content
                 if isinstance(block, dict) and block.get("type") == "input_image"
             ]
-            file_ids = [block.get("file_id") for block in images]
-            if len(images) == image_count and all(
-                isinstance(file_id, str) and file_id for file_id in file_ids
-            ):
+            if all(isinstance(file_id, str) and file_id for file_id in file_ids):
                 matches.append([str(file_id) for file_id in file_ids])
+            else:
+                matches.append([])
         return matches
 
 

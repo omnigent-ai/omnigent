@@ -241,17 +241,23 @@ async def test_a_reply_stamped_off_stops_the_mirror_at_the_next_image_without_a_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text_first", [True, False], ids=["after-a-reply", "first-item"])
+@pytest.mark.parametrize("earlier_marker", [True, False], ids=["earlier-marker", "no-marker"])
 @pytest.mark.parametrize("server", ["stamping", "older"])
-async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: Path) -> None:
+async def test_an_image_alone_under_a_cached_off_answer(
+    server: str, earlier_marker: bool, text_first: bool, tmp_path: Path
+) -> None:
     """
-    Covers image-only echoes under a cached off answer, after a marker an earlier run left.
-    A stamping server is sent their labels marked to skip while off; after a native paste it
-    keeps its answer and is sent them unmarked, which the server records and settles against
-    the queued message by image count (see test_session_resources'
-    test_an_echo_that_left_its_images_out_matches_by_their_count). A client that has never
-    had a stamped reply takes a native paste as on, and mirrors the image.
+    Covers image-only echoes under a cached off answer. A fresh terminal image is sent
+    nothing; after a marker an earlier run left, which may be its paste, a stamping server,
+    or before any reply one whose /v1/info names the flag, is sent its labels marked to skip
+    while off. After a native paste any server is sent them unmarked, which the server
+    records and settles against the queued message by image count (see
+    test_session_resources' test_an_echo_that_left_its_images_out_matches_by_their_count),
+    and a paste never turns image requests on.
     """
     image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    label = {"type": "input_text", "text": "[Image #1]"}
     text = ClaudeTranscriptItem(
         source_id="text",
         item_type="message",
@@ -269,55 +275,47 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
 
     requests: list[tuple[str, str]] = []
     delivered: list[dict[str, Any]] = []
-    # A marker an earlier run left must not read as a paste for this client.
-    record_native_images_delivered(tmp_path)
+    if earlier_marker:
+        record_native_images_delivered(tmp_path)
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))
         if request.url.path == "/v1/info":
-            return _server_info(False)
+            return _server_info(False if server == "stamping" else None)
         if request.method == "GET":
             return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
         delivered.append(json.loads(request.content))
         headers = {CLAUDE_NATIVE_IMAGES_HEADER: "0"} if server == "stamping" else {}
         return httpx.Response(202, headers=headers)
 
+    events = "/v1/sessions/parent/events"
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle), base_url="http://example.test"
     ) as client:
         post = forwarder._post_external_conversation_item
-        await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
+        if text_first:
+            await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
         requests.clear()
         await post(client, session_id="parent", item=image_alone("first"), bridge_dir=tmp_path)
-        events = "/v1/sessions/parent/events"
-        # The text's reply already gave the flag, so the image message reads nothing.
-        if server == "stamping":
-            assert requests == [("POST", events)]
+        # The flag comes from the text's reply, or else from one /v1/info read.
+        read = [] if text_first else [("GET", "/v1/info")]
+        if server == "stamping" and earlier_marker:
+            assert requests == [*read, ("POST", events)]
             assert delivered[-1]["data"]["native_images_only"] is True
-            assert delivered[-1]["data"]["item_data"]["content"] == [
-                {"type": "input_text", "text": "[Image #1]"}
-            ]
+            assert delivered[-1]["data"]["item_data"]["content"] == [label]
         else:
-            assert requests == []
+            assert requests == read
         # A chat image the server recorded for native delivery is pasted.
         record_native_images_delivered(tmp_path)
         requests.clear()
         await post(client, session_id="parent", item=image_alone("second"), bridge_dir=tmp_path)
 
-    assert ("GET", "/v1/info") not in requests
-    if server == "stamping":
-        # The stamped off answer stands, so no image request; the paste shows a queued chat
-        # message is waiting, so its labels go unmarked for the server to settle by count.
-        assert requests == [("POST", "/v1/sessions/parent/events")]
-        assert delivered[-1]["data"]["item_data"]["content"] == [
-            {"type": "input_text", "text": "[Image #1]"}
-        ]
-        assert delivered[-1]["data"]["native_image_count"] == 1
-        assert "native_images_only" not in delivered[-1]["data"]
-    else:
-        assert delivered[-1]["data"]["item_data"]["content"] == [
-            {"type": "input_image", "file_id": "stored-image", "filename": "image.png"}
-        ]
+    # The off answer stands, so no image request; the paste shows a queued chat message is
+    # waiting, so its labels go unmarked for the server to settle by count.
+    assert requests == [("POST", events)]
+    assert delivered[-1]["data"]["item_data"]["content"] == [label]
+    assert delivered[-1]["data"]["native_image_count"] == 1
+    assert "native_images_only" not in delivered[-1]["data"]
 
 
 @pytest.mark.asyncio

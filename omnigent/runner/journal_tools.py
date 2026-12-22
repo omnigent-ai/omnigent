@@ -108,6 +108,12 @@ def record_server_features(
     cached.failed_at = None
 
 
+def server_lists_feature(server_client: httpx.AsyncClient | None, feature: str) -> bool:
+    """Whether the current cached answer names *feature*, on or off; older servers omit it."""
+    cached = _server_features.get(server_client) if server_client is not None else None
+    return cached is not None and not cached.stale and feature in cached.features
+
+
 async def server_feature_enabled(
     server_client: httpx.AsyncClient | None,
     feature: str,

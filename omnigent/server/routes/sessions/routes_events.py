@@ -365,6 +365,7 @@ from omnigent.server.startup_inputs import (
     StartupDispatch,
     StartupInputContext,
     failed_managed_launch_reason,
+    restore_pending_inputs,
     session_inputs,
 )
 from omnigent.server.subagent_activity import (
@@ -385,6 +386,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -506,21 +508,31 @@ _DEFERRED_WAKE_NOT_RUN_KEY = "actor_without_edit"
 
 
 async def _settles_a_native_queued_image(
-    file_store: FileStore | None, session_id: str, image_count: int
+    file_store: FileStore | None,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    session_id: str,
+    image_count: int,
 ) -> bool:
     """
     Whether an off-flag image-only echo settles a queued chat image delivered natively.
 
     True only when exactly one queued image-only message matches it in memory and its
     images were uploaded for native delivery, which a primary-key read of each file shows.
+    A session's saved inputs are restored first, so one saved before a restart still matches.
     An image uploaded while off reached Claude Code as a file path, so it never matches.
     """
     from omnigent.inner.native_attachments import DELIVERY_KEY, NATIVE_IMAGE_DELIVERY
 
-    candidates = pending_inputs.images_only_input_files(session_id, image_count)
-    if len(candidates) != 1 or file_store is None:
+    if file_store is None:
         return False
-    for file_id in candidates[0]:
+    if STARTUP_LABEL in conv.labels:
+        await restore_pending_inputs(conversation_store, session_id)
+    candidates = pending_inputs.images_only_input_files(session_id, image_count)
+    if len(candidates) != 1 or not candidates[0]:
+        return False
+    # One read per file, though a message can attach the same image twice.
+    for file_id in dict.fromkeys(candidates[0]):
         stored = await asyncio.to_thread(file_store.get, file_id, session_id)
         metadata = stored.source_metadata if stored is not None else None
         if (
@@ -2025,7 +2037,7 @@ def register_events_routes(
         if (
             image_count := _image_alone_echo_while_off(request.app, body)
         ) is not None and not await _settles_a_native_queued_image(
-            file_store, session_id, image_count
+            file_store, conversation_store, conv, session_id, image_count
         ):
             # Flag off: acknowledge an images-only echo without recording it.
             return {"queued": False}

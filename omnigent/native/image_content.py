@@ -37,7 +37,7 @@ def record_native_images_delivered(bridge_dir: Path) -> None:
     """Note that images recorded for native delivery were just pasted into Claude Code."""
     marker = bridge_dir / _NATIVE_IMAGES_DELIVERED
     staged = marker.with_name(f".{marker.name}.{uuid.uuid4().hex}")
-    # Only a hint to the transcript forwarder; its next stamped reply also says on.
+    # A lost note only leaves this message's image-only echo unmirrored while the flag is off.
     with contextlib.suppress(OSError):
         staged.write_text(uuid.uuid4().hex, encoding="utf-8")
         staged.replace(marker)

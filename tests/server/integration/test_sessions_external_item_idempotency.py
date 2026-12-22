@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from fastapi import FastAPI
 from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, FeatureFlags
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -388,23 +390,44 @@ async def test_an_image_alone_delivered_after_turn_off_settles_its_queued_messag
 
 
 @pytest.mark.parametrize(
-    ("queued_images", "uploaded_while_on", "recorded"),
-    [(1, True, True), (0, True, False), (2, True, False), (1, False, False)],
-    ids=["one-queued", "none-queued", "two-queued", "uploaded-while-off"],
+    ("queued_images", "shape", "uploaded_while_on", "recorded", "file_reads"),
+    [
+        (1, "image", True, True, 1),
+        (0, "image", True, False, 0),
+        (2, "image", True, False, 0),
+        (1, "image", False, False, 1),
+        (1, "image-and-document", True, False, 0),
+        (1, "same-image-twice", True, True, 1),
+        (1, "after-an-inline-image", True, False, 0),
+    ],
+    ids=[
+        "one-queued",
+        "none-queued",
+        "two-queued",
+        "uploaded-while-off",
+        "image-and-document",
+        "same-image-twice",
+        "after-an-inline-image",
+    ],
 )
 async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
     app: FastAPI,
     client: httpx.AsyncClient,
+    db_uri: str,
     queued_images: int,
+    shape: str,
     uploaded_while_on: bool,
     recorded: bool,
+    file_reads: int,
 ) -> None:
     """
     Off, a marked image-only echo from a host that couldn't tell it came from the chat is
     recorded only when exactly one queued image-only message matches it and its image was
     uploaded for native delivery, even when it is queued after the turn-off. With none it
     is a terminal paste and stays unrecorded, two are ambiguous, and an image uploaded while
-    off reached Claude Code as a file path, so a terminal paste can't settle it.
+    off reached Claude Code as a file path, so a terminal paste can't settle it. A message
+    with a document isn't images alone, an image attached twice is read once, and an older
+    inline image without a file id still counts, so the echo is ambiguous.
     """
     agent = await create_test_agent(
         client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
@@ -428,10 +451,21 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
         images.append(
             {"type": "input_image", "file_id": uploaded.json()["id"], "filename": "image.png"}
         )
+    document = {"type": "input_file", "file_id": "queued-document", "filename": "notes.pdf"}
+    queued = [
+        {"image-and-document": [image, document], "same-image-twice": [image, image]}.get(
+            shape, [image]
+        )
+        for image in images
+    ]
+    if shape == "after-an-inline-image":
+        queued.insert(0, [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}])
+    echoed = 2 if shape == "same-image-twice" else 1
+    after_image_echo: list[list[dict[str, Any]]] = []
     pending_inputs.reset_for_tests()
     try:
-        for image in images:
-            pending_inputs.record(session_id, [image], created_by="sender@example.test")
+        for content in queued:
+            pending_inputs.record(session_id, content, created_by="sender@example.test")
         pending_inputs.record(
             session_id,
             [{"type": "input_text", "text": "and now this"}],
@@ -441,32 +475,38 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
         for source_id, content, extra in (
             (
                 "rec-image:0:message",
-                "[Image #1]",
-                {"native_image_count": 1, "native_images_only": True},
+                " ".join(f"[Image #{number}]" for number in range(1, echoed + 1)),
+                {"native_image_count": echoed, "native_images_only": True},
             ),
             ("rec-text:0:message", "and now this", {}),
         ):
-            resp = await client.post(
-                f"/v1/sessions/{session_id}/events",
-                json={
-                    "type": "external_conversation_item",
-                    "data": {
-                        "item_type": "message",
-                        "item_data": {
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": content}],
+            with recorded_statements(db_uri) as statements:
+                resp = await client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": content}],
+                            },
+                            "response_id": "resp_claude_echo",
+                            "source_id": source_id,
+                            **extra,
                         },
-                        "response_id": "resp_claude_echo",
-                        "source_id": source_id,
-                        **extra,
                     },
-                },
-            )
+                )
             assert resp.status_code in (200, 201, 202), resp.text
             if source_id.startswith("rec-image"):
                 after_image_echo = [
                     entry["content"] for entry in pending_inputs.snapshot_for(session_id)
                 ]
+                # One primary-key read per distinct file of the one matching queued message.
+                assert (
+                    sum(bool(re.search(r"\bFROM files\b", sql)) for sql in statements)
+                    == file_reads
+                ), statements
         listed = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
         messages = [item for item in listed if item["type"] == "message"]
         if recorded:
@@ -474,7 +514,7 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
                 "message",
                 "message",
             ]
-            assert messages[0]["content"] == images
+            assert messages[0]["content"] == queued[0]
             assert pending_inputs.snapshot_for(session_id) == []
         else:
             # The image-only echo stays unrecorded; only the text echo is stored.
@@ -485,8 +525,59 @@ async def test_a_marked_image_alone_echo_settles_only_a_unique_queued_message(
                 item["content"] == [{"type": "input_text", "text": "[Image #1]"}]
                 for item in messages
             )
-            if not uploaded_while_on:
-                # The terminal echo left the chat message uploaded while off waiting for its own.
-                assert after_image_echo[0] == images
+            # The image-only echo took no queued message.
+            assert after_image_echo[: len(queued)] == queued
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.parametrize("echo", ["marked-labels", "labels", "image"])
+async def test_an_image_alone_echo_never_takes_the_oldest_queued_input(
+    app: FastAPI, client: httpx.AsyncClient, echo: str
+) -> None:
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {"omnigent.wrapper": "claude-code-native-ui"}},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.CLAUDE_NATIVE_IMAGES}))
+    if echo == "image":
+        uploaded = await client.post(
+            f"/v1/sessions/{session_id}/resources/files",
+            files={"file": ("image.png", _PNG, "image/png")},
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        content: list[dict[str, Any]] = [
+            {"type": "input_image", "file_id": uploaded.json()["id"], "filename": "image.png"}
+        ]
+        extra: dict[str, Any] = {}
+    else:
+        content = [{"type": "input_text", "text": "[Image #1]"}]
+        extra = {"native_image_count": 1}
+        if echo == "marked-labels":
+            extra["native_images_only"] = True
+    queued = [{"type": "input_text", "text": "still queued"}]
+    pending_inputs.reset_for_tests()
+    try:
+        pending_inputs.record(session_id, queued, created_by="sender@example.test")
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {"role": "user", "content": content},
+                    "response_id": "resp_claude_echo",
+                    "source_id": "rec-terminal-image:0:message",
+                    **extra,
+                },
+            },
+        )
+        assert resp.status_code in (200, 201, 202), resp.text
+        assert [entry["content"] for entry in pending_inputs.snapshot_for(session_id)] == [queued]
     finally:
         pending_inputs.reset_for_tests()

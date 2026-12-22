@@ -6032,7 +6032,6 @@ def _paste_and_submit(
     )
     replaced_token = native_images_delivery_token(bridge_dir) if image_paths else None
     if image_paths:
-        # Only recorded native images are pasted, so the forwarder hears the flag is on.
         # Noted just before the submit Enter: after every check that can stop delivery, and
         # before Claude Code can write the echo the forwarder reads it for.
         record_native_images_delivered(bridge_dir)

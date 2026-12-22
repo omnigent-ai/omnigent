@@ -69,6 +69,7 @@ from tests.server.integration.test_managed_launch_failure_teardown import (
 from tests.server.integration.test_managed_launch_failure_teardown import (
     teardown_env as teardown_env,
 )
+from tests.server.integration.test_sessions_external_item_idempotency import _PNG
 from tests.server.integration.test_sessions_native_kickoff_duplicate import (
     _simulate_transcript_forwarder_echo,
 )
@@ -1593,6 +1594,57 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         await runner.aclose()
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+
+async def test_a_marked_image_alone_echo_after_a_restart_settles_its_saved_input(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "claude_native_images"}
+    )
+    agent = await create_test_agent(
+        env.client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    metadata = {
+        "agent_id": agent["id"],
+        "host_type": "managed",
+        "initial_input": {"type": "message", "data": {"role": "user", "content": []}},
+    }
+    response = await env.client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps(metadata)},
+        files=[("initial_files", ("image.png", _PNG, "image/png"))],
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    saved = _bind(env, session_id)
+    runner = _stub_runner(monkeypatch, [])
+    try:
+        await env.app.state.startup_inputs._deliver(env.app, session_id, saved)
+        pending_inputs.reset_for_tests()
+        env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+        echo = await env.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "[Image #1]"}],
+                    },
+                    "response_id": "native-image",
+                    "source_id": "native-image",
+                    "native_image_count": 1,
+                    "native_images_only": True,
+                },
+            },
+        )
+        assert echo.status_code == 202, echo.text
+    finally:
+        await runner.aclose()
     assert env.conv_store.list_pending_inputs(session_id) == []
 
 
