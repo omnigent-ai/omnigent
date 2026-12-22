@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 
 _IDENTIFIERS = {
+    "persisted_item_id": re.compile(r"[0-9a-f]{32}"),
     "input_stable_id": re.compile(r"[0-9a-f]{32}"),
     "pending_id": re.compile(r"pending_[0-9a-f]{32}"),
     "delivery_attempt_id": re.compile(r"[0-9a-f]{32}"),

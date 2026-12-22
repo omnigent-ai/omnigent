@@ -126,8 +126,11 @@ from pathlib import Path
 from ._cwd_scan import MaskedEntry, MaskKind, merge_scan_roots, scan_cwd_mask_entries
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     SandboxBackend,
     SandboxPolicy,
+    _check_relative_grant_containment,
+    _contained_relative_grant,
     register_backend,
 )
 
@@ -137,17 +140,15 @@ _LOGGER = logging.getLogger(__name__)
 # Hardening constants
 # ---------------------------------------------------------------------------
 
-# M6 (security): resolve ``sandbox-exec`` to its absolute path once at
-# import time so the spawn call never goes through ``$PATH`` lookup at
-# ``subprocess.Popen`` time. Otherwise an attacker who can mutate
-# ``$PATH`` between the resolver's ``shutil.which`` check and the
-# Popen call could substitute a malicious ``sandbox-exec`` earlier in
-# the search path. ``/usr/bin/sandbox-exec`` is the canonical macOS
-# location; we still consult ``shutil.which`` first to support unusual
-# layouts (mocked tests, alternate macOS images). The literal fallback
-# means the attribute always exists even on non-macOS hosts where the
-# import would otherwise carry a ``None``.
-_SANDBOX_EXEC_PATH: str = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
+# ``sandbox-exec`` is spawned by absolute path, so ``subprocess.Popen``
+# never resolves it through ``$PATH``. The path is fixed rather than
+# looked up with ``shutil.which``: that lookup reads the importing
+# process's PATH, which on the host can be a terminal's PATH listing a
+# directory the agent can write to (a project ``.venv/bin`` or
+# ``node_modules/.bin``) ahead of ``/usr/bin``. The wrapper runs outside
+# the sandbox, so it must always be the system binary. macOS ships
+# ``sandbox-exec`` only at ``/usr/bin``, under SIP.
+_SANDBOX_EXEC_PATH: str = "/usr/bin/sandbox-exec"
 
 # H1/H2/H3 (security): paths that ``_ensure_executable_visible`` MUST
 # refuse to widen to via ``_topmost_non_root_ancestor``. These are
@@ -171,7 +172,7 @@ _UNSAFE_WIDEN_ANCESTORS: frozenset[str] = frozenset(
     }
 )
 
-# M7 (security): dotfile basenames that commonly carry credentials.
+# Dotfile basenames that may carry credentials or executable Git configuration.
 # When an operator places one of these in ``cwd_allow_hidden``, emit a
 # warning so the choice is visible in logs and the operator can audit
 # whether the agent actually needs it. Not a hard block — some agents
@@ -196,6 +197,7 @@ _SENSITIVE_HIDDEN_NAMES: frozenset[str] = frozenset(
         ".gcloud",
         ".config",
         ".databrickscfg",
+        ".git",
     }
 )
 
@@ -225,10 +227,9 @@ _BROAD_GRANT_PATHS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. Identical to the bwrap
-# default so a user who ports a spec between platforms gets the same
-# allowlist.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``. Shared with bwrap so a spec
+# ported between platforms gets the same allowlist.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # S5 (security): per-user HOME subpaths denied by default UNLESS the
 # operator explicitly opts in via a ``read_paths`` entry at-or-under
@@ -390,17 +391,17 @@ class SeatbeltSandboxBackend(SandboxBackend):
 
         read_roots: list[Path] | None = None
         if sandbox_spec.read_paths is not None:
-            read_roots = [_resolve_root(cwd, root) for root in sandbox_spec.read_paths]
+            read_roots = [_resolve_grant(cwd, root) for root in sandbox_spec.read_paths]
 
         # Seatbelt-specific default mirroring bwrap: cwd is RO unless
         # the spec opts in. Empty default honours the "no surprise
         # writes" contract — agents that need an editable project
         # tree opt in via ``write_paths: ["."]``.
-        write_roots = [_resolve_root(cwd, grant.path) for grant in sandbox_spec.write_path_specs]
+        write_roots = [_resolve_grant(cwd, grant.path) for grant in sandbox_spec.write_path_specs]
 
         write_files: list[Path] = []
         if sandbox_spec.write_files is not None:
-            write_files.extend(_resolve_root(cwd, path) for path in sandbox_spec.write_files)
+            write_files.extend(_resolve_grant(cwd, path) for path in sandbox_spec.write_files)
 
         cwd_allow_hidden = (
             list(sandbox_spec.cwd_allow_hidden)
@@ -414,7 +415,13 @@ class SeatbeltSandboxBackend(SandboxBackend):
         # in logs for audit. Spec entries that match the canonical
         # default ``.venv`` are silent.
         for name in cwd_allow_hidden:
-            if name in _SENSITIVE_HIDDEN_NAMES:
+            if name == ".git":
+                _LOGGER.warning(
+                    "darwin_seatbelt: cwd_allow_hidden grants the agent access "
+                    "to .git in sandbox roots; Git configuration can change "
+                    "host Git behavior. Audit whether the agent needs it."
+                )
+            elif name in _SENSITIVE_HIDDEN_NAMES:
                 _LOGGER.warning(
                     "darwin_seatbelt: cwd_allow_hidden grants the agent "
                     "access to %r under cwd; this dotfile commonly "
@@ -422,6 +429,12 @@ class SeatbeltSandboxBackend(SandboxBackend):
                     "actually needs it.",
                     name,
                 )
+        if "*" in cwd_allow_hidden:
+            _LOGGER.warning(
+                "darwin_seatbelt: cwd_allow_hidden grants the agent access to "
+                "all hidden entries in sandbox roots, including .git; audit whether "
+                "the agent actually needs it."
+            )
 
         mask_paths = (
             [_resolve_root(cwd, path) for path in sandbox_spec.mask_paths]
@@ -448,6 +461,7 @@ class SeatbeltSandboxBackend(SandboxBackend):
             ),
             credential_proxy=sandbox_spec.credential_proxy,
             git_ssh=sandbox_spec.git_ssh,
+            tcp_egress=sandbox_spec.tcp_egress,
         )
 
     def wrap_launcher_argv(
@@ -531,7 +545,29 @@ class SeatbeltSandboxBackend(SandboxBackend):
             interpreter would require widening the sandbox to an
             unsafe ancestor (see :func:`_ensure_executable_visible`).
         """
+        if policy.tcp_egress and policy.tcp_egress_socket_path is None:
+            raise ValueError("tcp_egress requires its parent broker before sandbox launch")
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         del chdir  # See docstring — Seatbelt has no --chdir analog.
+        profile_path = _write_profile_to_tempfile(self._profile(argv, policy, cwd, target))
+        return [_SANDBOX_EXEC_PATH, "-f", profile_path, *argv]
+
+    def launch_fingerprint(
+        self,
+        argv: list[str],
+        policy: SandboxPolicy,
+        cwd: Path,
+        chdir: Path | None = None,
+    ) -> object:
+        """Return the SBPL profile a launch would load; it embeds the dotfile mask scan."""
+        del chdir
+        return self._profile(argv, policy, cwd, None)
+
+    def _profile(
+        self, argv: list[str], policy: SandboxPolicy, cwd: Path, target: str | None
+    ) -> str:
+        """Build the SBPL profile for :meth:`wrap_launcher_argv`."""
         cwd_resolved = cwd.resolve(strict=False)
         extra_read_paths = _ensure_executable_visible(
             argv, cwd_resolved, policy_read_roots=policy.read_roots or []
@@ -572,8 +608,7 @@ class SeatbeltSandboxBackend(SandboxBackend):
                 "spawn time with an opaque error; this check fails loud "
                 "with the spec keys you can tune."
             )
-        profile_path = _write_profile_to_tempfile(profile)
-        return [_SANDBOX_EXEC_PATH, "-f", profile_path, *argv]
+        return profile
 
     def activate(self, policy: SandboxPolicy) -> None:
         """
@@ -593,6 +628,8 @@ class SeatbeltSandboxBackend(SandboxBackend):
             :attr:`SandboxPolicy.egress_socket_path` to conditionally
             start the in-helper relay.
         """
+        if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:
+            raise ValueError("TCP egress loopback redirects are only supported on linux_bwrap")
         if policy.egress_relay_port is not None and policy.egress_socket_path is not None:
             from omnigent.inner.egress.relay import start_relay
 
@@ -720,6 +757,8 @@ def _build_profile(
             "(allow process-fork)",
             "(allow process-exec*)",
             "(allow process-info* (target self))",
+            # Argument sysctls can fall back to pidinfo on other processes.
+            "(deny process-info-pidinfo (require-not (target self)))",
             "(allow signal (target self))",
             "",
             ";; Mach / IPC / sysctl baseline. Verified empirically as the",
@@ -733,31 +772,14 @@ def _build_profile(
             ";;   - iokit-open: every IOKit driver including camera,",
             ";;     microphone, GPU; helper has no use for any of them.",
             ";;",
-            ";; M3 (security note): mach-lookup and sysctl-read are",
-            ";; granted broadly. Both are read-only / lookup-only",
-            ";; surfaces with no narrowing facility usable from SBPL",
-            ";; v1 — per-service (allow mach-lookup (global-name",
-            ';; "com.apple.foo")) is SBPL v2, gated behind',
-            ";; (version 2) and a private entitlement. libSystem's",
-            ";; startup path consults ~40 Mach services (notifyd,",
-            ";; opendirectoryd, securityd, configd, ...) and",
-            ";; ~hundreds of sysctl names (kern.osversion, hw.ncpu,",
-            ";; kern.maxfilesperproc, kern.boottime, ...) on every",
-            ';; python3 -c "import sys" boot; per-service allowlist',
-            ";; would need empirical enumeration on every macOS minor",
-            ";; version or wholesale rely on Apple's reference SBPL",
-            ";; profiles (which we intentionally do NOT inherit — see",
-            ";; M1/M2 comments). Read-only sysctls and Mach service",
-            ";; lookups are not privileged enough to enable the",
-            ";; sandbox escapes that mach-priv-host-port / iokit-open",
-            ";; enable, so the trade-off is acceptable. Operators",
-            ";; needing tighter isolation should consider EXC handlers",
-            ";; or codesigning-based entitlement gating outside the",
-            ";; sandbox layer.",
+            ";; Runtime startup needs broad Mach lookup and sysctl read.",
+            ";; Credential isolation adds Keychain service denials below.",
             "(allow mach-lookup)",
             "(allow ipc-posix-shm)",
             "(allow ipc-posix-sem)",
             "(allow sysctl-read)",
+            # Include the PID suffix on modern and legacy process-argument sysctls.
+            '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
             "(allow file-ioctl)",
             # M7 (security 2026-07-15): Bun's WriteStream constructor calls fstat(2) on
             # its inherited pipe file descriptors (stdout/stderr) at startup for ANSI
@@ -920,6 +942,17 @@ def _build_profile(
         for fpath in policy.write_files:
             lines.append(f"(allow file-read* (literal {_quote(str(fpath))}))")
             lines.append(f"(allow file-write* (literal {_quote(str(fpath))}))")
+
+    # ----------------------------------------------------------------
+    # Read-only entries inside a write grant (bwrap's ``--ro-bind``).
+    # Emitted after every write allow above, since the last matching
+    # rule wins. ``subpath`` also covers entries not yet created.
+    # ----------------------------------------------------------------
+    if policy.read_only_paths:
+        lines.append("")
+        lines.append(";; Spec-supplied read-only paths (denied over the write grants)")
+        for path in policy.read_only_paths:
+            lines.append(f"(deny file-write* (subpath {_quote(str(path))}))")
 
     # ----------------------------------------------------------------
     # Ancestor traversal allows.
@@ -1103,8 +1136,10 @@ def _build_profile(
             "(allow network-outbound (remote unix-socket "
             f"(path-literal {_quote(canonical_socket)})))"
         )
-    elif policy.git_ssh_socket_path is not None:
-        lines.append(";; Git SSH active — only its parent Unix socket is reachable")
+    elif policy.git_ssh_socket_path is not None or policy.tcp_egress_socket_path is not None:
+        lines.append(
+            ";; parent-owned network brokers active — only their Unix sockets are reachable"
+        )
     elif policy.allow_network:
         lines.append(";; allow_network=true — host network shared")
         lines.append("(allow network*)")
@@ -1115,6 +1150,11 @@ def _build_profile(
         git_socket = str(Path(policy.git_ssh_socket_path).resolve(strict=False))
         lines.append(
             f"(allow network-outbound (remote unix-socket (path-literal {_quote(git_socket)})))"
+        )
+    if policy.tcp_egress_socket_path is not None:
+        tcp_socket = str(Path(policy.tcp_egress_socket_path).resolve(strict=False))
+        lines.append(
+            f"(allow network-outbound (remote unix-socket (path-literal {_quote(tcp_socket)})))"
         )
 
     # ----------------------------------------------------------------
@@ -1139,10 +1179,25 @@ def _build_profile(
                 f"(deny network-outbound (remote unix-socket (path-literal {_quote(canonical)})))"
             )
 
-    for source_path in policy.credential_source_paths or []:
-        quoted = _quote(str(source_path.resolve()))
-        lines.append(f"(deny file-read* file-write* (literal {quoted}))")
+    protected_sources = [path.resolve() for path in policy.credential_source_paths or []]
+    file_denials: set[Path] = set()
+    for source_path in sorted(set(protected_sources), key=lambda path: len(path.parts)):
+        if any(parent in file_denials for parent in (source_path, *source_path.parents)):
+            continue
+        file_denials.add(source_path)
+        quoted = _quote(str(source_path))
+        lines.append(f"(deny file-read* file-write* (subpath {quoted}))")
+    for source_path in protected_sources:
+        quoted = _quote(str(source_path))
         lines.append(f"(deny network-outbound (remote unix-socket (path-literal {quoted})))")
+
+    if policy.credential_source_paths is not None:
+        # Keychain reads use securityd IPC and can bypass filesystem denials.
+        # File keychains use com.apple.SecurityServer, which the regex cannot match.
+        lines.append(
+            '(deny mach-lookup (global-name "com.apple.SecurityServer") '
+            '(global-name-regex #".*(securityd|secd|keychain).*"))'
+        )
 
     return "\n".join(lines) + "\n"
 
@@ -1989,6 +2044,39 @@ def _resolve_root(cwd: Path, root: str) -> Path:
             str(resolved),
         )
     return resolved
+
+
+def _resolve_grant(cwd: Path, root: str) -> Path:
+    """
+    Resolve a read or write grant against *cwd* and reject a relative
+    grant whose target leaves *cwd* through a symlink.
+
+    Mask paths use :func:`_resolve_root` directly: a mask only denies
+    access, so a symlink there must not block the launch.
+    """
+    resolved = _resolve_root(cwd, root)
+    # Allow a relative grant at the path the containment check admitted.
+    # Returning a separate, earlier resolution would let a symlink swapped
+    # in between the two put a different target into the profile.
+    if _single_grant_resolution_enabled() and not _is_unchecked_grant(root):
+        return Path(_contained_relative_grant(cwd, root, os.path.expanduser(root)))
+    _check_relative_grant_containment(cwd, root)
+    return resolved
+
+
+def _single_grant_resolution_enabled() -> bool:
+    """Return whether relative grants use the containment-checked path.
+
+    The same switch as linux_bwrap: ``OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED=0``
+    restores the earlier two-resolution behaviour on both backends.
+    """
+    return os.environ.get("OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED", "").strip() != "0"
+
+
+def _is_unchecked_grant(root: str) -> bool:
+    """Return whether *root* is an absolute, ``~`` or ``..`` grant, which the
+    containment check deliberately leaves to the spec author."""
+    return Path(os.path.expanduser(root)).is_absolute() or ".." in Path(root).parts
 
 
 def _is_same_path(a: Path, b: Path) -> bool:

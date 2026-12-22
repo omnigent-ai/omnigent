@@ -1,17 +1,17 @@
 // Per-row state derivation for the sidebar badge.
 // Priority: awaiting (web prompts, then terminal prompts) > running > disconnected
-// > error > background work > no badge.
+// > error > unread (`withUnreadState`) > background work > no badge.
 //
 // Liveness (runner / host reachability) is no longer a sidebar state:
 // it surfaces in the open-session view (see `useSessionLiveness`), so the
 // sidebar no longer renders a "disconnected" badge and `getSessionState`
 // no longer reads runner liveness.
 //
-// Errors are independent of read state. Native sessions can settle to idle
-// after an error, so callers also inspect the latest conversation message.
+// Errors are independent of read state and use live activity, server labels,
+// and the failed lifecycle status.
 
 import type { Conversation } from "@/hooks/useConversations";
-import type { LatestSessionError } from "@/lib/sessionError";
+import { latestErrorFromLabels, type LatestSessionError } from "@/lib/sessionError";
 
 export type SessionState =
   // `terminalReason`: no web card; the agent is parked on a prompt in its terminal.
@@ -48,6 +48,20 @@ export function getSessionState(
   if (failed && latestError !== "recovered_disconnect") return { kind: "error" };
   if (conversation?.background_work_running) return { kind: "running", background: true };
   return null;
+}
+
+export function rowSessionState(row: Conversation): SessionState | null {
+  return getSessionState(row, latestErrorFromLabels(row.labels, row.host_online));
+}
+
+/**
+ * Folds unread output into a derived state. Only background work yields to the
+ * dot, so an ended turn's new output shows until it is seen.
+ */
+export function withUnreadState(state: SessionState | null, unread: boolean): SessionState | null {
+  if (!unread) return state;
+  if (state === null || (state.kind === "running" && state.background)) return { kind: "unseen" };
+  return state;
 }
 
 /**

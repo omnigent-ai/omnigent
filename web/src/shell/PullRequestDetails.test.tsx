@@ -2,15 +2,17 @@
 // fetch stubbed: edits post what the editor shows and settle to the host's answer,
 // a draft outlives the Summary tab unmounting, and pasted media upload into the draft.
 
-import { PullRequestCommentComposer } from "./PullRequestCommentComposer";
+import { PullRequestCommentComposer, PullRequestCommentForm } from "./PullRequestCommentComposer";
 import { PullRequestReviewThread } from "./PullRequestReviewThread";
 import { PullRequestReviewBody } from "./PullRequestReviewBody";
 import { parsePatchFiles } from "@pierre/diffs";
 import type { ReviewThread } from "@/lib/pullRequestReviewThreads";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { PullRequestAttachment, PullRequestInfo } from "@/hooks/usePullRequests";
+import { MAX_PULL_REQUEST_COMMENT_CHARACTERS } from "@/hooks/usePullRequests";
 import {
   attachmentMarkdown,
   insertOnOwnLine,
@@ -227,10 +229,9 @@ it("saves the description verbatim and closes the editor", async () => {
   expect(edits[0].body).toEqual({ pr_url: PR_URL, body: "## Summary\n<!-- kept -->\n" });
   await act(async () => edits[0].respond(details("Old title", "New body")));
 
-  // The cache feeds the rendered body (Streamdown only re-renders new text in a browser).
-  await waitFor(() =>
-    expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body"),
-  );
+  expect(await screen.findByText("New body")).toBeInTheDocument();
+  expect(screen.queryByText("Old body")).not.toBeInTheDocument();
+  expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body");
   expect(
     screen.queryByRole("textbox", { name: "Pull request description" }),
   ).not.toBeInTheDocument();
@@ -432,6 +433,24 @@ it("keeps no copies of other files and drops the oldest media copies past the ca
   expect(copies.revoked).toEqual(["blob:copy-1"]);
 });
 
+it("renders GitHub :shortcode: emoji alongside the default GFM, leaving code spans literal", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PullRequestDescription
+        conversationId="conv_1"
+        prUrl={PR_URL}
+        body={"Ship it :tada:\n\nKeep `:tada:` as written, ~~not this~~."}
+        editable={false}
+        attachments={false}
+      />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText("Ship it 🎉")).toBeInTheDocument();
+  expect(screen.getByText(":tada:").tagName).toBe("CODE");
+  // Strikethrough comes from Streamdown's default remark-gfm, which the emoji plugin must extend.
+  expect(screen.getByText("not this").tagName).toBe("DEL");
+});
+
 it("falls back to GitHub, and says so when GitHub can't serve the image", () => {
   render(
     <QueryClientProvider client={new QueryClient()}>
@@ -601,6 +620,50 @@ function mountCommentComposer(client: QueryClient, prUrl = PR_URL) {
   );
 }
 
+it.each(["MacIntel", "Linux x86_64"])(
+  "submits a review comment with the command shortcut on %s using Submit's validation",
+  (platform) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const modifier = platform === "MacIntel" ? { metaKey: true } : { ctrlKey: true };
+    const props = {
+      draft: { body: "Please check this", error: null, pending: false },
+      setBody: vi.fn(),
+      post: vi.fn(),
+      account: "reviewer",
+      inline: true,
+      newThread: true,
+    };
+    const view = render(<PullRequestCommentForm {...props} />);
+    const input = () => screen.getByRole("textbox", { name: "New review comment" });
+    for (const keys of [
+      {},
+      { ...modifier, shiftKey: true },
+      { ...modifier, altKey: true },
+      { ...modifier, isComposing: true },
+      { ...modifier, keyCode: 229 },
+      { ...modifier, repeat: true },
+    ]) {
+      fireEvent.keyDown(input(), { key: "Enter", ...keys });
+    }
+    expect(props.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    fireEvent.keyDown(input(), { key: "Enter", ...modifier });
+    expect(props.post).toHaveBeenCalledTimes(2);
+
+    for (const overrides of [
+      { draft: { ...props.draft, body: " " } },
+      { draft: { ...props.draft, body: "x".repeat(MAX_PULL_REQUEST_COMMENT_CHARACTERS + 1) } },
+      { draft: { ...props.draft, pending: true } },
+      { disabled: true },
+    ]) {
+      view.rerender(<PullRequestCommentForm {...props} {...overrides} />);
+      expect(screen.getByRole("button", { name: /^(Submit|Posting…)$/ })).toBeDisabled();
+      fireEvent.keyDown(input(), { key: "Enter", ...modifier });
+    }
+    expect(props.post).toHaveBeenCalledTimes(2);
+  },
+);
+
 function inlineReviewThread(): ReviewThread {
   return {
     id: "thread-1",
@@ -768,6 +831,7 @@ it("posts a comment once, keeps the draft through unmount, and updates only its 
   const textbox = screen.getByRole("textbox", { name: "New PR comment" });
   const body = "  **Thanks**\n`literal`";
   fireEvent.change(textbox, { target: { value: body } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled());
   fireEvent.submit(textbox.closest("form")!);
   fireEvent.submit(textbox.closest("form")!);
   await waitFor(() => expect(edits).toHaveLength(1));
@@ -814,8 +878,8 @@ it.each([
     const client = new QueryClient({ defaultOptions: { mutations: { retry: 3 } } });
     const composer = mountCommentComposer(client);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Please check this" } });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Post comment" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
     await waitFor(() => expect(edits).toHaveLength(1));
     await act(async () => {
       if (status === null) edits[0].reject(new TypeError(message));
@@ -844,12 +908,12 @@ it.each([
 it("blocks blank and oversized comments and previews Markdown", async () => {
   const { edits } = stubFetch();
   mountCommentComposer(new QueryClient());
-  expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: " \n" } });
-  expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "x".repeat(65537) } });
   expect(await screen.findByRole("alert")).toHaveTextContent("65536");
-  expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
   const draft = `**Ready for review**\n![Screenshot](${ASSET_URL})`;
   fireEvent.change(screen.getByRole("textbox"), { target: { value: draft } });
   await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(draft));
@@ -859,16 +923,35 @@ it("blocks blank and oversized comments and previews Markdown", async () => {
   expect(edits).toHaveLength(0);
 });
 
+it("keeps the caret where a deletion in the middle of a comment happened", async () => {
+  stubFetch();
+  const user = userEvent.setup();
+  mountCommentComposer(new QueryClient());
+  const textbox = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "New PR comment" });
+  act(() => textbox.focus());
+  fireEvent.change(textbox, { target: { value: "Hello world" } });
+  await waitFor(() => expect(textbox).toHaveValue("Hello world"));
+  textbox.setSelectionRange(8, 8);
+  await user.keyboard("{Backspace}");
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+  });
+  expect(textbox).toHaveValue("Hello wrld");
+  expect([textbox.selectionStart, textbox.selectionEnd]).toEqual([7, 7]);
+});
+
 it("accepts a comment at the Unicode code-point limit and blocks the next character", async () => {
   const { edits } = stubFetch();
   mountCommentComposer(new QueryClient());
   const body = "😀".repeat(65536);
   fireEvent.change(screen.getByRole("textbox"), { target: { value: body + "😀" } });
   expect(await screen.findByRole("alert")).toHaveTextContent("65536");
-  expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: body } });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Post comment" })).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Submit" }));
   await waitFor(() => expect(edits).toHaveLength(1));
   expect(edits[0].body).toEqual({ pr_url: PR_URL, body });
   await act(async () => edits[0].respond(json({ detail: "Rejected by test" }, 400)));
