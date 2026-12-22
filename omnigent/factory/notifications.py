@@ -167,7 +167,9 @@ def _log_push_failure(ticket_id: str, error: Exception, *, event_id: str | None 
             subject,
             type(error).__name__,
         )
-        _logger.debug("Ticket activity push failure for %s", subject, exc_info=error)
+        # A lookup error's chain can carry the hook's text, so it gets no traceback.
+        if not isinstance(error, SessionLookupUnavailableError):
+            _logger.debug("Ticket activity push failure for %s", subject, exc_info=error)
     else:
         _logger.error("Could not push ticket activity for %s", subject, exc_info=error)
 
@@ -1044,6 +1046,8 @@ class FactoryNotifications:
                 except _SessionLookupBudgetError:
                     _logger.info("Project %s used its session lookups this pass", project_id)
                     again = True
+                except SessionLookupUnavailableError:
+                    _logger.warning("Session lookup unavailable for project %s", project_id)
                 except Exception as error:
                     # Skip this project's events for the pass; they stay pending for a later one.
                     _logger.exception(
@@ -1658,6 +1662,8 @@ class FactoryNotifications:
                             trigger=input_id,
                             since=batch.created_at,
                         )
+                except SessionLookupUnavailableError:
+                    _logger.warning("Session lookup unavailable for an expired digest count")
                 except Exception:
                     _logger.exception("Unable to count an expired digest")
             return False
@@ -2507,22 +2513,22 @@ class FactoryNotifications:
         if not wanted:
             return
         self._spend_session_lookup(project, scope, counted=True)
+        reported: dict[str, Conversation | _Unread | None] | None = None
         try:
             found = self._resolve_sessions(project, wanted)
+            if found is not None:
+                # A session the lookup left out, or answered under another id, stays unread.
+                # Reading the answer is in the guard too: a hook's read error is a lookup failure.
+                reported = {one: _reported_session(found, one) for one in wanted}
         except Exception as error:
             self._keep_pass_sessions(scope, key, {**known, **dict.fromkeys(wanted, _UNREAD)})
             raise SessionLookupUnavailableError(
                 "The session lookup failed; retry later"
             ) from error
-        if found is None:
+        if reported is None:
             self._keep_pass_sessions(scope, key, {**known, **dict.fromkeys(wanted, _UNREAD)})
             raise SessionLookupUnavailableError("The session lookup answered no sessions")
-        # A session the lookup left out, or answered under another id, stays unread.
-        self._keep_pass_sessions(
-            scope,
-            key,
-            {**known, **{one: _reported_session(found, one) for one in wanted}},
-        )
+        self._keep_pass_sessions(scope, key, {**known, **reported})
 
     def _keep_pass_sessions(
         self,

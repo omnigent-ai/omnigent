@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -530,6 +530,25 @@ async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
     assert not board.worker._retry_at
 
 
+class _UnreadableAnswer(Mapping):
+    """A lookup answer that claims every id and raises when one is read, as a hook's may."""
+
+    def __init__(self, private_detail: str) -> None:
+        self.private_detail = private_detail
+
+    def __contains__(self, key: object) -> bool:
+        return True
+
+    def __getitem__(self, key: str) -> Any:
+        raise ValueError(f"hook answer unreadable: {self.private_detail}")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
 class _Lookup:
     """A deployment's session lookup; *unreadable* sessions are left out of its answer."""
 
@@ -816,21 +835,26 @@ async def test_a_lookup_that_answers_no_sessions_defers_its_callers(board: _Boar
         board.worker._prefetch_sessions(project, [session])
 
 
-async def test_a_timed_out_lookup_is_called_once_until_its_backoff_is_due(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["raised", "unreadable-answer"])
+async def test_a_failed_lookup_is_called_once_until_its_backoff_is_due(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
 ) -> None:
+    # A hook's error text, raised or read from its answer, never reaches the logs.
     clock = [1_800_000_001.0]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
     project = board.project()
     board.lead(project)
     ticket = board.ticket(project)
     calls: list[tuple[str, ...]] = []
+    private_detail = "private-hook-detail-4c9d"
 
-    def lookup(project: Project, session_ids: Sequence[str]) -> dict | None:
+    def lookup(project: Project, session_ids: Sequence[str]) -> Mapping | None:
         calls.append(tuple(session_ids))
         if not session_ids:
             return {}
-        raise TimeoutError("The session plane timed out")
+        if failure == "raised":
+            raise TimeoutError(f"The session plane timed out: {private_detail}")
+        return _UnreadableAnswer(private_detail)
 
     _use_lookup(board, lookup)
     board.comment(project, ticket, "Status?")
@@ -839,6 +863,8 @@ async def test_a_timed_out_lookup_is_called_once_until_its_backoff_is_due(
     for elapsed in range(0, 21, 5):  # Every pass falls before the 24 s earliest retry.
         clock[0] = start + elapsed
         await board.worker.run_pass()
+    assert "Session lookup unavailable" in caplog.text
+    assert private_detail not in caplog.text
     assert len([call for call in calls if call]) == 1
     assert board.sent.turns == []
 
