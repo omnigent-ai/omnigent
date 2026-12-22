@@ -262,6 +262,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
   const rememberedWorkspaces = useRef(new Map<string, Promise<string | null>>());
   const workspaceEdit = useRef(0);
+  // The remembered folder set automatically, so turning Factory off can take it back.
+  const preselectedWorkspace = useRef<WorkspaceSelection | null>(null);
   const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
@@ -385,13 +387,26 @@ export const NewProjectButton = memo(function NewProjectButton({
     const edit = workspaceEdit.current;
     void checked.then((path) => {
       if (!current || path === null || edit !== workspaceEdit.current) return;
-      setWorkspace((selected) => selected ?? { hostId: hostTarget, path });
+      setWorkspace((selected) => {
+        if (selected) return selected;
+        preselectedWorkspace.current = { hostId: hostTarget, path };
+        return preselectedWorkspace.current;
+      });
       setWorkingDirectoryOpen(true);
     });
     return () => {
       current = false;
     };
   }, [open, workingDirectoryRequired, hostTarget]);
+
+  useEffect(() => {
+    // A plain project saves no folder unless the user picks one.
+    if (workingDirectoryRequired || preselectedWorkspace.current === null) return;
+    const preselected = preselectedWorkspace.current;
+    preselectedWorkspace.current = null;
+    setWorkspace((selected) => (selected === preselected ? null : selected));
+    setWorkingDirectoryOpen(false);
+  }, [workingDirectoryRequired]);
 
   useEffect(
     () => () => {
@@ -644,6 +659,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       return;
     submissionGeneration.current += 1;
     rememberedWorkspaces.current.clear();
+    preselectedWorkspace.current = null;
     workspaceEdit.current += 1;
     setName("");
     setFactoryEnabledChoice(null);
@@ -1070,6 +1086,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   onConfirm={(path) => {
                     if (hostTarget !== null) {
                       workspaceEdit.current += 1;
+                      preselectedWorkspace.current = null;
                       setWorkspace({ hostId: hostTarget, path });
                       setRuntimeIssue(null);
                     }

@@ -74,6 +74,32 @@ describe("NewProjectButton remembered folder defaults", () => {
     );
   });
 
+  it("drops the preselected folder when Factory is turned off before create", async () => {
+    writeLastProjectWorkspace("host_1", "/home/example/repo");
+    let saved: unknown;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).startsWith("/v1/sessions/projects")) return Response.json([]);
+        if (String(input) === "/v1/projects" && init?.method === "POST") {
+          saved = JSON.parse(String(init.body));
+          return Response.json({ id: "project_1", name: "Garden", config: {} });
+        }
+        return Response.json({ data: [], has_more: false });
+      }),
+    );
+    openProject(true);
+    await waitFor(() =>
+      expect(screen.getByTestId("new-project-workspace")).toHaveAccessibleName(
+        "Working directory: /home/example/repo",
+      ),
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(saved).toBeDefined());
+    expect(saved).toEqual({ name: "Garden" });
+  });
+
   it("leaves a plain project without a folder even when one is remembered", async () => {
     writeLastProjectWorkspace("host_1", "/home/example/repo");
     const fetch = vi.fn(async (_input: RequestInfo | URL) =>
