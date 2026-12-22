@@ -562,7 +562,7 @@ class ClaudeNativeExecutor(Executor):
             )
             yield ExecutorError(message=describe_exception(exc))
             return
-        yield TurnComplete(response=None)
+        yield TurnComplete(response=None, framework_context_injected=bool(notices) or None)
 
     async def _inject(self, operation: Callable[[], None]) -> None:
         """Drain cancelled delivery workers before releasing the pane's injection lock."""

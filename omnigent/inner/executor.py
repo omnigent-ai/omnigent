@@ -230,6 +230,7 @@ class TurnComplete(ExecutorEvent):
     continue_turn: bool = False
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
     runtime_connection: ExecutorRuntimeConnection | None = None
 
 

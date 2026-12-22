@@ -10013,11 +10013,70 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
     assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
 
 
-def test_backlog_notice_is_transient_turn_context() -> None:
+@pytest.mark.asyncio
+async def test_backlog_notice_is_transient_turn_context(db_uri, tmp_path, monkeypatch) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
     from omnigent.factory.backlog import RECOVERY_GUIDANCE
-    from omnigent.inner.claude_sdk_executor import _current_turn_notices
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.native_attachments import framework_text_notice_block
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
-    turn = {"role": "user", "content": [framework_text_notice_block(RECOVERY_GUIDANCE)]}
-    assert _current_turn_notices([turn]) == RECOVERY_GUIDANCE
-    assert _current_turn_notices([turn, {"role": "assistant", "content": "Caught up"}]) == ""
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    store.append(
+        conversation.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_user",
+                data=MessageData(role="user", content=original),
+            )
+        ],
+    )
+    model_context = []
+    model_input = []
+    fake_sdk = _make_recovery_fake_sdk()
+
+    class ContextClient(fake_sdk.ClaudeSDKClient):
+        async def query(self, prompt, session_id="default"):
+            if isinstance(prompt, str):
+                model_input.append({"type": "text", "text": prompt})
+            else:
+                async for message in prompt:
+                    model_input.extend(message["message"]["content"])
+            for matcher in self.options.hooks["UserPromptSubmit"]:
+                for callback in matcher.hooks:
+                    output = await callback({"prompt": prompt}, None, {})
+                    model_context.append(
+                        output.get("hookSpecificOutput", {}).get("additionalContext", "")
+                    )
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", ContextClient)
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(cli))
+    executor = ClaudeSDKExecutor(
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [framework_text_notice_block(RECOVERY_GUIDANCE), *original],
+                    }
+                ],
+                [],
+                "",
+            )
+        ]
+        assert any(isinstance(event, TurnComplete) for event in events), events
+        assert RECOVERY_GUIDANCE in "\n".join(model_context)
+        assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
+        assert store.list_items(conversation.id).data[0].data.content == original
+    finally:
+        await executor.close()

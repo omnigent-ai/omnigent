@@ -26,6 +26,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     CodexParams,
     client_for_transport,
+    codex_rejects_request_method,
     codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
     input_too_large_limits,
@@ -1439,6 +1440,7 @@ class CodexNativeExecutor(Executor):
         delivery_unconfirmed = False
         preserve_session = False
         native_acceptance: NativeTurnAcceptance | None = None
+        framework_context_injected = False
         startup_wait_announced = False
         waited_for_codex = False
         while True:
@@ -1580,7 +1582,9 @@ class CodexNativeExecutor(Executor):
                                 await _set_codex_goal(
                                     client, thread_id=state.thread_id, objective=goal_objective
                                 )
-                            await _inject_framework_context(client, state, latest_user_content)
+                            framework_context_injected = await _inject_framework_context(
+                                client, state, latest_user_content
+                            )
                             native_acceptance = await _inject_codex_turn(
                                 client,
                                 bridge_dir=self._bridge_dir,
@@ -1690,7 +1694,11 @@ class CodexNativeExecutor(Executor):
                 or (undelivered and state is not None and state.active_turn_id is not None),
             )
         else:
-            yield TurnComplete(response=None, native_acceptance=native_acceptance)
+            yield TurnComplete(
+                response=None,
+                native_acceptance=native_acceptance,
+                framework_context_injected=framework_context_injected or None,
+            )
 
 
 def _model_effort_overrides(config: ExecutorConfig | None) -> dict[str, object]:
@@ -1789,7 +1797,7 @@ def _latest_user_content(messages: list[Message]) -> object:
 
 async def _inject_framework_context(
     client: CodexAppServerClient, state: CodexNativeBridgeState, content: object
-) -> None:
+) -> bool:
     """Keep server-written context out of the native user's prompt and transcript echo."""
     notices = (
         framework_notices(
@@ -1798,7 +1806,9 @@ async def _inject_framework_context(
         if isinstance(content, list)
         else []
     )
-    if notices:
+    if not notices:
+        return False
+    try:
         await client.request(
             "thread/inject_items",
             {
@@ -1812,6 +1822,14 @@ async def _inject_framework_context(
                 ],
             },
         )
+    except CodexAppServerResponseError as exc:
+        if not codex_rejects_request_method(exc, "thread/inject_items"):
+            raise
+        _logger.warning(
+            "Codex does not support framework context injection; continuing without it"
+        )
+        return False
+    return True
 
 
 def _content_to_input_items(content: object, bridge_dir: Path) -> list[dict[str, object]]:

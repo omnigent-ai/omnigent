@@ -2461,45 +2461,59 @@ def test_image_block_is_sent_as_local_image_not_inline_base64(
     )
 
 
+@pytest.mark.parametrize("context_supported", [True, False], ids=["supported", "unsupported"])
 def test_resize_notice_is_encoded_in_model_visible_image_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    context_supported: bool,
 ) -> None:
     """Codex receives resize metadata without adding user-visible text."""
     from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
     from omnigent.inner.native_attachments import framework_text_notice_block
+
+    class ContextClient(_FakeCodexNativeClient):
+        async def request(self, method, params=None):
+            if method == "thread/inject_items" and not context_supported:
+                raise CodexAppServerResponseError({"code": -32601, "message": "Method not found"})
+            return await super().request(method, params)
 
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.next_turn = 1
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
-        _FakeCodexNativeClient,
+        ContextClient,
     )
     _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
-    async def run() -> None:
-        async for _ in executor.run_turn(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_image", "image_url": _PNG_DATA_URI},
-                        {
-                            "type": "_omnigent_framework_notice",
-                            "source_metadata": {"width": 4600, "height": 3400},
-                        },
-                        {"type": "input_text", "text": "inspect this"},
-                        framework_text_notice_block(RECOVERY_GUIDANCE),
-                    ],
-                },
-            ],
-            [],
-            "",
-        ):
-            pass
+    async def run():
+        return [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": _PNG_DATA_URI},
+                            {
+                                "type": "_omnigent_framework_notice",
+                                "source_metadata": {"width": 4600, "height": 3400},
+                            },
+                            {"type": "input_text", "text": "inspect this"},
+                            framework_text_notice_block(RECOVERY_GUIDANCE),
+                        ],
+                    },
+                ],
+                [],
+                "",
+            )
+        ]
 
-    asyncio.run(run())
+    events = asyncio.run(run())
+    complete = next((event for event in events if isinstance(event, TurnComplete)), None)
+    assert complete is not None, events
+    assert bool(complete.framework_context_injected) is context_supported
 
     start = next(
         params for method, params in _FakeCodexNativeClient.requests if method == "turn/start"
@@ -2509,6 +2523,9 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
     assert "downscaled-from-4600x3400" in image["path"]
     assert start["input"][1] == {"type": "text", "text": "inspect this"}
     assert len(start["input"]) == 2
+
+    if not context_supported:
+        return
 
     context = next(
         params

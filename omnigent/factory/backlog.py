@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ class RoleBacklog:
     def __init__(self) -> None:
         self.enabled: Callable[[], bool] = lambda: False
         self.stalls: LRUCache[tuple[int, str, str], _Stall] = LRUCache(1024)
-        self.notes: LRUCache[tuple[int, str], tuple[float, str]] = LRUCache(1024)
+        self.notes: LRUCache[tuple[int, str], tuple[float, str, tuple[str, ...]]] = LRUCache(1024)
 
     def observe(
         self,
@@ -64,7 +65,7 @@ class RoleBacklog:
         previous.observed_at = now
         return previous.noted_at
 
-    def content(
+    async def content(
         self,
         conversation: Conversation,
         content: list[dict[str, Any]],
@@ -77,7 +78,6 @@ class RoleBacklog:
         capabilities = harness_capabilities().get(harness or "")
         if (
             not conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
-            or not self.enabled()
             or capabilities is None
             or not capabilities.factory_backlog_notes
             or _is_harness_command(content, harness)
@@ -86,7 +86,7 @@ class RoleBacklog:
             return content
         now = time.time()
         key = (current_workspace_id(), conversation.id)
-        if key in self.notes and now - self.notes[key][0] < NOTE_COOLDOWN_SECONDS:
+        if key in self.notes and 0 < self.notes[key][0] > now - NOTE_COOLDOWN_SECONDS:
             return content
         stalled = []
         for ticket_key, stall in list(self.stalls.items()):
@@ -102,23 +102,33 @@ class RoleBacklog:
         age = max(0, now - min((item.created_at for item in queued), default=now))
         if len(queued) < WAITING_COUNT and age < OLDEST_WAIT_SECONDS and not stalled:
             return content
+        if not await asyncio.to_thread(self.enabled):
+            return content
+        if key in self.notes and 0 < self.notes[key][0] > time.time() - NOTE_COOLDOWN_SECONDS:
+            return content
         note = (
             f"Factory catch-up: {len(queued)} waiting messages; oldest {int(age // 60)} min. "
             f"Stalled assigned tickets: {', '.join(stalled) or 'none'}.\n{RECOVERY_GUIDANCE}"
         )
-        self.notes[key] = (now, note)
+        self.notes[key] = (0, note, tuple(stalled))
         return [framework_text_notice_block(note), *content]
 
     def delivered(self, conversation: Conversation, content: list[dict[str, Any]]) -> None:
-        """Start grace only once the runner accepts an outbound note."""
+        """Start cooldown and grace only after confirmed context delivery."""
         key = (current_workspace_id(), conversation.id)
         note = self.notes.get(key)
-        if note is not None and any(block.get("context") == note[1] for block in content):
+        if (
+            note is not None
+            and not note[0]
+            and any(block.get("context") == note[1] for block in content)
+        ):
+            delivered_at = time.time()
+            self.notes[key] = (delivered_at, note[1], note[2])
             for ticket_key, stall in self.stalls.items():
                 if (
                     ticket_key[:2] == (key[0], conversation.project_id)
                     and stall.session_id == key[1]
                     and not stall.noted_at
-                    and ticket_key[2] in note[1]
+                    and ticket_key[2] in note[2]
                 ):
-                    stall.noted_at = note[0]
+                    stall.noted_at = delivered_at

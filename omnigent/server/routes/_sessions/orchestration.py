@@ -9026,8 +9026,13 @@ async def _forward_native_terminal_message(
 
         # Claude Code types the content as sent; the sender rides beside it for one turn.
         event["content"] = claude_native_content_with_sender(event["content"], sender)
+    backlog_note_pending = False
     if factory is not None and isinstance(event.get("content"), list):
-        event["content"] = factory.backlog.content(conv, event["content"], waiting_inputs, harness)
+        original_content = event["content"]
+        event["content"] = await factory.backlog.content(
+            conv, original_content, waiting_inputs, harness
+        )
+        backlog_note_pending = event["content"] is not original_content
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9073,6 +9078,9 @@ async def _forward_native_terminal_message(
                 extra={"session_id": session_id},
             )
     forward_options: dict[str, Any] = {}
+    if backlog_note_pending:
+        # Native turns finish after injection; wait for its explicit context receipt.
+        forward_options["params"] = {"stream": "true"}
     if native_shell_authorized:
         from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER
 
@@ -9133,8 +9141,21 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed: {failure}",
         )
-    if factory is not None:
-        factory.backlog.delivered(conv, event.get("content", []))
+    if backlog_note_pending and factory is not None:
+        for line in resp.text.splitlines():
+            if not line.startswith("data:"):
+                continue
+            try:
+                receipt = json.loads(line[5:])
+            except ValueError:
+                continue
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("type") == "response.completed"
+                and receipt.get("framework_context_injected") is True
+            ):
+                factory.backlog.delivered(conv, event.get("content", []))
+                break
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
     # injected into the live terminal rather than dispatched as a discrete turn.
@@ -10227,7 +10248,7 @@ async def _forward_event_to_runner(
         and body.type == "message"
         and isinstance(runner_body.get("content"), list)
     ):
-        runner_body["content"] = factory.backlog.content(
+        runner_body["content"] = await factory.backlog.content(
             conv,
             runner_body["content"],
             waiting_inputs,

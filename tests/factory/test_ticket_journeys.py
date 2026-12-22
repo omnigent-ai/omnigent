@@ -1795,7 +1795,18 @@ async def test_list_card_stall_clock_follows_the_scanner(
         assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
 
 
-@pytest.mark.parametrize("scenario", ["behind-session", "healthy-session", "factory-off"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "behind-session",
+        "healthy-session",
+        "factory-off",
+        "native-injected",
+        "native-dropped",
+        "native-buffered",
+        "native-live",
+    ],
+)
 async def test_role_backlog_note_and_router_grace(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
@@ -1804,11 +1815,13 @@ async def test_role_backlog_note_and_router_grace(
 
     from starlette.datastructures import Headers
 
+    from omnigent.db.db_models import current_workspace_id
     from omnigent.factory.assignees import identity_assignee
     from omnigent.factory.board_scan import BoardScan
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.inner.native_attachments import framework_notices
     from omnigent.server.routes._sessions.common import _runner_relay_tasks
+    from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
     from omnigent.server.schemas import SessionEventInput
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from tests._helpers.polling import poll_until_async
@@ -1879,12 +1892,48 @@ async def test_role_backlog_note_and_router_grace(
     store.set_runner_id(session, "backlog-runner")
     register_test_runner(app, "backlog-runner", owner=ALICE)
     received = []
+    conversation = store.get_conversation(session)
+    waiting = store.list_pending_inputs(session)
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    if scenario not in ("healthy-session", "factory-off"):
+        preview = await factory.backlog.content(conversation, original, waiting, "openai-agents")
+        assert framework_notices(preview)
+        clock[0] += 60
+        assert framework_notices(
+            await factory.backlog.content(conversation, original, waiting, "openai-agents")
+        )
+        assert all(not stall.noted_at for stall in factory.backlog.stalls.values())
+    collision = ticket["id"][:-1]
 
     async def answer(request: Any) -> Any:
         import httpx
 
         if request.url.path.endswith("/events"):
-            received.append(json.loads(request.content))
+            event = json.loads(request.content)
+            received.append(event)
+            if len(received) == 1 and framework_notices(event.get("content")):
+                factory.backlog.observe(
+                    board.project, collision, session, "generation", True, clock[0]
+                )
+            if scenario in ("native-injected", "native-dropped"):
+                assert request.url.params.get("stream") == "true"
+                return httpx.Response(
+                    200,
+                    text="data: "
+                    + json.dumps(
+                        {
+                            "type": "response.completed",
+                            "framework_context_injected": scenario == "native-injected",
+                        }
+                    )
+                    + "\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            if scenario == "native-buffered":
+                assert request.url.params.get("stream") == "true"
+            if scenario == "native-live":
+                assert not request.url.params
+
         return httpx.Response(202, json={"queued": True})
 
     runner = install_recording_runner(monkeypatch, answer)
@@ -1894,6 +1943,34 @@ async def test_role_backlog_note_and_router_grace(
     )
     async with runner.client:
         try:
+            if scenario.startswith("native-"):
+                conversation.harness_override = (
+                    "claude-native" if scenario == "native-live" else "codex-native"
+                )
+                conversation.live_status = "running" if scenario == "native-live" else "idle"
+                await _forward_native_terminal_message(
+                    runner.client,
+                    session,
+                    conversation,
+                    SessionEventInput(type="message", data={"role": "user", "content": original}),
+                    factory=factory,
+                    waiting_inputs=waiting,
+                )
+                assert bool(framework_notices(received[0]["content"])) is (
+                    scenario != "native-live"
+                )
+                note = factory.backlog.notes[(current_workspace_id(), session)]
+                assert bool(note[0]) is (scenario == "native-injected")
+                assert bool(
+                    factory.backlog.stalls[
+                        (current_workspace_id(), board.project, ticket["id"])
+                    ].noted_at
+                ) is (scenario == "native-injected")
+                assert all(
+                    "Factory catch-up:" not in str(item.data)
+                    for item in store.list_items(session).data
+                )
+                return
             assert await inputs.deliver_pending(app, session)
             await poll_until_async(
                 lambda: len(received) == (5 if scenario != "healthy-session" else 1), timeout_s=15
@@ -1911,6 +1988,9 @@ async def test_role_backlog_note_and_router_grace(
                     "Factory catch-up:" not in str(item.data)
                     for item in store.list_items(session).data
                 )
+                assert not factory.backlog.stalls[
+                    (current_workspace_id(), board.project, collision)
+                ].noted_at
                 for elapsed, expected in ((601, 1), (1200, 2)):
                     clock[0] += elapsed
                     await scanner.maybe_scan(leased=False)

@@ -91,6 +91,7 @@ class _HarnessCompletedEvent(CompletedEvent):
     """Optional internal acceptance receipt, consumed by the runner."""
 
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
 
 
 # Cadence for ``response.heartbeat`` SSE events while a turn is
@@ -512,6 +513,7 @@ class TurnContext:
         self.provider_usage: dict[str, Any] | None = None
         self.runtime_connection: ExecutorRuntimeConnection | None = None
         self.native_acceptance: NativeTurnAcceptance | None = None
+        self.framework_context_injected: bool | None = None
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress
         # event so a long-but-active turn isn't killed mid-turn.
@@ -2135,6 +2137,7 @@ class HarnessApp:
                 response=response,
                 sequence_number=sequence,
                 native_acceptance=ctx.native_acceptance,
+                framework_context_injected=ctx.framework_context_injected,
             )
         elif status_value == "failed":
             terminal = FailedEvent(
