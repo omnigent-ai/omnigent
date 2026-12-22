@@ -1803,7 +1803,9 @@ async def test_list_card_stall_clock_follows_the_scanner(
         "factory-off",
         "native-injected",
         "native-dropped",
+        "native-unsupported",
         "native-buffered",
+        "native-no-receipt",
         "native-live",
     ],
 )
@@ -1915,22 +1917,29 @@ async def test_role_backlog_note_and_router_grace(
                 factory.backlog.observe(
                     board.project, collision, session, "generation", True, clock[0]
                 )
-            if scenario in ("native-injected", "native-dropped"):
-                assert request.url.params.get("stream") == "true"
+            if scenario in ("native-injected", "native-dropped", "native-unsupported"):
+                if len(received) == 1:
+                    assert request.url.params.get("stream") == "true"
                 return httpx.Response(
                     200,
                     text="data: "
                     + json.dumps(
                         {
                             "type": "response.completed",
-                            "framework_context_injected": scenario == "native-injected",
+                            "framework_context_injected": None
+                            if scenario == "native-unsupported"
+                            else scenario == "native-injected",
                         }
                     )
                     + "\n\n",
                     headers={"content-type": "text/event-stream"},
                 )
             if scenario == "native-buffered":
-                assert request.url.params.get("stream") == "true"
+                if len(received) == 1:
+                    assert request.url.params.get("stream") == "true"
+                return httpx.Response(204)
+            if scenario == "native-no-receipt":
+                return httpx.Response(202, json={"status": "accepted"})
             if scenario == "native-live":
                 assert not request.url.params
 
@@ -1959,8 +1968,21 @@ async def test_role_backlog_note_and_router_grace(
                 assert bool(framework_notices(received[0]["content"])) is (
                     scenario != "native-live"
                 )
+                if scenario != "native-live":
+                    clock[0] += 60
+                    await _forward_native_terminal_message(
+                        runner.client,
+                        session,
+                        conversation,
+                        SessionEventInput(
+                            type="message", data={"role": "user", "content": original}
+                        ),
+                        factory=factory,
+                        waiting_inputs=waiting,
+                    )
+                    assert not framework_notices(received[1]["content"])
                 note = factory.backlog.notes[(current_workspace_id(), session)]
-                assert bool(note[0]) is (scenario == "native-injected")
+                assert bool(note[0]) is (scenario != "native-live")
                 assert bool(
                     factory.backlog.stalls[
                         (current_workspace_id(), board.project, ticket["id"])

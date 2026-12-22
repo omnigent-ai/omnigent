@@ -9142,6 +9142,7 @@ async def _forward_native_terminal_message(
             detail=f"{display_name} terminal message delivery failed: {failure}",
         )
     if backlog_note_pending and factory is not None:
+        context_injected = False
         for line in resp.text.splitlines():
             if not line.startswith("data:"):
                 continue
@@ -9154,8 +9155,11 @@ async def _forward_native_terminal_message(
                 and receipt.get("type") == "response.completed"
                 and receipt.get("framework_context_injected") is True
             ):
-                factory.backlog.delivered(conv, event.get("content", []))
+                context_injected = True
                 break
+        factory.backlog.delivered(
+            conv, event.get("content", []), context_injected=context_injected
+        )
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
     # injected into the live terminal rather than dispatched as a discrete turn.

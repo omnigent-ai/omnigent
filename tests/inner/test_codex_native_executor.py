@@ -2462,10 +2462,11 @@ def test_image_block_is_sent_as_local_image_not_inline_base64(
 
 
 @pytest.mark.parametrize("context_supported", [True, False], ids=["supported", "unsupported"])
-def test_resize_notice_is_encoded_in_model_visible_image_path(
+def test_resize_notice_and_framework_context_preserve_native_input(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     context_supported: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Codex receives resize metadata without adding user-visible text."""
     from omnigent.factory.backlog import RECOVERY_GUIDANCE
@@ -2487,7 +2488,7 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
     _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
-    async def run():
+    async def run(include_context=True):
         return [
             event
             async for event in executor.run_turn(
@@ -2501,7 +2502,11 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
                                 "source_metadata": {"width": 4600, "height": 3400},
                             },
                             {"type": "input_text", "text": "inspect this"},
-                            framework_text_notice_block(RECOVERY_GUIDANCE),
+                            *(
+                                [framework_text_notice_block(RECOVERY_GUIDANCE)]
+                                if include_context
+                                else []
+                            ),
                         ],
                     },
                 ],
@@ -2525,6 +2530,20 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
     assert len(start["input"]) == 2
 
     if not context_supported:
+        assert complete.framework_context_injected is None
+        followup = asyncio.run(run(include_context=False))
+        assert any(isinstance(event, TurnComplete) for event in followup), followup
+        assert (
+            len(
+                [
+                    record
+                    for record in caplog.records
+                    if record.name == codex_native_executor.__name__
+                    and "does not support framework context injection" in record.getMessage()
+                ]
+            )
+            == 1
+        )
         return
 
     context = next(

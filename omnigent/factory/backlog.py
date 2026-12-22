@@ -113,8 +113,14 @@ class RoleBacklog:
         self.notes[key] = (0, note, tuple(stalled))
         return [framework_text_notice_block(note), *content]
 
-    def delivered(self, conversation: Conversation, content: list[dict[str, Any]]) -> None:
-        """Start cooldown and grace only after confirmed context delivery."""
+    def delivered(
+        self,
+        conversation: Conversation,
+        content: list[dict[str, Any]],
+        *,
+        context_injected: bool = True,
+    ) -> None:
+        """Start cooldown on successful forwarding, and grace on confirmed injection."""
         key = (current_workspace_id(), conversation.id)
         note = self.notes.get(key)
         if (
@@ -124,6 +130,8 @@ class RoleBacklog:
         ):
             delivered_at = time.time()
             self.notes[key] = (delivered_at, note[1], note[2])
+            if not context_injected:
+                return
             for ticket_key, stall in self.stalls.items():
                 if (
                     ticket_key[:2] == (key[0], conversation.project_id)
