@@ -74,7 +74,7 @@ it("shares one summary-enabled roster request between the reader and board", asy
 });
 
 it.each([true, false])(
-  "keeps the Lead and supported awaiting roles flat, with session summaries %s",
+  "keeps the Lead, awaiting and failed roles flat until resolved, with session summaries %s",
   async (includeSessions) => {
     const projectId = "example-project";
     const role = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
@@ -169,6 +169,42 @@ it.each([true, false])(
     expect(requests).toEqual([
       `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`,
     ]);
+    rerender({
+      sessions: rows.map((row) => (row.id === "idle" ? { ...row, status: "failed" } : row)),
+    });
+    expect(ids()).toEqual(["lead", "question", "approval", "idle", "ordinary"]);
+    rerender({
+      sessions: rows.map((row) =>
+        row.id === "idle"
+          ? { ...row, labels: { ...row.labels, "omnigent.latest_activity_error": "error" } }
+          : row,
+      ),
+    });
+    expect(ids()).toContain("idle");
+    rerender({
+      sessions: rows.map((row) => (row.id === "idle" ? { ...row, status: "running" } : row)),
+    });
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    if (includeSessions) {
+      const setRoleState = (state: string) =>
+        act(() => {
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: roster.map((identity) =>
+              identity.id === "idle"
+                ? { ...identity, active_session: { ...identity.active_session!, state } }
+                : identity,
+            ),
+          });
+        });
+      setRoleState("error");
+      rerender({ sessions: rows.filter((row) => row.id !== "idle") });
+      await waitFor(() => expect(ids()).toContain("idle"));
+      expect(result.current.find((row) => row.id === "idle")?.status).toBe("failed");
+      setRoleState("running");
+      await waitFor(() => expect(ids()).not.toContain("idle"));
+      setRoleState("idle");
+    }
+    rerender({ sessions: rows });
     const mountAwaitingRow = (session: Conversation) =>
       renderHook(
         () =>

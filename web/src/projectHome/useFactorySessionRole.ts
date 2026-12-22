@@ -20,7 +20,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import type { Conversation } from "@/hooks/useConversations";
-import { getSessionState } from "@/hooks/useSessionState";
+import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -293,14 +293,16 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
         if (!sessionId) continue;
         const row = loaded.get(sessionId);
         if (row && row.project_id !== id) continue;
+        const state = row ? rowSessionState(row) : null;
         hidden.add(sessionId);
         if (
           !role.retired &&
           (role.is_lead ||
             role.id === LEAD_IDENTITY_ID ||
             (row
-              ? getSessionState(row)?.kind === "awaiting"
-              : identitySessionAwaiting(role.active_session)))
+              ? state?.kind === "awaiting" || state?.kind === "error"
+              : identitySessionAwaiting(role.active_session) ||
+                role.active_session?.state === "error"))
         ) {
           visible.add(sessionId);
           if (!row && role.active_session?.id === sessionId) {
