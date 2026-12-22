@@ -107,9 +107,10 @@ def _terminate_group(
     detached_reaper: bool = False,
     census: dict[int, float] | None = None,
 ) -> None:
+    owns_group = pgid == os.getpid() == os.getpgrp()
     owned = dict(census or {})
     _refresh_census(child, owned)
-    if detached_reaper and pgid == os.getpid() and hasattr(os, "fork"):
+    if detached_reaper and owns_group and hasattr(os, "fork"):
         try:
             reaper_pid = os.fork()
         except OSError:
@@ -141,13 +142,17 @@ def _terminate_group(
             # delivered.
             while True:
                 signal.pause()
-    _signal_members(pgid, signal.SIGTERM)
+    if owns_group:
+        _signal_members(pgid, signal.SIGTERM)
     _signal_census(owned, signal.SIGTERM)
     deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and (_group_members(pgid) or _census_alive(owned)):
+    while time.monotonic() < deadline and (
+        (owns_group and _group_members(pgid)) or _census_alive(owned)
+    ):
         _refresh_census(child, owned)
         time.sleep(0.02)
-    _signal_members(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    if owns_group:
+        _signal_members(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
     _signal_census(owned, getattr(signal, "SIGKILL", signal.SIGTERM))
     with contextlib.suppress(Exception):
         child.wait(timeout=1)
@@ -161,6 +166,7 @@ def main() -> int:
     if not args.argv:
         return 2
     pgid = os.getpgrp()
+    owns_group = pgid == os.getpid()
     child = subprocess.Popen(args.argv, close_fds=True)
     census: dict[int, float] = {}
     while child.poll() is None:
@@ -177,12 +183,14 @@ def main() -> int:
     assert returncode is not None
     # A worker leader can exit while descendants remain. Reap the group before
     # returning, without ever signaling the runner's separate process group.
-    members = _group_members(pgid)
+    members = _group_members(pgid) if owns_group else []
     if members or _census_alive(census):
-        _signal_members(pgid, signal.SIGTERM)
+        if owns_group:
+            _signal_members(pgid, signal.SIGTERM)
         _signal_census(census, signal.SIGTERM)
         time.sleep(0.1)
-        _signal_members(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        if owns_group:
+            _signal_members(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
         _signal_census(census, getattr(signal, "SIGKILL", signal.SIGTERM))
     return returncode
 

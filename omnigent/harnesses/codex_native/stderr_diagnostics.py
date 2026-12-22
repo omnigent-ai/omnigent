@@ -20,7 +20,8 @@ from omnigent.process_logging import harness_stderr_capture_enabled
 CODEX_DIAGNOSTIC_RUST_LOG = (
     "warn,codex_core::client=info,codex_core::tools::parallel=debug,"
     "codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,"
-    "codex_mcp_client=info,codex_code_mode::timing=debug"
+    "codex_rmcp_client::stdio_server_launcher=info,"
+    "codex_code_mode::timing=debug"
 )
 __all__ = ["MAX_STDERR_RECORD_BYTES", "CodexStderrDiagnostics", "report_capture_start_failure"]
 _QUEUE_BYTES = STDERR_QUEUE_BYTES

@@ -21,11 +21,8 @@ interface SessionTasksActionsState {
   tasksTabToOpen: string | null;
   /** The task the Tasks tab should scroll to and highlight; the tab clears it once shown. */
   taskToShow: { conversationId: string; stepId: string } | null;
-  /**
-   * Who asked for the tab: a click opens it; the agent's first plan keeps a phone's drawer
-   * shut; a session opening only selects it, leaving the rail as the session restored it.
-   */
-  tasksTabRequestedBy: "click" | "first-plan" | "session-open";
+  /** Who asked for the tab: a click opens it; the agent's first plan keeps a phone's drawer shut. */
+  tasksTabRequestedBy: "click" | "first-plan";
 }
 
 /**
@@ -136,17 +133,13 @@ export function openTasksTab(conversationId: string, stepId?: string): void {
 }
 
 /**
- * Show a session's Tasks tab beside the chat, not over it on a phone: open it for
- * the agent's first plan, or select it when a session with tasks opens.
- * A session opening keeps a request already waiting for it, e.g. a click that navigated there.
+ * Show a session's Tasks tab beside the chat, not over it on a phone, for the agent's first plan.
+ * Opening a session leaves the tab it last showed.
  */
-export function showTasksTabBesideChat(
-  conversationId: string,
-  requestedBy: "first-plan" | "session-open",
-): void {
-  useSessionTasksActions.setState((state) =>
-    requestedBy === "session-open" && state.tasksTabToOpen === conversationId
-      ? state
-      : { tasksTabToOpen: conversationId, taskToShow: null, tasksTabRequestedBy: requestedBy },
-  );
+export function showTasksTabBesideChat(conversationId: string): void {
+  useSessionTasksActions.setState({
+    tasksTabToOpen: conversationId,
+    taskToShow: null,
+    tasksTabRequestedBy: "first-plan",
+  });
 }

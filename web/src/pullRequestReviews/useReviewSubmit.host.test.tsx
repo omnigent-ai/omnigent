@@ -1,6 +1,6 @@
 // Reviews without this Mac's shell: where the session's host lists SubmitReview the Review menu
 // sends a comment review through it, and where it lists SubmitReviewVerdict too (the owner's),
-// approve and request changes. A lost answer holds the review until Check Again reads the PR.
+// approve and request changes. A lost answer holds the review until Check again reads the PR.
 
 import type * as SonnerModule from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
