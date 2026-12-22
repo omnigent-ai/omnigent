@@ -149,6 +149,21 @@ def _mcp_url_origin(url: str | None) -> str | None:
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
+def _hidden_mcp_url(server: MCPServerConfig) -> str | None:
+    """
+    The URL shown to a caller who may not see the endpoint.
+
+    An origin taken from an operator ``${VAR}`` is server configuration, so it is
+    not shown at all. Other URLs show their origin.
+
+    :param server: Parsed MCP server config.
+    :returns: The URL origin, or ``None``.
+    """
+    if server.url_host_from_env:
+        return None
+    return _mcp_url_origin(server.url)
+
+
 def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
     """
     Build the API summary of one MCP server.
@@ -156,7 +171,8 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
     Header values are always masked and ``env`` is never included. The URL and
     ``args`` can carry credentials, or operator ``${VAR}`` values the server
     expanded, so only callers who may edit this agent's MCP configuration see
-    them; everyone else gets the URL origin and no args.
+    them; everyone else gets the URL origin (none when the host came from the
+    server environment) and no args.
 
     :param server: Parsed MCP server config.
     :param reveal_endpoint: Whether the caller may see the full URL and args.
@@ -166,7 +182,7 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
         name=server.name,
         transport=server.transport,
         description=server.description,
-        url=server.url if reveal_endpoint else _mcp_url_origin(server.url),
+        url=server.url if reveal_endpoint else _hidden_mcp_url(server),
         headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
         command=server.command,
         args=list(server.args or []) if reveal_endpoint else [],

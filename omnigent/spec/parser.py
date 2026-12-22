@@ -11,6 +11,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -3187,6 +3188,59 @@ def check_unresolved_env_vars(key: str, value: str) -> None:
 _TOOLS_CONFIG_KEYS = frozenset({"agents", "builtins", "timeout", "retry", "sandbox"})
 
 
+def _url_authority_references_env(url: str) -> bool:
+    """
+    Whether an unexpanded MCP URL takes any of its origin from a ``${VAR}``.
+
+    The origin is the scheme and the ``host[:port]`` after any userinfo. A URL
+    with no ``://`` (``${MCP_URL}``) is all origin.
+
+    :param url: URL as written, e.g. ``"https://${MCP_HOST}/sse"``.
+    :returns: ``True`` when the origin contains ``$``.
+    """
+    if "://" not in url:
+        return "$" in url
+    scheme, _, rest = url.partition("://")
+    host_port = re.split(r"[/?#]", rest, maxsplit=1)[0].rpartition("@")[2]
+    return "$" in scheme or "$" in host_port
+
+
+def _url_origin_parts(url: str) -> tuple[str, str | None, int | None]:
+    """
+    The scheme, hostname and port a URL resolves to.
+
+    :param url: URL, e.g. ``"https://mcp.example.com:8443/sse"``.
+    :returns: E.g. ``("https", "mcp.example.com", 8443)``.
+    :raises ValueError: If the URL or its port cannot be parsed.
+    """
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.hostname, parts.port
+
+
+def _expand_mcp_url(url: str, *, expand_env: bool) -> tuple[str, bool]:
+    """
+    Expand an MCP URL and say whether its origin may come from the server environment.
+
+    A ``${VAR}`` outside the origin can still move it once expanded, e.g.
+    ``https://${TOKEN}@mcp.example.com/sse`` with a token holding ``/`` makes the
+    host part of the token. So the origin also counts as from env when expansion
+    changes its scheme, host or port, or when either form fails to parse.
+
+    :param url: URL as written, e.g. ``"https://${MCP_HOST}/sse"``.
+    :param expand_env: Whether to expand ``${VAR}`` against the server environment.
+    :returns: The (expanded) URL and whether summaries must hide its origin.
+    """
+    if not expand_env:
+        return url, False
+    expanded = expand_env_vars({"url": url})["url"]
+    if _url_authority_references_env(url):
+        return expanded, True
+    try:
+        return expanded, _url_origin_parts(url) != _url_origin_parts(expanded)
+    except ValueError:
+        return expanded, True
+
+
 def _parse_inline_mcp_servers(
     raw_tools: object,
     *,
@@ -3264,8 +3318,9 @@ def _parse_inline_mcp_servers(
                 code=ErrorCode.INVALID_INPUT,
             )
         headers = expand_env_vars(raw_headers) if expand_env and raw_headers else raw_headers
+        url_host_from_env = False
         if url is not None:
-            url = expand_env_vars({"url": str(url)})["url"] if expand_env else str(url)
+            url, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
         raw_env = val.get("env", {})
         if raw_env and not isinstance(raw_env, dict):
             raise OmnigentError(
@@ -3295,6 +3350,7 @@ def _parse_inline_mcp_servers(
                 if (raw_desc := val.get("description")) is not None
                 else None,
                 url=url if url is not None else None,
+                url_host_from_env=url_host_from_env,
                 command=str(command) if command is not None else None,
                 args=args,
                 headers=headers,
@@ -3478,9 +3534,7 @@ def _parse_http_mcp_server(
             f"MCP server {name!r} missing required field 'url': {yaml_file}",
             code=ErrorCode.INVALID_INPUT,
         )
-    url_str = str(url)
-    if expand_env:
-        url_str = expand_env_vars({"url": url_str})["url"]
+    url_str, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
     raw_headers = raw.get("headers", {})
     if not isinstance(raw_headers, dict):
         raise OmnigentError(
@@ -3493,6 +3547,7 @@ def _parse_http_mcp_server(
         name=str(name),
         transport="http",
         url=url_str,
+        url_host_from_env=url_host_from_env,
         headers=expand_env_vars(headers) if expand_env else headers,
         description=str(raw_description) if raw_description is not None else None,
         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
