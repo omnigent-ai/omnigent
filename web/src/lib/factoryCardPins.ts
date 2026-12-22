@@ -3,9 +3,20 @@
 import type { TeamFence } from "@/lib/factoryFences";
 import type { Bubble } from "@/lib/renderItems";
 
-/** Whether *bubbles* show a user message the transcript doesn't hold yet: sending, failed or queued. */
-export function hasUncommittedUserBubble(bubbles: readonly Bubble[]): boolean {
-  return bubbles.some((bubble) => bubble.kind === "user" && bubble.pending === true);
+/**
+ * Whether *bubbles* show a user message the transcript doesn't hold yet (sending, failed or
+ * queued) below the newest reply. One placed above the newest committed message doesn't count.
+ */
+export function showsUncommittedBelowReply(bubbles: readonly Bubble[]): boolean {
+  let uncommittedBelow = false;
+  for (let index = bubbles.length - 1; index >= 0; index -= 1) {
+    const bubble = bubbles[index]!;
+    if (bubble.kind === "user") {
+      if (bubble.pending !== true) return false;
+      uncommittedBelow = true;
+    } else if (bubble.kind === "assistant" && uncommittedBelow) return true;
+  }
+  return false;
 }
 
 /** What a team block shows, so the same team stays unpinned once its text commits or reloads. */

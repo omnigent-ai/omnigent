@@ -3,11 +3,11 @@ import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/Cha
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import {
-  FactoryCardPinsContext,
+  FactoryCardPinsProvider,
   PinnedFactoryCards,
   useFactoryCardPins,
 } from "@/components/blocks/FactoryCardPins";
-import { hasUncommittedUserBubble } from "@/lib/factoryCardPins";
+import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
 import { SideChatSettings } from "./SideChatSettings";
 import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
@@ -599,7 +599,7 @@ export function SideChatPane({
   ]);
   // A composer-only pane shows no transcript to pin cards in, and a message still sending,
   // failed or queued shows below the newest reply, so nothing pins under it.
-  const showsUncommitted = useMemo(() => hasUncommittedUserBubble(bubbles), [bubbles]);
+  const showsUncommitted = useMemo(() => showsUncommittedBelowReply(bubbles), [bubbles]);
   const factoryPins = useFactoryCardPins(
     visibleBlocks,
     pending || composerOnly || showsUncommitted ? null : childId,
@@ -820,7 +820,7 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                <FactoryCardPinsContext.Provider value={factoryPins}>
+                <FactoryCardPinsProvider pins={factoryPins}>
                   {bubbles.map((bubble, index) => (
                     <BubbleView
                       key={bubbleKey(bubble)}
@@ -832,7 +832,7 @@ export function SideChatPane({
                   ))}
                   {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
                   <PinnedFactoryCards pins={factoryPins} />
-                </FactoryCardPinsContext.Provider>
+                </FactoryCardPinsProvider>
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (

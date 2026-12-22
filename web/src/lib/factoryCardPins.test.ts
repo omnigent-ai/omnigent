@@ -1,13 +1,12 @@
-// Guards which bubbles keep a Factory role's cards in its reply: any user message the
-// transcript doesn't hold yet, as the chat's own builders make it.
+// Guards which bubbles keep a Factory role's cards in its reply: a user message the transcript
+// doesn't hold yet, shown below the newest reply, as the chat's own builders make and place it.
 import { describe, expect, it, vi } from "vitest";
 import {
   buildPendingBubbles,
   buildRateLimitedBubbles,
-  buildUndeliveredBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
-import { hasUncommittedUserBubble } from "./factoryCardPins";
+import { showsUncommittedBelowReply } from "./factoryCardPins";
 import type { Bubble } from "./renderItems";
 
 const said: Bubble = {
@@ -15,6 +14,15 @@ const said: Bubble = {
   itemId: "user_1",
   content: [{ type: "input_text", text: "Set up my project" }],
 };
+const replied: Bubble = {
+  kind: "assistant",
+  responseId: "resp_1",
+  stableId: "resp_1",
+  lifecycle: "completed",
+  error: null,
+  items: [],
+};
+const chat = [said, replied];
 const next = [{ type: "input_text" as const, text: "Now the team" }];
 const failedUpload = {
   tempId: "pend_upload",
@@ -35,26 +43,47 @@ const rateLimited = {
   rateLimit: { retries: 1, resendAt: null, order: 1 },
 };
 
-describe("hasUncommittedUserBubble", () => {
+describe("showsUncommittedBelowReply", () => {
   it("is false while the chat shows only committed messages", () => {
-    expect(hasUncommittedUserBubble([])).toBe(false);
-    expect(hasUncommittedUserBubble([said])).toBe(false);
+    expect(showsUncommittedBelowReply([])).toBe(false);
+    expect(showsUncommittedBelowReply(chat)).toBe(false);
   });
 
   it.each<[string, () => Bubble[]]>([
-    ["still sending", () => buildPendingBubbles([{ tempId: "pend_1", content: next }], null)],
-    ["whose upload failed", () => withUncommittedUserBubbles([], [], [], null, [failedUpload])],
     [
-      "the launch never delivered",
-      () => buildUndeliveredBubbles([{ pendingId: "pending_1", content: next }], null),
+      "still sending",
+      () => [...chat, ...buildPendingBubbles([{ tempId: "pend_1", content: next }], null)],
+    ],
+    ["whose upload failed", () => withUncommittedUserBubbles(chat, [], [], null, [failedUpload])],
+    [
+      "that wasn't delivered",
+      () => withUncommittedUserBubbles(chat, [], [{ pendingId: "pending_1", content: next }], null),
     ],
     [
       "queued behind a rate limit",
-      () => buildRateLimitedBubbles([rateLimited], null, { retry: vi.fn(), remove: vi.fn() }),
+      () => [
+        ...chat,
+        ...buildRateLimitedBubbles([rateLimited], null, { retry: vi.fn(), remove: vi.fn() }),
+      ],
     ],
-  ])("is true with a message %s", (_, build) => {
-    const uncommitted = build();
-    expect(uncommitted).toHaveLength(1);
-    expect(hasUncommittedUserBubble([said, ...uncommitted])).toBe(true);
+  ])("is true with a message %s below the newest reply", (_, build) => {
+    const bubbles = build();
+    expect(bubbles).toHaveLength(3);
+    expect(showsUncommittedBelowReply(bubbles)).toBe(true);
+  });
+
+  it("is false for an undelivered message after an older reply, above a later message", () => {
+    const later: Bubble[] = [
+      { kind: "user", itemId: "user_2", content: next },
+      { ...replied, responseId: "resp_2", stableId: "resp_2" },
+    ];
+    const earlier = { pendingId: "pending_0", content: next, precedingItemIds: ["msg_1"] };
+    const committed = [said, { ...replied, itemIds: ["msg_1"] }, ...later];
+    const bubbles = withUncommittedUserBubbles(committed, [], [earlier], null);
+    const order = bubbles.map((bubble) =>
+      bubble.kind === "user" ? bubble.itemId : bubble.kind === "assistant" ? bubble.responseId : "",
+    );
+    expect(order).toEqual(["user_1", "resp_1", "pending_0", "user_2", "resp_2"]);
+    expect(showsUncommittedBelowReply(bubbles)).toBe(false);
   });
 });

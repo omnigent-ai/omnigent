@@ -3,7 +3,15 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { ScrollTextIcon, UsersIcon } from "lucide-react";
-import { createContext, useCallback, useContext, useMemo, useSyncExternalStore } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import type { AnyBlock } from "@/lib/blocks";
 import { subscribeUnpinnedTeams, teamPinKey, unpinnedTeam, unpinTeam } from "@/lib/factoryCardPins";
@@ -14,7 +22,11 @@ import { cn } from "@/lib/utils";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { FactoryTeamCard, teamCardProject } from "./FactoryTeamCard";
-import { MandateProposalCard, mandateProposalsQuery } from "./MandateProposalCard";
+import {
+  MandateProposalCard,
+  mandateProposalsQuery,
+  ProposalEditsContext,
+} from "./MandateProposalCard";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
 
@@ -31,10 +43,26 @@ export interface FactoryCardPins {
 const NO_PINS: FactoryCardPins = { conversationId: null, cards: [] };
 
 /** The chat's pins, for its reply to show stubs for. Outside a pinning chat, there are none. */
-export const FactoryCardPinsContext = createContext<FactoryCardPins>(NO_PINS);
+const FactoryCardPinsContext = createContext<FactoryCardPins>(NO_PINS);
 
 /** The reply text item a fenced block renders in, so a pinned card's own block shows its stub. */
 export const FenceTextItemContext = createContext<string | null>(null);
+
+/** Gives a chat's replies and pinned cards its *pins*, and one store for their open edits. */
+export function FactoryCardPinsProvider({
+  pins,
+  children,
+}: {
+  pins: FactoryCardPins;
+  children: ReactNode;
+}) {
+  const [edits] = useState(() => new Map<string, string>());
+  return (
+    <FactoryCardPinsContext.Provider value={pins}>
+      <ProposalEditsContext.Provider value={edits}>{children}</ProposalEditsContext.Provider>
+    </FactoryCardPinsContext.Provider>
+  );
+}
 
 /**
  * The cards *conversationId*'s newest reply pins, for the owner and Managers of a beta project:

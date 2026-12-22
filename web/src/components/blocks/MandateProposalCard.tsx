@@ -2,7 +2,7 @@
 // can review, edit and accept or dismiss in place. Everyone else reads it. The card loads
 // the proposal from the session's own project by id; it never trusts text in the reply.
 
-import { type ReactNode, useEffect, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, ChevronRightIcon, CopyIcon, ScrollTextIcon } from "lucide-react";
 import { FenceCardContext } from "@/components/ai-elements/message";
@@ -52,6 +52,12 @@ const STATUS_LABEL: Record<CardState, string> = {
   dismissed: "Dismissed",
   gone: "No longer waiting",
 };
+
+/**
+ * A chat's open proposal edits, by proposal id. A card moving between its reply and the chat's
+ * pinned cards mounts anew and picks its edit up here; without a chat, each card keeps its own.
+ */
+export const ProposalEditsContext = createContext<Map<string, string> | null>(null);
 
 /** *projectId*'s waiting proposals, as every chat card and pin reads them; `null` reads none. */
 export function mandateProposalsQuery(projectId: string | null) {
@@ -143,13 +149,23 @@ export function MandateProposalCard({
   const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;
   const open = cardState === "pending";
   const current = settings.data?.mandate ?? null;
-  const [editingOpen, setEditing] = useState(false);
+  const openEdits = useContext(ProposalEditsContext);
+  const [editingOpen, setEditingOpen] = useState(() => openEdits?.has(proposalId) ?? false);
   // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
   const editing = editingOpen && cardState === "pending";
-  const [draft, setDraft] = useState("");
+  const [draft, setDraftText] = useState(() => openEdits?.get(proposalId) ?? "");
   // An edit closed that way keeps its draft to copy, so nothing typed is lost.
   const [lostDraft, setLostDraft] = useState<{ text: string; replaced: boolean } | null>(null);
   const draftCopy = useCopyFeedback();
+  // Each change is kept for a card that mounts in this one's place.
+  const setDraft = (next: string) => {
+    openEdits?.set(proposalId, next);
+    setDraftText(next);
+  };
+  const setEditing = (opened: boolean) => {
+    if (!opened) openEdits?.delete(proposalId);
+    setEditingOpen(opened);
+  };
 
   const settle = async (next: MandateProposalState, proposed: string) => {
     if (tracked === null) return;

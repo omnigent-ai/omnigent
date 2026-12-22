@@ -13,7 +13,7 @@ import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type { RenderItem } from "@/lib/renderItems";
 import { BlockRenderer } from "./BlockRenderer";
-import { FactoryCardPinsContext, PinnedFactoryCards, useFactoryCardPins } from "./FactoryCardPins";
+import { FactoryCardPinsProvider, PinnedFactoryCards, useFactoryCardPins } from "./FactoryCardPins";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
@@ -142,10 +142,10 @@ function itemsOf(blocks: AnyBlock[]): RenderItem[] {
 function Chat({ blocks }: { blocks: AnyBlock[] }) {
   const pins = useFactoryCardPins(blocks, SESSION);
   return (
-    <FactoryCardPinsContext.Provider value={pins}>
+    <FactoryCardPinsProvider pins={pins}>
       <BlockRenderer items={itemsOf(blocks)} sessionStatus="idle" />
       <PinnedFactoryCards pins={pins} />
-    </FactoryCardPinsContext.Provider>
+    </FactoryCardPinsProvider>
   );
 }
 
@@ -219,16 +219,18 @@ describe("the pinned Factory cards", () => {
     expect(await screen.findByText(`· ${status}`)).toBeInTheDocument();
   });
 
-  it("unpin a proposal a newer one replaced", async () => {
+  it("unpin a proposal a newer one replaced, keeping an open edit to copy", async () => {
     const server = serve();
     const { client } = renderChat([said("u1"), replied("t1", proposalText())]);
-    await pinned();
+    const tray = await pinned();
+    fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
     server.pending = [NEWER];
     server.outcomes.set(PROPOSAL, "replaced");
     await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
     await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
     expect(stubs()).toEqual([]);
     expect(await screen.findByText("· Replaced by a newer proposal")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy your edits" })).toBeInTheDocument();
   });
 
   it("unpin the team card with its X, remembered in this browser", async () => {
@@ -324,6 +326,26 @@ describe("the pinned Factory cards", () => {
     await settled(client);
     expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
     expect(stubs()).toEqual([]);
+  });
+
+  it("keep an open edit when a newer message moves the proposal back into its reply", async () => {
+    serve();
+    const blocks = [said("u1"), replied("t1", proposalText())];
+    const { rerender } = renderChat(blocks);
+    const tray = await pinned();
+    fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
+    fireEvent.change(within(proposalCard(tray)).getByRole("textbox", { name: "Edited mandate" }), {
+      target: { value: "## Goals\nShip hourly." },
+    });
+    rerender([...blocks, said("u2")]);
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    const inline = proposalCard(document.body);
+    expect(await within(inline).findByRole("textbox", { name: "Edited mandate" })).toHaveValue(
+      "## Goals\nShip hourly.",
+    );
+    // Cancelling ends the edit, so a card mounted later opens without it.
+    fireEvent.click(within(inline).getByRole("button", { name: "Cancel" }));
+    expect(within(inline).queryByRole("textbox")).toBeNull();
   });
 
   it("don't pin for a viewer who can't manage the project", async () => {
