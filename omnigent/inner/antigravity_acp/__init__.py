@@ -138,14 +138,15 @@ _AGY_ARGUMENT_KEYS = {
     "TargetFile": "path",
     "DirectoryPath": "path",
     "SearchPath": "path",
+    "SearchDirectory": "path",
 }
 
 
 def antigravity_tool_call(tool_call: Mapping[str, object]) -> tuple[dict[str, object], str | None]:
     """Put an agy tool call on the generic identity's keys, with agy's MCP tool name.
 
-    The identity still comes from ACP's kind. A key whose target name is already taken
-    stays as sent, so the call fails closed. A search is a read of the path it names.
+    The identity still comes from ACP's kind. Two keys for one target leave it unreadable,
+    so the call fails closed. A search is a read of the path it names.
     agy's own ``name`` is offered as the machine name only for an MCP call, where it
     names the server and tool (``mcp_<server>_<tool>``) or the generic ``call_mcp_tool``.
     """
@@ -154,8 +155,10 @@ def antigravity_tool_call(tool_call: Mapping[str, object]) -> tuple[dict[str, ob
     if isinstance(raw, dict):
         args = dict(raw)
         for agy_key, key in _AGY_ARGUMENT_KEYS.items():
-            if agy_key in args and key not in args:
-                args[key] = args.pop(agy_key)
+            if agy_key in args:
+                value = args.pop(agy_key)
+                # A second value for the same target is ambiguous; ``None`` makes it unreadable.
+                args[key] = None if key in args else value
         adapted["rawInput"] = args
     if adapted.get("kind") == "search":
         adapted["kind"] = "read"
