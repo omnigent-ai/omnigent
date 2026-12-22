@@ -113,6 +113,16 @@ describe("isOutputFilePath", () => {
     ["/opt/app/bin/server --port 8080", false],
     ["/home/u/x.txt: permission denied", false],
     ["/tmp/out.txt was written", false],
+    // A command's last argument or a list's last item can look like a file name.
+    ["/usr/bin/python3 script.py", false],
+    ["/usr/bin/env python3 main.py", false],
+    ["/opt/app/bin/server --config app.yaml", false],
+    ["/bin/sh -c ./run.sh", false],
+    ["/tmp/a.txt and /tmp/b.txt", false],
+    // Names with spaces stay paths.
+    ["/tmp/Design Notes.md", true],
+    ["docs/Design Notes.md:12", true],
+    ["/Users/me/My Project/src/app.ts", true],
   ])("recognizes %s as a path: %s", (text, expected) => {
     expect(isOutputFilePath(text)).toBe(expected);
   });

@@ -44,6 +44,23 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
 }
 
 /**
+ * Whether a path with spaces names one file, as `/tmp/Design Notes.md` does, rather than a
+ * command line (`/usr/bin/python3 script.py`, `/bin/sh -c ./run.sh`), a message
+ * (`/tmp/x.txt: permission denied`) or a list (`/tmp/a.txt and /tmp/b.txt`).
+ */
+function isSpacedFileName(path: string, segments: string[], fileName: boolean): boolean {
+  if (!fileName) return false;
+  const words = path.split(/\s+/);
+  // A flag or a second path after the first word starts a command's arguments or a list.
+  if (words.slice(1).some((word) => /^(?:-|\.{0,2}\/|~\/)/.test(word))) return false;
+  // An earlier word that already names a file is followed by prose or another path.
+  if (words.slice(0, -1).some((word) => /\.[A-Za-z][\w-]*:?$/.test(word))) return false;
+  // A spaced name straight inside a bin directory is a program and its arguments.
+  const spaced = segments.findIndex((segment) => /\s/.test(segment));
+  return !(spaced > 0 && /^s?bin$/.test(segments[spaced - 1]));
+}
+
+/**
  * Recognize path-shaped output without treating text containing a URL as a file. Prose such as
  * `and/or`, `1/2`, `/clear` and `Node.js` isn't a path: a relative path needs a file name, an
  * absolute one a second segment or a file name, and a bare name a cited position or a leading dot.
@@ -56,9 +73,7 @@ export function isOutputFilePath(text: string): boolean {
   // Dotfiles are lowercase (`.gitignore`, `.env`), which keeps prose like `.NET 8` out.
   const dotfile = /^\.[a-z][\w.-]*$/.test(name);
   const fileName = dotfile || /^[^.].*\.[A-Za-z][\w-]*$/.test(name);
-  // A path with spaces still ends in a file name; `/usr/bin/env python3` and
-  // `/tmp/x.txt: permission denied` are a command and a message, not paths.
-  if (/\s/.test(path) && !fileName) return false;
+  if (/\s/.test(path) && !isSpacedFileName(path, segments, fileName)) return false;
   if (path.startsWith("/") || path.startsWith("~/")) {
     return segments.filter(Boolean).length >= 2 || fileName;
   }

@@ -1525,11 +1525,38 @@ describe("file path menus across chat output", () => {
     }
   });
 
-  it("keeps the native menu on an inline-code command that starts with a path", () => {
-    renderMarkdown("Run `/usr/bin/env python3` first");
-    expect(fireEvent.contextMenu(screen.getByText("/usr/bin/env python3"))).toBe(true);
-    expect(screen.queryByRole("menu")).toBeNull();
+  it.each([
+    ["script.py", null],
+    ["python3", "/usr/bin/python3"],
+  ])("in a quoted JSON command, the pointer on %s copies %s", async (word, copied) => {
+    copyTextMock.mockClear();
+    renderMarkdown('{"command": "/usr/bin/python3 script.py"}');
+    const output = screen.getByText((_, element) => element?.tagName === "P");
+    const textNode = output.firstChild!;
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(word) + 1 }),
+    });
+    try {
+      expect(!fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(copied !== null);
+      if (copied !== null) {
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+        expect(copyTextMock).toHaveBeenCalledWith(copied);
+      }
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
   });
+
+  it.each(["/usr/bin/env python3", "/usr/bin/python3 script.py"])(
+    "keeps the native menu on the inline-code command %s",
+    (command) => {
+      renderMarkdown(`Run \`${command}\` first`);
+      expect(fireEvent.contextMenu(screen.getByText(command))).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    },
+  );
 
   it("resolves a path across rendered text nodes with the range-based caret API", async () => {
     renderMarkdown("Created docs/**notes.md** successfully");
