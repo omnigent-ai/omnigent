@@ -3905,7 +3905,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
       target: { value: "Previous project draft" },
     });
@@ -3925,7 +3925,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
   });
 
@@ -4003,7 +4003,7 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
     );
     fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     const draft = within(panel).getByRole("textbox", { name: "New folder name" });
     fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
     refuseSettings = true;
@@ -7366,7 +7366,7 @@ describe("Factory project tools", () => {
       fireEvent.scroll(laneScroller);
       // A folder draft survives a failed settings refresh.
       fireEvent.pointerDown(within(files).getByRole("button", { name: "New" }), { button: 0 });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
       const draft = within(files).getByRole("textbox", { name: "New folder name" });
       fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
       refuseSettings = true;
@@ -12841,7 +12841,7 @@ describe("Config contents", () => {
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(
+      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
         owner,
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
@@ -12924,7 +12924,7 @@ describe("Config contents", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       if (owner) {
         select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults…" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
         fireEvent.keyDown(settings, { key: "Escape" });
