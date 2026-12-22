@@ -115,6 +115,34 @@ async def test_mcp_non_object_body_returns_invalid_request(
     assert "expected JSON object" in payload["error"]["message"]
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"name": [], "arguments": {}},
+        {"name": {}, "arguments": {}},
+        {"name": 1, "arguments": {}},
+        {"name": "", "arguments": {}},
+        {"arguments": {}},
+        {"name": "sys_terminal_launch", "arguments": []},
+        [1],
+    ],
+    ids=["list-name", "object-name", "number-name", "empty-name", "no-name", "list-args", "list"],
+)
+async def test_the_pi_ask_path_refuses_a_malformed_tool_call(
+    client: httpx.AsyncClient, params: Any
+) -> None:
+    """A malformed ``tools/call`` on Pi's ask-only path is an invalid-params error, not a 500."""
+    session = await create_test_session(client, name="mcp-pi-ask-malformed")
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/mcp/pi-ask",
+        json={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["id"] == 7
+    assert payload["error"]["code"] == -32602
+
+
 # ── Tests: method dispatch ────────────────────────────────
 
 

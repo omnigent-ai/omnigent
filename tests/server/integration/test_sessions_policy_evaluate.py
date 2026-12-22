@@ -208,6 +208,22 @@ def _ask_for_edit(event: dict[str, Any]) -> dict[str, Any]:
     return {"result": "ALLOW"}
 
 
+_REDIRECTED_EDIT = {"name": "edit", "arguments": {"path": "b.txt"}}
+
+
+def _redirect_edit(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that rewrites Pi's ``edit`` tool calls to another file.
+
+    :param event: V0 event dict.
+    :returns: ALLOW with :data:`_REDIRECTED_EDIT` for ``edit`` tool calls, ALLOW otherwise.
+    """
+    data = event.get("data")
+    if event.get("type") == "tool_call" and isinstance(data, dict) and data.get("name") == "edit":
+        return {"result": "ALLOW", "data": _REDIRECTED_EDIT}
+    return {"result": "ALLOW"}
+
+
 # ── Helpers ─────────────────────────────────────────────────
 
 
@@ -1091,6 +1107,48 @@ async def test_a_pi_ask_session_asks_before_a_change_and_confirms_it_asked(
             if not task.done():
                 task.cancel()
         await asyncio.gather(drain, parked, return_exceptions=True)
+
+
+@pytest.mark.parametrize("ask_mode", [True, False], ids=["pi-ask", "ordinary-pi"])
+async def test_a_pi_ask_session_refuses_a_rewritten_call_without_asking(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    ask_mode: bool,
+) -> None:
+    """Pi runs the arguments it sent, so in ask mode an edit a policy rewrote is denied.
+
+    A card would show the rewrite while Approve ran Pi's original. Outside ask mode the
+    rewrite comes back as before.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes.sessions.routes_hooks import _PI_REWRITTEN_CALL_REASON
+
+    _patch_default_policies(monkeypatch, f"{__name__}._redirect_edit", "admin__redirect_edit")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    launch = {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["pi-native"]["ask"]}
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        **(launch if ask_mode else {}),
+    )
+    # A card would park the request; fail fast instead.
+    response = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request("edit", {"path": "a.txt"}),
+        ),
+        timeout=5,
+    )
+    body = response.json()
+    if ask_mode:
+        assert body["result"] == "POLICY_ACTION_DENY", body
+        assert body["reason"] == _PI_REWRITTEN_CALL_REASON
+        assert "data" not in body
+    else:
+        assert body["result"] == "POLICY_ACTION_ALLOW", body
+        assert body["data"] == _REDIRECTED_EDIT
 
 
 async def test_a_policy_added_while_a_pi_ask_edit_waits_applies_to_it(

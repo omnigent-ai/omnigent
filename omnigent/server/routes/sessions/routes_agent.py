@@ -79,6 +79,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.mcp_validation import validate_tool_call
 from omnigent.server.permissions import (
     check_session_access,
     session_memory_owner_id,
@@ -835,10 +836,16 @@ def register_agent_routes(
         rpc_id: int | str | None = body.get("id")
         method: str = body.get("method") or ""
         params: dict[str, Any] = body.get("params") or {}
-        if pi_ask and (
-            method != "tools/call" or params.get("name") not in PI_NATIVE_ASK_ONLY_PATH_TOOLS
-        ):
-            return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
+        if pi_ask:
+            if method != "tools/call":
+                return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
+            if not isinstance(params, dict):
+                return _mcp_error_response(rpc_id, -32602, "Expected object params")
+            invalid = validate_tool_call(params, rpc_id)
+            if invalid is not None:
+                return invalid
+            if params["name"] not in PI_NATIVE_ASK_ONLY_PATH_TOOLS:
+                return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
 
         _logger.debug(
             "MCP proxy: session=%r method=%r rpc_id=%r",

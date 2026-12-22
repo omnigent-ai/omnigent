@@ -388,7 +388,10 @@ async def test_a_pi_guard_asks_about_the_arguments_an_earlier_policy_rewrote(
     guard: str,
     reason: str,
 ) -> None:
-    """A rewrite can't hide the tool from Pi's guards, and the card shows what will run."""
+    """A rewrite can't hide the tool from Pi's guards, and the card shows what will run.
+
+    On Pi's own tools, which run Pi's arguments, ``/policies/evaluate`` then refuses the call.
+    """
     agent_dir = _write_spec(
         tmp_path,
         """

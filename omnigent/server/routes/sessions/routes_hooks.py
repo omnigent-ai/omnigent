@@ -12,6 +12,7 @@ import re
 import time
 import weakref
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
@@ -424,6 +425,31 @@ def _pi_ask_ack(phase: Phase, engine: PolicyEngine) -> dict[str, str]:
     if phase == Phase.TOOL_CALL and engine.spec_for(ASK_BEFORE_PI_CHANGES_POLICY) is not None:
         return {"permission_mode": "ask"}
     return {}
+
+
+_PI_REWRITTEN_CALL_REASON = (
+    "Pi can't run this call in ask mode: a policy changed its arguments, and Pi would run its own."
+)
+
+
+def _refuse_rewritten_pi_call(
+    phase: Phase, engine: PolicyEngine, result: PolicyResult
+) -> PolicyResult:
+    """Deny a Pi ``ask`` tool call that a policy rewrote, before it asks.
+
+    Pi runs the arguments it sent, so a card would show the rewrite while Approve ran the original.
+    """
+    if result.data is None or result.action == PolicyAction.DENY or not _pi_ask_ack(phase, engine):
+        return result
+    return replace(
+        result,
+        action=PolicyAction.DENY,
+        reason=_PI_REWRITTEN_CALL_REASON,
+        deciding_policies=None,
+        set_labels=None,
+        state_updates=None,
+        data=None,
+    )
 
 
 def _native_ask_verdict_response(
@@ -1533,7 +1559,11 @@ def register_hooks_routes(
                 )
                 workspace = host.workspace if host is not None else None
             default_tool_call_cwd(ctx, workspace)
-        result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
+        result = _refuse_rewritten_pi_call(
+            phase,
+            engine,
+            await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes),
+        )
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1609,8 +1639,10 @@ def register_hooks_routes(
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
                     engine = await _build_policy_engine_serialized(session_id, _build_engine)
-                    result = await engine.evaluate(
-                        ctx, read_only=is_read_only, run_writes=run_writes
+                    result = _refuse_rewritten_pi_call(
+                        phase,
+                        engine,
+                        await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes),
                     )
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
