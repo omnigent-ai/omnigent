@@ -1455,6 +1455,29 @@ async def test_post_verdict_undelivered_notice_logs_rejection_without_raising(
     assert any("undelivered-verdict notice rejected" in r.getMessage() for r in caplog.records)
 
 
+async def test_post_verdict_undelivered_notice_retries_a_rate_limited_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 on the notice POST is waited out and sent again, so the notice still lands."""
+    import omnigent.util.http_retry as retry
+
+    async def no_wait(_delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(retry, "_sleep", no_wait)
+    client = _QueueClient([httpx.Response(429), httpx.Response(200)])
+
+    await cnp._post_verdict_undelivered_notice(
+        client,  # type: ignore[arg-type]
+        session_id="conv_notice_429",
+        description="Cursor wants to run Shell",
+        pane_gone=True,
+    )
+
+    assert [url for url, _ in client.posts] == ["/v1/sessions/conv_notice_429/events"] * 2
+    assert "no longer running" in client.posts[-1][1]["data"]["text"]
+
+
 async def test_post_verdict_undelivered_notice_logs_transport_error_without_raising(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

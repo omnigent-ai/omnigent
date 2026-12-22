@@ -65,6 +65,7 @@ from omnigent.harnesses.cursor_native.forwarder import (
     _query_store,
     _read_state,
 )
+from omnigent.util.http_retry import wait_out_rate_limits
 
 _logger = logging.getLogger(__name__)
 
@@ -209,13 +210,15 @@ async def _post_verdict_undelivered_notice(
         )
     text = f"Your response to “{description}” could not be delivered: {reason}"
     try:
-        response = await client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={
-                "type": "external_assistant_message",
-                "data": {"agent": _MIRROR_AGENT_NAME, "text": text},
-            },
-            timeout=10.0,
+        response = await wait_out_rate_limits(
+            lambda: client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_assistant_message",
+                    "data": {"agent": _MIRROR_AGENT_NAME, "text": text},
+                },
+                timeout=10.0,
+            )
         )
         if response.status_code >= 400:
             _logger.warning(
