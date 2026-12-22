@@ -30,20 +30,24 @@ def session_in_project(
     project_id: str,
     *,
     target_label_keys: tuple[str, ...] = (),
+    lineage_label_keys: tuple[str, ...] = (),
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Return the target if its bounded parent and side-chat ancestry confirms the project."""
     target: Conversation | None = None
     current_id: str | None = session_id
     seen: set[str] = set()
     effective_project: str | None = None
+    lineage_keys = tuple(sorted({SIDE_CHAT_SOURCE_LABEL_KEY, *lineage_label_keys}))
+    target_keys = tuple(sorted({*lineage_keys, *target_label_keys}))
     while current_id and current_id not in seen and len(seen) < 32:
         seen.add(current_id)
-        keys = (SIDE_CHAT_SOURCE_LABEL_KEY,)
-        if target is None and target_label_keys:
-            keys = tuple(sorted({SIDE_CHAT_SOURCE_LABEL_KEY, *target_label_keys}))
+        keys = target_keys if target is None else lineage_keys
         current = sessions.get_conversation(current_id, label_keys=keys)
         if current is None:
             return None
+        if ancestry is not None:
+            ancestry[current.id] = current
         target = target or current
         effective_project = effective_project or current.project_id
         current_id = (
@@ -64,6 +68,14 @@ async def interrupt_session(
 ) -> dict[str, Any]:
     """Check the project's router before using the ordinary interrupt handler."""
 
+    from omnigent.runner.routing import ROUTING_LABEL_KEYS
+    from omnigent.server.agent_session_scope import (
+        SESSION_SCOPE_LABEL_KEYS,
+        require_session_events,
+    )
+
+    ancestry: dict[str, Conversation | None] = {}
+
     def authorize() -> tuple[str, Conversation, str, ConversationStore]:
         refusal = OmnigentError(
             "Only the project's router can interrupt its sessions", code=ErrorCode.FORBIDDEN
@@ -77,7 +89,14 @@ async def interrupt_session(
         target_id = normalize_uuid(session_id)
         if target_id is None:
             raise refusal
-        target = session_in_project(sessions, target_id, project.id)
+        target = session_in_project(
+            sessions,
+            target_id,
+            project.id,
+            target_label_keys=ROUTING_LABEL_KEYS,
+            lineage_label_keys=SESSION_SCOPE_LABEL_KEYS,
+            ancestry=ancestry,
+        )
         if target is None:
             raise refusal
         return target_id, target, project.id, sessions
@@ -90,7 +109,9 @@ async def interrupt_session(
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
     try:
-        result: dict[str, Any] = await handler(request, target_id, route_only=route_only)
+        result: dict[str, Any] = await handler(
+            request, target_id, route_only=route_only, interrupt_target=target
+        )
     except WrongReplicaError as exc:
         refusal = OmnigentError(
             "This session is running on another server; ask its owner to press Stop",
@@ -103,13 +124,12 @@ async def interrupt_session(
             or getattr(delivery, "interrupt_reaches_other_replicas", False) is not True
         ):
             raise refusal from exc
-        from omnigent.server.agent_session_scope import require_session_events
         from omnigent.server.auth import LEVEL_EDIT
         from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level
         from omnigent.server.schemas import SessionEventInput
 
         await require_session_events(
-            request, target_id, [SessionEventInput(type="interrupt", data={})]
+            request, target_id, [SessionEventInput(type="interrupt", data={})], ancestry=ancestry
         )
         await require_access_and_level(
             get_user_id(request, request.app.state.mcp_registry_auth),
@@ -118,6 +138,7 @@ async def interrupt_session(
             request.app.state.permission_store,
             sessions,
             loaded=target,
+            ancestry=ancestry,
             label_keys=(),
         )
         if route_only:

@@ -362,6 +362,7 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
+    InterruptContext,
     StartupDispatch,
     StartupInputContext,
     failed_managed_launch_reason,
@@ -1408,6 +1409,7 @@ def register_events_routes(
             conversation_store,
             label_keys=label_keys,
             loaded=loaded,
+            ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
         )
         conv = access.conversation or conv
         if conv is None:

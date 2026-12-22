@@ -221,8 +221,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
     plane_calls = []
     receiver_statements: list[str] = []
     router_reads = [0]
+    receiver_parent_reads = 0
 
     def observe_target(_conn, _cursor, sql, _params, context, _many):
+        nonlocal receiver_parent_reads
         # Drop the tunnel during authorization, after the receiver's initial route check.
         if (
             plane_calls
@@ -234,7 +236,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
             return
         if "FOR UPDATE" in sql or not _conversation_point_reads([sql]):
             return
-        if context.compiled_parameters[0].get("conversation_id") != target:
+        read_id = context.compiled_parameters[0].get("conversation_id")
+        if plane_calls and parent_id is not None and read_id == parent_id:
+            receiver_parent_reads += 1
+        if read_id != target:
             return
         if not plane_calls:
             router_reads[-1] += 1
@@ -378,9 +383,11 @@ async def test_lead_interrupt_matches_a_persons_stop(
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
+                parent_id = None
                 if state in ("inherited", "remote-inherited", "remote-default"):
                     assert store.replace_runner_id(target, runner_id)
-                    target = store.create_conversation(parent_conversation_id=target).id
+                    parent_id = target
+                    target = store.create_conversation(parent_conversation_id=parent_id).id
                 set_session_host(target, None)
                 if state == "remote-rebind" and as_tool:
                     assert store.replace_runner_id(target, old_runner_id)
@@ -558,17 +565,20 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         if state == "remote-rebind":
                             old_post.assert_not_called()
                         if remote:
-                            # Project, routing and scope run once before approval, then
-                            # again for retry preflight and execution.
-                            assert router_reads == [3, 6]
                             _assert_bounded_label_reads(receiver_statements)
-                            # Snapshot, fresh route check and, for a child, two parent reads.
+                            # The receiver reads the target again only after cancellation.
                             reads = [
                                 sql
                                 for sql in _conversation_point_reads(receiver_statements)
                                 if "FOR UPDATE" not in sql
                             ]
-                            assert len(reads) == (4 if state == "remote-inherited" else 2), reads
+                            # One router read before approval, one on retry and one on execution.
+                            parent_reads = int(parent_id is not None)
+                            assert (router_reads, len(reads), receiver_parent_reads) == (
+                                [1, 2],
+                                2 + parent_reads,
+                                parent_reads,
+                            )
                     else:
                         if remote:
                             fences = set(_interrupt_fenced_sessions)

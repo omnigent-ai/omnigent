@@ -50,8 +50,8 @@ from omnigent.server.mcp_identity import session_turn_user
 from omnigent.server.routes._sessions.common import _INTERRUPT_LABEL_KEYS, _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import (
+    InterruptContext,
     ManagedStartupInputs,
-    StartupInputContext,
     deliver_turn,
     factory_input_saved,
 )
@@ -434,12 +434,14 @@ class InProcessTurnDelivery:
             raise OmnigentError("Interrupt is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
         if request.workspace_id != current_workspace_id():
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
+        ancestry: dict[str, Conversation | None] = {}
         conversation = await asyncio.to_thread(
             session_in_project,
             self._inputs.conversations,
             request.session_id,
             request.project_id,
             target_label_keys=_INTERRUPT_LABEL_KEYS,
+            ancestry=ancestry,
         )
         if conversation is None:
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
@@ -455,7 +457,7 @@ class InProcessTurnDelivery:
                     code=ErrorCode.FORBIDDEN,
                 )
             owner_id = owner.user_id
-        context = StartupInputContext(self._app, Headers(), owner_id, "")
+        context = InterruptContext(self._app, Headers(), owner_id, "", ancestry=ancestry)
         await handler(
             context, request.session_id, require_confirmed_stop=True, interrupt_target=conversation
         )
