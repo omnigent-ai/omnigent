@@ -244,12 +244,111 @@ function localServerStatus() {
   return { running: true, url: `http://127.0.0.1:${rec.port}`, pid: rec.pid, port: rec.port };
 }
 
+const PROC_NET_TCP_PATHS = ["/proc/net/tcp", "/proc/net/tcp6"];
+// `st` column of a listening socket in /proc/net/tcp{,6}.
+const PROC_NET_TCP_LISTEN = "0A";
+// Same kill switch as omnigent/host/local_server.py: the desktop reads it from its own environment.
+const REUSE_OWNER_CHECK_ENV_VAR = "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK";
+
 /**
- * Health-verified local-server lookup: pidfile + pid liveness + a `/health`
- * probe (short timeout), mirroring `local_server_url_if_healthy()` in
- * omnigent/host/local_server.py. Returns null for a stale pidfile (dead pid, a
- * reused pid with nothing listening → connection refused fast, or a hung server
- * → times out). Use this before reusing a server you're about to navigate to,
+ * Decode a /proc/net/tcp{,6} address, printed as host-order 32-bit words.
+ *
+ * @param {string} hex
+ * @returns {Buffer | null} 4 or 16 bytes, or null when malformed.
+ */
+function decodeProcNetAddress(hex) {
+  const raw = Buffer.from(hex, "hex");
+  if (raw.length !== 4 && raw.length !== 16) return null;
+  const bytes = Buffer.alloc(raw.length);
+  for (let i = 0; i < raw.length; i += 4) {
+    for (let j = 0; j < 4; j++) bytes[i + j] = raw[i + 3 - j];
+  }
+  return bytes;
+}
+
+/**
+ * Whether a socket bound to these bytes accepts a connection to 127.0.0.1
+ * (loopback or the IPv4 wildcard, including their IPv4-mapped IPv6 forms).
+ *
+ * @param {Buffer} bytes
+ * @returns {boolean}
+ */
+function acceptsIpv4Loopback(bytes) {
+  let v4 = bytes;
+  if (bytes.length === 16) {
+    const mapped =
+      bytes.subarray(0, 10).every((b) => b === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
+    if (!mapped) return false;
+    v4 = bytes.subarray(12);
+  }
+  return v4.equals(Buffer.from([0, 0, 0, 0])) || v4.equals(Buffer.from([127, 0, 0, 1]));
+}
+
+/**
+ * Owner uids of the sockets that can accept 127.0.0.1:port, read from
+ * /proc/net/tcp{,6}, which lists other users' sockets too. Mirrors
+ * `_loopback_listener_uids` in omnigent/host/local_server.py.
+ *
+ * @param {number} port
+ * @param {string[]} [procPaths]
+ * @returns {Set<number> | null} null when /proc can't be read.
+ */
+function loopbackListenerUids(port, procPaths = PROC_NET_TCP_PATHS) {
+  const v4Uids = new Set();
+  const wildcardV6Uids = new Set();
+  let readable = false;
+  for (const file of procPaths) {
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    readable = true;
+    for (const row of text.split("\n").slice(1)) {
+      const fields = row.trim().split(/\s+/);
+      if (fields.length < 8 || fields[3] !== PROC_NET_TCP_LISTEN) continue;
+      const [addrHex, portHex] = fields[1].split(":");
+      if (parseInt(portHex, 16) !== port) continue;
+      const bytes = decodeProcNetAddress(addrHex);
+      if (!bytes) continue;
+      const uid = Number(fields[7]);
+      if (bytes.length === 16 && bytes.every((b) => b === 0)) wildcardV6Uids.add(uid);
+      else if (acceptsIpv4Loopback(bytes)) v4Uids.add(uid);
+    }
+  }
+  if (!readable) return null;
+  // A dual-stack "::" listener can't coexist with our own IPv4 listener, so
+  // ignore it then; a co-tenant's IPv6-only socket can't take 127.0.0.1 traffic.
+  if (v4Uids.has(process.getuid())) return v4Uids;
+  return new Set([...v4Uids, ...wildcardV6Uids]);
+}
+
+/**
+ * Whether the listener on the recorded loopback port belongs to this user.
+ * Fail-closed: a listener whose owner can't be read is not ours. Only Linux has
+ * an owner source here; other platforms never reuse a recorded server, and the
+ * CLI, which has its own owner check, starts or reuses one instead.
+ *
+ * @param {number} port
+ * @param {string[]} [procPaths]
+ * @returns {boolean}
+ */
+function reusedServerListenerIsOurs(port, procPaths = PROC_NET_TCP_PATHS) {
+  if (process.env[REUSE_OWNER_CHECK_ENV_VAR]?.trim() === "0") return true;
+  if (process.platform !== "linux") return false;
+  const uids = loopbackListenerUids(port, procPaths);
+  return uids !== null && uids.size === 1 && uids.has(process.getuid());
+}
+
+/**
+ * Health-verified local-server lookup: pidfile + pid liveness + the listener
+ * owner check + a `/health` probe (short timeout), mirroring
+ * `local_server_url_if_healthy()` in omnigent/host/local_server.py. Returns null
+ * for a stale pidfile (dead pid, a reused pid with nothing listening →
+ * connection refused fast, or a hung server → times out) and for a port whose
+ * listener is another user's or can't be verified, so the admin token is never
+ * sent to it. Use this before reusing a server you're about to navigate to,
  * so a stale pidfile doesn't send the window to a dead URL.
  *
  * @param {number} [timeoutMs]
@@ -258,6 +357,7 @@ function localServerStatus() {
 async function localServerHealthy(timeoutMs = 1500) {
   const rec = readLocalServerPidfile();
   if (!rec || !isPidAlive(rec.pid)) return null;
+  if (!reusedServerListenerIsOurs(rec.port)) return null;
   const localUrl = `http://127.0.0.1:${rec.port}`;
   try {
     const resp = await fetch(`${localUrl}/health`, { signal: AbortSignal.timeout(timeoutMs) });
@@ -474,16 +574,16 @@ function cliFailureOf(err) {
  *
  * @param {Parameters<typeof cliCommandParts>[0]} command
  * @param {string[]} args
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts] `signal` kills the child when aborted.
  * @returns {Promise<{ code: number, stdout: string, stderr: string, failure?: CliFailure }>}
  */
-function runCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+function runCli(command, args, { timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
   const { executable, prefixArgs } = cliCommandParts(command);
   return new Promise((resolve) => {
     execFile(
       executable,
       [...prefixArgs, ...args],
-      { timeout: timeoutMs, encoding: "utf8" },
+      { timeout: timeoutMs, encoding: "utf8", ...(signal ? { signal } : {}) },
       (err, stdout, stderr) => {
         const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
         resolve({
@@ -540,11 +640,11 @@ function serverAuthed(serverUrl) {
  *
  * @param {string} cliPath
  * @param {string} serverUrl
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts]
  * @returns {Promise<{ ok: boolean, output: string, failure?: CliFailure }>}
  */
-async function loginServer(cliPath, serverUrl, { timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
-  const res = await runCli(cliPath, ["login", serverUrl], { timeoutMs });
+async function loginServer(cliPath, serverUrl, { timeoutMs = LOGIN_TIMEOUT_MS, signal } = {}) {
+  const res = await runCli(cliPath, ["login", serverUrl], { timeoutMs, signal });
   return {
     ok: res.code === 0,
     output: (res.stdout || res.stderr).trim(),
@@ -638,17 +738,39 @@ async function getServerStatus(cliPath) {
 }
 
 /**
+ * Whether the setup page's start-local would reuse a running server, so it can
+ * offer "Open" rather than "Start Omnigent". Where the desktop can't check the
+ * listener owner, start-local reuses what `server status` reports, which applies
+ * the CLI's owner check, so ask the same.
+ *
+ * @param {string | null} cliPath
+ * @returns {Promise<boolean>}
+ */
+async function localServerRunningForSetup(cliPath) {
+  if ((await localServerHealthy()) !== null) return true;
+  if (process.platform === "linux" || !cliPath) return false;
+  const status = await getServerStatus(cliPath);
+  return status.running === true;
+}
+
+/**
  * Start (or reuse) the local background server, then re-read status for a
  * reliable URL. `server --background` is idempotent on the CLI side.
  *
+ * `spawned` is true only when the pidfile's pid changed across the call: the
+ * CLI reuses a healthy server it verifies as ours without saying so, and the
+ * caller must not claim (and later stop) a server something else started.
+ *
  * @param {string} cliPath
- * @returns {Promise<{ ok: boolean, url?: string, port?: number, pid?: number, error?: string }>}
+ * @returns {Promise<{ ok: boolean, url?: string, port?: number, pid?: number, spawned?: boolean, error?: string }>}
  */
 async function startLocalServer(cliPath) {
+  const before = localServerStatus();
   const res = await runCli(cliPath, ["server", "--background"], { timeoutMs: 30000 });
   const status = await getServerStatus(cliPath);
   if (status && status.running && typeof status.url === "string") {
-    return { ok: true, url: status.url, port: status.port, pid: status.pid };
+    const spawned = Number.isInteger(status.pid) && status.pid !== before?.pid;
+    return { ok: true, url: status.url, port: status.port, pid: status.pid, spawned };
   }
   return {
     ok: false,
@@ -869,15 +991,32 @@ async function stopHost(cliPath, serverUrl) {
   return { ok: res.code === 0, output: (res.stdout || res.stderr).trim() };
 }
 
-/** True when any recorded server URL matches, including loopback aliases.
+/** Canonicalize a workspace UI or API mount to the same-origin UI mount that windows pin. */
+function workspaceUiServerUrl(value) {
+  const normalized = normalizeServerUrl(value);
+  try {
+    const parsed = new URL(normalized);
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    const isWorkspaceMount =
+      pathname === url.WORKSPACE_UI_PATH || url.WORKSPACE_API_PATHS.has(pathname);
+    if (!isWorkspaceMount) return normalized;
+    parsed.pathname = url.WORKSPACE_UI_PATH;
+    return normalizeServerUrl(parsed.href);
+  } catch {
+    return normalized;
+  }
+}
+
+/** True when any recorded server URL matches, including loopback and workspace-mount aliases.
  * Local-mode records may carry the URL only in resolved_server_url. */
 function matchesServer(daemon, serverUrl) {
   if (!daemon || typeof daemon !== "object") return false;
-  const want = normalizeServerUrl(serverUrl);
+  const want = workspaceUiServerUrl(serverUrl);
   if (want === "") return false;
-  return [daemon.server_url, daemon.target, daemon.resolved_server_url].some(
-    (field) => normalizeServerUrl(field) === want || sameLoopbackServer(field, serverUrl),
-  );
+  return [daemon.server_url, daemon.target, daemon.resolved_server_url].some((field) => {
+    const candidate = workspaceUiServerUrl(field);
+    return candidate === want || sameLoopbackServer(candidate, want);
+  });
 }
 
 /**
@@ -1108,10 +1247,10 @@ async function probeHostTunnel(serverUrl, hostId, { timeoutMs = 2000 } = {}) {
  * and let the connect attempt raise its own, clearer error. Never throws.
  *
  * @param {string} serverUrl
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, signal?: AbortSignal }} [opts] aborting `signal` ends the probe early.
  * @returns {Promise<{ authed: boolean, reachable: boolean }>}
  */
-async function probeServerAuth(serverUrl, { timeoutMs = 10000 } = {}) {
+async function probeServerAuth(serverUrl, { timeoutMs = 10000, signal } = {}) {
   if (typeof serverUrl !== "string" || serverUrl === "") {
     return { authed: false, reachable: false };
   }
@@ -1123,7 +1262,9 @@ async function probeServerAuth(serverUrl, { timeoutMs = 10000 } = {}) {
     const resp = await fetch(`${base}/v1/me`, {
       headers,
       redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal
+        ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
+        : AbortSignal.timeout(timeoutMs),
     });
     return { authed: resp.status === 200, reachable: true };
   } catch {
@@ -1245,6 +1386,9 @@ module.exports = {
   readLocalServerPidfile,
   localServerStatus,
   localServerHealthy,
+  localServerRunningForSetup,
+  loopbackListenerUids,
+  reusedServerListenerIsOurs,
   candidatePaths,
   isExecutableFile,
   whichOmnigent,

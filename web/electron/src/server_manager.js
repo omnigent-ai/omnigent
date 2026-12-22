@@ -320,27 +320,41 @@ async function disconnectHost(cliCommand, serverUrl) {
  *
  * @param {Parameters<typeof cli.cliCommandParts>[0]} cliCommand
  * @param {string} serverUrl
- * @param {{ onLogin?: () => void, loginTimeoutMs?: number }} [opts] `onLogin`
- *   fires just before the login (which may open the browser) runs.
+ * @param {{ onLogin?: () => void, loginTimeoutMs?: number, signal?: AbortSignal }} [opts]
+ *   `onLogin` fires just before the login (which may open the browser) runs;
+ *   aborting `signal` stops the login and resolves `{ ok: false, canceled: true }`.
  * @returns {Promise<{
  *   ok: boolean,
  *   authError?: boolean,
+ *   canceled?: boolean,
  *   error?: string,
  *   errorMessage?: string,
  *   errorAction?: string,
  *   failure?: import("./omnigent_cli").CliFailure,
  * }>}
  */
-async function ensureServerAuth(cliCommand, serverUrl, { onLogin, loginTimeoutMs } = {}) {
+async function ensureServerAuth(cliCommand, serverUrl, { onLogin, loginTimeoutMs, signal } = {}) {
+  if (signal?.aborted) return { ok: false, canceled: true };
   if (cli.isLoopbackServer(serverUrl)) return { ok: true };
-  const probe = await cli.probeServerAuth(serverUrl);
+  const probe = await cli.probeServerAuth(serverUrl, signal ? { signal } : undefined);
+  // Cancelled during the probe: neither report success nor start a login.
+  if (signal?.aborted) return { ok: false, canceled: true };
   const managedOmni = cli.cliCommandParts(cliCommand).prefixArgs[0] === "omni";
   // A legacy token can pass /v1/me but cannot supply the managed host's OAuth grant.
   // Skip unreachable servers so the connect attempt reports the connectivity error.
   if ((!managedOmni && probe.authed) || !probe.reachable) return { ok: true };
   onLogin?.();
-  const loginOptions = loginTimeoutMs === undefined ? [] : [{ timeoutMs: loginTimeoutMs }];
+  const loginOptions =
+    loginTimeoutMs === undefined && !signal
+      ? []
+      : [
+          {
+            ...(loginTimeoutMs === undefined ? {} : { timeoutMs: loginTimeoutMs }),
+            ...(signal ? { signal } : {}),
+          },
+        ];
   const res = await cli.loginServer(cliCommand, serverUrl, ...loginOptions);
+  if (signal?.aborted) return { ok: false, canceled: true };
   if (res.ok) return { ok: true };
   const { errorMessage, errorAction } = loginFailureCopy(
     cliCommand,
@@ -490,6 +504,18 @@ async function startLocalServer(cliPath, onLine) {
     if (onLine) onLine("Server already running — connecting…");
     return { ok: true, url: existing.url, alreadyRunning: true };
   }
+  // Off Linux the desktop can't check a running server's owner, so ask the
+  // CLI, whose `server status` applies its owner check and never restarts.
+  // `server --background` would restart a running server whose config
+  // signature differs from this app's environment (a Dock launch lacks the
+  // shell's variables), and the desktop would then claim and stop it.
+  if (process.platform !== "linux") {
+    const status = await cli.getServerStatus(cliPath);
+    if (status.running === true && typeof status.url === "string") {
+      if (onLine) onLine("Server already running — connecting…");
+      return { ok: true, url: status.url, alreadyRunning: true };
+    }
+  }
   // Tail the daemon's boot logfile alongside the start so lines stream live as
   // it boots. `omnigent server --background` blocks until the server is healthy
   // or fails, so it IS the authoritative "boot finished" signal: abort the tail
@@ -505,6 +531,9 @@ async function startLocalServer(cliPath, onLine) {
   try {
     const res = await cli.startLocalServer(cliPath);
     if (res.ok) {
+      // Off Linux the desktop can't verify a running server's owner, so the
+      // CLI may have reused one; only a server it spawned is ours to stop.
+      if (!res.spawned) return { ok: true, url: res.url, alreadyRunning: true };
       ownedLocalServer = { url: res.url, port: res.port, pid: res.pid };
       return { ok: true, url: res.url };
     }

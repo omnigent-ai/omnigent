@@ -4,6 +4,7 @@ import {
   attachmentLabel,
   hasPendingOwnElicitation,
   imagePreview,
+  pendingWorkflowQuestions,
   isPendingBlockingElicitation,
   isTextBlock,
   keyedAttachments,
@@ -58,6 +59,7 @@ describe("structuredErrorFields", () => {
     "workspace_missing",
     "connection_error",
     "context_length_exceeded",
+    "output_limit_exceeded",
     "rate_limit_exceeded",
     "codex_thread_reset",
     "internal_error",
@@ -65,6 +67,19 @@ describe("structuredErrorFields", () => {
     "model_change_not_applied",
   ])("preserves the specific or infrastructure headline for %s", (code) => {
     expect(structuredErrorFields({ code, source: "execution" }, "polly")).toEqual({});
+  });
+
+  it.each([
+    "claude_prompt_pending",
+    "claude_terminal_dialog_open",
+    "claude_input_box_occupied",
+    "claude_composer_not_cleared",
+    "claude_message_not_accepted",
+    "claude_terminal_not_ready",
+    "claude_terminal_exited",
+    "claude_terminal_not_advertised",
+  ])("keeps the Claude refusal headline for %s from the harness", (code) => {
+    expect(structuredErrorFields({ code, source: "harness" }, "claude-native-ui")).toEqual({});
   });
 
   it("keeps tool failures and errors with no agent identity generic", () => {
@@ -276,6 +291,27 @@ describe("pending elicitation checks", () => {
     expect(hasPendingOwnElicitation([{ ...card, targetSessionId: "conv_child" }], "conv_1")).toBe(
       false,
     );
+  });
+
+  it("pendingWorkflowQuestions pairs each of the session's own workflow questions with its task", () => {
+    const question = { ...card, phase: "workflow_request_input", journalStep: "deploy" };
+    expect(
+      pendingWorkflowQuestions(
+        [
+          question,
+          { ...question, elicitationId: "elic_2", journalStep: "docs" },
+          // Answered, another kind of prompt, a sub-agent's mirrored question, and one with no task.
+          { ...question, elicitationId: "elic_3", journalStep: "lint", status: "responded" },
+          { ...card, elicitationId: "elic_4" },
+          { ...question, elicitationId: "elic_5", targetSessionId: "conv_child" },
+          { ...question, elicitationId: "elic_6", journalStep: undefined },
+        ],
+        "conv_1",
+      ),
+    ).toEqual([
+      ["deploy", "elic_1"],
+      ["docs", "elic_2"],
+    ]);
   });
 });
 

@@ -17,10 +17,12 @@ importing ``cli.py`` to keep that dependency direction clean.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,8 @@ from omnigent.process_logging import (
     child_logging_popen_kwargs,
     open_process_log_file,
 )
+from omnigent.server_listener import spawn_server_process
+from omnigent.telemetry.request_headers import client_identity_headers
 
 _logger = logging.getLogger(__name__)
 
@@ -161,7 +165,7 @@ def _resolve_effective_base_path() -> str:
     return _read_local_server_base_path()
 
 
-def server_config_signature(*, include_features: bool = True) -> str:
+def server_config_signature(*, include_features: bool = True, two_process: bool = False) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
 
@@ -235,6 +239,8 @@ def server_config_signature(*, include_features: bool = True) -> str:
         },
         sort_keys=True,
     )
+    if include_features and two_process:
+        payload += "\nserver-two-process"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -281,11 +287,16 @@ def local_server_still_serves(server_url: str) -> bool:
     """Whether this data dir's recorded local server is alive on *server_url*'s port.
 
     Probe-free: a ``/health`` answer cannot tell our server from another data
-    dir's server that took the port after ours exited.
+    dir's server that took the port after ours exited. The daemon reconnects
+    with the admin bearer token when this returns ``True``, so a live PID is
+    not enough: the listener must be ours too
+    (:func:`_reused_server_listener_is_ours`), since a dead server's PID can
+    be reused while another local user takes the port.
 
     :param server_url: Loopback URL the daemon connected to, e.g.
         ``"http://127.0.0.1:6767"``.
-    :returns: ``True`` while the pidfile names a live process on that port.
+    :returns: ``True`` while the pidfile names a live process on that port and
+        the port's listener belongs to it.
     """
     from urllib.parse import urlsplit
 
@@ -293,14 +304,73 @@ def local_server_still_serves(server_url: str) -> bool:
     if existing is None:
         return False
     pid, port = existing
-    return urlsplit(server_url).port == port and _pid_alive(pid)
+    return (
+        urlsplit(server_url).port == port
+        and _pid_alive(pid)
+        and _reused_server_listener_is_ours(port, pid)
+    )
+
+
+def local_url_has_foreign_listener(server_url: str) -> bool:
+    """Whether a listener on *server_url*'s loopback port may belong to another user.
+
+    Checked before the stored local token is sent to a URL a daemon recorded.
+    An absent listener is not foreign: nothing receives the token, and the
+    request just fails. A listener whose owner can't be read counts as foreign,
+    since the token would otherwise go to an unidentified process.
+
+    :param server_url: Loopback URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when a listener on the port is another uid's or unidentified.
+    """
+    from urllib.parse import urlsplit
+
+    if os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0":
+        return False
+    port = urlsplit(server_url).port
+    if port is None:
+        return False
+    uids = _loopback_listener_uids(port)
+    if uids is None:
+        return True
+    return bool(uids) and uids != {os.getuid()}
+
+
+def local_url_is_recorded_server(server_url: str) -> bool:
+    """Whether *server_url* addresses this data dir's pidfile-recorded local server.
+
+    The recorded server listens on loopback at the pidfile's port, so a loopback host on that port
+    matches. The recorded PID need not be alive: a dead server's port is the one another user can
+    take.
+
+    :param server_url: A server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when the URL's host is loopback and its port is the pidfile's.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(server_url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if host is None or port is None:
+        return False
+    if host != "localhost" and not host.endswith(".localhost"):
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return False
+        except ValueError:
+            return False
+    existing = _read_local_server_pid_file()
+    return existing is not None and existing[1] == port
 
 
 def local_server_url_if_healthy() -> str | None:
     """Return the URL of a live, reused local server, else ``None``.
 
-    A pidfile alone is not trusted: the recorded PID must still be alive
-    AND the server must answer ``/health`` on the recorded port. A stale
+    A pidfile alone is not trusted: the recorded PID must still be alive,
+    the listener on the recorded port must be ours
+    (:func:`_reused_server_listener_is_ours`), AND the server must answer
+    ``/health`` there. A stale
     or half-dead entry returns ``None`` so the caller spawns a fresh one.
 
     This is config-agnostic on purpose — it answers "is a local server
@@ -317,14 +387,263 @@ def local_server_url_if_healthy() -> str | None:
     pid, port = existing
     if not _pid_alive(pid):
         return None
+    # A live recorded PID does not mean the recorded port is still ours: if
+    # the server died, its PID can be reused and any local user can take the
+    # port, and callers send the admin bearer token to whatever answers here.
+    # Check the listener's owner before anything is sent to it.
+    if not _reused_server_listener_is_ours(port, pid):
+        return None
     base_url = f"http://127.0.0.1:{port}"
     try:
-        resp = httpx.get(f"{base_url}/health", timeout=2.0, trust_env=False)
+        resp = httpx.get(
+            f"{base_url}/health", headers=client_identity_headers(), timeout=2.0, trust_env=False
+        )
     except httpx.HTTPError:
         return None
     if resp.status_code == 200:
         return base_url
     return None
+
+
+# Set to "0" to trust a pidfile-recorded server on a live PID plus /health alone, as before the
+# listener-owner check. The daemon reads it from its own environment, so set it before the daemon
+# starts.
+_REUSE_OWNER_CHECK_ENV_VAR = "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK"
+
+_PROC_NET_TCP_PATHS = ("/proc/net/tcp", "/proc/net/tcp6")
+
+# ``st`` column value of a listening socket in /proc/net/tcp{,6}.
+_PROC_NET_TCP_LISTEN = "0A"
+
+
+def _reused_server_listener_is_ours(port: int, pid: int) -> bool:
+    """Whether the listener on loopback *port* belongs to this user's recorded server.
+
+    On Linux every socket that can accept a connection to ``127.0.0.1:port``
+    must be owned by our uid, read from ``/proc/net/tcp{,6}`` (which, unlike
+    ``lsof``, also lists other users' sockets). Elsewhere the recorded *pid*
+    must hold the listening socket (psutil). Windows has neither, so it keeps
+    the probe-only check. A mismatch is logged whatever the kill switch says.
+
+    :param port: Loopback port from the pidfile, e.g. ``6767``.
+    :param pid: Server PID from the pidfile.
+    :returns: ``True`` when the listener is ours, or the check is switched off
+        or unavailable on this platform.
+    """
+    owned = _listener_ownership(port, pid)
+    if owned:
+        return True
+    _logger.warning(
+        "Not reusing the recorded local server on port %d (recorded pid %d): %s",
+        port,
+        pid,
+        "the listener is not this user's"
+        if owned is False
+        else "the listener could not be verified",
+    )
+    return os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0"
+
+
+def _listener_ownership(port: int, pid: int) -> bool | None:
+    """Whether the loopback listener on *port* is the recorded server *pid*'s.
+
+    :param port: Loopback port from the pidfile, e.g. ``6767``.
+    :param pid: Server PID from the pidfile.
+    :returns: ``True`` when ours, ``False`` when another uid or process holds
+        the port (or nothing listens), and ``None`` when the owner can't be
+        read at all.
+    """
+    uids = _loopback_listener_uids(port)
+    if uids is not None:
+        return uids == {os.getuid()}
+    if sys.platform == "win32":
+        return True
+    return _pid_listens_on_port(pid, port)
+
+
+def _pid_listens_on_port(pid: int, port: int) -> bool | None:
+    """Whether *pid* holds a listening TCP socket on *port*, via psutil.
+
+    Unlike ``lsof``, this runs no subprocess and cannot pick another process
+    that shares the port.
+
+    :param pid: Recorded server PID.
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``None`` when the process's sockets can't be read (another
+        user's process, or it exited).
+    """
+    try:
+        connections = psutil.Process(pid).net_connections(kind="tcp")
+    except (psutil.AccessDenied, psutil.NoSuchProcess):
+        return None
+    return any(
+        conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
+        for conn in connections
+    )
+
+
+def _raise_if_recorded_server_unverifiable() -> None:
+    """Refuse to start a second server while the recorded one can't be verified.
+
+    A second server on the same data dir overwrites the pidfile and leaves the
+    first running untracked, and the daemon then refuses every connect to the
+    new one. Only a server that is ours and alive on this data dir is protected;
+    a foreign or dead recorded PID is replaced as before.
+
+    :raises LocalServerStartupError: When the recorded server is running but its
+        listener cannot be verified.
+    """
+    existing = _read_local_server_pid_file()
+    if existing is None:
+        return
+    pid, port = existing
+    if not _pid_alive(pid) or not _process_uses_local_data_dir(pid):
+        return
+    if _listener_ownership(port, pid) is not None:
+        return
+    raise LocalServerStartupError(
+        f"The local Omnigent server (pid {pid}) on port {port} is running, but its listener "
+        "could not be verified, so no second server was started on this data directory. "
+        "Run `omnigent stop` and retry, or set OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0 to "
+        "reuse it without the check."
+    )
+
+
+def _loopback_listener_uids(port: int) -> set[int] | None:
+    """Return the owner uids of the TCP sockets that can accept ``127.0.0.1:port``.
+
+    Counts listeners on ``127.0.0.1``, ``0.0.0.0``, ``::`` and their
+    IPv4-mapped forms, since a connection to ``127.0.0.1`` can land on any
+    of them.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: The set of uids (empty when nothing listens), or ``None`` when
+        ``/proc/net/tcp`` can't be read (non-Linux).
+    """
+    v4_uids: set[int] = set()
+    wildcard_v6_uids: set[int] = set()
+    readable = False
+    for path in _PROC_NET_TCP_PATHS:
+        try:
+            with open(path, encoding="ascii") as fh:
+                rows = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        readable = True
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 8 or fields[3] != _PROC_NET_TCP_LISTEN:
+                continue
+            addr_hex, _, port_hex = fields[1].partition(":")
+            try:
+                if int(port_hex, 16) != port:
+                    continue
+                addr = _decode_proc_net_address(addr_hex)
+                uid = int(fields[7])
+            except ValueError:
+                continue
+            if isinstance(addr, ipaddress.IPv6Address) and addr.is_unspecified:
+                wildcard_v6_uids.add(uid)
+            elif _accepts_ipv4_loopback(addr):
+                v4_uids.add(uid)
+    if not readable:
+        return _darwin_listener_uids(port) if sys.platform == "darwin" else None
+    # An IPv6-only "::" listener can share the port with an IPv4 one and cannot take
+    # 127.0.0.1 traffic, so a co-tenant could force refusals with one. Once our own IPv4
+    # listener exists, a dual-stack "::" listener cannot have bound beside it.
+    if os.getuid() in v4_uids:
+        return v4_uids
+    return v4_uids | wildcard_v6_uids
+
+
+def _darwin_listener_uids(port: int) -> set[int] | None:
+    """Return the owner uids of the loopback listeners on *port* on macOS.
+
+    ``lsof`` run without root omits other users' sockets, so an empty ``lsof``
+    result doesn't prove nothing listens. ``netstat`` lists every socket, so it
+    decides whether anything listens, and a listener ``lsof`` can't attribute
+    is unverifiable rather than absent.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: The owner uids (empty when nothing listens), or ``None`` when the
+        owner can't be determined.
+    """
+    try:
+        netstat = subprocess.run(
+            ["netstat", "-an", "-p", "tcp"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        lsof = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpu"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if netstat.returncode != 0:
+        return None
+    if not any(_netstat_line_listens_on(line, port) for line in netstat.stdout.splitlines()):
+        return set()
+    uids = {
+        int(line[1:])
+        for line in lsof.stdout.splitlines()
+        if line.startswith("u") and line[1:].isdigit()
+    }
+    return uids or None
+
+
+def _netstat_line_listens_on(line: str, port: int) -> bool:
+    """Whether one macOS ``netstat -an -p tcp`` row is a LISTEN socket on *port*.
+
+    :param line: A row, e.g. ``"tcp4 0 0 127.0.0.1.6767 *.* LISTEN"``.
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``True`` for a LISTEN row whose local address ends in ``.<port>``.
+    """
+    fields = line.split()
+    return (
+        len(fields) >= 6
+        and fields[0].startswith("tcp")
+        and fields[5] == "LISTEN"
+        and fields[3].rsplit(".", 1)[-1] == str(port)
+    )
+
+
+def _decode_proc_net_address(hex_addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Decode a ``/proc/net/tcp{,6}`` address, printed as host-order 32-bit words.
+
+    :param hex_addr: e.g. ``"0100007F"`` (``127.0.0.1`` on little-endian).
+    :returns: The address.
+    :raises ValueError: If *hex_addr* is not a 4- or 16-byte hex address.
+    """
+    raw = bytes.fromhex(hex_addr)
+    if len(raw) not in (4, 16):
+        raise ValueError(hex_addr)
+    words = [raw[i : i + 4] for i in range(0, len(raw), 4)]
+    if sys.byteorder == "little":
+        words = [word[::-1] for word in words]
+    return ipaddress.ip_address(b"".join(words))
+
+
+def _accepts_ipv4_loopback(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether a socket listening on *addr* can accept a connection to ``127.0.0.1``.
+
+    :param addr: A listening socket's local address.
+    :returns: ``True`` for loopback ``127.0.0.1``, the wildcard, and their
+        IPv6 forms (``::`` may be dual-stack).
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.is_unspecified:
+            return True
+        mapped = addr.ipv4_mapped
+        if mapped is None:
+            return False
+        addr = mapped
+    return addr.is_unspecified or addr == ipaddress.IPv4Address("127.0.0.1")
 
 
 def local_server_base_path(server_url: str) -> str:
@@ -512,6 +831,10 @@ def stop_local_omnigent_server() -> None:
     server rather than reusing the stopped one. Best-effort: a missing or
     dead server is a no-op.
 
+    A matching two-process record supplies a longer shutdown window for the
+    configured application drain and teardown. Stop also kills recorded
+    children whose process identities still match after that window.
+
     This is pidfile-scoped by design. An orphan whose pidfile was lost is
     NOT visible here — :func:`stop_untracked_local_server` covers that, and
     the off-switch (``omnigent stop`` / ``server stop``) calls both.
@@ -521,7 +844,17 @@ def stop_local_omnigent_server() -> None:
     existing = _read_local_server_pid_file()
     if existing is not None:
         pid, _port = existing
-        _terminate_pid(pid)
+        from omnigent.planes.supervisor import PairSurvivors, stop_recorded_pair
+
+        try:
+            pair_handled = stop_recorded_pair(
+                _local_data_dir(), pid, managed_signature=_read_local_server_sig()
+            )
+        except PairSurvivors as exc:
+            _logger.warning("%s", exc.format_message())
+            pair_handled = exc.managed_pair
+        if not pair_handled:
+            _terminate_pid(pid)
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_PID_PATH.unlink()
     with contextlib.suppress(OSError):
@@ -603,7 +936,21 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
-def ensure_local_omnigent_server() -> LocalServerStartup:
+def _local_server_endpoint(url: str) -> str:
+    """Compare the supported IPv4 loopback hostname aliases as the same endpoint."""
+    from urllib.parse import urlsplit
+
+    from omnigent.util.server_url import format_host_port
+
+    parsed = urlsplit(url)
+    host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
+    authority = f"{host}:{parsed.port}"
+    if host is not None and parsed.port is not None:
+        authority = format_host_port(host, parsed.port)
+    return parsed._replace(netloc=authority).geturl()
+
+
+def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
     Reuses a healthy server recorded in the pidfile; otherwise spawns a
@@ -626,11 +973,41 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
-    desired_sig = server_config_signature()
+    desired_sig = server_config_signature(two_process=two_process)
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
-        if _read_local_server_sig() == desired_sig:
+        current_sig = _read_local_server_sig()
+        reuse_pair = False
+        pair_record = current_sig == server_config_signature(two_process=True)
+        if not pair_record and current_sig != desired_sig:
+            from omnigent.planes.supervisor import recorded_local_pair
+
+            existing = _read_local_server_pid_file()
+            pair_record = existing is not None and recorded_local_pair(
+                _local_data_dir(), signature=current_sig, pid=existing[0]
+            )
+        if pair_record:
+            from omnigent.planes.supervisor import adoptable
+
+            if not (_local_data_dir() / "plane-pair.json").exists():
+                raise click.ClickException(
+                    "Cannot verify the running two-process server: its pair record is missing. "
+                    "Restore the record or stop the server explicitly before starting another."
+                )
+
+            # Reusing a live pair does not select pair mode for a later fresh start.
+            pair_url = adoptable(_local_data_dir())
+            reuse_pair = pair_url is not None and _local_server_endpoint(
+                pair_url
+            ) == _local_server_endpoint(reused)
+            if not reuse_pair:
+                raise click.ClickException(
+                    "A two-process server is already running with different settings or an "
+                    "unverifiable record. Stop it with `omnigent server stop` "
+                    "before starting another."
+                )
+        if (current_sig == desired_sig and not pair_record) or reuse_pair:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()
             )
@@ -640,6 +1017,8 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         # a fresh one below so the invocation's intent takes effect.
         stop_local_omnigent_server()
 
+    _raise_if_recorded_server_unverifiable()
+
     # Prefer the stable :6767 so the daemon-spawned server lands on the
     # same URL as a manual `omnigent server` (and reuse via the pidfile
     # keeps them from ever both running); fall back to a free port if
@@ -647,13 +1026,19 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     port = pick_local_port()
     retried = False
     while True:
-        spawned = _spawn_local_server(port, desired_base_path)
+        spawned = _spawn_local_server(port, desired_base_path, two_process=two_process)
+        port = spawned.port
         startup_error: click.ClickException | None = None
         try:
-            _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
+            if two_process:
+                _wait_for_local_omnigent_server(
+                    spawned.base_url, spawned.proc, spawned.log_path, pair_signature=desired_sig
+                )
+            else:
+                _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
-        foreign_owner = _foreign_port_owner(port, spawned.proc.pid)
+        foreign_owner = _foreign_port_owner(port, spawned.proc.pid, two_process=two_process)
         if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
@@ -702,13 +1087,16 @@ class _SpawnedLocalServer:
     :param proc: The ``omnigent server`` subprocess handle.
     :param log_path: File capturing the child's stdout/stderr, e.g.
         ``Path("~/.omnigent/logs/server/server-ab12cd.log")``.
-    :param base_url: Loopback URL the child was asked to bind, e.g.
+    :param base_url: Loopback URL the child serves, e.g.
         ``"http://127.0.0.1:6767"``.
+    :param port: The port in *base_url*. It can differ from the requested
+        port when the requested one was taken and the parent bound a free one.
     """
 
     proc: subprocess.Popen[bytes]
     log_path: Path
     base_url: str
+    port: int
 
 
 def _await_doomed_child_exit(proc: subprocess.Popen[bytes]) -> None:
@@ -733,7 +1121,7 @@ def _await_doomed_child_exit(proc: subprocess.Popen[bytes]) -> None:
     _terminate_pid(proc.pid)
 
 
-def _foreign_port_owner(port: int, own_pid: int) -> int | None:
+def _foreign_port_owner(port: int, own_pid: int, *, two_process: bool = False) -> int | None:
     """Return the pid of a foreign process listening on *port*, if any.
 
     Best-effort via ``lsof`` (:func:`_pid_listening_on_port`): when ``lsof``
@@ -748,10 +1136,69 @@ def _foreign_port_owner(port: int, own_pid: int) -> int | None:
     owner = _pid_listening_on_port(port)
     if owner is None or owner == own_pid:
         return None
+    if two_process:
+        with contextlib.suppress(psutil.Error):
+            if psutil.Process(owner).ppid() == own_pid:
+                return None
     return owner
 
 
-def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
+def listen_fd_handoff_enabled() -> bool:
+    """Whether a spawned local server is handed a listening socket by its parent.
+
+    On by default on POSIX, so the server listens on the exact port the parent
+    picked and probes; when the child binds it, the port can be taken in between.
+    Set ``OMNIGENT_SERVER_LISTEN_FD_HANDOFF=0`` to restore child-side binding.
+    Windows can't pass sockets through :class:`subprocess.Popen`, so it keeps
+    child-side binding.
+
+    :returns: ``True`` when spawners should pass a listening socket to the child.
+    """
+    if os.name != "posix":
+        return False
+    return os.environ.get("OMNIGENT_SERVER_LISTEN_FD_HANDOFF", "1").strip() != "0"
+
+
+def bind_loopback_listener(port: int) -> socket.socket:
+    """Bind and listen on ``127.0.0.1:port`` in this process.
+
+    A listening socket can't be bound again by another socket, so a child that
+    serves from this one (``omnigent server --listen-fd``) leaves no window for
+    another process to take the port first.
+
+    :param port: Port to bind, e.g. ``6767``; ``0`` picks a free one.
+    :returns: The listening socket; the caller closes its copy after spawning.
+    :raises OSError: If the port can't be bound.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # SO_REUSEADDR mirrors uvicorn's own bind, so TIME_WAIT connections
+        # from a just-stopped server don't block the stable port.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(socket.SOMAXCONN)
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+def reserve_local_server_port() -> tuple[int, socket.socket | None]:
+    """Pick a loopback port for a spawned local server and hold it until the child takes it.
+
+    :returns: The port, plus the listening socket to pass to
+        :func:`~omnigent.server_listener.spawn_server_process` (``None`` when
+        handoff is off, in which case the child binds the port itself).
+    """
+    if not listen_fd_handoff_enabled():
+        return _find_free_local_port(), None
+    listener = bind_loopback_listener(0)
+    return int(listener.getsockname()[1]), listener
+
+
+def _spawn_local_server(
+    port: int, base_path: str, *, two_process: bool = False
+) -> _SpawnedLocalServer:
     """Spawn the detached background server subprocess on *port*.
 
     Deliberately does NOT write the pidfile record: the caller
@@ -787,6 +1234,15 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
 
         db_uri = normalize_database_url(db_uri)
 
+    listener: socket.socket | None = None
+    if listen_fd_handoff_enabled():
+        try:
+            listener = bind_loopback_listener(port)
+        except OSError:
+            # The preferred port was taken after pick_local_port probed it.
+            listener = bind_loopback_listener(0)
+        port = int(listener.getsockname()[1])
+
     log_path, log_fh = open_process_log_file("server", root=data_dir / "logs")
 
     # Pass the full parent env: this server IS the local runtime —
@@ -807,6 +1263,8 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
     }
+    if two_process:
+        child_env["OMNIGENT_PLANE_LOCAL_PAIR"] = "1"
     # Mirror create_auth_provider's resolution via the shared helper so the
     # daemon-owned server agrees with the server's own auth wiring: header is
     # the env-unset default; OMNIGENT_AUTH_ENABLED=1 opts into accounts (or
@@ -833,9 +1291,11 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
         # freshly picked one.
         child_env["OMNIGENT_ACCOUNTS_BASE_URL"] = f"http://127.0.0.1:{port}"
 
+    startup_config = global_config_path()
+
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:
-            proc: subprocess.Popen[bytes] = subprocess.Popen(
+            proc: subprocess.Popen[bytes] = spawn_server_process(
                 [
                     sys.executable,
                     # Keep the selected installation, including editable installs,
@@ -844,6 +1304,7 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
                     "-m",
                     "omnigent.cli",
                     "server",
+                    *(["--two-process"] if two_process else []),
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -852,8 +1313,9 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
                     db_uri,
                     "--artifact-location",
                     str(artifact_path),
-                    *(["--config", str(p)] if (p := global_config_path()).exists() else []),
+                    *(["--config", str(startup_config)] if startup_config.exists() else []),
                 ],
+                listener=listener,
                 env=child_env,
                 stdout=log_fh,
                 stderr=log_fh,
@@ -862,8 +1324,13 @@ def _spawn_local_server(port: int, base_path: str) -> _SpawnedLocalServer:
             )
     finally:
         log_fh.close()
+        # The child holds its own copy of the listening socket.
+        if listener is not None:
+            listener.close()
 
-    return _SpawnedLocalServer(proc=proc, log_path=log_path, base_url=f"http://127.0.0.1:{port}")
+    return _SpawnedLocalServer(
+        proc=proc, log_path=log_path, base_url=f"http://127.0.0.1:{port}", port=port
+    )
 
 
 def _find_free_local_port() -> int:
@@ -955,7 +1422,9 @@ def _local_server_health_ok(base_url: str) -> bool:
     import httpx
 
     try:
-        resp = httpx.get(f"{base_url}/health", timeout=2.0, trust_env=False)
+        resp = httpx.get(
+            f"{base_url}/health", headers=client_identity_headers(), timeout=2.0, trust_env=False
+        )
     except httpx.HTTPError:
         return False
     if resp.status_code != 200:
@@ -1020,7 +1489,7 @@ def stop_untracked_local_server(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
     return pid
 
 
-def register_local_server(port: int) -> None:
+def register_local_server(port: int, *, two_process: bool = False) -> None:
     """Record THIS process as the canonical local server in the pidfile.
 
     Lets a foreground ``omnigent server`` advertise itself in the same
@@ -1036,7 +1505,10 @@ def register_local_server(port: int) -> None:
     :param port: The port this server bound, e.g. ``6767``.
     """
     _write_local_server_record(
-        os.getpid(), port, server_config_signature(), _resolve_effective_base_path()
+        os.getpid(),
+        port,
+        server_config_signature(two_process=two_process),
+        _resolve_effective_base_path(),
     )
 
 
@@ -1069,6 +1541,8 @@ def _wait_for_local_omnigent_server(
     log_path: Path,
     timeout: float = _LOCAL_SERVER_READY_TIMEOUT_SECONDS,
     boot_ceiling: float = _LOCAL_SERVER_BOOT_CEILING_SECONDS,
+    *,
+    pair_signature: str | None = None,
 ) -> None:
     """Poll the background local server's ``/health`` until ready.
 
@@ -1087,6 +1561,7 @@ def _wait_for_local_omnigent_server(
         is visible.
     :param timeout: Seconds to wait before considering the boot slow.
     :param boot_ceiling: Cap on the total wait for a slow-but-alive boot.
+    :param pair_signature: Captured launch settings for a pair, requiring adoption readiness too.
     :raises click.ClickException: If the server exits or never answers.
     """
     import time
@@ -1109,9 +1584,25 @@ def _wait_for_local_omnigent_server(
                 max(timeout, boot_ceiling),
             )
         try:
-            resp = httpx.get(f"{base_url}/health", timeout=2.0, trust_env=False)
+            resp = httpx.get(
+                f"{base_url}/health",
+                headers=client_identity_headers(),
+                timeout=2.0,
+                trust_env=False,
+            )
             if resp.status_code == 200:
-                return
+                if pair_signature is None:
+                    return
+                from omnigent.planes.supervisor import adoptable
+
+                # Public health can precede the ready record; publish only an adoptable pair.
+                pair_url = adoptable(
+                    _local_data_dir(), expected_pid=proc.pid, expected_signature=pair_signature
+                )
+                if pair_url is not None and _local_server_endpoint(
+                    pair_url
+                ) == _local_server_endpoint(base_url):
+                    return
         except httpx.TransportError:
             # Catch the whole transport family, not just ConnectError: a
             # slow-starting server also surfaces ConnectTimeout / ReadTimeout

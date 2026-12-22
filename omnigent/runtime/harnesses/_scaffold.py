@@ -53,13 +53,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
 from omnigent.inner.executor import (
+    ExecutorRuntimeConnection,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
     LiveMcpServerUnknown,
+    NativeTurnAcceptance,
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
     CompletedEvent,
@@ -83,6 +85,13 @@ from omnigent.server.schemas import (
 )
 
 _logger = logging.getLogger(__name__)
+
+
+class _HarnessCompletedEvent(CompletedEvent):
+    """Optional internal acceptance receipt, consumed by the runner."""
+
+    native_acceptance: NativeTurnAcceptance | None = None
+
 
 # Cadence for ``response.heartbeat`` SSE events while a turn is
 # streaming. Matches the existing Omnigent cadence at
@@ -501,6 +510,8 @@ class TurnContext:
         # to populate the usage field on the response.completed SSE.
         # ``None`` when the inner executor does not report usage.
         self.provider_usage: dict[str, Any] | None = None
+        self.runtime_connection: ExecutorRuntimeConnection | None = None
+        self.native_acceptance: NativeTurnAcceptance | None = None
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress
         # event so a long-but-active turn isn't killed mid-turn.
@@ -510,6 +521,9 @@ class TurnContext:
         # never extends the absolute ceiling; used by heartbeats while a
         # human wait is pending so the hard cap still bounds the turn.
         self._hold_idle_watchdog: Callable[[], None] | None = None
+        # Set when the executor held its input before delivery since the last
+        # heartbeat, which then reports it so the server's receipt deadline waits.
+        self._input_held = False
         self._has_progress = False
 
     def emit(self, event: HarnessStreamEvent) -> None:
@@ -777,11 +791,10 @@ class TurnContext:
             _logger.info("Policy evaluation %s resolved: %s", evaluation_id, verdict.action)
             return verdict
         except TimeoutError:
-            # Phase-aware default: advisory LLM phases and TOOL_RESULT (the
-            # tool already ran) fail OPEN so a missing verdict never hangs the
-            # turn, but TOOL_CALL is the authoritative gate for
-            # connector-native tools and fails CLOSED.
-            _fail_closed = phase in FAIL_CLOSED_PHASES
+            # Phase-aware default: advisory LLM phases and plain TOOL_RESULT
+            # fail OPEN so a missing verdict never hangs the turn; TOOL_CALL and
+            # a result check that names its tool fail CLOSED.
+            _fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
             _action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
             _logger.warning(
                 "Policy evaluation %s timed out after %ds; defaulting to %s",
@@ -2023,7 +2036,8 @@ class HarnessApp:
         """
         while True:
             await asyncio.sleep(_HEARTBEAT_INTERVAL_S)
-            ctx.emit(HeartbeatEvent(type="response.heartbeat"))
+            input_held, ctx._input_held = ctx._input_held, False
+            ctx.emit(HeartbeatEvent(type="response.heartbeat", input_held=input_held or None))
 
     async def _build_terminal_event(
         self,
@@ -2116,8 +2130,11 @@ class HarnessApp:
         )
         terminal: ServerStreamEvent
         if status_value == "completed":
-            terminal = CompletedEvent(
-                type="response.completed", response=response, sequence_number=sequence
+            terminal = _HarnessCompletedEvent(
+                type="response.completed",
+                response=response,
+                sequence_number=sequence,
+                native_acceptance=ctx.native_acceptance,
             )
         elif status_value == "failed":
             terminal = FailedEvent(

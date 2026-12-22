@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from ._client import SDK_USER_AGENT
+
 if TYPE_CHECKING:
     from ._client import OmnigentClient
 
@@ -116,7 +118,12 @@ class LocalServer:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        self._wait_for_ready()
+        try:
+            self._wait_for_ready()
+        except BaseException:
+            # __aexit__ doesn't run when __aenter__ raises, so stop the child here.
+            self._stop()
+            raise
 
     def _find_project_root(self) -> str:
         """Find the omnigent project root directory.
@@ -151,10 +158,13 @@ class LocalServer:
                     f"Server exited with code {self._proc.returncode}.\n{out[-3000:]}"
                 )
             try:
-                resp = httpx.get(f"{self.base_url}/health", timeout=2.0)
+                resp = httpx.get(
+                    f"{self.base_url}/health", headers={"User-Agent": SDK_USER_AGENT}, timeout=2.0
+                )
                 if resp.status_code == 200:
                     return
-            except httpx.ConnectError:
+            except httpx.TransportError:
+                # A server that listens before it serves times out instead of refusing.
                 pass
             time.sleep(0.5)
         raise RuntimeError(f"Server did not start within {timeout}s")

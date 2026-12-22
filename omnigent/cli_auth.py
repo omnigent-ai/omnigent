@@ -34,11 +34,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from starlette.routing import compile_path
+
+from omnigent.planes.routes import PROJECT_ROUTE_HANDLERS
 from omnigent.process_logging import data_dir
 from omnigent.util.server_url import ServerUrl, is_workspace_hosted_url
 
 if TYPE_CHECKING:
     import httpx
+    from omnigent_client import OmnigentClient
 
     from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 
@@ -402,7 +406,7 @@ def stored_token_status(server_url: str) -> str:
 
 
 @contextlib.contextmanager
-def _token_file_lock() -> Iterator[None]:
+def _token_file_lock(timeout: float | None = None) -> Iterator[None]:
     """Exclusive advisory lock over token-file read-modify-write cycles.
 
     Serializes concurrent refreshes on one machine (host + CLI sharing
@@ -411,10 +415,13 @@ def _token_file_lock() -> Iterator[None]:
     ``fcntl`` (Windows): the refresh still works, only the local
     serialization is lost.
 
+    :param timeout: Optional maximum wait for the lock, in seconds.
+    :raises TimeoutError: If the supplied wait expires.
     :raises OSError: If the lock file cannot be created or opened — the
         caller degrades to "cannot refresh" (a state directory we cannot
         write is one we could not persist the result to either).
     """
+    deadline = time.monotonic() + max(0.0, timeout) if timeout is not None else None
     lock_path = _token_file_path().with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -423,14 +430,27 @@ def _token_file_lock() -> Iterator[None]:
         yield
         return
     with open(lock_path, "w") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("token refresh lock deadline exhausted") from None
+                    time.sleep(min(0.05, remaining))
         try:
             yield
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
-def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | None:
+def refresh_stored_token(
+    server_url: str, *, timeout: float = 10.0, lock_timeout: float | None = None
+) -> str | None:
     """Renew the stored access token from its login-issued refresh grant.
 
     POSTs ``grant_type=refresh_token`` to the server's ``/oauth/token``,
@@ -446,8 +466,12 @@ def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | Non
 
     :param server_url: The server URL, e.g. ``"http://localhost:6767"``.
     :param timeout: HTTP timeout in seconds.
+    :param lock_timeout: Optional lock wait in seconds. The HTTP timeout is also
+        clipped to the allowance left after acquiring the lock. By default,
+        lock acquisition keeps its existing unbounded wait.
     :returns: A valid access token, or ``None``.
     """
+    deadline = time.monotonic() + max(0.0, lock_timeout) if lock_timeout is not None else None
     normalized = _normalize_server_url(server_url)
     # Cheap pre-check BEFORE touching the lock file: with no refresh
     # material there is nothing to do, and creating a lock file would
@@ -457,7 +481,15 @@ def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | Non
     if pre is None or not isinstance(pre.get("refresh_token"), str) or not pre["refresh_token"]:
         return None
     try:
-        with _token_file_lock():
+        lock_timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+        lock = (
+            _token_file_lock() if lock_timeout is None else _token_file_lock(timeout=lock_timeout)
+        )
+        with lock:
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    return None
             return _refresh_locked(server_url, normalized, timeout)
     except OSError as exc:
         # Cannot lock/persist (read-only or full state dir) — a refresh we
@@ -493,9 +525,12 @@ def _refresh_locked(server_url: str, normalized: str, timeout: float) -> str | N
     import httpx
 
     try:
+        from omnigent.telemetry.request_headers import client_identity_headers
+
         resp = httpx.post(
             f"{normalized}/oauth/token",
             data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+            headers=client_identity_headers(),
             timeout=timeout,
         )
     except httpx.HTTPError as exc:
@@ -716,6 +751,24 @@ def _databricks_extra_headers() -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
+_PROJECT_ROUTES = tuple(
+    (method, compile_path(template)[0]) for method, template in PROJECT_ROUTE_HANDLERS
+)
+
+
+def project_routing_key(url: httpx.URL, method: str) -> str | None:
+    """Return the project ID for requests currently served by the project plane."""
+    path = url.path
+    start = path.find("/v1/")
+    if start < 0 or not path.startswith("/v1/projects/", start):
+        return None
+    route = path[start:]
+    for verb, pattern in _PROJECT_ROUTES:
+        if verb == method and (match := pattern.fullmatch(route)):
+            return match["project_id"]
+    return None
+
+
 def databricks_request_headers(
     server_url: str,
     *,
@@ -734,8 +787,12 @@ def databricks_request_headers(
     httpx ``Auth`` that mints per request, or the managed-host token header)
     omits the token and still gets routing.
 
-    Both values are omitted when absent, so single-workspace and
-    local-unauthenticated callers get ``{}`` and are unaffected.
+    Both routing values are omitted when absent, so single-workspace and
+    local-unauthenticated callers get only the identity headers.
+
+    Always sets ``User-Agent`` to this component's identity, e.g.
+    ``omnigent-runner/0.22.0 python-httpx/0.28.1`` (see
+    :func:`~omnigent.telemetry.request_headers.client_user_agent`).
 
     Also folds in this machine's telemetry installation ID (omitted when
     telemetry is opted out of), so a server-side emitter can attribute an event
@@ -762,16 +819,19 @@ def databricks_request_headers(
     :param org_id: An explicit workspace selector captured from the current
         server URL. When omitted, the selector from the stored login record is
         used. An explicit value wins over stored state.
-    :returns: A header dict carrying ``Authorization``, ``X-Databricks-Org-Id``,
-        ``X-Databricks-Omnigent-Slice-Key``, ``X-Omnigent-Installation-Id``,
-        and/or the configured extra headers as available, possibly empty.
+    :returns: A header dict carrying ``User-Agent`` plus ``Authorization``,
+        ``X-Databricks-Org-Id``, ``X-Databricks-Omnigent-Slice-Key``,
+        ``X-Omnigent-Installation-Id``, and/or the configured extra headers as
+        available.
     """
-    from omnigent.telemetry.request_headers import telemetry_request_headers
+    from omnigent.telemetry.request_headers import (
+        client_identity_headers,
+        pop_client_user_agent,
+        telemetry_request_headers,
+    )
 
-    # This machine's installation ID, so a server-side telemetry emitter can
-    # name the machine an event came from without a lookup. Empty when
-    # telemetry is opted out of.
-    headers: dict[str, str] = telemetry_request_headers()
+    # Include component identity and, when telemetry is enabled, installation identity.
+    headers: dict[str, str] = {**client_identity_headers(), **telemetry_request_headers()}
     if bearer_token:
         headers["Authorization"] = f"Bearer {bearer_token}"
     org_id = org_id or load_databricks_org_id(server_url)
@@ -815,6 +875,9 @@ def databricks_request_headers(
     # Opaque dev/test extra headers (request-routing selectors); no-op in prod
     # (env unset).
     headers.update(_databricks_extra_headers())
+    # The component UA wins over a configured User-Agent in any casing, as on the
+    # WebSocket handshake, so exactly one identity is sent.
+    headers["User-Agent"] = pop_client_user_agent(headers)
     return headers
 
 
@@ -879,18 +942,20 @@ def open_server_client(
     import httpx
     from omnigent_client._http import is_loopback_url
 
-    pinned = {
-        **(headers or {}),
-        **databricks_request_headers(server_url, bearer_token=bearer_token, host_id=host_id),
-    }
-    kwargs: dict[str, Any] = {}
-    from omnigent.session_host import route_known_session_request
+    # httpx.Headers is case-insensitive: a caller's "user-agent" is replaced, not duplicated.
+    pinned = httpx.Headers(headers or {})
+    pinned.update(
+        databricks_request_headers(server_url, bearer_token=bearer_token, host_id=host_id)
+    )
+    from omnigent.session_host import SessionRoutingTransport, route_known_session_request
 
-    kwargs["event_hooks"] = {"request": [route_known_session_request]}
+    trust_env = not is_loopback_url(server_url)
+    kwargs: dict[str, Any] = {
+        "event_hooks": {"request": [route_known_session_request]},
+        "transport": SessionRoutingTransport(transport=transport, trust_env=trust_env),
+    }
     if timeout is not _TIMEOUT_UNSET:
         kwargs["timeout"] = timeout
-    if transport is not None:
-        kwargs["transport"] = transport
     if event_dispatcher is not None:
         from omnigent.runner.transports.ws_tunnel.event_delivery import TunnelEventClient
 
@@ -900,7 +965,7 @@ def open_server_client(
             headers=pinned,
             auth=auth,
             follow_redirects=follow_redirects,
-            trust_env=not is_loopback_url(server_url),
+            trust_env=trust_env,
             **kwargs,
         )
     return httpx.AsyncClient(
@@ -909,8 +974,53 @@ def open_server_client(
         auth=auth,
         follow_redirects=follow_redirects,
         # A proxy cannot reach a loopback server, so local targets bypass it.
-        trust_env=not is_loopback_url(server_url),
+        trust_env=trust_env,
         **kwargs,
+    )
+
+
+def open_sdk_client(
+    server_url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    auth: httpx.Auth | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> OmnigentClient:
+    """Open the Python SDK client to an Omnigent server, routed like :func:`open_server_client`.
+
+    Session requests go through :class:`~omnigent.session_host.SessionRoutingTransport`,
+    so each reaches its session's host and recovers once from a ``wrong_replica``
+    refusal. A rate-limited request is waited out and re-sent for up to a minute
+    (:class:`~omnigent.sdk_rate_limit.RateLimitRetryTransport`). Every request carries
+    :func:`databricks_request_headers`, so a client without *auth* still sends the
+    default routing key and any configured selectors.
+
+    :param server_url: The server base URL, e.g.
+        ``"https://workspace.example.com/api/2.0/omnigent"``.
+    :param headers: Headers sent on every request, e.g. the client ``User-Agent``.
+        Merged under the routing headers, so routing wins a collision.
+    :param auth: Optional per-request ``httpx.Auth``, e.g. the CLI's token refresher.
+    :param transport: The network transport the routing wraps; ``None`` uses the
+        default. Tests pass an ``httpx.MockTransport``.
+    :returns: An :class:`omnigent_client.OmnigentClient`, to use as an async context manager.
+    """
+    import httpx
+    from omnigent_client import OmnigentClient
+    from omnigent_client._http import is_loopback_url
+
+    from omnigent.sdk_rate_limit import RateLimitRetryTransport
+    from omnigent.session_host import SessionRoutingTransport
+
+    pinned = httpx.Headers(headers or {})
+    pinned.update(databricks_request_headers(server_url))
+    routing = SessionRoutingTransport(
+        transport=transport, trust_env=not is_loopback_url(server_url)
+    )
+    return OmnigentClient(
+        base_url=server_url,
+        headers=dict(pinned),
+        auth=auth,
+        transport=RateLimitRetryTransport(routing),
     )
 
 

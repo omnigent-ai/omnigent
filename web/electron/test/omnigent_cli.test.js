@@ -6,6 +6,7 @@
 
 const { describe, it, mock, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("child_process");
 const fs = require("fs");
 const http = require("http");
 const os = require("os");
@@ -17,6 +18,8 @@ const {
   sameLoopbackServer,
   parseLocalServerPidfile,
   localServerHealthy,
+  loopbackListenerUids,
+  reusedServerListenerIsOurs,
   candidatePaths,
   resolveCliPath,
   cliCommandParts,
@@ -33,6 +36,7 @@ const {
   readLocalHostId,
   liveDaemonRecordFor,
 } = require("../src/omnigent_cli");
+const { isHostThisMachine } = require("../src/hostIdentity");
 
 describe("cliCommandParts", () => {
   it("keeps plain CLI paths bare and adds fixed isaac argv without a shell", () => {
@@ -91,6 +95,53 @@ describe("runCli", () => {
       assert.deepEqual(res.failure, { kind: "timed-out", exitCode: 7 });
     },
   );
+
+  it("kills the child when its signal aborts", { timeout: 10000 }, async () => {
+    const readyFile = path.join(os.tmpdir(), `runcli-ready-${process.pid}-${Date.now()}`);
+    const controller = new AbortController();
+    const pending = runCli(
+      nodeScript(
+        'require("fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 60000);',
+      ),
+      [readyFile],
+      { signal: controller.signal },
+    );
+    try {
+      await new Promise((resolve, reject) => {
+        const deadline = Date.now() + 5000;
+        const timer = setInterval(() => {
+          if (fs.existsSync(readyFile)) {
+            clearInterval(timer);
+            resolve();
+          } else if (Date.now() > deadline) {
+            clearInterval(timer);
+            reject(new Error("the child never started"));
+          }
+        }, 25);
+      });
+      const started = Date.now();
+      controller.abort();
+      const res = await pending;
+      assert.notEqual(res.code, 0);
+      const pid = Number(fs.readFileSync(readyFile, "utf8"));
+      // An unreaped zombie still answers signal 0, so ask `ps` for the process state.
+      const state = (() => {
+        try {
+          return execFileSync("ps", ["-o", "stat=", "-p", String(pid)])
+            .toString()
+            .trim();
+        } catch {
+          return "";
+        }
+      })();
+      assert.ok(state === "" || state.startsWith("Z"), `the child is still running (${state})`);
+      assert.ok(Date.now() - started < 5000, "the abort ended the run before its 60s sleep");
+    } finally {
+      // A child that never reported ready must not outlive a failed test.
+      controller.abort();
+      fs.rmSync(readyFile, { force: true });
+    }
+  });
 
   it("does not mistake execFile's maxBuffer kill for a timeout", async () => {
     // 2 MiB of stdout overflows execFile's default 1 MiB maxBuffer.
@@ -227,6 +278,117 @@ describe("localServerHealthy", () => {
   });
 });
 
+describe("recorded local server owner check", () => {
+  const PORT = 6767;
+  const PORT_HEX = PORT.toString(16).toUpperCase().padStart(4, "0");
+  const LOOPBACK_HEX = "0100007F"; // 127.0.0.1 as /proc/net/tcp prints it
+  const HEADER =
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid";
+  const prevDataDir = process.env.OMNIGENT_DATA_DIR;
+  const prevKillSwitch = process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK;
+
+  afterEach(() => {
+    if (prevDataDir === undefined) delete process.env.OMNIGENT_DATA_DIR;
+    else process.env.OMNIGENT_DATA_DIR = prevDataDir;
+    if (prevKillSwitch === undefined) delete process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK;
+    else process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK = prevKillSwitch;
+  });
+
+  // A fake /proc/net/tcp holding `rows`; the tcp6 path is absent, which is fine.
+  function procPaths(rows) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-proc-net-test-"));
+    const tcp = path.join(dir, "tcp");
+    fs.writeFileSync(tcp, [HEADER, ...rows].join("\n") + "\n");
+    return [tcp, path.join(dir, "tcp6-absent")];
+  }
+
+  function row(uid, { state = "0A", addrHex = LOOPBACK_HEX } = {}) {
+    return (
+      `   0: ${addrHex}:${PORT_HEX} 00000000:0000 ${state} 00000000:00000000 ` +
+      `00:00000000 00000000 ${String(uid).padStart(5)} 0 12345 1`
+    );
+  }
+
+  it("reads the owner uid of a loopback listener", () => {
+    const uid = process.getuid();
+    assert.deepEqual(loopbackListenerUids(PORT, procPaths([row(uid)])), new Set([uid]));
+  });
+
+  it("ignores sockets that are not listening or not on loopback", () => {
+    const paths = procPaths([row(4242, { state: "01" }), row(4242, { addrHex: "0100000A" })]);
+    assert.deepEqual(loopbackListenerUids(PORT, paths), new Set());
+  });
+
+  it("returns null when /proc/net/tcp can't be read", () => {
+    assert.equal(loopbackListenerUids(PORT, ["/nonexistent/omnigent-proc-net-tcp"]), null);
+  });
+
+  it("is ours only when the listener belongs to this user", () => {
+    assert.equal(reusedServerListenerIsOurs(PORT, procPaths([row(process.getuid())])), true);
+    assert.equal(reusedServerListenerIsOurs(PORT, procPaths([row(4242)])), false);
+    assert.equal(reusedServerListenerIsOurs(PORT, ["/nonexistent/omnigent-proc-net-tcp"]), false);
+  });
+
+  it("does not reuse a recorded server when its port answers for another user", async (t) => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-pidfile-owner-test-"));
+    fs.writeFileSync(path.join(dir, "local_server.pid"), `${process.pid}\n${port}\n`);
+    process.env.OMNIGENT_DATA_DIR = dir;
+    try {
+      // The listener is ours, but this process now claims another uid: the owner check must refuse it.
+      t.mock.method(process, "getuid", () => 4242);
+      assert.equal(await localServerHealthy(), null);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("reuses the recorded server again when the owner check is switched off", async (t) => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-pidfile-killswitch-test-"));
+    fs.writeFileSync(path.join(dir, "local_server.pid"), `${process.pid}\n${port}\n`);
+    process.env.OMNIGENT_DATA_DIR = dir;
+    process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK = "0";
+    try {
+      t.mock.method(process, "getuid", () => 4242);
+      assert.deepEqual(await localServerHealthy(), {
+        url: `http://127.0.0.1:${port}`,
+        pid: process.pid,
+        port,
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("never reuses a recorded server off Linux, where the owner can't be read", async () => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-pidfile-darwin-test-"));
+    fs.writeFileSync(path.join(dir, "local_server.pid"), `${process.pid}\n${port}\n`);
+    process.env.OMNIGENT_DATA_DIR = dir;
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    try {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      assert.equal(await localServerHealthy(), null);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      server.close();
+    }
+  });
+});
+
 describe("candidatePaths", () => {
   it("probes both the omnigent name and the omni alias in each location", () => {
     const paths = candidatePaths();
@@ -334,6 +496,29 @@ describe("matchesServer", () => {
       assert.equal(matchesServer({ server_url: recordUrl }, serverUrl), expected);
     });
   }
+  const workspaceApi = "https://ws.example.com/api/2.0/omnigent";
+  const workspaceUi = "https://ws.example.com/omnigent";
+  for (const [record, serverUrl, expected] of [
+    [{ server_url: workspaceApi }, workspaceUi, true],
+    [{ target: `${workspaceApi}?o=1` }, `${workspaceUi}?o=1`, true],
+    [{ target: `${workspaceApi}/` }, `${workspaceUi}/`, true],
+    [{ server_url: `${workspaceApi}s` }, workspaceUi, true],
+    [{ target: `${workspaceApi}?o=1` }, `${workspaceUi}?o=2`, false],
+    [{ server_url: workspaceApi }, "https://other.example.com/omnigent", false],
+    [{ server_url: workspaceApi }, "http://ws.example.com/omnigent", false],
+    [{ server_url: "https://ws.example.com/api/2.0/other" }, workspaceUi, false],
+    [{ target: `${workspaceApi}?o=1` }, `${workspaceUi}/?o=1`, true],
+    [
+      { server_url: "http://localhost:6767/api/2.0/omnigent" },
+      "http://127.0.0.1:6767/omnigent",
+      true,
+    ],
+  ]) {
+    it(`${JSON.stringify(record)} ${expected ? "matches" : "does not match"} ${serverUrl}`, () => {
+      assert.equal(matchesServer(record, serverUrl), expected);
+    });
+  }
+
   it("matches on server_url or target, ignoring trailing slashes", () => {
     assert.equal(matchesServer({ server_url: "https://x.com/" }, "https://x.com"), true);
     assert.equal(matchesServer({ target: "https://x.com" }, "https://x.com/"), true);
@@ -522,6 +707,21 @@ describe("probeServerAuth — /v1/me auth gate", () => {
     assert.deepEqual(await probeServerAuth(url), { authed: false, reachable: true });
   });
 
+  it("ends early, reporting unreachable, when its signal aborts", { timeout: 3000 }, async () => {
+    mock.method(fs, "readFileSync", () => "{}");
+    mock.method(globalThis, "fetch", (_target, init) => {
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    });
+    const controller = new AbortController();
+
+    const pending = probeServerAuth("https://app.example.com", { signal: controller.signal });
+    controller.abort();
+
+    assert.deepEqual(await pending, { authed: false, reachable: false });
+  });
+
   it("returns unreachable (never authed) when fetch throws", async () => {
     mock.method(fs, "readFileSync", () => "{}");
     mock.method(globalThis, "fetch", async () => {
@@ -616,6 +816,33 @@ describe("liveDaemonRecordFor", () => {
     mock.method(fs, "readFileSync", () => JSON.stringify(record));
     assert.equal(liveDaemonRecordFor("http://localhost:6767").pid, process.pid);
     assert.equal(liveDaemonRecordFor("http://localhost:6768"), null);
+  });
+
+  it("finds a workspace daemon from the window's web-UI mount", async () => {
+    const record = {
+      pid: process.pid,
+      target: "https://ws.example.com/api/2.0/omnigent?o=123",
+      mode: "server",
+      server_url: "https://ws.example.com/api/2.0/omnigent",
+      host_id: "host_local",
+    };
+    mock.method(fs, "readdirSync", () => ["live.json"]);
+    mock.method(fs, "readFileSync", () => JSON.stringify(record));
+    const windowServerUrl = "https://ws.example.com/omnigent?o=123";
+    assert.equal(liveDaemonRecordFor(windowServerUrl)?.pid, process.pid);
+    // No bearer token is stored for the window's URL, so the probe must not send a request.
+    const fetch = mock.method(globalThis, "fetch", async () => ({ ok: true }));
+    const { connected, verified } = await getHostConnectionFast(windowServerUrl);
+    assert.deepEqual({ connected, verified }, { connected: true, verified: false });
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.equal(
+      isHostThisMachine(
+        { hostId: "local", serverUrl: windowServerUrl },
+        { readLocalHostId: () => "local", liveDaemonRecordFor },
+      ),
+      true,
+    );
+    assert.equal(liveDaemonRecordFor("https://ws.example.com/omnigent?o=456"), null);
   });
 });
 
