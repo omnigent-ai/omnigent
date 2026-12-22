@@ -202,8 +202,9 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
-  /** Show the authorized Factory name before its Lead's session title. */
-  showProjectName?: boolean;
+  /** Link a project team member’s chat to the authorized project home. */
+  projectLinkTo?: string;
+  leadPortrait?: ReactNode;
   /** Hide project controls for the currently gated role row. */
   projectReadOnly?: boolean;
   /**
@@ -390,7 +391,8 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
-  showProjectName = false,
+  projectLinkTo,
+  leadPortrait,
   projectReadOnly = false,
   titleLinkTo,
   pageTitle,
@@ -671,6 +673,7 @@ export function ChatHeader({
         hasPageTitle &&
           "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
         "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
+        "md:has-[[data-factory-project-header]]:gap-3",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -732,7 +735,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
-            showProjectName={showProjectName}
+            projectLinkTo={projectLinkTo}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
@@ -748,7 +751,7 @@ export function ChatHeader({
         {hasPageTitle && pageTitle}
       </div>
 
-      <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden">
+      <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden md:group-has-[[data-factory-project-header]]/project-header:shrink-0">
         {overrides.length > 0 && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -1022,6 +1025,7 @@ export function ChatHeader({
           </>
         )}
       </MobileHeaderButtonGroup>
+      {leadPortrait}
     </header>
   );
 }

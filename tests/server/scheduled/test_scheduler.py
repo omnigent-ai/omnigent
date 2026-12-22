@@ -20,6 +20,7 @@ from omnigent.server.scheduled.scheduler import (
     MISFIRE_GRACE_TIME_S,
     ScheduledTaskScheduler,
 )
+from tests.budgets import budget
 
 
 @dataclass
@@ -762,14 +763,14 @@ async def test_host_reconnect_and_missed_run_history(
             with recorded_statements(db_uri) as reconnect_statements:
                 assert (
                     await asyncio.wait_for(
-                        fire_module._await_host_reconnect(deps, task), timeout=0.25
+                        fire_module._await_host_reconnect(deps, task), timeout=budget(0.25)
                     )
                     is None
                 )
             assert reconnect_statements == []
             with recorded_statements(db_uri) as statements:
                 await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
-                await asyncio.wait_for(_drain(), timeout=1)
+                await asyncio.wait_for(_drain(), timeout=budget(1))
             assert not checked_clock.is_set()
             # Pinned-host authorization requires one read.
             assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
@@ -806,7 +807,7 @@ async def test_host_reconnect_and_missed_run_history(
                     checked_clock.is_set()
                     or any(row.status == "failed" for row in store.list_runs(task.id)[0])
                 ),
-                timeout_s=5,
+                timeout_s=budget(5),
                 interval_s=0.01,
             )
             assert not checked_clock.is_set(), "Manual Run now entered the reconnect grace"
@@ -827,7 +828,9 @@ async def test_host_reconnect_and_missed_run_history(
             statements.clear()
             peer = asyncio.create_task(host_peer())
             await timers.fire_latest()
-            await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
+            await poll_until_async(
+                lambda: bool(launch_frames), timeout_s=budget(10), interval_s=0.01
+            )
             host_reads = [query for query in statements if "from hosts" in query.lower()]
             assert host_reads and len(host_reads) <= 6, host_reads
             assert all("hosts.host_id =" in query for query in host_reads), host_reads
@@ -855,7 +858,7 @@ async def test_host_reconnect_and_missed_run_history(
                 checked_clock.is_set()
                 or any(row.status != "starting" for row in store.list_runs(task.id)[0])
             ),
-            timeout_s=5,
+            timeout_s=budget(5),
             interval_s=0.01,
         )
         assert checked_clock.is_set(), "The fire failed before its reconnect grace"
@@ -921,7 +924,7 @@ async def test_host_reconnect_and_missed_run_history(
             if changed_during_wait:
                 await poll_until_async(
                     lambda: bool(launch_frames) or bool(store.list_runs(task.id)[0]),
-                    timeout_s=10,
+                    timeout_s=budget(10),
                     interval_s=0.01,
                 )
                 assert not launch_frames, "A task edited during reconnect still launched"
@@ -933,7 +936,7 @@ async def test_host_reconnect_and_missed_run_history(
                 lambda: (
                     bool(launch_frames) or (scheduled_fire is not None and scheduled_fire.done())
                 ),
-                timeout_s=10,
+                timeout_s=budget(10),
                 interval_s=0.01,
             )
             assert launch_frames, store.list_runs(task.id)[0]
@@ -947,7 +950,7 @@ async def test_host_reconnect_and_missed_run_history(
         else:
             clock.advance(1)
             await poll_until_async(
-                lambda: bool(store.list_runs(task.id)[0]), timeout_s=5, interval_s=0.01
+                lambda: bool(store.list_runs(task.id)[0]), timeout_s=budget(5), interval_s=0.01
             )
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1

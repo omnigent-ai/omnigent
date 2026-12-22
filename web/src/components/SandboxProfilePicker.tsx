@@ -166,6 +166,7 @@ export function SandboxProfilePicker({
   onChange,
   id,
   rememberedProfileId = null,
+  disabled = false,
 }: {
   provider: string | null;
   value: SandboxProfileSelection | null;
@@ -173,6 +174,8 @@ export function SandboxProfilePicker({
   id?: string;
   /** Profile id to start on when nothing is picked, ahead of the provider default. */
   rememberedProfileId?: string | null;
+  /** Shows the current profile without letting it change. */
+  disabled?: boolean;
 }) {
   const {
     enabled,
@@ -226,8 +229,9 @@ export function SandboxProfilePicker({
         <button
           id={id}
           type="button"
+          disabled={disabled}
           aria-label={`Sandbox profile: ${label}`}
-          className="inline-flex h-6 min-w-0 max-w-full items-center gap-1 rounded-md px-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex h-6 min-w-0 max-w-full items-center gap-1 rounded-md px-1 text-xs text-muted-foreground enabled:hover:bg-muted enabled:hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
         >
           <BoxIcon className="size-3.5 shrink-0" />
           <span className="max-w-64 truncate">{label}</span>
