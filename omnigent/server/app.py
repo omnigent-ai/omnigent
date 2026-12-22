@@ -2738,8 +2738,10 @@ def create_app(
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
     :param factory_owner_scope: Owner context for Factory work; ``None`` uses account authority.
-        Entered once per project on each notification pass and at other per-call sites.
-        Must be cheap (for example, cache its credential) and work without a workspace request.
+        Entered for each project on every notification page and at other per-call sites,
+        so it must be cheap, work without a workspace request and accept a ``None`` owner.
+        Revocation depends on the generation it binds: bind the owner's live saved
+        generation, never a cached one or ``None``, and supply it on every replica.
     :param factory_owned_projects: Async batch ownership lookup for the Factory outbox,
         board scan and deleted-project sweep. It must resolve deleted ids too. Each replica
         polls its outbox and boards every minute and sweeps its projects every ten minutes.
