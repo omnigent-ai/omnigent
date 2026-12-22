@@ -25,7 +25,8 @@ import { FactoryTeamCard, teamCardProject } from "./FactoryTeamCard";
 import {
   MandateProposalCard,
   mandateProposalsQuery,
-  ProposalEditsContext,
+  ProposalCardMemoryContext,
+  type ProposalCardMemory,
 } from "./MandateProposalCard";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
@@ -48,7 +49,7 @@ const FactoryCardPinsContext = createContext<FactoryCardPins>(NO_PINS);
 /** The reply text item a fenced block renders in, so a pinned card's own block shows its stub. */
 export const FenceTextItemContext = createContext<string | null>(null);
 
-/** Gives a chat's replies and pinned cards its *pins*, and one store for their open edits. */
+/** Gives a chat's replies and pinned cards its *pins*, and one memory for their proposal cards. */
 export function FactoryCardPinsProvider({
   pins,
   children,
@@ -56,10 +57,12 @@ export function FactoryCardPinsProvider({
   pins: FactoryCardPins;
   children: ReactNode;
 }) {
-  const [edits] = useState(() => new Map<string, string>());
+  const [memory] = useState(() => new Map<string, ProposalCardMemory>());
   return (
     <FactoryCardPinsContext.Provider value={pins}>
-      <ProposalEditsContext.Provider value={edits}>{children}</ProposalEditsContext.Provider>
+      <ProposalCardMemoryContext.Provider value={memory}>
+        {children}
+      </ProposalCardMemoryContext.Provider>
     </FactoryCardPinsContext.Provider>
   );
 }

@@ -53,11 +53,21 @@ const STATUS_LABEL: Record<CardState, string> = {
   gone: "No longer waiting",
 };
 
+/** What a proposal's card leaves for one that mounts in its place. */
+export interface ProposalCardMemory {
+  /** The open edit's draft; unset while no edit is open. */
+  draft?: string;
+  /** The text it last showed waiting, for when it leaves the list with no outcome on record. */
+  seenText?: string;
+}
+
 /**
- * A chat's open proposal edits, by proposal id. A card moving between its reply and the chat's
- * pinned cards mounts anew and picks its edit up here; without a chat, each card keeps its own.
+ * A chat's proposal cards, by proposal id. A card moving between its reply and the chat's pinned
+ * cards mounts anew and picks up what it had here; without a chat, each card keeps its own.
  */
-export const ProposalEditsContext = createContext<Map<string, string> | null>(null);
+export const ProposalCardMemoryContext = createContext<Map<string, ProposalCardMemory> | null>(
+  null,
+);
 
 /** *projectId*'s waiting proposals, as every chat card and pin reads them; `null` reads none. */
 export function mandateProposalsQuery(projectId: string | null) {
@@ -115,12 +125,18 @@ export function MandateProposalCard({
       void client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(tracked) });
   }, [client, pendingButUnlisted, tracked]);
 
+  const memory = useContext(ProposalCardMemoryContext);
+  const remember = (update: ProposalCardMemory) =>
+    memory?.set(proposalId, { ...memory.get(proposalId), ...update });
   // A proposal shown waiting that then leaves with no outcome on record, such as one
   // another server resolved mid-rollout, says so rather than turning back into code.
-  const [seenText, setSeenText] = useState<string | null>(null);
+  const [seenText, setSeenText] = useState(() => memory?.get(proposalId)?.seenText ?? null);
   const shown =
     listed ?? listedReplaced ?? (status.data?.state === "pending" ? status.data : undefined);
   if (shown !== undefined && seenText !== shown.text) setSeenText(shown.text);
+  useEffect(() => {
+    if (seenText !== null) memory?.set(proposalId, { ...memory.get(proposalId), seenText });
+  }, [memory, proposalId, seenText]);
   const missing = status.error instanceof ApiError && status.error.status === 404;
 
   let cardState: CardState | null = null;
@@ -149,21 +165,21 @@ export function MandateProposalCard({
   const canAccept = known && teamAccess(owner, settings.data?.permission_level ?? 0).canManage;
   const open = cardState === "pending";
   const current = settings.data?.mandate ?? null;
-  const openEdits = useContext(ProposalEditsContext);
-  const [editingOpen, setEditingOpen] = useState(() => openEdits?.has(proposalId) ?? false);
+  const kept = memory?.get(proposalId)?.draft;
+  const [editingOpen, setEditingOpen] = useState(kept !== undefined);
   // Only a waiting proposal takes an edit: one replaced or resolved mid-edit closes it.
   const editing = editingOpen && cardState === "pending";
-  const [draft, setDraftText] = useState(() => openEdits?.get(proposalId) ?? "");
+  const [draft, setDraftText] = useState(kept ?? "");
   // An edit closed that way keeps its draft to copy, so nothing typed is lost.
   const [lostDraft, setLostDraft] = useState<{ text: string; replaced: boolean } | null>(null);
   const draftCopy = useCopyFeedback();
   // Each change is kept for a card that mounts in this one's place.
   const setDraft = (next: string) => {
-    openEdits?.set(proposalId, next);
+    remember({ draft: next });
     setDraftText(next);
   };
   const setEditing = (opened: boolean) => {
-    if (!opened) openEdits?.delete(proposalId);
+    if (!opened) remember({ draft: undefined });
     setEditingOpen(opened);
   };
 

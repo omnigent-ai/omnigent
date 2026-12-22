@@ -15,6 +15,9 @@ import type { RenderItem } from "@/lib/renderItems";
 import { BlockRenderer } from "./BlockRenderer";
 import { FactoryCardPinsProvider, PinnedFactoryCards, useFactoryCardPins } from "./FactoryCardPins";
 
+const copyTextMock = vi.hoisted(() => vi.fn(async (_text: string) => undefined));
+vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
+
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
 const SESSION = "lead-session-42";
@@ -219,19 +222,33 @@ describe("the pinned Factory cards", () => {
     expect(await screen.findByText(`· ${status}`)).toBeInTheDocument();
   });
 
-  it("unpin a proposal a newer one replaced, keeping an open edit to copy", async () => {
-    const server = serve();
-    const { client } = renderChat([said("u1"), replied("t1", proposalText())]);
-    const tray = await pinned();
-    fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
-    server.pending = [NEWER];
-    server.outcomes.set(PROPOSAL, "replaced");
-    await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
-    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
-    expect(stubs()).toEqual([]);
-    expect(await screen.findByText("· Replaced by a newer proposal")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy your edits" })).toBeInTheDocument();
-  });
+  it.each([
+    ["a newer one replaced", [NEWER], "replaced", "Replaced by a newer proposal", "Ship hourly."],
+    // Resolved by another server with no outcome on record: its state reads as not found.
+    ["left with no outcome on record", [], undefined, "No longer waiting", "Ship on Fridays."],
+  ])(
+    "unpin a proposal %s, keeping an open edit to copy",
+    async (_case, pending, outcome, label, goal) => {
+      const server = serve();
+      const { client } = renderChat([said("u1"), replied("t1", proposalText())]);
+      const tray = await pinned();
+      fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
+      fireEvent.change(
+        within(proposalCard(tray)).getByRole("textbox", { name: "Edited mandate" }),
+        { target: { value: `## Goals\n${goal}` } },
+      );
+      server.pending = [...pending];
+      if (outcome !== undefined) server.outcomes.set(PROPOSAL, outcome);
+      await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
+      await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+      expect(stubs()).toEqual([]);
+      const inline = proposalCard(document.body);
+      expect(await within(inline).findByText(`· ${label}`)).toBeInTheDocument();
+      fireEvent.click(within(inline).getByRole("button", { name: "Copy your edits" }));
+      expect(await within(inline).findByRole("button", { name: "Copied" })).toBeVisible();
+      expect(copyTextMock).toHaveBeenLastCalledWith(`## Goals\n${goal}`);
+    },
+  );
 
   it("unpin the team card with its X, remembered in this browser", async () => {
     serve({ pending: [] });
