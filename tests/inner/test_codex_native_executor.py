@@ -2519,7 +2519,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
 
         from omnigent.entities import Conversation
         from omnigent.factory.backlog import RoleBacklog
-        from omnigent.inner.native_attachments import framework_notices
+        from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
         from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
         from omnigent.server.schemas import SessionEventInput
         from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -2543,63 +2543,61 @@ def test_resize_notice_and_framework_context_preserve_native_input(
             True,
             time.time(),
         )
-        received = []
-
-        async def answer(request):
-            content = json.loads(request.content)["content"]
-            received.append(content)
-            events = [
-                event
-                async for event in executor.run_turn(
-                    [{"role": "user", "content": content}],
-                    [],
-                    "",
-                    config=ExecutorConfig(model="example-model"),
-                )
-            ]
-            failure = next((event for event in events if isinstance(event, ExecutorError)), None)
-            if failure is not None:
-                payload = {"type": "response.failed", "error": {"message": failure.message}}
-            else:
-                payload = {
-                    "type": "response.completed",
-                    "framework_context_injected": next(
-                        event for event in events if isinstance(event, TurnComplete)
-                    ).framework_context_injected,
-                }
-            return httpx.Response(
-                200,
-                text="data: " + json.dumps(payload) + "\n\n",
-                headers={"content-type": "text/event-stream"},
-            )
 
         async def retry():
+            adapter = ExecutorAdapter(executor_factory=lambda: executor)
+            app = adapter.build()
+            app.state.conversation_id = conversation.id
+            app.state.harness_auth_token = "spawn-token"
+            responses = []
+
+            async def capture(response):
+                await response.aread()
+                responses.append(response)
+
             body = SessionEventInput(
                 type="message",
                 data={"role": "user", "content": [{"type": "input_text", "text": "inspect this"}]},
             )
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(answer), base_url="http://runner"
-            ) as client:
-                with pytest.raises(HTTPException, match="Settings rejected"):
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://harness.example.test",
+                    headers={"Authorization": "Bearer spawn-token"},
+                    event_hooks={"response": [capture]},
+                ) as client:
+                    with pytest.raises(HTTPException) as rejected:
+                        await _forward_native_terminal_message(
+                            client,
+                            conversation.id,
+                            conversation,
+                            body,
+                            model_override="example-model",
+                            factory=SimpleNamespace(backlog=backlog),
+                            native_stream_recovery_supported=True,
+                        )
+                    assert rejected.value.status_code == 502
+                    failed = next(
+                        json.loads(line[5:])
+                        for line in responses[0].text.splitlines()
+                        if line.startswith("data: {") and '"response.failed"' in line
+                    )
+                    error = failed["response"]["error"]
+                    assert error["code"] == "codex_settings_update_failed"
+                    assert error["undelivered"] is True
+                    assert "Settings rejected" in error["message"]
                     await _forward_native_terminal_message(
                         client,
                         conversation.id,
                         conversation,
                         body,
+                        model_override="example-model",
                         factory=SimpleNamespace(backlog=backlog),
                         native_stream_recovery_supported=True,
                     )
-                await _forward_native_terminal_message(
-                    client,
-                    conversation.id,
-                    conversation,
-                    body,
-                    factory=SimpleNamespace(backlog=backlog),
-                    native_stream_recovery_supported=True,
-                )
-            assert framework_notices(received[0])
-            assert not framework_notices(received[1])
+            finally:
+                await adapter.on_shutdown()
+            assert all(not stall.noted_at for stall in backlog.stalls.values())
             assert rpc_order.count("thread/inject_items") == 1
             assert (
                 rpc_order.index("thread/inject_items")
@@ -4805,6 +4803,114 @@ async def test_transport_failure_keeps_native_work_running(
         await executor.interrupt_session("main")
         assert requests.count("turn/interrupt") == 1
         assert not native_running
+
+
+@pytest.mark.parametrize("context_failure", ["disconnected", "timeout"])
+async def test_context_transport_failure_preserves_active_turn_through_scaffold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_failure: str
+) -> None:
+    """Failed context delivery cannot cancel an independent turn or prevent a retry."""
+    import httpx
+
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.native_attachments import framework_text_notice_block
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    monkeypatch.setattr(codex_native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setenv(codex_native_executor.CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR, "conv_123")
+    requests = []
+    delivered = []
+    native_running = True
+    fail_context = True
+
+    async def handle(websocket: ServerConnection) -> None:
+        nonlocal native_running, fail_context
+        async for raw in websocket:
+            request = json.loads(raw)
+            if "id" not in request:
+                continue
+            method = request["method"]
+            requests.append(method)
+            if method == "thread/inject_items" and fail_context:
+                fail_context = False
+                if context_failure == "disconnected":
+                    websocket.transport.abort()
+                else:
+                    await websocket.wait_closed()
+                return
+            result = {}
+            if method == "turn/interrupt":
+                native_running = False
+            if method == "turn/steer":
+                assert request["params"]["expectedTurnId"] == "turn_active"
+                delivered.append(request["params"]["input"])
+                result = {"turnId": "turn_active"}
+            await websocket.send(json.dumps({"id": request["id"], "result": result}))
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        _start_state(tmp_path)
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        write_bridge_state(
+            tmp_path,
+            replace(
+                state,
+                socket_path=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+                active_turn_id="turn_active",
+            ),
+        )
+        adapter = ExecutorAdapter(
+            executor_factory=lambda: CodexNativeExecutor(bridge_dir=tmp_path)
+        )
+        app = adapter.build()
+        app.state.conversation_id = state.session_id
+        app.state.harness_auth_token = "spawn-token"
+        message = {
+            "type": "message",
+            "role": "user",
+            "model": "codex-native",
+            "content": [
+                framework_text_notice_block(RECOVERY_GUIDANCE),
+                {"type": "input_text", "text": "continue the work"},
+            ],
+        }
+        try:
+            async with (
+                asyncio.timeout(5),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://harness.example.test",
+                    headers={"Authorization": "Bearer spawn-token"},
+                ) as client,
+            ):
+                path = f"/v1/sessions/{state.session_id}/events"
+                response = await client.post(path, json=message)
+                assert response.status_code == 200, response.text
+                if adapter._abandoned_executor_cleanup is not None:
+                    await adapter._abandoned_executor_cleanup
+                assert native_running
+                assert "turn/interrupt" not in requests
+                assert not delivered
+                events = [
+                    json.loads(line[5:])
+                    for line in response.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                failed = next(event for event in events if event["type"] == "response.failed")
+                assert failed["response"]["error"]["undelivered"] is True
+                preserved = adapter._executor
+                assert preserved is not None
+
+                retry = await client.post(path, json=message)
+                assert retry.status_code == 200, retry.text
+                assert '"response.completed"' in retry.text, retry.text
+                assert delivered == [[{"type": "text", "text": "continue the work"}]]
+                assert "turn/start" not in requests
+                assert "turn/interrupt" not in requests
+                assert native_running
+                assert adapter._executor is preserved
+        finally:
+            await adapter.on_shutdown()
 
 
 def test_run_turn_leaves_non_connection_connect_failures_unclassified(

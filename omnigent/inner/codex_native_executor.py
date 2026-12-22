@@ -1808,24 +1808,34 @@ async def _inject_framework_context(
     if not notices:
         return False
     try:
-        await client.request(
-            "thread/inject_items",
-            {
-                "threadId": state.thread_id,
-                "items": [
-                    {
-                        "type": "message",
-                        "role": "developer",
-                        "content": [{"type": "input_text", "text": "\n\n".join(notices)}],
-                    }
-                ],
-            },
-        )
+        async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            await client.request(
+                "thread/inject_items",
+                {
+                    "threadId": state.thread_id,
+                    "items": [
+                        {
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{"type": "input_text", "text": "\n\n".join(notices)}],
+                        }
+                    ],
+                },
+            )
     except CodexAppServerResponseError as exc:
         _logger.warning(
             "Codex rejected framework context injection; continuing without it: %s", exc
         )
         return False
+    except (TimeoutError, OSError, RuntimeError, WebSocketException) as exc:
+        raise _CodexNativeInputUndelivered(
+            CodexStartupFailure(
+                message="Codex did not confirm this message's context, so the message "
+                "was not delivered.",
+                remediation="Send this message again.",
+            ),
+            preserve_session=True,
+        ) from exc
     return True
 
 
