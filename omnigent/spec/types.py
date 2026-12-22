@@ -819,6 +819,9 @@ class SandboxConfig:
         ``"docker"`` (default) or ``"podman"``.  Can also be set
         via the ``OMNIGENT_CONTAINER_RUNTIME`` environment variable;
         the constructor argument takes precedence.
+    :param uv_project: Operator-declared uv project directory for
+        tools with PEP 723 dependencies when their launcher is isolated
+        from the workspace, e.g. ``"/opt/agent-tools"``.
     """
 
     _ENV_VAR = "OMNIGENT_CONTAINER_RUNTIME"
@@ -828,6 +831,9 @@ class SandboxConfig:
     container_image: str | None = None
     docker_image: str | None = None
     container_runtime: Literal["docker", "podman"] | None = None
+    # Absolute uv project directory for PEP 723 tools under isolate_host_tool_processes,
+    # outside the agent workspace; ``None`` runs them with no project.
+    uv_project: str | None = None
 
     def __post_init__(self) -> None:
         if self.container_runtime is None:
@@ -1063,6 +1069,13 @@ class MCPServerConfig:
     # tools.timeout / tools.retry.
     timeout: int | None = None
     retry: RetryPolicy | None = None
+    # Stdio-only: an operator-declared working directory for the server process. For an isolated
+    # agent it must be absolute and outside the workspace; otherwise a relative path is taken from
+    # the workspace and ``~`` is expanded. ``None`` uses the runner's default.
+    cwd: str | None = None
+    # Set when a ``${VAR}`` in the URL's origin was expanded from the server
+    # environment, so summaries that hide endpoints omit the origin.
+    url_host_from_env: bool = field(default=False, repr=False, compare=False)
 
     def __repr__(self) -> str:
         """
@@ -1081,7 +1094,7 @@ class MCPServerConfig:
             f"url={self.url!r}, headers={redacted_headers!r}, "
             f"databricks_profile={self.databricks_profile!r}, "
             f"command={self.command!r}, args={self.args!r}, "
-            f"env={redacted_env!r}, "
+            f"env={redacted_env!r}, cwd={self.cwd!r}, "
             f"timeout={self.timeout!r}, retry={self.retry!r})"
         )
 
@@ -1683,8 +1696,35 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # Not read from YAML: the runner clears it when the server's memory backend
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
+    # Server-derived runtime choice; never read from agent YAML.
+    memory_opted_out: bool = False
+    memory_preference_available: bool = False
+    # The authored group before a temporary preference suppression.
+    memory_authored: bool | None = None
     agent_session_sharing: SharePolicy = SharePolicy.NONE
     source_rel_dir: str | None = field(default=None, compare=False)
+    # Not read from YAML: set on every nested sub-agent, which runs under its root agent's
+    # sandbox, to the root's ``os_env``, so host tool isolation follows the root.
+    host_tools_sub_agent: bool = field(default=False, compare=False, repr=False)
+    host_tools_root_os_env: OSEnvSpec | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Stamp nested sub-agents with this agent's root ``os_env``.
+
+        Sub-agents are built before their parent, so each parent re-stamps its whole subtree; the
+        outermost agent's pass is the one that stays. A sub-agent added to ``sub_agents`` later is
+        not stamped and decides from its own ``os_env``.
+        """
+        root_os_env = self.host_tools_root_os_env if self.host_tools_sub_agent else self.os_env
+        stack, seen = list(self.sub_agents), {id(self)}
+        while stack:
+            sub_agent = stack.pop()
+            if id(sub_agent) in seen or not isinstance(sub_agent, AgentSpec):
+                continue
+            seen.add(id(sub_agent))
+            sub_agent.host_tools_sub_agent = True
+            sub_agent.host_tools_root_os_env = root_os_env
+            stack.extend(sub_agent.sub_agents)
 
     @property
     def loads_user_settings(self) -> bool:

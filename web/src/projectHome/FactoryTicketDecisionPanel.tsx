@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { writeErrorMessage, type IdentityPage, type TicketAsk } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession } from "./FactoryTicketRoles";
 import {
@@ -24,6 +25,7 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
+const NO_PULL_REQUESTS: LoadedTicketPullRequests = { urls: [], complete: false };
 /** The server keeps at most this many code points of a question (`ASK_QUESTION_MAX_CHARS`). */
 const STORED_QUESTION_LIMIT = 500;
 
@@ -41,24 +43,29 @@ function FoldedQuestion({
   stored,
   whole,
   cut,
+  reachesStoredEnd = true,
   render,
 }: {
   stored: string;
   whole: string | null;
   /** Whether the server's copy reached its limit, so the question may continue. */
   cut: boolean;
-  render: (text: string) => ReactNode;
+  /** Whether the shown stem kept the stored copy's final line. */
+  reachesStoredEnd?: boolean;
+  render: (text: string, incompleteAt: number | undefined) => ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
   const more = whole !== null ? whole !== stored : cut;
   const shown =
     expanded && whole !== null ? whole : more && !expanded && stored ? `${stored}…` : stored;
+  const incompleteAt =
+    cut && reachesStoredEnd && !(expanded && whole !== null) ? stored.length : undefined;
   return (
     <div className="flex flex-col items-start gap-1">
       {/* Remounts on each toggle, so the longer text doesn't linger after Show less. */}
       <div id={contentId} key={expanded ? "whole" : "stored"} className="w-full min-w-0">
-        {render(shown)}
+        {render(shown, incompleteAt)}
         {expanded && whole === null && (
           <p className="mt-1 text-xs text-muted-foreground">
             The rest of this question hasn’t loaded here. See the full ask below.
@@ -102,6 +109,36 @@ function SeeFullAsk({
   );
 }
 
+/** The highlighted card for something the ticket needs from a person, titled by its need. */
+export function TicketAttentionCard({
+  title,
+  testId,
+  className,
+  children,
+}: {
+  title: string;
+  testId?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      aria-label={title}
+      data-testid={testId}
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10",
+        className,
+      )}
+    >
+      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
+        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
+        {title}
+      </p>
+      {children}
+    </section>
+  );
+}
+
 function askerName(
   ask: TicketAsk,
   identities: IdentityPage | undefined,
@@ -121,10 +158,14 @@ export function FactoryTicketDecision({
   canAnswer,
   answer,
   onReply,
+  children,
+  hasSignableApproval = false,
   askText = null,
   onShowAsk,
+  linkedPullRequests = NO_PULL_REQUESTS,
 }: {
   ask: TicketAsk;
+  linkedPullRequests?: LoadedTicketPullRequests;
   viewerId: string | null;
   identities: IdentityPage | undefined;
   /** Whether the viewer may comment, which is how an answer is posted. */
@@ -132,6 +173,10 @@ export function FactoryTicketDecision({
   answer: UseMutationResult<unknown, Error, string>;
   /** Takes the viewer to the comment box, where a reply in their own words answers it too. */
   onReply?: () => void;
+  /** Pending formal sign-off rows, composed into the ask card by the ticket heading. */
+  children?: ReactNode;
+  /** A pending formal approval can need this viewer even when the ask names someone else. */
+  hasSignableApproval?: boolean;
   /** The whole text of the comment that raised the ask, once the timeline has loaded it. */
   askText?: string | null;
   /** Scrolls the timeline to the ask's comment and highlights it. */
@@ -147,36 +192,12 @@ export function FactoryTicketDecision({
   // Measured on the server's copy as stored, before trimming or removing choice lines.
   const cut = codePointLength(ask.question ?? "") >= STORED_QUESTION_LIMIT;
   const isQuestion = ask.reason === QUESTION_REASON;
-  const title = askAttentionText(ask, viewerId);
+  const title = hasSignableApproval ? "Your sign-off is needed" : askAttentionText(ask, viewerId);
   const position = typeof ask.position === "number" ? ask.position : null;
   const seeFullAsk = position !== null && onShowAsk && (
     <SeeFullAsk position={position} onShowAsk={onShowAsk} />
   );
-  if (audience.kind !== "you") {
-    return (
-      <section
-        aria-label={title}
-        data-testid="factory-ticket-waiting"
-        className="flex flex-col gap-3 rounded-lg border border-border bg-muted/40 p-3"
-      >
-        <p className="flex items-start gap-2 text-sm font-semibold">
-          <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-          {title}
-        </p>
-        {question && (
-          <FoldedQuestion
-            key={askKey}
-            stored={question}
-            whole={askText}
-            cut={cut}
-            render={(text) => <p className="text-sm whitespace-pre-wrap">{text}</p>}
-          />
-        )}
-        {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
-        {seeFullAsk}
-      </section>
-    );
-  }
+  const needsViewer = audience.kind === "you";
   const asker = askerName(ask, identities, viewerId);
   // The people the question waits on, never its asker; the title says it when that's only you.
   const responders = (ask.responders ?? []).filter((id) => id !== ask.raised_by_user_id);
@@ -186,8 +207,8 @@ export function FactoryTicketDecision({
       : NAME_LIST.format(responders.map((id) => personLabel(id, viewerId)));
   // A sign-off ask is answered by adding its label, so its choices aren't buttons here;
   // someone who can't answer keeps the choices in the question.
-  const options = isQuestion && canAnswer ? decisionOptions(question) : [];
-  const recommendation = askRecommendation(question, options);
+  const options = needsViewer && isQuestion && canAnswer ? decisionOptions(question) : [];
+  const recommendation = needsViewer ? askRecommendation(question, options) : null;
   const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
   // The whole ask hides only the exact lines the buttons were built from, so a choice that
   // continues past the stored cut, or a later line repeating a choice, stays readable.
@@ -201,15 +222,12 @@ export function FactoryTicketDecision({
           options.length > 0 ? choiceLines(question) : [],
         );
   return (
-    <section
-      aria-label={title}
-      data-testid="factory-ticket-decision"
-      className="flex flex-col gap-3 rounded-lg border border-brand-accent/50 bg-brand-accent/[0.06] p-3 dark:bg-brand-accent/10"
+    <TicketAttentionCard
+      title={title}
+      testId={
+        needsViewer || hasSignableApproval ? "factory-ticket-decision" : "factory-ticket-waiting"
+      }
     >
-      <p className="flex items-start gap-2 text-sm font-semibold text-brand-accent">
-        <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
-        {title}
-      </p>
       <p className="text-xs text-muted-foreground">
         {asker && `From ${asker}`}
         {forWhom && `${asker ? ", for" : "For"} ${forWhom}`}
@@ -226,13 +244,20 @@ export function FactoryTicketDecision({
         stored={stem}
         whole={wholeStem}
         cut={cut}
-        render={(text) =>
+        reachesStoredEnd={stem.split("\n").at(-1)?.trim() === question.split("\n").at(-1)?.trim()}
+        render={(text, incompleteAt) =>
           text ? (
-            <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
+            <TicketMarkdown
+              linkedPullRequests={linkedPullRequests}
+              incompleteAt={incompleteAt}
+              className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium"
+            >
               {text}
             </TicketMarkdown>
           ) : (
-            <p className="text-sm font-medium">This ticket needs your response.</p>
+            <p className="text-sm font-medium">
+              {needsViewer ? "This ticket needs your response." : "This ticket needs a response."}
+            </p>
           )
         }
       />
@@ -244,7 +269,7 @@ export function FactoryTicketDecision({
       {!isQuestion && (
         <p className="text-sm text-muted-foreground">Required sign-off: {ask.reason}</p>
       )}
-      {!canAnswer && (
+      {needsViewer && !canAnswer && (
         <p className="text-sm text-muted-foreground">
           Answering needs Editor access to this project.
         </p>
@@ -289,17 +314,24 @@ export function FactoryTicketDecision({
           })}
         </div>
       )}
-      {canAnswer && isQuestion && onReply && !answered && (
-        <Button
-          type="button"
-          variant="link"
-          size="sm"
-          className="h-auto self-start px-0 text-muted-foreground hover:text-foreground"
-          onClick={onReply}
-        >
-          {options.length > 0 ? "Or reply in your own words" : "Reply in your own words"}
-        </Button>
+      {needsViewer && canAnswer && isQuestion && onReply && !answered && (
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant={options.length > 0 ? "link" : "default"}
+            size="sm"
+            className={
+              options.length > 0
+                ? "h-auto px-0 text-muted-foreground hover:text-foreground"
+                : undefined
+            }
+            onClick={onReply}
+          >
+            {options.length > 0 ? "Or reply in your own words" : "Reply"}
+          </Button>
+        </div>
       )}
+      {children}
       {seeFullAsk}
       {answered && (
         <p role="status" className="text-sm text-muted-foreground">
@@ -311,6 +343,6 @@ export function FactoryTicketDecision({
           {writeErrorMessage(answer.error)}
         </p>
       )}
-    </section>
+    </TicketAttentionCard>
   );
 }

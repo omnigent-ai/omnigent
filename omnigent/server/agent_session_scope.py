@@ -19,6 +19,7 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
@@ -43,6 +44,9 @@ SESSION_SCOPE_LABEL_KEYS = (
     _TURN_LEVEL_CAP_LABEL,
 )
 SessionOperation = Literal["read", "change", "own"]
+# Where a request keeps its resolved agent origins.
+_SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
+_EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,18 @@ class AgentSessionScope:
             chain.append(parent)
         return chain
 
+    def filed_project(self, session_id: str, *, loaded: Any = None) -> tuple[bool, str | None]:
+        """Return whether *session_id*'s parents resolve, and the nearest project filing it.
+
+        *loaded* is the session already read with its lineage labels, to skip a reread.
+        """
+        cache: dict[str, Any] = {}
+        session = loaded if loaded is not None else self._get(session_id, cache)
+        lineage = self._lineage(session, cache) if session is not None else None
+        if lineage is None:
+            return False, None
+        return True, next((item.project_id for item in lineage if item.project_id), None)
+
     def _calling_sessions(self, connection: HTTPConnection, cache: dict[str, Any]) -> list[Any]:
         origin = resolve_agent_origin(
             connection,
@@ -122,12 +138,37 @@ class AgentSessionScope:
         ]
 
     def source(
-        self, connection: HTTPConnection, cache: dict[str, Any] | None = None
+        self,
+        connection: HTTPConnection,
+        cache: dict[str, Any] | None = None,
+        *,
+        fresh: bool = False,
+        include_unfiled: bool = False,
     ) -> AgentSource | None:
-        """Return origins; None means a human, Factory off, or verified unfiled origins."""
+        """Return origins; None means a human, Factory off, or verified unfiled origins.
+
+        HTTP handlers reuse origins, including unfiled ones. Stream events request fresh
+        origins, as WebSockets do, since filing can change while a connection is open.
+        Set include_unfiled to retain verified origins that have no project.
+        """
         if not agent_scope_enabled(connection):
             return None
-        cache = {} if cache is None else cache
+        keep = connection.scope.get("type") == "http" and not fresh
+        if keep and _SOURCE_SCOPE_KEY in connection.scope:
+            result = connection.scope[_SOURCE_SCOPE_KEY]
+        else:
+            result = self._source(connection, {} if cache is None else cache)
+            if keep:
+                connection.scope[_SOURCE_SCOPE_KEY] = result
+        if (
+            not include_unfiled
+            and result.sessions
+            and all(project is None for _, project in result.sessions)
+        ):
+            return None
+        return result
+
+    def _source(self, connection: HTTPConnection, cache: dict[str, Any]) -> AgentSource:
         sessions = self._calling_sessions(connection, cache)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
@@ -137,8 +178,6 @@ class AgentSessionScope:
             filed.append(
                 (session.id, next((item.project_id for item in lineage if item.project_id), None))
             )
-        if filed and all(project is None for _, project in filed):
-            return None
         return AgentSource(tuple(filed))
 
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
@@ -187,16 +226,22 @@ class AgentSessionScope:
         )
 
     def require(
-        self, connection: HTTPConnection, session_id: str, operation: SessionOperation = "change"
+        self,
+        connection: HTTPConnection,
+        session_id: str,
+        operation: SessionOperation = "change",
+        *,
+        fresh_source: bool = False,
     ) -> None:
         """Check a path or secondary session reference before any side effect."""
         if not agent_scope_enabled(connection):
             return
-        cache: dict[str, Any] = {}
+        ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
+        cache: dict[str, Any] = {} if ancestry is None else ancestry
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache):
             return
-        source = self.source(connection, cache)
+        source = self.source(connection, cache, fresh=fresh_source)
         if source is None:
             return
         if target is None:
@@ -211,6 +256,7 @@ class AgentSessionScope:
             self._conversations,
             conversation=target,
             label_keys=(),
+            ancestry=ancestry,
         ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if operation == "read":
@@ -456,7 +502,13 @@ class AgentSessionScope:
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"
             if method == "POST" and path.endswith(
-                ("/mcp", "/policies/evaluate", "/hooks/route-turn", "/recovery/admit")
+                (
+                    "/mcp",
+                    f"/mcp{PI_ASK_MCP_PATH_SUFFIX}",
+                    "/policies/evaluate",
+                    "/hooks/route-turn",
+                    "/recovery/admit",
+                )
             ):
                 operation = "own"
             elif connection.scope["type"] == "websocket":
@@ -515,13 +567,21 @@ async def visible_sessions(
 
 
 async def require_session_scope(
-    connection: Any, session_id: str, operation: SessionOperation = "change"
+    connection: Any,
+    session_id: str,
+    operation: SessionOperation = "change",
+    *,
+    fresh_source: bool = False,
 ) -> None:
     """Apply the same policy to session IDs that are not in a route's path."""
     if agent_scope_enabled(connection):
         connection = _scope_connection(connection)
         await asyncio.to_thread(
-            connection.app.state.agent_session_scope.require, connection, session_id, operation
+            connection.app.state.agent_session_scope.require,
+            connection,
+            session_id,
+            operation,
+            fresh_source=fresh_source,
         )
 
 
@@ -558,6 +618,8 @@ async def scope_session_create(connection: HTTPConnection, body: Any) -> None:
         if not explicit_project:
             # Execution children follow their parent's filing when it changes.
             if body.parent_session_id:
+                # Keep the resolved scope for launch defaults without filing the child.
+                connection.state.child_project_id = body.project_id
                 body.project_id = None
             body.model_fields_set.discard("project_id")
 
@@ -578,10 +640,19 @@ def _scope_connection(context: Any) -> HTTPConnection:
     )
 
 
-async def require_session_events(connection: Any, session_id: str, events: Sequence[Any]) -> None:
-    """Check parsed events at both the HTTP and internal dispatch boundaries."""
+async def require_session_events(
+    connection: Any,
+    session_id: str,
+    events: Sequence[Any],
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> None:
+    """Check parsed events, optionally reusing rows loaded with SESSION_SCOPE_LABEL_KEYS."""
     if agent_scope_enabled(connection):
         connection = _scope_connection(connection)
+        if ancestry is not None:
+            # Keep these rows local to this check, even when a retry uses the same request.
+            connection = HTTPConnection({**connection.scope, _EVENT_ANCESTRY_KEY: ancestry})
         await asyncio.to_thread(
             connection.app.state.agent_session_scope.require_events, connection, session_id, events
         )

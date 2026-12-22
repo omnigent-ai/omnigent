@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
+import functools
 import logging
 import math
 import os
@@ -23,6 +25,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.errors import ErrorCode
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
@@ -91,6 +94,30 @@ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
 SUBAGENT_DISPATCH_ID_LABEL_KEY = "omnigent.subagent.dispatch_id"
 SUBAGENT_DELIVERED_ID_LABEL_KEY = "omnigent.subagent.delivered_id"
 
+# ``data.origin`` of a deferred wake that names its
+# actor. The server records such a wake as a notice, without running it, once that actor
+# can no longer edit the session, and answers with ``DEFERRED_WAKE_NOT_RUN_KEY`` set.
+DEFERRED_WAKE_ORIGIN = "deferred_wake"
+DEFERRED_WAKE_NOT_RUN_KEY = "actor_without_edit"
+
+
+class WakeOutcome(enum.Enum):
+    """How the server answered a wake POST."""
+
+    DELIVERED = "delivered"
+    # Recorded as a notice and not run: the actor it names can no longer edit the session.
+    NOT_RUN = "not_run"
+    FAILED = "failed"
+
+
+def wake_response_not_run(resp: httpx.Response) -> bool:
+    """Whether the server recorded a deferred wake as a notice instead of running it."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get(DEFERRED_WAKE_NOT_RUN_KEY) is True
+
 
 # Bounded retry budget for the sub-agent wake POST. The wake is the sole
 # delivery signal for the last child of a fan-out, and Omnigent routinely
@@ -104,6 +131,11 @@ _WAKE_POST_RETRY_MAX_DELAY_S = 4.0
 # 4xx statuses that are transient and worth retrying (mirrors the forwarder's
 # classification): everything else in 4xx is a permanent client-side rejection.
 _WAKE_POST_TRANSIENT_4XX = frozenset({408, 409, 425, 429})
+
+# A wake is an automated caller, so it waits out a 429 for up to two minutes (contract
+# v1.1 gives automated callers 60-120 s): Retry-After as a floor, a jittered backoff,
+# and the same stable_id on every send, so a short limit never strands the parent.
+_WAKE_POST_RATE_LIMIT_BUDGET_S = 120.0
 
 
 @dataclasses.dataclass
@@ -1346,6 +1378,12 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
         # Transport failure — the POST may never have reached Omnigent.
         return True
     status_code = exc.response.status_code
+    if status_code == 409:
+        try:
+            if exc.response.json().get("error", {}).get("code") == ErrorCode.MANAGED_LAUNCH_FAILED:
+                return False
+        except (ValueError, AttributeError):
+            pass
     if status_code >= 500:
         return True
     return status_code in _WAKE_POST_TRANSIENT_4XX
@@ -1360,6 +1398,26 @@ async def _deliver_subagent_wake_post(
     stable_id: str | None = None,
 ) -> bool:
     """
+    POST a sub-agent wake notice; see :func:`_post_subagent_wake`.
+
+    :returns: ``True`` unless every attempt failed; a wake recorded as not run
+        counts as delivered, so it is never resent.
+    """
+    outcome = await _post_subagent_wake(
+        server_client, parent_id, notice, created_by=created_by, stable_id=stable_id
+    )
+    return outcome is not WakeOutcome.FAILED
+
+
+async def _post_subagent_wake(
+    server_client: httpx.AsyncClient,
+    parent_id: str,
+    notice: str,
+    *,
+    created_by: str | None = None,
+    stable_id: str | None = None,
+) -> WakeOutcome:
+    """
     POST a sub-agent wake notice with a bounded retry on transient failure.
 
     httpx does not raise on a non-2xx response, so a real 503
@@ -1369,6 +1427,8 @@ async def _deliver_subagent_wake_post(
     retries transient failures up to :data:`_WAKE_POST_MAX_ATTEMPTS` with
     exponential backoff, because the wake is the sole delivery signal for
     the last child of a fan-out. Permanent 4xx rejections stop immediately.
+    A 429 is waited out first, for up to :data:`_WAKE_POST_RATE_LIMIT_BUDGET_S`,
+    and one that outlasts that wait fails without further retries.
 
     :param server_client: Omnigent HTTP client for the runner subprocess.
     :param parent_id: Parent session to wake, e.g. ``"conv_parent123"``.
@@ -1377,44 +1437,71 @@ async def _deliver_subagent_wake_post(
         turn, if known.
     :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
         one identity is allocated for this call's retry loop.
-    :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
-        failed (transport error, timeout, or non-2xx response).
+    :returns: ``DELIVERED`` if a 2xx was confirmed, ``NOT_RUN`` if the server
+        recorded the wake as a notice because its actor lost edit access, and
+        ``FAILED`` if every attempt failed (transport error, timeout, or non-2xx
+        response).
     """
+    from omnigent.util.http_retry import wait_out_rate_limits
+
     stable_id = stable_id or uuid.uuid4().hex
     attribution_created_by = created_by
     for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
         try:
-            resp = await server_client.post(
-                f"/v1/sessions/{parent_id}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "stable_id": stable_id,
-                        "content": [{"type": "input_text", "text": notice}],
+            # A 429 comes before the server parks the POST at an ASK gate, so
+            # re-sending the same stable_id can't raise a second approval card.
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.post,
+                    f"/v1/sessions/{parent_id}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "stable_id": stable_id,
+                            "content": [{"type": "input_text", "text": notice}],
+                            **(
+                                {"origin": DEFERRED_WAKE_ORIGIN}
+                                if attribution_created_by is not None
+                                else {}
+                            ),
+                        },
+                        **(
+                            {"created_by": attribution_created_by}
+                            if attribution_created_by is not None
+                            else {}
+                        ),
                     },
-                    **(
-                        {"created_by": attribution_created_by}
-                        if attribution_created_by is not None
-                        else {}
-                    ),
-                },
-                # The server gates this injected wake at the parent's REQUEST
-                # phase, which can PARK on a human ASK (e.g. session_cost_budget)
-                # for up to the deciding policy's ``ask_timeout`` (default one
-                # day). A 30s read budget severed that park after 30s → the
-                # TimeoutError below retried → each retry re-posted the notice
-                # and parked ANOTHER gate → duplicate approval cards, and the
-                # gate never cleanly blocked. Hold the read budget at one day so
-                # this POST waits for the real verdict (one held connection, one
-                # card); fast connect so an unreachable parent runner still
-                # fails out into the bounded retry below.
-                timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                    # The server gates this injected wake at the parent's REQUEST
+                    # phase, which can PARK on a human ASK (e.g. session_cost_budget)
+                    # for up to the deciding policy's ``ask_timeout`` (default one
+                    # day). A 30s read budget severed that park after 30s → the
+                    # TimeoutError below retried → each retry re-posted the notice
+                    # and parked ANOTHER gate → duplicate approval cards, and the
+                    # gate never cleanly blocked. Hold the read budget at one day so
+                    # this POST waits for the real verdict (one held connection, one
+                    # card); fast connect so an unreachable parent runner still
+                    # fails out into the bounded retry below.
+                    timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                ),
+                budget_s=_WAKE_POST_RATE_LIMIT_BUDGET_S,
             )
+            if resp.status_code == 429:
+                # Still rate limited after the whole wait: the bounded retries
+                # below are for 5xx and transport failures, not to stack on it.
+                _logger.debug(
+                    "Sub-agent wake POST for parent=%s still rate limited after %.0fs",
+                    parent_id,
+                    _WAKE_POST_RATE_LIMIT_BUDGET_S,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+                return WakeOutcome.FAILED
             # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
             # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
-            return True
+            if attribution_created_by is not None and wake_response_not_run(resp):
+                return WakeOutcome.NOT_RUN
+            return WakeOutcome.DELIVERED
         except (TimeoutError, httpx.HTTPError) as exc:
             if (
                 attribution_created_by is not None
@@ -1441,13 +1528,13 @@ async def _deliver_subagent_wake_post(
                 extra={"session_id": runner_primary_session_id()},
             )
             if last_attempt or not retryable:
-                return False
+                return WakeOutcome.FAILED
             delay_s = min(
                 _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
                 _WAKE_POST_RETRY_MAX_DELAY_S,
             )
             await _wake_retry_sleep(delay_s)
-    return False
+    return WakeOutcome.FAILED
 
 
 def _subagent_delivery_not_confirmed_response(

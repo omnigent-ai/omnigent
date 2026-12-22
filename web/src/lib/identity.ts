@@ -36,7 +36,7 @@ import {
   isHostRoutingEnabled,
   type UploadProgressListener,
 } from "./host";
-import { clientRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
+import { clientRoutingKey, projectRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
 import {
   clearHostKeyless,
   getSessionHost,
@@ -711,12 +711,13 @@ export interface AuthenticatedRequestInit extends RequestInit {
    */
   retryRateLimited?: boolean;
   /**
-   * What this write replaces, such as `session:<id>:title`. A newer write with
-   * the same key supersedes this one while it waits out a rate limit, since its
-   * retry would land after the newer write and undo it; this one then rejects
-   * with a superseded-write error. A write without a key retries on its own.
+   * What this write replaces, such as `session:<id>:title`, or one key per field
+   * when it sets several. A newer write sharing any key supersedes this one while
+   * it waits out a rate limit, since its retry would land after the newer write and
+   * undo it; this one then rejects with a superseded-write error. A write without a
+   * key retries on its own.
    */
-  replaces?: string;
+  replaces?: string | readonly string[];
 }
 
 export async function authenticatedFetch(
@@ -728,19 +729,35 @@ export async function authenticatedFetch(
   const method = (options?.method ?? "GET").toUpperCase();
   const retries = options?.retryRateLimited === true && method !== "GET" && method !== "HEAD";
   if (!retries) return send();
-  const key = options?.replaces;
-  if (key === undefined) return sendRetryingRateLimits(send, options?.signal, null);
-  // This write replaces what an older one with the same key set: if that one is still
+  const replaces = options?.replaces;
+  const keys = replaces === undefined ? [] : typeof replaces === "string" ? [replaces] : replaces;
+  if (keys.length === 0) return sendRetryingRateLimits(send, options?.signal, null);
+  // This write replaces what an older one sharing a key set: if that one is still
   // retrying, its retry would land after this write and undo it.
   replacementSeq += 1;
-  const write = { key, seq: replacementSeq };
-  latestReplacements.set(key, write.seq);
-  waitingReplacements.get(key)?.abort(supersededWriteError());
+  const write = { keys, seq: replacementSeq };
+  for (const key of keys) {
+    latestReplacements.set(key, write.seq);
+    waitingReplacements.get(key)?.abort(supersededWriteError());
+  }
   try {
     return await sendRetryingRateLimits(send, options?.signal, write);
   } finally {
-    if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+    for (const key of keys) {
+      if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+    }
   }
+}
+
+/** A write that names what it replaces, by key, and its place among such writes. */
+interface ReplacementWrite {
+  keys: readonly string[];
+  seq: number;
+}
+
+/** Whether a newer write sharing one of its keys has gone out since *write*. */
+function isReplaced(write: ReplacementWrite): boolean {
+  return write.keys.some((key) => latestReplacements.get(key) !== write.seq);
 }
 
 /** The latest replacement write sent for each key, by its sequence number. */
@@ -753,7 +770,7 @@ let replacementSeq = 0;
 async function sendRetryingRateLimits(
   send: () => Promise<Response>,
   signal: AbortSignal | null | undefined,
-  write: { key: string; seq: number } | null,
+  write: ReplacementWrite | null,
 ): Promise<Response> {
   let response = await send();
   const since = Date.now();
@@ -777,10 +794,10 @@ async function sendRetryingRateLimits(
  */
 async function sendRetry(
   send: () => Promise<Response>,
-  write: { key: string; seq: number } | null,
+  write: ReplacementWrite | null,
 ): Promise<Response> {
   if (write === null) return send();
-  const superseded = () => latestReplacements.get(write.key) !== write.seq;
+  const superseded = () => isReplaced(write);
   let response: Response;
   try {
     response = await send();
@@ -794,13 +811,13 @@ async function sendRetry(
 }
 
 /**
- * Wait for a write's next retry. A newer write of the same fields stops the
+ * Wait for a write's next retry. A newer write sharing one of its keys stops the
  * wait (see `authenticatedFetch`), rejecting with a superseded-write error.
  *
  * @returns `false` when the minute's budget ends the retries.
  */
 async function waitToRetry(
-  write: { key: string; seq: number } | null,
+  write: ReplacementWrite | null,
   since: number,
   retry: number,
   retryAfterMs: number | null,
@@ -809,18 +826,20 @@ async function waitToRetry(
   if (write === null) return waitOutRateLimitWindow(since, retry, retryAfterMs, [signal]);
   // Superseded while its last try was in flight: don't take the newer write's place as the
   // one waiting, or a write after that would stop this one instead of the newer.
-  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  if (isReplaced(write)) throw supersededWriteError();
   const waiting = new AbortController();
-  waitingReplacements.set(write.key, waiting);
+  for (const key of write.keys) waitingReplacements.set(key, waiting);
   let more: boolean;
   try {
     more = await waitOutRateLimitWindow(since, retry, retryAfterMs, [signal, waiting.signal]);
   } finally {
-    if (waitingReplacements.get(write.key) === waiting) waitingReplacements.delete(write.key);
+    for (const key of write.keys) {
+      if (waitingReplacements.get(key) === waiting) waitingReplacements.delete(key);
+    }
   }
   // One that went out while this one's last try was in flight replaces it too, even when
   // the budget would end the retries: giving up with a 429 would roll back the newer write.
-  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  if (isReplaced(write)) throw supersededWriteError();
   return more;
 }
 
@@ -956,8 +975,8 @@ async function fetchWithIdentity(
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
   let unkeyed = false;
-  // Names no host (lists, probes, discovery writes). It is keyed by the modal
-  // host, and a wrong_replica reply to it is returned as-is.
+  // Session-plane writes announce projects_changed in-process to the updates socket.
+  // A wrong_replica reply to either is returned as-is.
   let hostless = false;
   const callerKeyed = headers.has(SLICE_KEY_HEADER);
   if (!callerKeyed && isHostRoutingEnabled()) {
@@ -985,7 +1004,7 @@ async function fetchWithIdentity(
     } else if (derivedHostId) {
       unkeyed = true;
     } else if (hostless) {
-      headers.set(SLICE_KEY_HEADER, updatesRoutingKey());
+      headers.set(SLICE_KEY_HEADER, projectRoutingKey(url, init.method) ?? updatesRoutingKey());
     } else if (!headers.has(SLICE_KEY_HEADER)) {
       headers.set(SLICE_KEY_HEADER, clientRoutingKey());
     }
@@ -1119,11 +1138,13 @@ async function fetchWithIdentity(
     isHostKeyless(derivedHostId) &&
     (await _isWrongReplica(res))
   ) {
-    // We sent this keyless BECAUSE the host was demoted, yet it still came back
-    // wrong_replica — so keying was not the problem (e.g. the host re-registered
-    // keyed after a CLI upgrade). Clear the demotion so the next request
-    // re-evaluates by trying keyed again.
+    // Keyless was the demoted host's route and still missed, so keying is the fix
+    // (e.g. it re-registered keyed). Clear the demotion and re-send THIS request
+    // once keyed; a keyed miss is returned as-is.
     clearHostKeyless(derivedHostId);
+    const keyedHeaders = new Headers(headers);
+    keyedHeaders.set(SLICE_KEY_HEADER, derivedHostId);
+    res = await retryAttempt({ ...init, headers: keyedHeaders, cache: "no-store" }, {});
   }
 
   if (

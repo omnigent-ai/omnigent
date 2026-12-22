@@ -1,6 +1,6 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
-import { authenticatedFetch } from "./identity";
+import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
@@ -9,6 +9,7 @@ import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
+import { partitionProposals } from "./mandateProposals";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -39,21 +40,53 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
-/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface ApprovalLabelFilter {
+  key: string;
+  value?: string | null;
+  exclude?: boolean;
+}
+
+/** Filters within a condition must all match. */
+export interface ApprovalCondition {
+  no_kind?: boolean;
+  kinds: string[];
+  risk: boolean | null;
+  labels?: ApprovalLabelFilter[];
+  requester: "any" | "owner" | "non_owner" | "external";
+}
+export interface Approvers {
+  roles: ("owner" | "manager" | "editor")[];
+  members: string[];
+  revision?: string;
+}
+
+export const approverRoles = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+
+export function approverNames({ roles, members }: Approvers) {
+  return [...roles.map((role) => approverRoles[role]), ...members.map((id) => "@" + id)];
+}
+
+export function describeApprovers(approvers: Approvers) {
+  return approverNames(approvers).join(", ");
+}
+
+export interface ApprovalRule {
+  approvers?: Approvers;
+  key: string;
+  name: string;
+  enabled: boolean;
+  required: boolean;
+  ask_at?: "start" | "completion";
+  when: ApprovalCondition[];
+}
 export interface FactoryWorkRules {
+  approvals?: ApprovalRule[];
   format: number;
   kinds: {
     id: string;
     name: string;
-    file_by?: string;
     start?: { instructions?: string };
-    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
   }[];
-}
-
-export interface FactoryLandingProfile {
-  allowed: boolean;
-  requires: string[];
 }
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
@@ -71,6 +104,13 @@ export interface FactorySettings {
   review_stage?: string | null;
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
+  work_rules_fingerprint?: string;
+  software_template?: FactoryWorkRules;
+  approval_delegation?: boolean;
+  approval_label_filters?: boolean;
+  approval_limits?: { ordinary: number; confirmation_key: string };
+  kind_limit_reached?: boolean;
+  kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -86,7 +126,7 @@ export interface FactorySettings {
    */
   ticket_filter_groups?: string[];
   /**
-   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Most helper sessions a role is asked to run at once, from 1 to 1000; 10 until set.
    * Returned only for a project with Factory on, and omitted by older servers.
    */
   max_concurrent_helpers?: number;
@@ -230,138 +270,6 @@ export function formatUtcDay(day: number): string {
   return new Date(day * 86_400_000).toISOString().slice(0, 10);
 }
 
-/** Counts of surviving usage events, rather than unique people or completed work. */
-export interface FactoryTelemetry {
-  object: "project.telemetry";
-  project_id: string;
-  first_day: number;
-  last_day: number;
-  counts: Record<string, number>;
-  by_day: { day: number; counts: Record<string, number> }[];
-  approximate: boolean;
-  reasons: string[];
-}
-
-export type FactoryKpiValueStatus = "met" | "missed" | "no_data" | "unavailable" | "not_measured";
-
-export interface FactoryKpiValuePoint {
-  day: number;
-  value: number | null;
-}
-
-/** Values and target results are computed by the server for completed UTC days. */
-export interface FactoryKpiValue {
-  name: string;
-  why: string;
-  metric: string;
-  target: number | null;
-  direction: "at_least" | "at_most" | null;
-  not_measured_reason: string | null;
-  value: number | null;
-  sample_size: number | null;
-  status: FactoryKpiValueStatus;
-  unavailable_reason: string | null;
-  by_day: FactoryKpiValuePoint[];
-  trend: {
-    first_day: number;
-    last_day: number;
-    value: number | null;
-    sample_size: number | null;
-    status: FactoryKpiValueStatus;
-    by_day: FactoryKpiValuePoint[];
-  } | null;
-}
-
-export interface FactoryKpiValues {
-  revision: number | null;
-  readable?: boolean;
-  unreadable_reason?: string | null;
-  first_day: number;
-  last_day: number;
-  kpis: FactoryKpiValue[];
-  approximate: boolean;
-  approximation_reasons: string[];
-  partial: boolean;
-  skipped: number;
-  skipped_by_source: Record<string, number>;
-  /** On a role's read, how its values are attributed; null or absent for the project's. */
-  role_scope?: string | null;
-}
-
-export interface FactoryMergedPr {
-  v: 1;
-  url: string;
-  merged_at: number | null;
-  session_id: string | null;
-  ticket_ids: string[];
-  ticket_count: number;
-}
-
-export interface FactoryPrRefresh {
-  complete: boolean;
-  building?: boolean;
-  generation?: string | null;
-  refreshed_at?: number | null;
-  count?: number | null;
-  skipped_invalid_urls?: number | null;
-}
-
-export interface FactoryPrBuild extends FactoryPrRefresh {
-  building: boolean;
-  progress: { phase: string; sources_read: number } | null;
-}
-
-export interface FactoryMetricPage<T> {
-  items: T[];
-  next_cursor: string | null;
-  unreadable: number;
-}
-
-export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
-  refresh: FactoryPrRefresh | null;
-}
-
-/** Caller-reported commit counts, independent of the merged-PR index. */
-export interface FactoryCommitLineStats {
-  v: 1;
-  sha: string;
-  added: number;
-  removed: number;
-  raw_added: number;
-  raw_removed: number;
-  files: number;
-}
-
-export const FACTORY_KPI_METRICS = {
-  merged_prs: { label: "Merged PRs", unit: "count" },
-  spend_usd: { label: "Spend", unit: "USD" },
-  tickets_shipped: { label: "Tickets shipped", unit: "count" },
-  rework_tickets: { label: "Rework tickets", unit: "count" },
-  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
-  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
-  changes_landed: { label: "Changes landed", unit: "count" },
-  daily_active_humans: { label: "Daily active people", unit: "count" },
-  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
-  none: { label: "Not measured yet", unit: "" },
-} as const;
-
-export interface FactoryKpi {
-  name: string;
-  metric: keyof typeof FACTORY_KPI_METRICS;
-  why: string;
-  target: number | null;
-  direction: "at_least" | "at_most" | null;
-  not_measured_reason: string | null;
-}
-
-/** Definitions only; measured values are provided separately. */
-export interface FactoryKpis {
-  revision: number | null;
-  kpis: FactoryKpi[];
-  readable?: boolean;
-  unreadable_reason?: string;
-}
-
 export interface TicketLabel {
   key: string;
   value: string;
@@ -414,6 +322,8 @@ export interface TicketCardStatus {
     | null;
   agents_total: number | null;
   agents_total_capped: boolean | null;
+  /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
+  stall?: { idle_since: number; after_s: number } | null;
 }
 
 export interface Ticket {
@@ -608,26 +518,16 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
+  memoryEntry: (projectId: string, path: string | null) =>
+    ["factory", projectId, "memory-entry", path] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
-  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  telemetry: (projectId: string, days: number) =>
-    ["factory", projectId, "telemetry", days] as const,
-  /** A project's values, or one role's when *identityId* names it. */
-  kpiValues: (projectId: string, days: number, identityId?: string) =>
-    identityId === undefined
-      ? (["factory", projectId, "kpi-values", days] as const)
-      : (["factory", projectId, "kpi-values", days, identityId] as const),
-  kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
-  kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
-  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
-  prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
-  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
-  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
-  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
+  mandateProposalState: (projectId: string, proposalId: string) =>
+    ["factory", projectId, "mandate-proposal-state", proposalId] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   ownerFilterCandidates: (projectId: string, viewer: string) =>
     [
@@ -661,6 +561,7 @@ export const factoryKeys = {
       viewer,
     ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   ticketOwnerReload: (projectId: string, ticketId: string) =>
@@ -693,7 +594,7 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
-/** One owner-managed Slack channel link for a Factory project. */
+/** One Slack channel link; private watcher fields are present only for the project owner. */
 export interface SlackLink {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
@@ -707,7 +608,7 @@ export interface SlackLink {
   channel_id: string;
   team_id: string | null;
   channel_name: string | null;
-  linked_by: string | null;
+  linked_by?: string | null;
   linked_at: number;
 }
 
@@ -715,6 +616,20 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+export interface ProjectConnections {
+  object: "project.connections";
+  configured_count: number;
+  configured_count_more: boolean;
+  source_scan_complete: boolean;
+  sources: {
+    provider: "jira" | "linear" | "github" | "pagerduty";
+    automation_count: number;
+    states: string[];
+  }[];
+  slack_count: number;
+  slack_count_more: boolean;
 }
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -736,6 +651,7 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+export const TICKET_EVENTS_PAGE_SIZE = PAGE;
 /** Linked sessions an agent tooltip names; the server's largest ticket page. */
 const TICKET_SESSION_NAMES = 100;
 
@@ -760,11 +676,9 @@ function query(
   return text ? `?${text}` : "";
 }
 
-export { request as factoryRequest };
-
 async function request<T>(
   path: string,
-  init?: RequestInit,
+  init?: AuthenticatedRequestInit,
   managerSetup = false,
   observer?: ReturnType<typeof observeFactoryRoleResource>,
 ): Promise<T> {
@@ -783,13 +697,20 @@ async function request<T>(
   }
 }
 
-function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
+function send<T>(
+  path: string,
+  method: string,
+  body: unknown,
+  managerSetup = false,
+  retry: Pick<AuthenticatedRequestInit, "retryRateLimited" | "replaces"> = {},
+): Promise<T> {
   return request<T>(
     path,
     {
       method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      ...retry,
     },
     managerSetup,
   );
@@ -832,70 +753,62 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
 }
 
-export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
-  return request(projectPath(projectId, `/telemetry${query({ days })}`));
+export interface FactoryMemoryPage {
+  entries: { path: string; snippet: string }[];
+  next_page_token: string | null;
 }
 
-/** A project's KPI values, or one role's own when *identityId* names it. */
-export function getFactoryKpiValues(
+export interface FactoryMemoryEntry {
+  path: string;
+  text: string;
+}
+
+export function listFactoryMemoryEntries(
   projectId: string,
-  days: number,
+  pageToken: string | null,
   signal?: AbortSignal,
-  identityId?: string,
-): Promise<FactoryKpiValues> {
+): Promise<FactoryMemoryPage> {
   return request(
-    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    projectPath(
+      projectId,
+      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+    ),
     { signal },
   );
 }
 
-export function listFactoryMergedPrs(
+export function getFactoryMemoryEntry(
   projectId: string,
-  after: string | null = null,
+  path: string,
   signal?: AbortSignal,
-): Promise<FactoryMergedPrPage> {
-  return request(
-    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
-    {
-      signal,
-    },
-  );
+): Promise<FactoryMemoryEntry> {
+  return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
-}
-
-export function listFactoryLineStats(
+export async function updateWorkRules(
   projectId: string,
-  after: string | null = null,
-  signal?: AbortSignal,
-): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
-  return request(
-    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
-    {
-      signal,
+  rules:
+    | FactoryWorkRules
+    | { action: "add_kinds"; kinds: Omit<FactoryWorkRules["kinds"][number], "id">[] }
+    | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
+  fingerprint: string | undefined,
+): Promise<FactorySettings> {
+  const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      ...(fingerprint ? { "If-Match": `"${fingerprint}"` } : {}),
     },
-  );
-}
-
-export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
-  return request(projectPath(projectId, "/kpis"));
-}
-
-/** Append a revision only if nobody has changed the definitions since this edit began. */
-export async function setFactoryKpis(
-  projectId: string,
-  kpis: FactoryKpi[],
-  baseRevision: number,
-): Promise<FactoryKpis> {
-  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+    body: JSON.stringify({ work_rules: rules }),
+    // Replaying the entire registry later could overwrite a newer edit.
+    retryRateLimited: false,
   });
+  return readFactoryFormResponse(res);
+}
+
+async function readFactoryFormResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    // Form validation uses FastAPI's structured detail.
     if (res.status === 422) {
       const body = (await res
         .clone()
@@ -913,7 +826,7 @@ export async function setFactoryKpis(
     }
     throw await apiErrorFromResponse(res);
   }
-  return (await res.json()) as FactoryKpis;
+  return (await res.json()) as T;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
@@ -926,7 +839,17 @@ export async function getFactoryOptInSettings(projectId: string): Promise<Factor
   }
 }
 
-/** One page of Slack channels linked to a Factory project (owner only). */
+/** Sanitized provider and Slack counts for any project reader. */
+export async function getProjectConnections(projectId: string): Promise<ProjectConnections | null> {
+  try {
+    return await request(projectPath(projectId, "/factory/connections"));
+  } catch (error) {
+    if (factoryFilesUnsupported(error)) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels; watcher internals are returned only to the project owner. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -1169,12 +1092,13 @@ export function listTicketEvents(
   after: string | null,
   newestFirst = false,
   sincePosition?: number,
+  beforePosition?: number,
 ): Promise<Page<TicketEvent>> {
   return request(
     ticketPath(
       projectId,
       ticketId,
-      `/events${query({ after, limit: PAGE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition })}`,
+      `/events${query({ after, limit: TICKET_EVENTS_PAGE_SIZE, newest_first: newestFirst ? "true" : undefined, since_position: sincePosition, before_position: beforePosition })}`,
     ),
   );
 }
@@ -1202,6 +1126,20 @@ export function listTicketSessionNames(
 }
 
 export interface TicketSignOffs {
+  membership?: string | null;
+  approvals?: {
+    key: string;
+    name: string;
+    required: boolean;
+    ask_at?: "start" | "completion";
+    applies: boolean;
+    recorded: boolean;
+    approvers?: Approvers;
+    approved_by?: string | null;
+    scope: "ticket" | "commit";
+    action: "approve" | "withdraw" | null;
+    unavailable_reason: string | null;
+  }[];
   snapshot: string;
   last_position: number;
   pending: {
@@ -1215,7 +1153,9 @@ export interface TicketSignOffs {
 }
 
 export interface TicketSignOffSubmission {
-  key: "product-ok" | "risk-ok";
+  sha?: string;
+  key: string;
+  withdraw?: boolean;
   snapshot: string;
 }
 
@@ -1258,9 +1198,12 @@ export function getTicketPullRequestStatuses(
 /** File a ticket in the project's first stage. */
 export function createTicket(
   projectId: string,
-  ticket: { title: string; description: string },
+  ticket: { title: string; description: string; labels?: TicketLabel[] },
 ): Promise<Ticket> {
-  return send(projectPath(projectId, "/tickets"), "POST", ticket);
+  // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Edit or move a ticket (Editor). */
@@ -1269,7 +1212,17 @@ export function updateTicket(
   ticketId: string,
   edit: TicketEdit,
 ): Promise<Ticket> {
-  return send(ticketPath(projectId, ticketId), "PATCH", edit);
+  // A stage move waits out a rate limit and is sent again. A newer move of the ticket,
+  // from the board or the ticket panel, supersedes one still waiting, whose late retry
+  // would move it back. Other edits are sent once.
+  const stageMove = edit.stage_id !== undefined && Object.keys(edit).length === 1;
+  return send(
+    ticketPath(projectId, ticketId),
+    "PATCH",
+    edit,
+    false,
+    stageMove ? { retryRateLimited: true, replaces: `factory-ticket:${ticketId}:stage` } : {},
+  );
 }
 
 export function commentOnTicket(
@@ -1277,7 +1230,10 @@ export function commentOnTicket(
   ticketId: string,
   text: string,
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
-  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+  // A comment only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text }, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Record that the caller has read *ticketId* up to *position*. */
@@ -1292,7 +1248,7 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
-): Promise<Page<{ id: string; name: string }>> {
+): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
 }
 
@@ -1308,6 +1264,11 @@ export interface FactoryShare {
   granted_by?: string | null;
   /** Whether their own Factory flag is on; off, they still use the project at their level. */
   factory_enabled: boolean;
+}
+
+export interface FactorySharesPage extends Page<FactoryShare> {
+  /** Live deployment policy; older servers omit this and offer all three levels. */
+  grantable_levels?: FactoryShareLevel[];
 }
 
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
@@ -1332,7 +1293,7 @@ function sharePath(projectId: string, userId?: string): string {
 export function listFactoryShares(
   projectId: string,
   after: string | null,
-): Promise<Page<FactoryShare>> {
+): Promise<FactorySharesPage> {
   return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
 }
 
@@ -1364,6 +1325,15 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  /** Optional sidebar summary; older servers omit it. */
+  active_session?: {
+    id: string;
+    title: string | null;
+    state: string;
+    pending_elicitations_count: number;
+    blocked_on: string | null;
+    updated_at: number;
+  } | null;
   session_started_by?: string;
   session_stopped_by?: string;
   /** Set when an agent created the identity. */
@@ -1377,6 +1347,19 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /**
+   * Whether the role's agent is the one the role was given — the copy of the
+   * project's default made at creation, whose id the role itself derives —
+   * rather than one its owner chose. Absent on older servers, where a set
+   * agent is always a choice.
+   */
+  agent_is_role_copy?: boolean;
+  /** The role's own saved permission mode; null when it inherits one. */
+  saved_permission_mode?: string | null;
+  /** Resolved for the next launch. Older servers omit these fields. */
+  effective_harness?: string | null;
+  effective_permission_mode?: string | null;
+  available_permission_modes?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
 
@@ -1414,6 +1397,25 @@ export function updateMandate(projectId: string, mandate: string): Promise<Facto
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
 }
 
+/** Replace the projects whose Leads may read this board (owner only). */
+export async function setBoardReaders(
+  projectId: string,
+  readers: string[],
+): Promise<FactorySettings | null> {
+  const response = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ board_readers: readers }),
+    // Replaying the whole list later could overwrite a newer edit from another device.
+    retryRateLimited: false,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  // A successful write without a settings snapshot needs a fresh read.
+  const body = await response.text();
+  const settings = body ? (JSON.parse(body) as FactorySettings | null) : null;
+  return settings?.stages && Array.isArray(settings.board_readers) ? settings : null;
+}
+
 /** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
 export function updateMaxConcurrentHelpers(
   projectId: string,
@@ -1430,13 +1432,28 @@ export interface MandateProposal {
   text: string;
   source_session_id: string | null;
   updated_at: number;
+  /** From an older server, which keeps one listed: its session has proposed again since. */
+  replaced?: boolean;
 }
 
-/** A project's pending mandate proposals; the server keeps at most 50 per project. */
-export function listMandateProposals(
-  projectId: string,
-): Promise<{ items: MandateProposal[]; next_cursor: string | null }> {
-  return request(projectPath(projectId, "/factory/mandate-proposals"));
+/** A page of a project's waiting mandate proposals. */
+export interface MandateProposalsPage {
+  items: MandateProposal[];
+  next_cursor: string | null;
+  /** Those an older server listed though their session replaced them, left out of `items`. */
+  replaced?: MandateProposal[];
+}
+
+/**
+ * A project's waiting mandate proposals; the server keeps at most 50 per project. The server
+ * resolves one its session replaced, and those an older server still lists are set apart.
+ */
+export async function listMandateProposals(projectId: string): Promise<MandateProposalsPage> {
+  const page = await request<MandateProposalsPage>(
+    projectPath(projectId, "/factory/mandate-proposals"),
+  );
+  const { waiting, replaced } = partitionProposals(page.items);
+  return { items: waiting, next_cursor: page.next_cursor, replaced };
 }
 
 function mandateProposalPath(projectId: string, proposalId: string, action: string): string {
@@ -1452,6 +1469,44 @@ export function acceptMandateProposal(
   proposalId: string,
 ): Promise<{ accepted: boolean }> {
   return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+}
+
+/**
+ * Save *text*, the person's edit of a proposal, as the mandate in its place (Manager or
+ * owner, in person). A server without edited accepts answers its unmatched route and
+ * changes nothing; `edited` says whether the text differed from the proposal.
+ */
+export function acceptEditedMandateProposal(
+  projectId: string,
+  proposalId: string,
+  text: string,
+): Promise<{ accepted: boolean; edited: boolean }> {
+  return send(mandateProposalPath(projectId, proposalId, "accept-edited"), "POST", { text });
+}
+
+/** Where a proposal stands: waiting, how a person resolved it, or resolved as replaced. */
+export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed" | "replaced";
+
+/** A proposal's text and state, kept 30 days after it's resolved. */
+export interface MandateProposalStatus {
+  id: string;
+  state: MandateProposalState;
+  text: string;
+  /**
+   * For a pending one still stored: a newer proposal from its session replaced it, so it can't
+   * be accepted. An older server can't say.
+   */
+  replaced?: boolean;
+}
+
+/** One proposal by id, for its card; a 404 once it's unknown here or past those 30 days. */
+export function getMandateProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<MandateProposalStatus> {
+  return request(
+    projectPath(projectId, `/factory/mandate-proposals/${encodeURIComponent(proposalId)}`),
+  );
 }
 
 /** Drop a proposal, leaving the mandate as it is (Manager or owner, in person). */
@@ -1474,12 +1529,19 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 /** One bounded page of project identities, oldest first, with optional cancellation. */
 export async function listIdentities(
   projectId: string,
-  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
+  {
+    after = null,
+    signal,
+    includeSessions = false,
+  }: { after?: string | null; signal?: AbortSignal; includeSessions?: boolean } = {},
 ): Promise<IdentityPage> {
   const observer = observeFactoryRoleResource(projectId, "identities", signal);
   try {
     const page = await request<IdentityPage>(
-      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      projectPath(
+        projectId,
+        `/identities${query({ after, limit: IDENTITY_PAGE, include_sessions: includeSessions ? "true" : undefined })}`,
+      ),
       { signal },
     );
     const value = { ...page, data: page.data.map(normalizeIdentity) };
@@ -1568,7 +1630,9 @@ export function startIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<IdentitySessionStart> {
-  return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+  // Before a routing refusal, Start only makes idempotent repairs to stale sessions and
+  // role agents. A resend repeats them harmlessly, just like a second click.
+  return request(identityPath(projectId, identityId, "/session"), { method: "POST" }, true);
 }
 
 export function stopIdentitySession(
@@ -1631,6 +1695,8 @@ export function setHomeSpace(projectId: string, spaceId: string | null): Promise
 /** Files and ticket attachments share the project's authorized content endpoint. */
 export interface ProjectFile {
   id: string;
+  /** Older servers omit the revision and only support viewing. */
+  revision?: string;
   filename: string;
   title: string;
   description: string;
@@ -1793,6 +1859,19 @@ export function deleteProjectFileComment(
 ): Promise<unknown> {
   return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
     method: "DELETE",
+  });
+}
+
+export function saveProjectFileContent(
+  projectId: string,
+  fileId: string,
+  revision: string,
+  text: string,
+): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId, "/content"), {
+    method: "PUT",
+    headers: { "If-Match": `"${revision}"` },
+    body: text,
   });
 }
 

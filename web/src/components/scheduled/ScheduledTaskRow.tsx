@@ -55,6 +55,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 import { describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -121,9 +122,13 @@ function ScheduledTaskRowContent({
   // (active tasks only — a paused task has null nextRunAt). We only format the
   // delta from the server value against the ticking `now`; we never recompute
   // WHICH instant is next on the client.
+  // An event trigger runs on events; its rule is one the server keeps for older servers.
   const scheduleSummary = useMemo(
-    () => describeSchedule(task.rrule, task.timezone),
-    [task.rrule, task.timezone],
+    () =>
+      task.triggerConfig
+        ? describeOmnigentEventTrigger(task.triggerConfig)
+        : describeSchedule(task.rrule, task.timezone),
+    [task.triggerConfig, task.rrule, task.timezone],
   );
   const nextRun = useMemo(() => formatNextRunAt(task.nextRunAt, now), [task.nextRunAt, now]);
 
@@ -168,8 +173,8 @@ function ScheduledTaskRowContent({
             {" · "}
           </>
         )}
-        {triggerMode ? "Runs when new items match" : scheduleSummary}
-        {!triggerMode && nextRun && (
+        {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+        {!triggerMode && !task.triggerConfig && nextRun && (
           <>
             {" · "}
             <span data-testid="task-next-run">Next run {nextRun}</span>
@@ -296,33 +301,72 @@ interface TaskMenuItemProps {
   children?: ReactNode;
   variant?: "default" | "destructive";
   disabled?: boolean;
+  "aria-disabled"?: boolean;
+  "aria-describedby"?: string;
+  className?: string;
   onSelect?: (event: Event) => void;
   "data-testid"?: string;
 }
 
-// A menu action shown but disabled, with a tooltip saying why. Disabled items
-// take no pointer events, so the wrapper owns the hover.
-function DisabledTaskMenuItem({
+// Keep the wrapper and Item mounted while the binding loads so focus survives.
+// Restricted watcher actions stay focusable so keyboard users can read why.
+function TaskMenuItem({
   Item,
   reason,
   testId,
+  explainOnActivation = false,
+  onSelect,
+  variant,
   children,
 }: {
   Item: ComponentType<TaskMenuItemProps>;
-  reason: string;
+  reason?: string;
   testId: string;
+  explainOnActivation?: boolean;
+  onSelect?: TaskMenuItemProps["onSelect"];
+  variant?: TaskMenuItemProps["variant"];
   children: ReactNode;
 }) {
+  const [open, setOpen] = useState(false);
+  const reasonId = useId();
   return (
-    <Tooltip>
+    <Tooltip open={!!reason && open} onOpenChange={(value) => setOpen(!!reason && value)}>
       <TooltipTrigger asChild>
-        <div>
-          <Item disabled data-testid={testId}>
+        <div
+          onClick={
+            explainOnActivation
+              ? (event) => {
+                  event.preventDefault();
+                  setOpen(true);
+                }
+              : undefined
+          }
+        >
+          <Item
+            disabled={!!reason && !explainOnActivation}
+            {...(explainOnActivation ? { "aria-disabled": true } : {})}
+            aria-describedby={explainOnActivation && open ? reasonId : undefined}
+            className={explainOnActivation ? "cursor-default opacity-50" : undefined}
+            onSelect={
+              explainOnActivation
+                ? (event) => {
+                    event.preventDefault();
+                    setOpen(true);
+                  }
+                : onSelect
+            }
+            variant={reason ? undefined : variant}
+            data-testid={testId}
+          >
             {children}
           </Item>
         </div>
       </TooltipTrigger>
-      <TooltipContent side="left">{reason}</TooltipContent>
+      {reason && (
+        <TooltipContent id={reasonId} side="left">
+          {reason}
+        </TooltipContent>
+      )}
     </Tooltip>
   );
 }
@@ -373,21 +417,26 @@ function TaskMenuItems({
     children: ReactNode,
     variant?: TaskMenuItemProps["variant"],
   ) {
-    if (readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted)) {
-      return (
-        <DisabledTaskMenuItem
-          Item={Item}
-          reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : ownerOnlyReason}
-          testId={testId}
-        >
-          {children}
-        </DisabledTaskMenuItem>
-      );
-    }
+    const restricted = readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted);
     return (
-      <Item variant={variant} onSelect={onSelect} data-testid={testId}>
+      <TaskMenuItem
+        Item={Item}
+        reason={
+          restricted
+            ? watcherRestricted
+              ? FACTORY_WATCHER_SETTINGS_MESSAGE
+              : ownerOnlyReason
+            : undefined
+        }
+        testId={testId}
+        explainOnActivation={
+          watcherRestricted && ["task-edit", "task-delete", "task-pause-toggle"].includes(testId)
+        }
+        onSelect={onSelect}
+        variant={variant}
+      >
         {children}
-      </Item>
+      </TaskMenuItem>
     );
   }
   const share = (
@@ -425,19 +474,19 @@ function TaskMenuItems({
         </>,
       )}
       {readOnly || watcherRestricted ? (
-        <DisabledTaskMenuItem
+        <TaskMenuItem
           Item={Item}
           reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : OWNER_ONLY_REASONS.share}
           testId="task-share"
         >
           {share}
-        </DisabledTaskMenuItem>
+        </TaskMenuItem>
       ) : (
         onShare &&
         (shareDisabledReason ? (
-          <DisabledTaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
+          <TaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
             {share}
-          </DisabledTaskMenuItem>
+          </TaskMenuItem>
         ) : (
           <Item
             onSelect={() => {
