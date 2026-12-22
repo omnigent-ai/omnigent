@@ -44,7 +44,8 @@ export function useFallbackDocumentTitle(): void {
   }, [embedded, appName]);
 }
 
-function useTabAppName(): string {
+/** The app name for tab titles: the branded name, or the default when it's blank. */
+export function useTabAppName(): string {
   return useAppName().trim() || DEFAULT_APP_NAME;
 }
 

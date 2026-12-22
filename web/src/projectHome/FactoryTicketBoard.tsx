@@ -214,8 +214,14 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
-  // The view isn't known until the project's settings load, so name only the project.
-  const placeholderTitle = <DocumentTitle title={projectName} />;
+  // Until the project's settings load, name the view the link asks for.
+  const [searchParams] = useSearchParams();
+  const requestedView = searchParams.get("tab");
+  const placeholderView =
+    requestedView === "home" || requestedView === "rules" ? requestedView : "board";
+  const placeholderTitle = (
+    <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
+  );
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>

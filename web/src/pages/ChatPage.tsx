@@ -78,7 +78,7 @@ import {
   ComposerWorkspaceBar,
   ComposerPermissionPicker,
 } from "@/components/composer/ComposerControls";
-import { useDocumentTitle } from "@/lib/documentTitle";
+import { useDocumentTitle, useTabAppName } from "@/lib/documentTitle";
 import { useFactoryRoleTabTitle } from "@/projectHome/useFactorySessionRole";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
 import { cn } from "@/lib/utils";
@@ -934,14 +934,19 @@ export function ChatPage() {
   });
 
   // The tab mirrors the header ("● " = background work). Role sessions use their project,
-  // sessions missing from the sidebar their snapshot, and untitled ones "New session".
+  // sessions missing from the sidebar their snapshot, untitled ones "New session", and "/"
+  // the app name.
   const factoryRoleTabTitle = useFactoryRoleTabTitle(activeSession);
   const sessionTabTitle =
     activeSession?.parentSessionId != null
       ? (boundAgentBySession?.name ?? boundAgentName ?? subAgentLabel ?? null)
       : (activeSession?.title ?? null);
+  const appName = useTabAppName();
   const tabTitle = truncateTitle(
-    factoryRoleTabTitle || activeConv?.title || sessionTabTitle || UNTITLED_CONVERSATION_LABEL,
+    factoryRoleTabTitle ||
+      activeConv?.title ||
+      sessionTabTitle ||
+      (effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName),
   );
   useDocumentTitle(showsWorking ? `● ${tabTitle}` : tabTitle);
 
