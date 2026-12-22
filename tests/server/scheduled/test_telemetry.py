@@ -34,6 +34,7 @@ def task() -> ScheduledTask:
         ("ui", "github", "ui", "github"),
         ("ui", "linear", "ui", "linear"),
         ("ui", "pagerduty", "ui", "pagerduty"),
+        ("ui", "google_calendar", "ui", "google_calendar"),
         ("ui", "follow-up-monitor", "ui", "follow-up-monitor"),
         ("ui", "pr-sweep", "ui", "pr-sweep"),
         ("ui", "news-digest", "ui", "news-digest"),
@@ -66,6 +67,25 @@ def test_creation_telemetry_records_kind(task, caplog, kind):
         r for r in caplog.records if getattr(r, "event_name", None) == "scheduled_task_created"
     ]
     assert event.attributes["kind"] == kind
+
+
+@pytest.mark.parametrize(
+    "services,expected",
+    [
+        ((), ""),
+        (("slack", "github"), "github,slack"),
+        (("jira", "Private Name", "jira"), "jira,other"),
+        (("github\n",), "other"),
+    ],
+)
+def test_creation_telemetry_records_mcp_services(task, caplog, services, expected):
+    caplog.set_level(logging.INFO)
+    task.mcp_services = services
+    telemetry.log_task_created(task, owner="alice@example.com", source="agent", template=None)
+    [event] = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "scheduled_task_created"
+    ]
+    assert event.attributes["mcp_services"] == expected
 
 
 def test_creation_telemetry_tolerates_logging_failure(task, monkeypatch):

@@ -31,7 +31,6 @@ import os
 import secrets
 import shlex
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -75,6 +74,10 @@ _DELIVERY_POLL_INTERVAL_S = 0.3
 
 class HermesInputNotSent(RuntimeError):
     """The terminal did not become ready before any message bytes were sent."""
+
+
+class HermesApprovalPendingError(HermesInputNotSent):
+    """Hermes is waiting on its Dangerous Command panel, so nothing may be typed into the pane."""
 
 
 class HermesDeliveryUnconfirmed(RuntimeError):
@@ -141,6 +144,14 @@ def clone_hermes_session(
     :param target_session_id: New session id for the cloned rows.
     :param workspace: If provided, overrides ``cwd`` on the cloned session row.
     """
+    # Deferred import: keeps this module importable on interpreters built
+    # without the _sqlite3 C extension (the startup orphan sweep imports it).
+    try:
+        import sqlite3
+    except ImportError:
+        _logger.warning("sqlite3 unavailable on this interpreter; skipping hermes session clone")
+        return 0
+
     # Validate the source DB before copying: it must have a sessions table
     # and contain the requested session. If not, skip the clone silently so
     # Hermes starts fresh rather than crashing on a broken state.db.
@@ -500,10 +511,13 @@ def inject_compress_command(bridge_dir: Path, *, timeout_s: float = 5.0) -> None
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     target = info["tmux_target"]
+    _refuse_if_approval_pending(socket_path, target)
     # Clear any draft the user is mid-typing.
     _run_tmux(socket_path, "send-keys", "-t", target, "C-u")
     # Paste ``/compress`` literally.
     _run_tmux(socket_path, "send-keys", "-l", "-t", target, "/compress")
+    # A panel drawn since the check above would take the Enter as its answer.
+    _refuse_if_approval_pending(socket_path, target)
     # Submit.
     _run_tmux(socket_path, "send-keys", "-t", target, "Enter")
 
@@ -762,6 +776,10 @@ def _await_session_ready(db_path: Path, timeout_s: float) -> bool:
     and transient SQLite errors are retried until the bounded deadline. Some
     versions create the first session row only after accepting input.
     """
+    try:
+        import sqlite3
+    except ImportError:
+        return False
     deadline = time.monotonic() + timeout_s
     while True:
         remaining = max(0.0, deadline - time.monotonic())
@@ -792,6 +810,10 @@ def _max_message_id(db_path: Path) -> int:
     session legitimately starts at ``0``.
     """
     try:
+        import sqlite3
+    except ImportError:
+        return 0
+    try:
         con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
     except (OSError, sqlite3.Error):
         return 0
@@ -820,6 +842,35 @@ def _await_new_message(db_path: Path, baseline_id: int, timeout_s: float) -> boo
         time.sleep(_DELIVERY_POLL_INTERVAL_S)
 
 
+def _refuse_if_approval_pending(socket_path: str, tmux_target: str) -> None:
+    """Raise when Hermes's Dangerous Command panel is on screen.
+
+    The panel highlights "Allow once" and takes Enter as that choice, and the pane is still
+    and accepts keys while it waits. A message or ``/compress`` typed then would answer the
+    panel with "Allow once", so the
+    injectors check for the panel before they type and again before they press Enter.
+
+    :raises HermesApprovalPendingError: When the panel is visible, or the pane cannot be read.
+    """
+    # permissions imports this module, so the parser is imported here.
+    from omnigent.harnesses.hermes_native.permissions import (  # noqa: FlagLocalImports
+        parse_hermes_approval_prompt,
+    )
+
+    pane = _capture_pane(socket_path, tmux_target)
+    # A failed capture reads as "", which cannot show that the panel is absent.
+    if not pane.strip():
+        raise HermesApprovalPendingError(
+            "could not read the hermes terminal to rule out its Dangerous Command prompt; "
+            "nothing was submitted"
+        )
+    if parse_hermes_approval_prompt(pane) is not None:
+        raise HermesApprovalPendingError(
+            "hermes is waiting for an answer to its Dangerous Command prompt; "
+            "answer it before sending a message"
+        )
+
+
 def _deliver_once(
     socket_path: str,
     tmux_target: str,
@@ -840,6 +891,7 @@ def _deliver_once(
     try:
         _settle_pane(socket_path, tmux_target, timeout_s=settle_timeout_s)
         _await_input_ready(socket_path, tmux_target, timeout_s=settle_timeout_s)
+        _refuse_if_approval_pending(socket_path, tmux_target)
         # C-a/C-k clear the current line, not an arbitrary multiline terminal draft.
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
@@ -875,7 +927,16 @@ def _deliver_once(
                     break
                 time.sleep(_POLL_INTERVAL_S)
         time.sleep(_PASTE_SETTLE_S)
+        # A panel drawn since the check above would take the Enter as its answer.
+        _refuse_if_approval_pending(socket_path, tmux_target)
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    except HermesApprovalPendingError as exc:
+        if paste_started:
+            raise HermesDeliveryUnconfirmed(
+                "hermes opened its Dangerous Command prompt while the message was being "
+                "typed; the message was not submitted and was not resent"
+            ) from exc
+        raise
     except (RuntimeError, OSError) as exc:
         if paste_started:
             raise HermesDeliveryUnconfirmed(

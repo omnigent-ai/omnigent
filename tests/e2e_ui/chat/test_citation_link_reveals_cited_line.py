@@ -42,6 +42,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.operator_agents import post_operator_session
+from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _set_flag
 
 _AGENT_NAME = "cited_line_target_demo"
 _FILE_REL = "src/module.py"
@@ -201,3 +202,34 @@ def test_chat_file_link_opens_viewer_at_cited_line(
     # stripped from the click target and never forwarded, the viewer parks at
     # line 1, and this times out.
     expect(file_viewer.locator(".view-lines")).to_contain_text(_TARGET_MARKER, timeout=10_000)
+
+
+def test_chat_file_link_menu_opens_the_cited_line_and_copies_paths(
+    page: Page,
+    cited_line_session: tuple[str, str],
+) -> None:
+    """With the tabs sidebar, a link's menu opens the cited line and copies its workspace path."""
+    base_url, session_id = cited_line_session
+    page.context.grant_permissions(["clipboard-read", "clipboard-write"])
+    _set_flag(page, True)
+    page.goto(f"{base_url}/c/{session_id}")
+    link = page.get_by_test_id("assistant-text-section").last.get_by_role(
+        "button", name="colon target"
+    )
+    expect(link).to_be_visible(timeout=30_000)
+
+    link.click(button="right")
+    page.get_by_role("menuitem", name="Copy relative path", exact=True).click()
+    expect(page.get_by_text("Copied relative path", exact=True)).to_be_visible(timeout=10_000)
+    assert page.evaluate("() => navigator.clipboard.readText()") == _FILE_REL
+
+    link.click(button="right")
+    page.get_by_role("menuitem", name="Copy path", exact=True).click()
+    expect(page.get_by_text("Copied path", exact=True)).to_be_visible(timeout=10_000)
+    copied = page.evaluate("() => navigator.clipboard.readText()")
+    assert copied.startswith("/") and copied.endswith(f"/{_FILE_REL}"), copied
+
+    link.click(button="right")
+    page.get_by_role("menuitem", name="Open file", exact=True).click()
+    # The file opens scrolled to the cited line: the editor renders only the lines in view.
+    expect(page.get_by_text(_TARGET_MARKER).first).to_be_visible(timeout=30_000)

@@ -69,11 +69,14 @@ class Verdict:
         timeout).
     :param timed_out: ``True`` when nobody answered before the wait expired,
         as opposed to a decline.
+    :param resolved_by: The user the server says answered or dismissed it, when
+        it says; a message that reports the answer later is posted as theirs.
     """
 
     approved: bool
     content: ElicitContent | None = None
     timed_out: bool = False
+    resolved_by: str | None = None
 
 
 # Module-global registry: elicitation_id → asyncio.Future[Verdict].
@@ -248,6 +251,8 @@ def resolve(
     elicitation_id: str,
     approved: bool,
     content: ElicitContent | None = None,
+    *,
+    resolved_by: str | None = None,
 ) -> bool:
     """
     Set the verdict on a registered Future.
@@ -263,6 +268,7 @@ def resolve(
     :param content: The ``content`` map the resolver sent, when the
         prompt asked for more than consent. ``None`` for a bare
         approve/reject.
+    :param resolved_by: The user who answered, as the server reports it.
     :returns: ``True`` if the Future was unresolved and was set;
         ``False`` if no Future was registered or it was already
         completed (e.g. timed out before the verdict arrived).
@@ -272,7 +278,13 @@ def resolve(
         return False
     # A refusal is not an answer, so nothing the form collected travels with
     # it. Normalising here means no consumer has to remember to drop it.
-    fut.set_result(Verdict(approved=approved, content=content if approved else None))
+    fut.set_result(
+        Verdict(
+            approved=approved,
+            content=content if approved else None,
+            resolved_by=resolved_by,
+        )
+    )
     return True
 
 

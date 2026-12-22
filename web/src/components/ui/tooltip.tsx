@@ -49,13 +49,48 @@ function TooltipProvider({
   );
 }
 
-function Tooltip({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
-  return <TooltipPrimitive.Root data-slot="tooltip" {...props} />;
+// Closed content renders no DOM, but it still mounts a portal and two presence state machines,
+// which a list of rows pays per tooltip. It mounts once the tooltip first opens instead.
+const TooltipOpenedContext = React.createContext(true);
+
+function Tooltip({
+  open: openProp,
+  defaultOpen = false,
+  onOpenChange,
+  ...props
+}: React.ComponentProps<typeof TooltipPrimitive.Root>) {
+  // Radix reports an uncontrolled open from an effect, a frame late, so the open state lives here.
+  const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen);
+  const open = openProp ?? uncontrolledOpen;
+  const [opened, setOpened] = React.useState(open);
+  if (open && !opened) setOpened(true);
+  const handleOpenChange = React.useCallback(
+    (next: boolean) => {
+      if (openProp === undefined) setUncontrolledOpen(next);
+      onOpenChange?.(next);
+    },
+    [openProp, onOpenChange],
+  );
+  return (
+    <TooltipOpenedContext.Provider value={opened}>
+      <TooltipPrimitive.Root
+        data-slot="tooltip"
+        open={open}
+        onOpenChange={handleOpenChange}
+        {...props}
+      />
+    </TooltipOpenedContext.Provider>
+  );
 }
 
-function TooltipTrigger({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Trigger>) {
-  return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props} />;
-}
+// Forwards its ref for React 18, so a popover or menu trigger wrapping it with `asChild` can
+// anchor to it and give it focus back on close.
+const TooltipTrigger = React.forwardRef<
+  React.ElementRef<typeof TooltipPrimitive.Trigger>,
+  React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
+>(function TooltipTrigger(props, ref) {
+  return <TooltipPrimitive.Trigger ref={ref} data-slot="tooltip-trigger" {...props} />;
+});
 
 const TooltipContent = React.forwardRef<
   React.ElementRef<typeof TooltipPrimitive.Content>,
@@ -63,6 +98,8 @@ const TooltipContent = React.forwardRef<
     shortcut?: TooltipShortcut;
   }
 >(function TooltipContent({ className, sideOffset = 8, children, shortcut, ...props }, ref) {
+  const opened = React.useContext(TooltipOpenedContext);
+  if (!opened && !props.forceMount) return null;
   return (
     <TooltipPrimitive.Portal container={getEmbedRoot() ?? undefined}>
       <TooltipPrimitive.Content
