@@ -1114,6 +1114,54 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("review_first", [False, True], ids=["custom-stages", "review-first"])
+async def test_review_feedback_tells_the_assignee_to_resume_building(
+    board: _Board, review_first: bool
+) -> None:
+    project = board.project()
+    builder = board.role(project, "Builder")
+    worker = builder.active_session_id
+    assert worker is not None
+    stage_ids = ["queued", "implementation", "inspection", "finished"]
+    if review_first:
+        stage_ids.remove("inspection")
+        stage_ids.insert(0, "inspection")
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_MANAGE,
+        document={
+            "stages": [{"id": stage_id, "name": stage_id.title()} for stage_id in stage_ids]
+        },
+        moves={},
+    )
+    project = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEW_STAGE_SETTING: "inspection"}
+    )
+    assert project is not None
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, worker),
+        ticket,
+        stage_id="inspection",
+        add_labels=[{"key": ASSIGNEE_LABEL, "value": identity_assignee(builder.id)}],
+    )
+    board.comment(project, ticket, "Please fix the validation before approval.")
+    await board.worker.run_pass()
+    [turn] = board.sent.turns
+    assert turn.session_id == worker
+    if review_first:
+        assert "If this feedback needs more work" not in turn.text
+        return
+    assert (
+        "If this feedback needs more work, first move the ticket to stage `implementation` "
+        "with omnigent_factory__ticket_update, then move it back to review stage "
+        "`inspection` when it's ready."
+    ) in turn.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("retry_case", [None, "retirement", "last_reply"])
 async def test_mentions_go_to_each_named_role_or_else_the_router(
     board: _Board, retry_case: str | None

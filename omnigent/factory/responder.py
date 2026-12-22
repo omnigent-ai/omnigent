@@ -41,6 +41,11 @@ _REPLY = (
     "omnigent_factory__ticket_comment in plain words for them, and act on it if it asks "
     "for work you can do."
 )
+_REVIEW_FEEDBACK = (
+    "If this feedback needs more work, first move the ticket to stage `{work_stage_id}` "
+    "with omnigent_factory__ticket_update, then move it back to review stage "
+    "`{review_stage_id}` when it's ready."
+)
 
 
 def fenced(label: str, source: str, text: str) -> str:
@@ -83,14 +88,27 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
 
 
 # web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
-def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
+def comment_turn(
+    ticket: Ticket,
+    author: str | None,
+    text: str,
+    why: str,
+    *,
+    feedback_work_stage_id: str | None = None,
+    feedback_review_stage_id: str | None = None,
+) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
-    return (
+    turn = (
         f"{person} commented on ticket `{ticket.id}`. {why}\n\n"
         f"{fenced('TICKET_COMMENT', f'Ticket comment from {person}', _ticket_text(ticket, text))}"
         f"\n\nOnly you were asked to answer it. {_REPLY}"
     )
+    if feedback_work_stage_id is not None and feedback_review_stage_id is not None:
+        turn += "\n\n" + _REVIEW_FEEDBACK.format(
+            work_stage_id=feedback_work_stage_id, review_stage_id=feedback_review_stage_id
+        )
+    return turn
 
 
 # web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.

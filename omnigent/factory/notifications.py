@@ -2124,10 +2124,40 @@ class FactoryNotifications:
         )
         text = str(event.payload.get("text") or "")
         author = event.actor.user_id
+        stages = project_stages(settings)
+        stage = review_stage(settings, stages)
+        current_stage = stages.get(ticket.stage_id)
+        stage_order = [each.id for each in stages.stages]
+        review_stage_index = stage_order.index(stage.id) if stage is not None else 0
+        assignee_role = roles.get(_assigned_identity_id(ticket) or "")
 
         def delivery(session: Conversation, why: str) -> _Delivery:
             worker = router is None or session.id != router.id
-            return _Delivery(session, comment_turn(ticket, author, text, why), worker)
+            feedback_work_stage_id = None
+            feedback_review_stage_id = None
+            if (
+                assignee_role is not None
+                and session.id == assignee_role.active_session_id
+                and stage is not None
+                and review_stage_index > 0
+                and current_stage is not None
+                and not current_stage.is_complete
+                and stage_order.index(current_stage.id) >= review_stage_index
+            ):
+                feedback_work_stage_id = stage_order[review_stage_index - 1]
+                feedback_review_stage_id = stage.id
+            return _Delivery(
+                session,
+                comment_turn(
+                    ticket,
+                    author,
+                    text,
+                    why,
+                    feedback_work_stage_id=feedback_work_stage_id,
+                    feedback_review_stage_id=feedback_review_stage_id,
+                ),
+                worker,
+            )
 
         if route.get("after"):
             workers = self._worker_tiers(
@@ -2150,7 +2180,6 @@ class FactoryNotifications:
             away = [[delivery(router, MENTIONED_AWAY)]] if router is not None else []
             return _Plan([tier, *away])
         reviewer = self._role_session(project, roles.get(reviewer_identity(settings) or ""))
-        stage = review_stage(settings, project_stages(settings))
         in_review = stage is not None and ticket.stage_id == stage.id
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS

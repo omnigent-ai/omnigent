@@ -58,6 +58,12 @@ const COMMENT_REASONS = [
 ];
 const COMMENT_REPLY =
   "Only you were asked to answer it. Read the ticket with omnigent_factory__ticket_get, then reply on it with omnigent_factory__ticket_comment in plain words for them, and act on it if it asks for work you can do.";
+const REVIEW_FEEDBACK =
+  escapeRegExp("If this feedback needs more work, first move the ticket to stage `") +
+  "[a-z][a-z0-9_-]{0,63}" +
+  escapeRegExp("` with omnigent_factory__ticket_update, then move it back to review stage `") +
+  "[a-z][a-z0-9_-]{0,63}" +
+  escapeRegExp("` when it's ready.");
 // What `relay_turn` asks the other side to do with a relayed comment, or that it's information.
 const RELAY_REPLY = " Reply with omnigent_factory__ticket_comment.";
 const RELAY_REVIEW = "Re-review what it points to and post your findings." + RELAY_REPLY;
@@ -106,7 +112,7 @@ const COMMENT_FENCE = `<<<TICKET_COMMENT\nTicket title: (?<title>[^\n]*)\n\n(?<t
 const COMMENT_TURN = new RegExp(
   `^(?<author>[^\n]+?) commented on ticket \`(?<ticketId>[0-9a-f]{32})\`\\. ${anyOf(COMMENT_REASONS)}\n\n` +
     `\\[Ticket comment from \\k<author>\\. ${escapeRegExp(UNTRUSTED)}\\]\n${COMMENT_FENCE}\n\n` +
-    `${escapeRegExp(COMMENT_REPLY)}$`,
+    `${escapeRegExp(COMMENT_REPLY)}(?:\\n\\n${REVIEW_FEEDBACK})?$`,
 );
 // `relay_turn`: an agent's comment on a ticket in review, passed to the other side. Deployments
 // can plug in their own session ids (`omnigent/factory/session_ids.py`), so any id without spaces
