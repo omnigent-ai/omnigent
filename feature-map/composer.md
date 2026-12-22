@@ -449,12 +449,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers. On touch
-  and narrow layouts (the mobile apps, and windows under the mobile breakpoint)
-  plain Enter is a newline and an attached keyboard uses the Mod+Enter mapping
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers. On a
+  touch-primary device in the mobile layout, or in a phone-width window, plain
+  Enter is a newline and an attached keyboard uses the Mod+Enter mapping
   whatever the setting: Mod+Enter sends, Mod+Shift+Enter sends with the queue,
-  and Mod+Alt+Enter interrupts and sends. The Factory ticket comment box follows
-  the same rule.
+  and Mod+Alt+Enter interrupts and sends. A desktop browser window in the
+  tablet range of the mobile layout keeps the chosen shortcut. The Factory
+  ticket comment box follows the same rule.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.

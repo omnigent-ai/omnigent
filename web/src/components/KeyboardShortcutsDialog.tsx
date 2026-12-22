@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { usePreventsKeyboardSubmit } from "@/hooks/usePreventsKeyboardSubmit";
 import { useAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -47,7 +48,7 @@ export function openKeyboardShortcuts(): void {
 export function useShortcutPageContext(): ShortcutPageContext {
   // Feature-based, stable per session; computed at render so tests can vary it.
   const isMobileViewport = useIsMobileViewport();
-  const preventsKeyboardSubmit = isMobileViewport;
+  const preventsKeyboardSubmit = usePreventsKeyboardSubmit();
   const serverInfo = useServerInfo();
   const alwaysSteer = useAlwaysSteer();
   // The open session's main area, which may show the classic Terminal view in the panes view's place.
@@ -58,6 +59,7 @@ export function useShortcutPageContext(): ShortcutPageContext {
     browser: supportsBrowser(),
     submitWithModEnter: readSubmitWithModEnter(),
     preventsKeyboardSubmit,
+    mobileLayout: isMobileViewport,
     alwaysSteer,
     contentSearch: !isMobileViewport && isFeatureEnabled(serverInfo, "workspace_content_search"),
     grids: !isMobileViewport && isFeatureEnabled(serverInfo, "grid_sessions_display_ui"),

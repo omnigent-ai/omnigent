@@ -680,6 +680,7 @@ describe("Keyboard shortcuts page metadata", () => {
     browser: false,
     submitWithModEnter: false,
     preventsKeyboardSubmit: false,
+    mobileLayout: false,
     contentSearch: false,
     grids: false,
     splitTerminal: false,

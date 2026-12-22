@@ -328,6 +328,7 @@ const PAGE_CONTEXT: ShortcutPageContext = {
   browser: true,
   submitWithModEnter: false,
   preventsKeyboardSubmit: false,
+  mobileLayout: false,
   alwaysSteer: false,
   quickPick: false,
   contentSearch: true,

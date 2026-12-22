@@ -37,7 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { usePreventsKeyboardSubmit } from "@/hooks/usePreventsKeyboardSubmit";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
@@ -1113,7 +1113,8 @@ function TicketComment({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
-  const isMobile = useIsMobileViewport();
+  // Keyboard policy, not layout: a tablet-range desktop browser window keeps Enter-to-send.
+  const preventsKeyboardSubmit = usePreventsKeyboardSubmit();
   const media = useFactoryTicketMedia(projectId, ticketId, "comment", setText);
   const queryClient = useQueryClient();
   // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
@@ -1151,7 +1152,7 @@ function TicketComment({
       const input = event.currentTarget;
       const retainedLength = input.value.length - (input.selectionEnd - input.selectionStart);
       if (input.maxLength < 0 || retainedLength < input.maxLength) insertComposerText(input, "\n");
-    } else if (isComposerSendKey(event, readSubmitWithModEnter(), isMobile)) {
+    } else if (isComposerSendKey(event, readSubmitWithModEnter(), preventsKeyboardSubmit)) {
       event.preventDefault();
       if (!event.repeat) event.currentTarget.form?.requestSubmit();
     }

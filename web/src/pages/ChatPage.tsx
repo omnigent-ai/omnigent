@@ -404,6 +404,7 @@ import {
   workflowMessage,
 } from "@/lib/workflow";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { usePreventsKeyboardSubmit } from "@/hooks/usePreventsKeyboardSubmit";
 import { ConnectionIndicator } from "./ChatIndicators";
 import { SessionHarnessPicker } from "@/components/composer/SessionHarnessPicker";
 import {
@@ -3211,7 +3212,7 @@ function ComposerImpl(
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
   const isMobile = useIsMobileViewport();
-  const preventsKeyboardSubmit = isMobile;
+  const preventsKeyboardSubmit = usePreventsKeyboardSubmit();
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
   // Mobile moves a bound host's button, with its Reconnect host item, into the
@@ -3673,7 +3674,9 @@ function ComposerImpl(
       dirtyRef.current = true;
     },
     textareaRef,
-    isMobile,
+    // Enter picks a mention wherever it doesn't insert a newline (a desktop browser window
+    // in the tablet range included); the layout flag only decides presentation.
+    isMobile: preventsKeyboardSubmit,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
   });
 
@@ -4363,7 +4366,8 @@ function ComposerImpl(
     textareaRef,
     prefix: skillPrefix,
     status: skillsStatus,
-    mobile: isMobile,
+    // Keyboard policy, not layout: Enter completes wherever it can send.
+    mobile: preventsKeyboardSubmit,
     mobileEnterCompletes: false,
     escapeClearsOnlyWithContent: true,
     // The one CodeMirror document holds the quote cards too, so its caret isn't the tail's.

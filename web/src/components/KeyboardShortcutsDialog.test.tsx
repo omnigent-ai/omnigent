@@ -7,6 +7,7 @@ import {
   KeyboardShortcutsList,
   openKeyboardShortcuts,
 } from "./KeyboardShortcutsDialog";
+import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { useMarkPanesViewFallback } from "@/shell/panesViewGate";
 import { useChatStore } from "@/store/chatStore";
@@ -106,6 +107,18 @@ describe("KeyboardShortcutsList composer rows", () => {
     // Plain Enter is a newline there and an attached keyboard's Mod+Enter sends.
     expect(screen.getByText("Send message")).toBeDefined();
     expect(screen.getByText("New line in message")).toBeDefined();
+  });
+
+  it("shows Enter to send without workspace full screen in a half-screen desktop browser window", () => {
+    const matchMedia = window.matchMedia;
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === `(max-width: ${MOBILE_BREAKPOINT_PX - 0.02}px)`,
+    }));
+    render(<KeyboardShortcutsList />);
+
+    expect(keysFor("Send message")).toEqual(["↵"]);
+    expect(screen.queryByText("Exit full screen from a file")).toBeNull();
   });
 });
 

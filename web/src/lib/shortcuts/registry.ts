@@ -107,8 +107,10 @@ export interface ShortcutPageContext {
   browser: boolean;
   /** The composer sends on ⌘/Ctrl+Enter instead of Enter. */
   submitWithModEnter: boolean;
-  /** Touch or narrow layout, where Enter inserts a newline instead of sending. */
+  /** Touch or phone-width layout, where Enter inserts a newline instead of sending. */
   preventsKeyboardSubmit: boolean;
+  /** The shell's mobile layout, narrower than `md`, which has no workspace full screen. */
+  mobileLayout: boolean;
   contentSearch: boolean;
   grids: boolean;
   splitTerminal: boolean;
@@ -706,8 +708,7 @@ const APP_BINDINGS = {
     group: "view",
     label: "Exit full screen from a file",
     chords: () => [{ key: "Escape" }],
-    // Touch and narrow layouts have no workspace full screen.
-    shownWhen: (context) => !context.preventsKeyboardSubmit,
+    shownWhen: (context) => !context.mobileLayout,
   },
   "pane.previous": {
     handler: app("hooks/usePaneCycleHotkey.ts"),
