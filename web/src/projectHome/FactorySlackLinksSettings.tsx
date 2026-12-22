@@ -1,4 +1,5 @@
 import { useId, useState, type KeyboardEvent } from "react";
+import { InfoIcon } from "lucide-react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -6,6 +7,7 @@ import {
   useQueryClient,
   type InfiniteData,
 } from "@tanstack/react-query";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -158,6 +160,7 @@ function EnabledSlackLinksSettings({
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
   const linkErrorId = useId();
+  const linkNoticeId = useId();
   const [draft, setDraft] = useState({
     channel_id: "",
     team_id: "",
@@ -240,6 +243,7 @@ function EnabledSlackLinksSettings({
     lead_not_started: "Lead not started",
   };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
+  const canLink = canManage && links.isSuccess && currentLinks.length === 0;
   const channelId = draft.channel_id.trim();
   const submit = () => {
     if (!channelId || link.isPending) return;
@@ -263,19 +267,22 @@ function EnabledSlackLinksSettings({
         <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
           Slack channels <Badge variant="outline">Beta</Badge>
         </h3>
-        <p className="text-muted-foreground text-sm">
-          {canManage
-            ? "Link channels that should belong to this project. A channel can belong to only one project. Linking sets up a private Slack watcher; unlinking stops it. Changes save immediately."
-            : "Channels linked to this project are answered by its Lead. Your project role has read-only access to these connection details."}
-        </p>
+        {canLink && (
+          <p className="text-muted-foreground text-sm">Link a Slack channel to this project.</p>
+        )}
+        {canManage && currentLinks.length > 0 && (
+          <p className="text-muted-foreground text-sm">
+            Unlink this channel to connect a different one.
+          </p>
+        )}
+        {!canManage && (
+          <p className="text-muted-foreground text-sm">
+            Channels linked to this project are answered by its Lead. Your project role has
+            read-only access to these connection details.
+          </p>
+        )}
       </div>
 
-      {canManage && (
-        <p className="text-muted-foreground text-sm">
-          Manage the watcher here. Open watcher shows its status and history. Start the Lead to
-          receive requests.
-        </p>
-      )}
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
           <Spinner className="size-4" /> Loading linked channels…
@@ -416,7 +423,7 @@ function EnabledSlackLinksSettings({
         </p>
       )}
 
-      {canManage && (
+      {canLink && (
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-sm">
             <span>Channel link or ID</span>
@@ -466,23 +473,34 @@ function EnabledSlackLinksSettings({
           </label>
         </div>
       )}
-      {canManage && link.isError && (
+      {canLink && link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
           <LinkErrorMessage error={link.error} />
         </p>
       )}
-      {canManage && (
-        <div>
-          <Button
-            type="button"
-            size="sm"
-            disabled={!channelId}
-            loading={link.isPending}
-            onClick={submit}
-          >
-            Link channel
-          </Button>
-        </div>
+      {canLink && (
+        <>
+          <Alert id={linkNoticeId} role="note" className="bg-muted/50">
+            <InfoIcon />
+            <AlertDescription>
+              Anyone who can see this project’s board can open its Lead session and read the Slack
+              messages it receives from this channel, including who sent them. The bot forwards
+              messages that @mention it, and replies in those threads.
+            </AlertDescription>
+          </Alert>
+          <div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!channelId}
+              loading={link.isPending}
+              onClick={submit}
+              aria-describedby={linkNoticeId}
+            >
+              Link channel
+            </Button>
+          </div>
+        </>
       )}
     </section>
   );

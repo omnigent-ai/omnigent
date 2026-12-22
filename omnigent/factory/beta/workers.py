@@ -24,7 +24,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import OmnigentError
 from omnigent.factory.background import (
     BackgroundScopeUnavailableError,
-    OwnsProject,
+    ProjectFilter,
     background_scope,
 )
 from omnigent.factory.beta import store as beta_store
@@ -219,7 +219,7 @@ def run_sweep(
     store: SqlAlchemyBetaFactoryStore,
     *,
     holder: str,
-    owns_project: OwnsProject | None = None,
+    filter_projects: ProjectFilter | None = None,
     before_delete: Callable[[str], None] | None = None,
     pacing: Pacing = DEFAULT_PACING,
     monotonic: Callable[[], float] = time.monotonic,
@@ -234,11 +234,11 @@ def run_sweep(
 
     :param holder: This worker's identity, unique per process, e.g. ``"host:pid"``.
     """
-    if owns_project is not None:
+    if filter_projects is not None:
         # A later tick on this same pod must not renew the completed cycle early.
         holder = f"{holder}:{uuid.uuid4().hex}"
     run = _Run(store, "sweep", holder, pacing, monotonic, sleep)
-    leased = owns_project is None
+    leased = filter_projects is None
     state: dict[str, Any] | None = (
         run.renew() if leased else {"cursor": store.project_sweep_cursor}
     )
@@ -272,7 +272,7 @@ def run_sweep(
         pages = 0
         while state.get("projects_complete") is not True and not run.out_of_time():
             started = monotonic()
-            missing, cursor = store.deleted_projects(cursor, owns_project=owns_project)
+            missing, cursor = store.deleted_projects(cursor, filter_projects=filter_projects)
             if run.slow(started):
                 break
             for workspace, project in missing:
@@ -333,13 +333,13 @@ def run_sweep(
                 return run.deleted
             leased = True
             state = saved
-        if owns_project is not None or state.get("projects_complete") is True:
+        if filter_projects is not None or state.get("projects_complete") is True:
             if state.get("claims_complete") is not True:
                 _sweep_claims(run, store, state, monotonic)
-                if owns_project is None and state.get("claims_complete") is True:
+                if filter_projects is None and state.get("claims_complete") is True:
                     run.renew(state)
         completed = state.get("claims_complete") is True and not run.stopped
-        if completed and owns_project is not None:
+        if completed and filter_projects is not None:
             # Hold the lease until the next cycle, preserving any unfinished legacy walk.
             with workspace_scope(DEFAULT_WORKSPACE_ID):
                 store.checkpoint_lease(
