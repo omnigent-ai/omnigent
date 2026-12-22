@@ -182,6 +182,7 @@ from omnigent.server.routes.extensions import create_extensions_router
 from omnigent.server.routes.harnesses import create_harnesses_router
 from omnigent.server.routes.imports import create_imports_router
 from omnigent.server.routes.inbox_items import create_inbox_items_router
+from omnigent.server.routes.main_session import create_main_session_router
 from omnigent.server.routes.memory import create_memory_router
 from omnigent.server.routes.policy_registry import create_policy_registry_router
 from omnigent.server.routes.preferences import create_preferences_router
@@ -880,6 +881,43 @@ def _scope_with_base_path(scope: Scope, base_path: str) -> Scope:
                     scope["raw_path"] = raw_path[len(prefix) :] or b"/"
             scope["root_path"] = base_path
     return scope
+
+
+# The desktop sets this on its agent browser views' requests to loopback names
+# (``browserViewRegistry.js``). A single-user server treats a credential-less
+# request as the local user, so a page an agent drives must not reach it, even
+# through another local port such as a dev proxy.
+_AGENT_BROWSER_MARKER_HEADER = b"x-omnigent-agent-browser"
+
+
+class _RejectAgentBrowserMiddleware:
+    """Refuse requests from the desktop's agent browser views on a single-user server.
+
+    A server is single-user when it has no auth provider (every request is the
+    one user) or runs as the explicit single-user local runtime.
+    """
+
+    def __init__(self, app: ASGIApp, *, without_auth_provider: bool) -> None:
+        self.app = app
+        self.without_auth_provider = without_auth_provider
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket") and any(
+            name.lower() == _AGENT_BROWSER_MARKER_HEADER for name, _ in scope.get("headers", ())
+        ):
+            from omnigent.server.auth import local_single_user_enabled
+
+            if self.without_auth_provider or local_single_user_enabled():
+                if scope["type"] == "http":
+                    response = JSONResponse(
+                        {"detail": "Agent browser requests are refused on this server"},
+                        status_code=403,
+                    )
+                    await response(scope, receive, send)
+                else:
+                    await send({"type": "websocket.close", "code": 1008})
+                return
+        await self.app(scope, receive, send)
 
 
 class _RejectInternalPathsMiddleware:
@@ -2649,6 +2687,7 @@ def create_app(
     sidebar_owner_filter_all_default: DeploymentGate | None = None,
     user_inbox: DeploymentGate | None = None,
     proactive_agent: DeploymentGate | None = None,
+    main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -2747,12 +2786,13 @@ def create_app(
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
     :param ticket_writes: Optional project-plane writer for agent ticket actions.
     :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
-    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
-        invoked per request and per host connection. The callable must be cheap and
-        non-blocking (no network, database or filesystem work). Errors disable the
-        deployment setting. GET/PUT use the current gate, while connected hosts retain
-        their connection's setting until reconnecting; after a flip, the reported
-        deployment setting and save restriction can differ from what a host applies.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate.
+        A callable runs in a worker thread per request and per capable host connection.
+        It must be thread-safe and holds a shared worker thread while it runs.
+        Errors disable the deployment setting. GET/PUT use the current gate, while
+        connected hosts retain their connection's setting until
+        reconnecting; after a flip, the reported deployment setting and save restriction
+        can differ from what a host applies.
     :param import_save_concurrency: Saves one local-session import runs at once, a value or
         a callable read per request (clamped to 1..32). Takes effect only while the
         ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
@@ -2787,6 +2827,11 @@ def create_app(
         request; ``None`` follows the ``proactive_agent`` release feature (off by
         default). When off, ``/v1/proactive-agent/settings`` returns 404 and
         ``GET /v1/info`` reports ``proactive_agent_available`` false.
+    :param main_session: Whether the deployment offers each user a Main session.
+        A static bool or a zero-arg callable resolved per request; ``None``
+        follows the ``main_session`` release feature (off by default). When
+        off, ``/v1/main-session`` returns 404 and ``GET /v1/info`` reports the
+        ``main_session`` feature false.
     :param proactive_agent_settings_store: The workspace and per-user on/off
         settings. Where the deployment offers the agent, a user gets it only when
         both are on, evaluated in the user's request when ``POST /v1/sessions``
@@ -3940,6 +3985,18 @@ def create_app(
         else proactive_agent
     )
 
+    main_session_gate: DeploymentGate = (
+        (lambda: app.state.feature_flags.enabled(Feature.MAIN_SESSION))
+        if main_session is None
+        else main_session
+    )
+
+    def main_session_available() -> bool:
+        """Whether the deployment offers this request's caller a Main session."""
+        return user_settings_store is not None and deployment_gate_enabled(
+            main_session_gate, "main_session"
+        )
+
     def inbox_items_available() -> bool:
         """Whether agents can post to this request's caller's Inbox."""
         return inbox_item_store is not None and deployment_gate_enabled(
@@ -4088,6 +4145,7 @@ def create_app(
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory
     app.state.proactive_agent_available = proactive_agent_available
+    app.state.main_session_available = main_session_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
     # Read by the Lead's home_space_set tool to check a Space before linking it.
@@ -5376,6 +5434,7 @@ def create_app(
             frontend_features[owner_feature] = deployment_gate_enabled(owner_gate, owner_feature)
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()
+        frontend_features[Feature.MAIN_SESSION.value] = app.state.main_session_available()
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to
@@ -6091,6 +6150,17 @@ def create_app(
             ),
             prefix="/v1",
             tags=["settings"],
+        )
+        app.include_router(
+            create_main_session_router(
+                user_settings_store,
+                conversation_store,
+                offered=main_session_available,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["main_session"],
         )
 
     if preference_store is not None:
@@ -7687,6 +7757,8 @@ def create_app(
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
 
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
+    # Outermost: an agent browser request reaches no route or other middleware.
+    app.add_middleware(_RejectAgentBrowserMiddleware, without_auth_provider=auth_provider is None)
 
     if plane != "all":
         from omnigent.planes.routes import (

@@ -13,6 +13,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
+from omnigent.server.feature_flags import host_tools_isolated_for_spec
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -951,6 +952,7 @@ class ToolManager:
                 # at this point) so the loader can detect collisions
                 # at G27 strictness — fail loud, not silent shadowing.
                 builtin_tool_names=frozenset(self._tools.keys()),
+                isolate_from_workspace=host_tools_isolated_for_spec(self._spec),
             ):
                 if not is_valid_tool_name(tool.name()):
                     _logger.warning(

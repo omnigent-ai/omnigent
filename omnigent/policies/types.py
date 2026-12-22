@@ -225,6 +225,9 @@ class EvaluationContext:
         policies should skip only explicit ``False`` to preserve those
         callers. The relay skips empty and whitespace-only segments.
         Surfaced as ``event["context"]["turn_final"]``.
+    :param path_pass: ``True`` when the engine evaluates one path of a call that
+        names several; the call itself is then evaluated once more with
+        ``False``. Surfaced as ``event["context"]["path_pass"]``.
     """
 
     phase: Phase
@@ -243,6 +246,11 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    # True while the engine checks one path of a multi-path call (see the engine).
+    path_pass: bool = False
+    # Only the MCP proxy can require a fresh check of the target at dispatch.
+    guarded_task_change: bool = False
+    claude_sdk_preapproved: bool = False
 
 
 @dataclass(frozen=True)

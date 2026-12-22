@@ -73,6 +73,8 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  // Automations can run on Omnigent session and ticket events (`trigger_config`).
+  | "session_triggers"
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
@@ -104,6 +106,7 @@ export type FeatureKey =
   | "comparison_patch_diffs"
   | "github_read_budget"
   | "inbox_subagent_read_only"
+  | "main_session"
   | "runner_owned_turn_status";
 
 /** Deployment-wide release-feature values advertised by the server. */

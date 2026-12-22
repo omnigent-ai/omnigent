@@ -740,6 +740,8 @@ def validate_claude_hook_interpreter_compatibility(
 class ClaudePromptTimeout(RuntimeError):
     """Claude Code's input box did not render before delivery timed out."""
 
+    code = "claude_terminal_not_ready"
+
 
 class ClaudeTerminalExited(ClaudePromptTimeout):
     """
@@ -750,6 +752,8 @@ class ClaudeTerminalExited(ClaudePromptTimeout):
     clean quit (``exit_status`` ``"0"`` — the person closed Claude Code)
     from a crash.
     """
+
+    code = "claude_terminal_exited"
 
     def __init__(self, message: str, *, exit_status: str | None = None) -> None:
         super().__init__(message)
@@ -770,6 +774,8 @@ class ClaudeTerminalDialog(RuntimeError):
         again once :func:`terminal_dialog_pending` reports it closed.
     """
 
+    code = "claude_terminal_dialog_open"
+
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
@@ -786,6 +792,8 @@ class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
     :param message: Human-readable failure text.
     :param surface: What kept the box, e.g. ``"shell mode"``.
     """
+
+    code = "claude_input_box_occupied"
 
     def __init__(self, message: str, *, surface: str) -> None:
         super().__init__(message)
@@ -829,6 +837,8 @@ class ClaudeUserPromptPending(RuntimeError):
         the pane, so the same delivery can run again once the prompt is answered.
     """
 
+    code = "claude_prompt_pending"
+
     def __init__(self, message: str, *, nothing_typed: bool = False) -> None:
         super().__init__(message)
         self.nothing_typed = nothing_typed
@@ -837,9 +847,13 @@ class ClaudeUserPromptPending(RuntimeError):
 class ClaudeMessageNotAccepted(RuntimeError):
     """The submitted draft remained in Claude's input box until the deadline."""
 
+    code = "claude_message_not_accepted"
+
 
 class ClaudeComposerNotCleared(ClaudeMessageNotAccepted):
     """A draft left in Claude's input box could not be cleared, so nothing was sent."""
+
+    code = "claude_composer_not_cleared"
 
 
 class ClaudeSubmitBlockedUnconfirmed(RuntimeError):
@@ -864,6 +878,8 @@ def _check_injection_cancelled() -> None:
 
 class TmuxSessionNotAdvertised(RuntimeError):
     """The bridge's tmux target was not advertised before the deadline."""
+
+    code = "claude_terminal_not_advertised"
 
 
 def _absolute_syntactic_path(path: Path) -> Path:
@@ -2151,6 +2167,30 @@ def claude_global_config_path(
     return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
 
 
+def _claude_trusted_directories(workspace: Path, added_dirs: Sequence[Path]) -> list[Path]:
+    """
+    Return the directories whose trust entries a Claude launch needs.
+
+    Claude Code treats a trusted directory's subdirectories as trusted, so an
+    added directory under the bridge root (a session's skill overlay) is
+    trusted through the root: one entry serves every session, instead of a
+    new entry per session that a concurrent rewrite of the config can drop.
+
+    :param workspace: The workspace Claude launches in, e.g.
+        ``Path("/home/user/repo")``.
+    :param added_dirs: Directories passed to ``--add-dir``, e.g.
+        ``(Path("/tmp/omnigent-501/claude-native/abc/agent-skills"),)``.
+    :returns: The workspace, then each added directory or the bridge root
+        in its place, without duplicates.
+    """
+    bridge_root = _BRIDGE_ROOT.resolve()
+    directories = [workspace]
+    for directory in added_dirs:
+        under_root = directory.resolve().is_relative_to(bridge_root)
+        directories.append(bridge_root if under_root else directory)
+    return list(dict.fromkeys(directories))
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2187,7 +2227,8 @@ def ensure_claude_workspace_trusted(
     hook; only the unhookable startup gates are pre-accepted.
 
     Runners sharing a config serialize updates across sessions. Claude Code
-    itself writes the file independently.
+    writes independently, so :func:`_claude_trusted_directories` uses one
+    bridge root entry to avoid rewriting the config for each skill overlay.
 
     :param workspace: The runner workspace Claude will launch in, e.g.
         ``Path("/home/user/repo-worktrees/feature-x")``. Resolved to an
@@ -2216,14 +2257,14 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
-    directories = (workspace, *added_dirs)
+    directories = _claude_trusted_directories(workspace, added_dirs)
     # A fully configured, read-only profile must still be usable.
     if _claude_trust_update(config_path, directories) is None:
         return
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # Claude reserves <config>.lock for a directory. Re-read under our own
-    # lock so a concurrent launch cannot overwrite another session's overlay.
+    # lock so a concurrent launch cannot overwrite another session's trust.
     with FileLock(f"{config_path}.omnigent.lock", mode=0o600, timeout=5):
         updated = _claude_trust_update(config_path, directories)
         if updated is not None:
@@ -2759,6 +2800,7 @@ def build_hook_settings(
     launch_effort: str | None = None,
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    plugin_dirs: Sequence[Path] = (),
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2815,6 +2857,9 @@ def build_hook_settings(
         routing round trip (25s worst case on a degraded server) in front of
         every prompt of every native session, to be told every time that the
         session does not route.
+    :param plugin_dirs: Omnigent-materialized ``--plugin-dir`` bundles, e.g.
+        ``(Path("/tmp/tmpab12/bundle"),)``. With the config edit guard on,
+        agent edits under them are denied like the bridge directory's.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -3137,7 +3182,7 @@ def build_hook_settings(
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
     # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
     allow_rules.append("mcp__omnigent__sys_session_compact")
-    # Omnigent reviews the full change and requires human approval server-side.
+    # Omnigent validates the change and decides whether human review is required.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(
         (
@@ -3153,6 +3198,11 @@ def build_hook_settings(
     if config_edit_guard:
         permissions["ask"] = _claude_config_edit_rules()
         bridge_rules = _claude_bridge_edit_rules(bridge_dir)
+        # Claude Code live-loads the --plugin-dir bundles' skills, and Omnigent,
+        # not the agent, writes them, so agent edits there are denied too.
+        bridge_rules += [
+            rule for directory in plugin_dirs for rule in _claude_bridge_edit_rules(directory)
+        ]
         if bridge_rules:
             permissions["deny"] = bridge_rules
         settings["disableAllHooks"] = False
@@ -3497,6 +3547,7 @@ def augment_claude_args(
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
+        plugin_dirs=() if bundle_dir is None else (bundle_dir,),
     )
     hook_settings = _apply_native_mcp_settings(
         hook_settings,
@@ -7669,8 +7720,10 @@ def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
 
 def _user_prompt_visible(pane: str) -> bool:
     """Recognize a native decision dialog, excluding text above a mounted composer."""
-    if not pane.strip() or _composer_row(pane) is not None or _scrolled_box_rows(pane):
+    if not pane.strip():
         return False
+    if _composer_row(pane) is not None or _scrolled_box_rows(pane):
+        return _dialog_controls_below_composer(pane)
     lines = [line for line in pane.splitlines() if line.strip()]
     rules = [i for i, line in enumerate(lines) if _is_box_rule(line)]
     region = "\n".join(lines[rules[-2] + 1 :] if len(rules) >= 2 else lines)
@@ -8225,6 +8278,60 @@ def _composer_rows(pane: str) -> list[str]:
             end = next((rule for rule in rules if rule > idx), idx + 1)
             return non_empty[idx:end]
     return []
+
+
+# A dialog's option row with the selector on it, e.g. "❯ 1. Yes" or "│ ❯ 2. No".
+_SELECTED_DIALOG_OPTION_RE = re.compile(r"^[│\s]*❯\s*\d+\.\s")
+# Any of a dialog's numbered option rows, selected or not, e.g. "   2. No".
+_DIALOG_OPTION_RE = re.compile(r"^[│\s]*(?:❯\s*)?\d+\.\s")
+_DECISION_DIALOG_PHRASES = ("Do you want to ", "Yes, and don't ask again")
+
+
+def _dialog_controls_below_composer(pane: str) -> bool:
+    """
+    Return whether decision-dialog controls render below the input box.
+
+    The live input box is the bottom surface: only its mode footer, a status line or the
+    shortcuts panel follows its closing rule. Claude Code shows a dialog in place of the box,
+    so a selected numbered option (or a permission question) below what reads as the box means
+    that box was drawn inside the dialog's content, such as a command or file preview, and the
+    dialog is what holds the terminal. Rows of the box itself never count, so a draft that
+    quotes dialog wording or starts with "1." is not taken for a dialog.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: ``True`` when a selected dialog option, or a permission question followed by a
+        numbered option below a closed box, follows the box.
+    """
+    lines = [line for line in pane.splitlines() if line.strip()]
+    rules = _composer_frame_rule_indices(lines)
+    if not rules:
+        return False
+    glyph_row = next(
+        (
+            idx
+            for idx in ([rules[-2] + 1] if len(rules) >= 2 else []) + [rules[-1] + 1]
+            if idx < len(lines) and lines[idx].strip()[:1] in _COMPOSER_MODE_GLYPHS
+        ),
+        None,
+    )
+    closed = len(rules) >= 2 and (glyph_row is None or glyph_row <= rules[-1])
+    # Below a closed box: everything after its closing rule. A clipped box runs to the bottom of
+    # the pane, so only rows after its glyph row can be a dialog's, and only its selector shows it.
+    # Content can force the clipped reading (two rules, then a glyph row): the selector match is
+    # then the only guard, and a draft row never starts with Claude Code's selector glyph and a
+    # number, which only a dialog draws.
+    tail = lines[rules[-1] + 1 :] if closed else lines[(glyph_row or rules[-1]) + 1 :]
+    if any(_SELECTED_DIALOG_OPTION_RE.match(line) for line in tail):
+        return True
+    if not closed:
+        return False
+    # The footer below the box (status line, sub-agent rows, a history-search query) can carry
+    # the same words, so the question counts only with a numbered option after it.
+    return any(
+        any(phrase in line for phrase in _DECISION_DIALOG_PHRASES)
+        and any(_DIALOG_OPTION_RE.match(after) for after in tail[index + 1 :])
+        for index, line in enumerate(tail)
+    )
 
 
 class _ComposerBox(NamedTuple):
@@ -8830,7 +8937,9 @@ def _terminal_dialog_headline(pane: str) -> str | None:
         ``"New MCP server found in this project: srv0"``, or ``None`` when
         no dialog is holding the terminal.
     """
-    if not pane.strip() or _composer_row(pane) is not None:
+    if not pane.strip() or (
+        _composer_row(pane) is not None and not _dialog_controls_below_composer(pane)
+    ):
         return None
     lines = [line for line in pane.splitlines() if line.strip()]
     last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)

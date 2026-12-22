@@ -743,6 +743,15 @@ def register_resource_routes(
             ):
                 launched_relay = relay_after.relay
 
+        # A spec-declared terminal is one the agent's sys_terminal tools may reach;
+        # body-synthesized and bridge panes stay runner-owned. The flag applies only
+        # to an instance this launch creates, so a declared name that collides with a
+        # live runner pane leaves that pane runner-owned.
+        launch_options: dict[str, Any] = {}
+        if declared_terminal is not None and not bridge_inject:
+            launch_options["agent_accessible"] = True
+        if prepare_settings is not None:
+            launch_options["prepare_terminal"] = prepare_settings
         try:
             launch_method = (
                 resource_registry.launch_required_terminal
@@ -758,7 +767,7 @@ def register_resource_routes(
                 sandbox_override=sandbox_override,
                 parent_os_env=agent_os_env,
                 resource_role=(CLAUDE_NATIVE_TERMINAL_ROLE if bridge_inject else None),
-                **({"prepare_terminal": prepare_settings} if prepare_settings is not None else {}),
+                **launch_options,
             )
         except RuntimeError as exc:
             if launched_relay is not None:
