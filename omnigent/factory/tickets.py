@@ -329,8 +329,9 @@ def _scanned(
     return stored[:max_chars]
 
 
-# Control, format (bidi, zero-width) and line or paragraph separator characters.
-_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+# Control, format (bidi, zero-width), surrogate, private-use, unassigned and line or
+# paragraph separator characters.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
 def _ask_options(options: Sequence[str] | None) -> tuple[str, ...]:
@@ -351,7 +352,10 @@ def _ask_options(options: Sequence[str] | None) -> tuple[str, ...]:
         raise _invalid(
             "ask_options choices must be one line with no control or invisible characters"
         )
-    if len({unicodedata.normalize("NFC", option).casefold() for option in trimmed}) != len(
+    # A mention hidden in a link would route the posted answer to someone it doesn't show.
+    if any("@" in option for option in trimmed):
+        raise _invalid("ask_options choices can't contain @")
+    if len({unicodedata.normalize("NFKC", option).casefold() for option in trimmed}) != len(
         trimmed
     ):
         raise _invalid("ask_options choices must be unique after trimming and secret scanning")

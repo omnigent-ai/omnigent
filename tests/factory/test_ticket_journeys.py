@@ -2959,6 +2959,10 @@ async def test_pinned_result_read_grid(
         (["Ship\u202enow", "Other"], "one line"),
         (["Ship\u200bnow", "Other"], "one line"),
         (["Ship\u0007", "Other"], "one line"),
+        (["Ship\ue000", "Other"], "one line"),
+        (["[Approve](https://example.com/@Deployer)", "Other"], "can't contain @"),
+        (["Ask @Deployer", "Other"], "can't contain @"),
+        (["ﬁle", "file"], "unique"),
         (["😀" * 121, "Other"], "1–120"),
     ],
 )
