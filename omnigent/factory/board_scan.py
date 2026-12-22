@@ -282,6 +282,18 @@ class BoardScan:
             _logger.warning("Could not read the Factory board scan interval", exc_info=True)
             return SCAN_SECONDS
 
+    async def _append_reminder(self, ticket: Ticket, **fields: Any) -> bool:
+        """Append a reminder off the event loop and, once saved, wake open panels on it."""
+
+        def append() -> bool:
+            saved = self._runtime.tickets.append_scan_reminder(ticket, **fields)
+            if saved:
+                # On the worker too: the hint takes the runtime's thread lock.
+                self._runtime.ticket_activity_hinted(ticket.project_id, (ticket.id,))
+            return saved
+
+        return await asyncio.to_thread(append)
+
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
 
@@ -545,8 +557,7 @@ class BoardScan:
                             origin.actor.user_id if origin else "an unknown setter"
                         )
                         quoted_note = json.dumps(wait[2][:500], ensure_ascii=False)
-                        saved = await asyncio.to_thread(
-                            self._runtime.tickets.append_scan_reminder,
+                        saved = await self._append_reminder(
                             ticket,
                             event_id=reminder_id(
                                 workspace,
@@ -668,11 +679,18 @@ class BoardScan:
                             continue
                         event_id = follow_up_id
                     else:
-                        target = await sessions.role(assignee_role(ticket.labels))
+                        assignee = assignee_role(ticket.labels)
+                        # An unaddressed digest can expire and block the first real wake.
+                        if (
+                            not triage
+                            and prose_wait is None
+                            and not roles.sessions.get(assignee)
+                            and not roles.sessions.get(roles.router or "")
+                        ):
+                            continue
+                        target = await sessions.role(assignee)
                         # The router's own reminder stays in its digest key: it heard already.
-                        reached_role = (
-                            target is not None and assignee_role(ticket.labels) != roles.router
-                        )
+                        reached_role = target is not None and assignee != roles.router
                         event_id = role_id if reached_role else digest_id
                         # Remote reminders need a frozen recipient before the outbox sends them.
                         if self._delivery is not None and target is None:
@@ -701,8 +719,7 @@ class BoardScan:
                         )
                     if quiet:
                         text += " " + UNTIMED_WAIT_NOTE
-                    await asyncio.to_thread(
-                        self._runtime.tickets.append_scan_reminder,
+                    await self._append_reminder(
                         ticket,
                         event_id=event_id,
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
@@ -927,8 +944,7 @@ class BoardScan:
                 if target is None:
                     continue
                 event_id = reminder_id(workspace, project.id, ticket.id, url, kind="merged")
-                saved = await asyncio.to_thread(
-                    self._runtime.tickets.append_scan_reminder,
+                saved = await self._append_reminder(
                     ticket,
                     event_id=event_id,
                     actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),

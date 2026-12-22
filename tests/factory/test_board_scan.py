@@ -44,7 +44,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
-from tests.factory.test_notifications import OWNER, _Board
+from tests.factory.test_notifications import OWNER, _Board, _Lookup, _UnreadableAnswer
 
 
 @pytest.fixture
@@ -564,6 +564,7 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         ("live-role", False, 1, 1, 1),
         ("live-role-acts", True, 2, 0, 0),
         ("no-live-role", False, 0, 1, 0),
+        ("late-role", False, 1, 0, 0),
         ("router-assignee", False, 1, 1, 0),
         ("late-first-scan", False, 1, 1, 1),
     ],
@@ -575,17 +576,24 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
     # router follow-up needs a live role's reminder; a router that is the assignee hears once.
     board, clock = scan_board
     project = board.project()
-    lead = board.lead(project)
+    lead = None if case == "late-role" else board.lead(project)
     if case == "router-assignee":
         role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
     else:
-        role = board.role(project, "Engineer", running=case != "no-live-role")
+        role = board.role(project, "Engineer", running=case not in ("no-live-role", "late-role"))
     assert role is not None
     ticket = _ticket(board, project, role)
     # The late row's first scan is 61 minutes after the ticket went quiet: its reminder must
     # start the clock for the follow-up, so a rescan a minute later sends nothing.
     clock.now += 3660 if case == "late-first-scan" else 1801
     await board.worker._board_scan.maybe_scan(leased=False)
+    role_session = role.active_session_id
+    if case == "late-role":
+        # The assignee gets a session two days later, with the Lead still offline.
+        clock.now += 2 * 86400
+        await board.worker.run_pass()
+        role_session = board.session(project, role)
+        await board.worker._board_scan.maybe_scan(leased=False)
     clock.now += 181
     await board.worker.run_pass()
     if role_acts:
@@ -604,9 +612,90 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
         clock.now += 1801
         await board.worker._board_scan.maybe_scan(leased=False)
         await board.worker.run_pass()
-    assert len(_turns_to(board, role.active_session_id, "stalled")) == role_stalls
+    assert len(_turns_to(board, role_session, "stalled")) == role_stalls
     assert len(_turns_to(board, lead, "stalled")) == router_stalls
     assert len(_turns_to(board, lead, "has not acted")) == follow_ups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_failure", "asks_per_failure"),
+    [("raised", 1), ("unreadable-answer", 2)],
+    ids=["raised", "unreadable-answer"],
+)
+async def test_a_failing_router_lookup_waits_out_its_backoff_across_board_scans(
+    scan_board, caplog, hook_failure, asks_per_failure
+):
+    # A due timed wait set by a person has no setter, so each scan asks the router. The router's
+    # lookup fails, so the scans inside its backoff do not ask the hook again. Without a delivery
+    # adapter the scan logs a traceback, which must not carry the hook's error text. An unreadable
+    # answer also costs a second ask per scan, for the id the router reads from it.
+    board, clock = scan_board
+    private_marker = "private-hook-detail-7f3a"
+    project = board.project()
+    board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    due = datetime.fromtimestamp(clock() + 60, UTC).isoformat()
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": f"{due} Check the schema"}],
+    )
+    calls: list[tuple[str, ...]] = []
+
+    def lookup(project, session_ids):
+        calls.append(tuple(session_ids))
+        if hook_failure == "raised":
+            raise TimeoutError(f"The session plane timed out: {private_marker}")
+        return _UnreadableAnswer(private_marker)
+
+    board.worker = _worker(board, clock, resolve_sessions=lookup, scan_interval=lambda: 5.0)
+    clock.now += 120
+    for _ in range(6):  # Six scans, 5 s apart, all inside the 30 s backoff of the first failure.
+        board.worker._end_pass_sessions()  # Each scan runs in a pass that starts with no answers.
+        await board.worker._board_scan.maybe_scan(leased=False)
+        clock.now += 5
+    assert "deferred project" in caplog.text
+    assert private_marker not in caplog.text
+    assert len(calls) == asks_per_failure
+    clock.now += 1  # Past the backoff, so the next scan asks again.
+    board.worker._end_pass_sessions()
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(calls) == 2 * asks_per_failure
+    assert private_marker not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_board_scan_after_a_pass_that_spent_its_budget_still_reminds_the_router(
+    scan_board, monkeypatch
+):
+    # A pass that uses the project's lookup budget must not refuse the next board scan's router.
+    monkeypatch.setattr(
+        "omnigent.factory.notifications.MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS", 2
+    )
+    board, clock = scan_board
+    project = board.project()
+    board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    due = datetime.fromtimestamp(clock() + 60, UTC).isoformat()
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": f"{due} Check the schema"}],
+    )
+    board.worker = _worker(board, clock, resolve_sessions=_Lookup(board))
+    for _ in range(3):  # Three sessions, each a unit that needs a lookup: the third is held.
+        board.comment(project, board.ticket(project, board.session(project)), "Status?")
+    await board.worker.run_pass()
+    clock.now += 120
+    await board.worker._board_scan.maybe_scan(leased=False)
+    reminders = _reminders(board, project, ticket)
+    assert len(reminders) == 1
+    assert "is due" in reminders[0].payload["text"]
 
 
 @pytest.mark.asyncio
@@ -1190,6 +1279,7 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(
     # A stale ticket beyond the first budget catches prefix starvation and timestamp-only cursors.
     board, clock = scan_board
     project = board.project()
+    board.lead(project)
     role = board.role(project, "Engineer", running=False)
     board.factory._background_enabled = lambda: False
     created = [
@@ -1422,6 +1512,8 @@ async def test_project_read_failure_does_not_stall_other_projects(scan_board, ca
     board, clock = scan_board
     projects = [board.project(f"{number:x}" + "0" * 31) for number in range(1, 6)]
     broken, following, _, _, last = projects
+    board.lead(following)
+    board.lead(last)
     role = board.role(following, "Engineer", running=False)
     next_ticket = _ticket(board, following, role)
     last_role = board.role(last, "Engineer", running=False)
@@ -2191,3 +2283,31 @@ async def test_a_negative_scan_interval_turns_the_scan_off_until_it_changes(scan
 def test_only_a_finite_negative_value_turns_a_loop_off(value, expected):
     # Every cadence hook shares this normalization, so a malformed value never stops a loop.
     assert board_scan.seconds_or_off(value, 60.0) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_saved_reminder_hints_open_panels(scan_board):
+    # Reminders reach no ticket listener, so the activity hint is how an open panel learns.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role, stage_id="open")
+    until = datetime.fromtimestamp(clock() + 1, UTC).isoformat() + " Check the import now"
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": until}],
+    )
+    hints = []
+    stop = board.factory.on_ticket_activity(hints.append)
+    try:
+        hints.clear()
+        clock.now += 2
+        await board.worker._board_scan.maybe_scan(leased=False)
+    finally:
+        stop()
+    assert len(_reminders(board, project, ticket)) == 1
+    assert [(hint.project_id, hint.ticket_ids) for hint in hints] == [
+        (project.id, frozenset({ticket["id"]}))
+    ]

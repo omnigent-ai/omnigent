@@ -375,7 +375,7 @@ class _RoleAgents:
         }
         unknown = view.copy()
         try:
-            settings = with_project_defaults(identity.session_overrides, self.project.config)
+            settings = identity_launch_settings(self.project, identity)
             explicit, automatic = split_agent_reference(
                 self.project, identity.id, identity.agent_id
             )
@@ -515,6 +515,18 @@ def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
         return False
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured
+    )
+
+
+def identity_launch_settings(
+    project: Project, identity: ProjectIdentity, *, managed: bool = False
+) -> dict[str, Any]:
+    """Merge stored settings for both the permission display and session creation."""
+    return with_project_defaults(
+        identity.session_overrides,
+        project.config,
+        managed=managed,
+        has_own_agent=identity.agent_id is not None and not agent_is_role_copy(project, identity),
     )
 
 
