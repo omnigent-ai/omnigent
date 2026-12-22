@@ -190,15 +190,18 @@ class InboxItemStore(ABC):
         now: int | None = None,
     ) -> tuple[list[str], tuple[int, str] | None]:
         """Mark read — or, with *dismiss*, close — one bounded batch of the
-        owner's open items, newest first.
+        owner's items, newest first.
 
-        Reads at most *limit* items after *after*, over the owner's status
-        index, and marks read those *agent_id* posted (all of them when
-        ``None``). With *dismiss*, the batch covers every open (unread or
-        read) item and closes them with the ``not_now`` resolution; a write
-        re-checks each item's status, so an item resolved concurrently keeps
-        its resolution, action index, and status. Call again with the returned
-        cursor until it is ``None``.
+        The mark-read mode reads at most *limit* unread items after *after*,
+        over the owner's status index, and marks read those *agent_id* posted
+        (all of them when ``None``); only unread items change, so a resolved
+        item stays closed. The dismiss mode walks one bounded page over the
+        owner's creation index — immutable ordering keys, so an item whose
+        status flips mid-walk cannot be missed — and closes every still-open
+        item in that page with the ``not_now`` resolution, advancing the
+        cursor over closed rows too; a write re-checks each item's status, so
+        an item resolved concurrently keeps its resolution, action index, and
+        feedback. Call again with the returned cursor until it is ``None``.
 
         :param user_id: The owner.
         :param agent_id: Hex UUID of the posting agent to limit it to, or

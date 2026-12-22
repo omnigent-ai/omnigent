@@ -1950,18 +1950,31 @@ describe("InboxPage mark all as read", () => {
   });
 
   it("marks the listed suggestions read one at a time on an older server", async () => {
+    // WHY: the per-item fallback covers the loaded page and the unloaded
+    // pages alike; only read marks go out, and cards stay visible.
     useRealProactiveInbox();
-    const fake = renderWithSuggestions([suggestionItem({ id: "sug_open" })], {});
-    await screen.findByTestId("inbox-suggestion");
+    const fake = renderWithSuggestions(
+      [
+        suggestionItem({ id: "sug_new", createdAt: 3 }),
+        suggestionItem({ id: "sug_older", createdAt: 2 }),
+        suggestionItem({ id: "sug_oldest", createdAt: 1 }),
+      ],
+      {},
+      { pageSize: 1 },
+    );
+    await screen.findAllByTestId("inbox-suggestion");
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
 
-    await waitFor(() =>
-      expect(fake.patches).toEqual([{ id: "sug_open", body: { status: "read" } }]),
-    );
-    // The item stays listed, read but open.
-    expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
-    expect(fake.state.get("sug_open")).toMatchObject({ status: "read" });
+    await waitFor(() => expect(fake.patches).toHaveLength(3));
+    expect(fake.patches.every((patch) => patch.body.status === "read")).toBe(true);
+    expect(fake.patches.map((patch) => patch.id)).toEqual(["sug_new", "sug_older", "sug_oldest"]);
+    // Items are only ever marked read; the loaded card stays listed and the
+    // unloaded ones were never rendered.
+    expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1);
+    expect(fake.state.get("sug_new")).toMatchObject({ status: "read" });
+    expect(fake.state.get("sug_older")).toMatchObject({ status: "read" });
+    expect(fake.state.get("sug_oldest")).toMatchObject({ status: "read" });
   });
 
   it("reports a partial dismiss batch in one toast", async () => {
@@ -2008,28 +2021,6 @@ describe("InboxPage mark all as read", () => {
     // The failed batch closes nothing; the cards come back for another try.
     expect(fake.patches).toEqual([]);
     await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
-  });
-
-  it("reaches unread suggestions past the loaded pages on an older server", async () => {
-    useRealProactiveInbox();
-    const fake = renderWithSuggestions(
-      [
-        suggestionItem({ id: "sug_new", createdAt: 3 }),
-        suggestionItem({ id: "sug_older", createdAt: 2 }),
-        suggestionItem({ id: "sug_oldest", createdAt: 1 }),
-      ],
-      {},
-      { pageSize: 1 },
-    );
-    await screen.findByTestId("inbox-suggestion");
-
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    await waitFor(() => expect(fake.patches).toHaveLength(3));
-    expect(fake.patches.every((patch) => patch.body.status === "read")).toBe(true);
-    // Items are only ever marked read; the loaded card stays listed and the
-    // unloaded ones were never rendered.
-    expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1);
   });
 
   it("reports failed suggestions in one toast on an older server", async () => {
@@ -2143,6 +2134,9 @@ describe("InboxPage mark all as read", () => {
     selectTab("All");
     expect(screen.getByRole("button", { name: "Mark all as read" })).toBeDisabled();
     fake.releaseHeldMarkReads();
+    // The batch settles: the suggestion leaves the list.
+    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+    expect(fake.state.get("sug_unread")).toMatchObject({ status: "dismissed" });
   });
 
   it("keeps an explicit response made before Mark all as read", async () => {

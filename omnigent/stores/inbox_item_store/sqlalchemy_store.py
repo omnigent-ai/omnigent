@@ -254,7 +254,6 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         created_after: int | None,
         after: tuple[int, str] | None,
         limit: int,
-        for_update: bool = False,
     ) -> list[SqlInboxItem]:
         """One newest-first page over the owner's items, optionally in one status.
 
@@ -272,8 +271,6 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         if after is not None:
             stmt = stmt.where(self._before_cursor(after))
         stmt = stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc()).limit(limit)
-        if for_update:
-            stmt = stmt.with_for_update()
         return list(session.execute(stmt).scalars().all())
 
     def _before_cursor(self, after: tuple[int, str]) -> ColumnElement[bool]:
@@ -387,102 +384,181 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
     ) -> tuple[list[str], tuple[int, str] | None]:
         """See base class.
 
-        Each status is read as one bounded, cursor-bounded page over
-        ``ix_inbox_items_user_status_created`` — a prefix column, so one seek
-        per status — and the pages are merged newest first, as
-        ``list_for_user_with_unread_count`` does. ``limit + 1`` rows per status
-        decide whether a next batch exists. The read locks the rows it read, so
-        the ids it returns are the ones the update changed; the update
-        re-checks each item's status, so an item resolved meanwhile keeps its
-        resolution.
+        The mark-read mode is origin/main's: one bounded seek over the owner's
+        unread range of ``ix_inbox_items_user_status_created``. The dismiss
+        mode walks one bounded, cursor-bounded page over the owner's
+        ``ix_inbox_items_user_created`` — immutable ordering keys, so the page
+        cannot miss an item whose status flips mid-walk — and filters the open
+        statuses and the agent within that page, advancing the cursor over
+        every scanned row (closed rows included, so a sparse page just costs
+        more batches). ``limit + 1`` rows decide whether a next batch exists.
+        The read locks the rows it scanned, so the ids it returns are the ones
+        the update changed; the update re-checks each item's status, so an
+        item resolved meanwhile keeps its resolution.
         """
-        # Status names for the per-status page reads; the write predicate
-        # uses the encoded codes.
-        statuses = ["read", "unread"] if dismiss else ["unread"]
-        open_codes = _OPEN_STATUS_CODES
 
         def write(session: Session) -> tuple[list[str], tuple[int, str] | None]:
             require_active_account(session, user_id)
-            pages = {
-                status: self._page(
-                    session,
-                    user_id,
-                    status=status,
-                    created_after=None,
-                    after=after,
-                    limit=limit + 1,
-                    for_update=True,
+            if not dismiss:
+                return self._mark_unread_read_batch(
+                    session, user_id, agent_id=agent_id, after=after, limit=limit
                 )
-                for status in statuses
-            }
-            merged = heapq.merge(
-                *pages.values(), key=lambda row: (row.created_at, row.id), reverse=True
+            # Dismiss mode: one bounded walk over the owner/creation index.
+            # A narrow projection keeps unused content envelopes undecoded.
+            stmt = select(
+                SqlInboxItem.id,
+                SqlInboxItem.created_at,
+                SqlInboxItem.agent_id,
+                SqlInboxItem.status,
+                SqlInboxItem.resolution,
+            ).where(
+                SqlInboxItem.workspace_id == current_workspace_id(),
+                SqlInboxItem.user_id == user_id,
             )
-            rows: list[SqlInboxItem] = []
-            seen: set[str] = set()
-            for row in merged:
-                if row.id in seen:
-                    continue
-                seen.add(row.id)
-                rows.append(row)
-                if len(rows) > limit:
-                    break
-            read = rows[:limit]
-            ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
+            if after is not None:
+                stmt = stmt.where(self._before_cursor(after))
+            stmt = (
+                stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+                .limit(limit + 1)
+                .with_for_update()
+            )
+            scanned = session.execute(stmt).all()
+            batch = scanned[:limit]
+            open_codes = _OPEN_STATUS_CODES
+            ids = [
+                row.id
+                for row in batch
+                if row.status in open_codes and (agent_id is None or row.agent_id == agent_id)
+            ]
             if ids:
-                if dismiss:
-                    # Each item keeps the feedback it already carried: the
-                    # dismissal envelope preserves the stored text, so the
-                    # rows are grouped by the feedback they get.
-                    resolved_at = now if now is not None else now_epoch()
-                    groups: dict[str | None, tuple[list[str], dict[str, Any]]] = {}
-                    for row in read:
-                        if row.id not in ids:
-                            continue
-                        _, _, feedback = _answer(row.resolution)
-                        group = groups.setdefault(
-                            feedback,
-                            (
-                                [],
-                                {
-                                    "status": encode_inbox_item_status("dismissed"),
-                                    "resolved_at": resolved_at,
-                                    "resolution": _resolution_envelope("not_now", None, feedback),
-                                },
-                            ),
-                        )
-                        group[0].append(row.id)
-                    for ids_group, values in groups.values():
-                        session.execute(
-                            sql_update(SqlInboxItem)
-                            .where(
-                                SqlInboxItem.workspace_id == current_workspace_id(),
-                                SqlInboxItem.id.in_(ids_group),
-                                SqlInboxItem.user_id == user_id,
-                                # Re-checked in the write: an item resolved
-                                # between the read and this update keeps its
-                                # resolution.
-                                SqlInboxItem.status.in_(open_codes),
-                            )
-                            .values(**values)
-                            .execution_options(synchronize_session=False)
-                        )
-                else:
+                # Each item keeps the feedback it already carried: the
+                # dismissal envelope preserves the stored text, so the rows
+                # are grouped by the feedback they get.
+                resolved_at = now if now is not None else now_epoch()
+                groups: dict[str | None, tuple[list[str], dict[str, Any]]] = {}
+                for row in batch:
+                    if row.id not in ids:
+                        continue
+                    _, _, feedback = _answer(row.resolution)
+                    group = groups.setdefault(
+                        feedback,
+                        (
+                            [],
+                            {
+                                "status": encode_inbox_item_status("dismissed"),
+                                "resolved_at": resolved_at,
+                                "resolution": _resolution_envelope("not_now", None, feedback),
+                            },
+                        ),
+                    )
+                    group[0].append(row.id)
+                for ids_group, values in groups.values():
                     session.execute(
                         sql_update(SqlInboxItem)
                         .where(
                             SqlInboxItem.workspace_id == current_workspace_id(),
-                            SqlInboxItem.id.in_(ids),
+                            SqlInboxItem.id.in_(ids_group),
                             SqlInboxItem.user_id == user_id,
-                            SqlInboxItem.status == encode_inbox_item_status("unread"),
+                            # Re-checked in the write: an item resolved
+                            # between the read and this update keeps its
+                            # resolution.
+                            SqlInboxItem.status.in_(open_codes),
                         )
-                        .values(status=encode_inbox_item_status("read"))
+                        .values(**values)
                         .execution_options(synchronize_session=False)
                     )
-            next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
+            # The cursor advances over every scanned row, closed rows
+            # included, so a sparse page just costs more batches.
+            next_cursor = (batch[-1].created_at, batch[-1].id) if len(scanned) > limit else None
             return ids, next_cursor
 
         return run_write_transaction(self._session_immediate, "mark_inbox_items_read", write)
+
+    def _mark_unread_read_batch(
+        self,
+        session: Session,
+        user_id: str,
+        *,
+        agent_id: str | None,
+        after: tuple[int, str] | None,
+        limit: int,
+    ) -> tuple[list[str], tuple[int, str] | None]:
+        """Origin/main's bounded mark-read: one seek over the owner's unread
+        range, marking read the rows the given agent posted (all of them when
+        ``agent_id`` is ``None``)."""
+        unread = encode_inbox_item_status("unread")
+        stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == user_id,
+            SqlInboxItem.status == unread,
+        )
+        if after is not None:
+            stmt = stmt.where(self._before_cursor(after))
+        stmt = (
+            stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+            .limit(limit + 1)
+            .with_for_update()
+        )
+        rows = session.execute(stmt).all()
+        read = rows[:limit]
+        ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
+        if ids:
+            session.execute(
+                sql_update(SqlInboxItem)
+                .where(
+                    SqlInboxItem.workspace_id == current_workspace_id(),
+                    SqlInboxItem.id.in_(ids),
+                    SqlInboxItem.user_id == user_id,
+                    SqlInboxItem.status == unread,
+                )
+                .values(status=encode_inbox_item_status("read"))
+                .execution_options(synchronize_session=False)
+            )
+        next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
+        return ids, next_cursor
+
+    def _mark_unread_read_batch(
+        self,
+        session: Session,
+        user_id: str,
+        *,
+        agent_id: str | None,
+        after: tuple[int, str] | None,
+        limit: int,
+    ) -> tuple[list[str], tuple[int, str] | None]:
+        """Origin/main's bounded mark-read: one seek over the owner's unread
+        range, marking read the rows the given agent posted (all of them when
+        ``agent_id`` is ``None``)."""
+        unread = encode_inbox_item_status("unread")
+        stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == user_id,
+            SqlInboxItem.status == unread,
+        )
+        if after is not None:
+            stmt = stmt.where(self._before_cursor(after))
+        stmt = (
+            stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+            .limit(limit + 1)
+            .with_for_update()
+        )
+        rows = session.execute(stmt).all()
+        read = rows[:limit]
+        ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
+        if ids:
+            session.execute(
+                sql_update(SqlInboxItem)
+                .where(
+                    SqlInboxItem.workspace_id == current_workspace_id(),
+                    SqlInboxItem.id.in_(ids),
+                    SqlInboxItem.user_id == user_id,
+                    SqlInboxItem.status == unread,
+                )
+                .values(status=encode_inbox_item_status("read"))
+                .execution_options(synchronize_session=False)
+            )
+        next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
+        return ids, next_cursor
 
     def update(
         self,

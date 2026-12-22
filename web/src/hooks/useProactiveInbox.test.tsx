@@ -503,7 +503,17 @@ it("resumes a capped agent run where it stopped, then starts over before it repo
 
   // The next clicks resume after the saved cursor — closing the agent's
   // remaining items and walking past the other agents' open ones — until a
-  // newest-first pass completes.
+  // newest-first pass completes. A newer matching item appears above the
+  // saved cursor meanwhile; only that pass can reach it.
+  tick -= 1;
+  fake.state.set("agent_new", {
+    ...item,
+    id: "agent_new",
+    agentId,
+    createdAt: tick + 1_000,
+    status: "unread",
+    resolution: "none",
+  });
   let outcome = "";
   for (let click = 0; click < 4; click += 1) {
     // oxlint-disable-next-line no-await-in-loop -- Each click's batches must settle before the next resume.
@@ -517,6 +527,11 @@ it("resumes a capped agent run where it stopped, then starts over before it repo
       resolution: "not_now",
     });
   }
+  // The newer item above the saved cursor was reached by the restart pass.
+  expect(fake.state.get("agent_new")).toMatchObject({
+    status: "dismissed",
+    resolution: "not_now",
+  });
   for (let index = 1; index <= 10; index += 1) {
     expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
   }
@@ -536,18 +551,20 @@ it.each([undefined, false])(
 );
 
 it("keeps a dismissal queued behind a held batch from subtracting again on a list that never loaded it", async () => {
-  // Agent "b" posted the item; another agent's unread item stays unread. The
-  // Done list holds neither, but carries the same unread total: a queued
-  // dismissal must not subtract twice on lists that never loaded the item.
+  // The batch targets agent b, which owns the item; the Done list holds
+  // neither item but carries the same unread total. A dismissal queued behind
+  // the held batch must not subtract any list's total twice, and the batch —
+  // not the queued PATCH — is what closes the target.
   dismissAllAvailable = true;
   useRealAdapter();
+  const target = { ...item, agentId: "b".repeat(32) };
   const theirs: Suggestion = { ...item, id: "theirs", agentId: "another", createdAt: 0 };
-  const fake = fakeSuggestionServer([item, theirs], identityModule.authenticatedFetch);
+  const fake = fakeSuggestionServer([target, theirs], identityModule.authenticatedFetch);
   const { result } = renderHook(
     () => ({ all: useProactiveInbox(true), done: useProactiveInbox(true, ["done"]) }),
     { wrapper },
   );
-  await waitFor(() => expect(result.current.all.items).toEqual([item, theirs]));
+  await waitFor(() => expect(result.current.all.items).toEqual([target, theirs]));
   await waitFor(() => expect(result.current.done.unreadCount).toBe(2));
 
   fake.holdMarkReads();
@@ -561,10 +578,18 @@ it("keeps a dismissal queued behind a held batch from subtracting again on a lis
   expect(result.current.all.unreadCount).toBe(1);
   expect(result.current.done.unreadCount).toBe(1);
 
+  // Hold the queued PATCH too, so the batch's own transition is observable.
+  fake.holdNextPatch();
   fake.releaseHeldMarkReads();
+  await waitFor(() => expect(fake.heldPatchCount).toBe(1));
+  // The batch — not the still-held PATCH — closed the target.
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+
+  // The queued PATCH then replaces the reason without moving any total twice.
+  fake.releaseHeldPatches();
   await expect(bulk).resolves.toBe("done");
-  // The batch closed the agent's item; the queued dismissal replaced its
-  // reason without moving any total twice.
   expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
   expect(fake.state.get("theirs")).toMatchObject({ status: "unread" });
   await waitFor(() => expect(result.current.all.items).toEqual([theirs]));
@@ -586,7 +611,11 @@ it("leaves a failed mark-all to the caller and reloads the list", async () => {
   });
   await expect(outcome).resolves.toBe("failed");
   expect(showToast).not.toHaveBeenCalled();
-  // The recovery fetch restores the list for another try.
+  // Recovery is observable: a fresh list request answers the failed batch.
+  // (The failure itself is one POST; the reads around it are the initial page
+  // and the recovery refetch, so wait for the post-failure refetch to land by
+  // watching the list settle rather than counting.)
+  await waitFor(() => expect(result.current.isLoading).toBe(false));
   await waitFor(() => expect(result.current.items).toEqual([item]));
   expect(result.current.unreadCount).toBe(1);
 });
@@ -647,6 +676,12 @@ it("starts a run for every agent from the newest each time, even after a capped 
     expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "dismissed" });
   }
   expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
+
+  // The next all-agent run resumes the shared walk and finishes it.
+  await expect(result.current.markAllRead(null, true)).resolves.toBe("done");
+  for (let index = 1; index <= 25; index += 1) {
+    expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "dismissed" });
+  }
 });
 
 it("keeps the item when the update and the recovery fetch both fail", async () => {

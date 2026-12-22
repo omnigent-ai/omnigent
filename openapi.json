@@ -5610,7 +5610,7 @@
       },
       "MarkAllReadRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.\n\n`dismiss` closes the batch's open (unread or read) items with the\n`not_now` resolution instead of marking them read. The write re-checks\neach item's status, so an item resolved concurrently keeps its resolution,\naction index, and status.",
         "properties": {
           "after": {
             "anyOf": [
@@ -5635,6 +5635,11 @@
               }
             ],
             "title": "Agent Id"
+          },
+          "dismiss": {
+            "default": false,
+            "title": "Dismiss",
+            "type": "boolean"
           }
         },
         "title": "MarkAllReadRequest",
@@ -9170,6 +9175,11 @@
           },
           "harness_install_enabled": {
             "title": "Harness Install Enabled",
+            "type": "boolean"
+          },
+          "inbox_dismiss_all": {
+            "default": false,
+            "title": "Inbox Dismiss All",
             "type": "boolean"
           },
           "inbox_items_available": {
@@ -22003,7 +22013,7 @@
     },
     "/v1/inbox/items/mark-read": {
       "post": {
-        "description": "Mark one batch of the caller's unread items read, and report the unread total after.",
+        "description": "Mark one batch of the caller's unread items read \u2014 or, with\n`dismiss`, close its open items with the `not_now` resolution \u2014 and\nreport the unread total after.",
         "operationId": "mark_inbox_items_read_v1_inbox_items_mark_read_post",
         "requestBody": {
           "content": {

@@ -228,6 +228,7 @@ describe("reconcileMarkAllRead", () => {
       item({ id: "a" }),
       item({ id: "b", agentId: "other" }),
       item({ id: "c", status: "read" }),
+      item({ id: "d", status: "dismissed" }),
     ]),
   ];
 
@@ -238,8 +239,9 @@ describe("reconcileMarkAllRead", () => {
       unreadCount: 1,
       unreadCountCapped: false,
     })[0];
-    // Only an unread item moves; a read item and others' items stay.
-    expect(next.data.map((entry) => entry.status)).toEqual(["read", "unread", "read"]);
+    // Only an unread item moves; a read item, an already-resolved item, and
+    // others' items stay as they are.
+    expect(next.data.map((entry) => entry.status)).toEqual(["read", "unread", "read", "dismissed"]);
     expect(next.unreadCount).toBe(1);
   });
 
@@ -249,8 +251,8 @@ describe("reconcileMarkAllRead", () => {
       { markedIds: ["a", "c"], nextCursor: null, unreadCount: 1, unreadCountCapped: false },
       true,
     )[0];
-    // Dismissed items leave the open list; the untouched item stays.
-    expect(next.data.map((entry) => entry.id)).toEqual(["b"]);
+    // Dismissed items leave the open list; the untouched items stay.
+    expect(next.data.map((entry) => entry.id)).toEqual(["b", "d"]);
     expect(next.unreadCount).toBe(1);
   });
 });

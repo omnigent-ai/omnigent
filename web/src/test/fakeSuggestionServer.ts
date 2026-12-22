@@ -172,8 +172,17 @@ export function fakeSuggestionServer(
       if (holdingList) {
         listHoldsLeft -= 1;
         if (listHoldsLeft <= 0) holdingList = false;
-        return new Promise((resolve) => {
-          heldLists.push(() => resolve(listPage(url)));
+        return new Promise((resolve, reject) => {
+          heldLists.push(() => {
+            // The fault is evaluated on release, so a test can hold a
+            // request first and arm the failure while it waits.
+            if (failures.list > 0) {
+              failures.list -= 1;
+              reject(new Error("listing failed"));
+              return;
+            }
+            resolve(listPage(url));
+          });
         });
       }
       return listPage(url);
@@ -188,8 +197,15 @@ export function fakeSuggestionServer(
         throw new Error("mark-read failed");
       }
       if (holdingMarkRead) {
-        return new Promise((resolve) => {
-          heldMarkReads.push(() => resolve(markReadBatch(body)));
+        return new Promise((resolve, reject) => {
+          heldMarkReads.push(() => {
+            if (failures.markRead > 0) {
+              failures.markRead -= 1;
+              reject(new Error("mark-read failed"));
+              return;
+            }
+            resolve(markReadBatch(body));
+          });
         });
       }
       return markReadBatch(body);
@@ -203,8 +219,15 @@ export function fakeSuggestionServer(
     if (holdingPatch) {
       patchHoldsLeft -= 1;
       if (patchHoldsLeft <= 0) holdingPatch = false;
-      return new Promise((resolve) => {
-        heldPatches.push(() => resolve(patchItem(id, body)));
+      return new Promise((resolve, reject) => {
+        heldPatches.push(() => {
+          if (failures.patch > 0) {
+            failures.patch -= 1;
+            reject(new Error("patch failed"));
+            return;
+          }
+          resolve(patchItem(id, body));
+        });
       });
     }
     return patchItem(id, body);

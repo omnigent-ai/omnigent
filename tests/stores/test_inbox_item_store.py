@@ -423,32 +423,92 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
 ) -> None:
     _ticking_clock(monkeypatch)
     agent = "b" * 32
+    # Mixed open and closed items from both agents, interleaved so the keyset
+    # walk spans several pages of one item each.
     theirs = [store.create(_new(dedupe_key=f"v1:o{n}", agent_id=agent)) for n in range(3)]
     other_agent_item = store.create(_new(dedupe_key="v1:other", agent_id="c" * 32))
+    read_open = store.create(_new(dedupe_key="v1:read-open", agent_id=agent))
+    store.update(read_open.id, "alice", status="read", now=100)
+    closed = store.create(_new(dedupe_key="v1:closed", agent_id=agent))
+    store.update(closed.id, "alice", status="dismissed", resolution="not_now", now=101)
 
-    # One matching item per batch; the cursor walks past the other agent's
-    # newer item without closing it.
-    empty, cursor = store.mark_read_batch(
+    # One closable row per batch; the cursor walks over the other agent's
+    # item and the already-closed item without touching either. The
+    # read-open item closes like the unread ones, on the next page.
+    marked, cursor = store.mark_read_batch(
         "alice", agent_id=agent, after=None, limit=1, dismiss=True, now=200
     )
-    assert empty == []
+    assert marked == []
     assert cursor is not None
-    closed: list[list[str]] = []
-    expected = [[theirs[2].id], [theirs[1].id], [theirs[0].id]]
-    for wanted, tick in zip(expected, (201, 202, 203), strict=True):
+    expected = [[read_open.id], [], [theirs[2].id], [theirs[1].id], [theirs[0].id]]
+    for wanted, tick in zip(expected, (201, 202, 203, 204, 205), strict=True):
         marked, cursor = store.mark_read_batch(
             "alice", agent_id=agent, after=cursor, limit=1, dismiss=True, now=tick
         )
         assert marked == wanted
-        closed.append(marked)
-    assert closed == expected
     assert cursor is None
     for item in theirs:
         got = store.get(item.id, "alice")
         assert got is not None
         assert (got.status, got.resolution) == ("dismissed", "not_now")
-    # The other agent's open item is neither closed nor listed as closed.
+    # The read-open item was closed too, with the same no-reason dismissal.
+    read_open_back = store.get(read_open.id, "alice")
+    assert read_open_back is not None
+    assert (read_open_back.status, read_open_back.resolution) == ("dismissed", "not_now")
+    # The already-closed item keeps its earlier resolution...
+    closed_back = store.get(closed.id, "alice")
+    assert closed_back is not None
+    assert (closed_back.status, closed_back.resolution) == ("dismissed", "not_now")
+    # ...and the other agent's open item is untouched.
     assert _status(store, other_agent_item.id) == "unread"
+
+
+def test_dismiss_batch_cannot_miss_an_unread_to_read_flip(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    # On READ COMMITTED, the old per-status reads could interleave with
+    # another tab's unread→read expansion: the read page ran before the flip
+    # and the unread page after it, so the batch reported completion with the
+    # item still open. The dismiss walk now uses one bounded page over the
+    # immutable owner/creation keys, so the item — open throughout — is
+    # closed. The flip is simulated from the batch's own connection the
+    # moment the second inbox read starts, which is exactly the old design's
+    # gap.
+    from sqlalchemy import event
+
+    from omnigent.db.enum_codecs import encode_inbox_item_status
+
+    target = store.create(_new(dedupe_key="v1:flip"))
+    read_code = encode_inbox_item_status("read")
+    state = {"inbox_reads": 0, "flipped": False}
+
+    def flip_on_second_inbox_read(conn, cursor, statement, parameters, context, executemany):
+        if not statement.startswith("SELECT inbox_items."):
+            return
+        state["inbox_reads"] += 1
+        if state["inbox_reads"] == 2 and not state["flipped"]:
+            state["flipped"] = True
+            # Another tab expands the unread item and commits its transition.
+            # The ids are stored as binary; the flip targets the row directly.
+            cursor.execute(
+                "UPDATE inbox_items SET status = ? WHERE id = ?",
+                (int(read_code), bytes.fromhex(target.id)),
+            )
+
+    event.listen(store._engine, "before_cursor_execute", flip_on_second_inbox_read)
+    try:
+        marked, next_cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+        print("FINAL marked", marked, "state", store.get(target.id, "alice"))
+    finally:
+        event.remove(store._engine, "before_cursor_execute", flip_on_second_inbox_read)
+
+    # The item was open throughout the operation, so the batch must have
+    # closed it; completion with it still open is the old design's miss.
+    item = store.get(target.id, "alice")
+    assert item is not None
+    assert (item.status, item.resolution) == ("dismissed", "not_now")
+    assert marked == [target.id]
+    assert next_cursor is None
 
 
 def test_update_records_the_answer_and_when_it_was_given(
@@ -613,7 +673,7 @@ def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
         pytest.skip("MySQL execution-plan regression")
     _seed_mysql_plan_rows(store, per_second=per_second)
 
-    # Close a slice of the cursor's neighbourhood, so the dismiss pages must
+    # Close a slice of the cursor's neighbourhood, so the dismiss walk must
     # skip closed rows between open ones.
     from omnigent.db.db_models import SqlInboxItem
     from omnigent.db.enum_codecs import encode_inbox_item_status
@@ -628,7 +688,7 @@ def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
             )
 
     # No seeded row belongs to agent b, so the batch matches nothing and must
-    # still stop after one bounded page per open status.
+    # still stop after one bounded read of the owner's creation range.
     (marked, cursor), plans = _explained_reads(
         store,
         partial(
@@ -641,9 +701,9 @@ def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
         ),
     )
     assert marked == [] and cursor is not None
-    # One bounded page per open status: the merge keeps the dismiss mode
-    # index-backed instead of scanning both statuses through one seek.
-    assert len(plans) == 2, plans
+    # One bounded read over the immutable owner/creation index: a sparse page
+    # costs more batches, never a longer scan.
+    assert len(plans) == 1, plans
     for plan in plans:
         examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plan)]
         assert max(examined) <= 200, plan
