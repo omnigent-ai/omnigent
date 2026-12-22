@@ -34,7 +34,6 @@ export const HOSTED_SHORTCUT_COMMANDS = {
 /** The open session's header commands each chord runs, by the command's id for its state. */
 export const OPEN_SESSION_SHORTCUT_COMMANDS = {
   "session.pin": ["pin", "unpin"],
-  "session.archive": ["archive", "unarchive"],
   "session.fork": ["fork"],
 } as const satisfies Partial<Record<ShortcutId, readonly OpenSessionCommandId[]>>;
 
