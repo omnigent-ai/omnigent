@@ -862,7 +862,7 @@ describe("FileViewer comments panel open/close semantics", () => {
       expect(screen.queryByTestId("comments-panel")).toBeNull();
       expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/selected text has changed/));
       unmount();
-      // Nor are words past its end, as a link's offsets could ask for.
+      // Offsets past the file's end, which a link can hold, are reported as moved too.
       vi.mocked(toast.error).mockClear();
       renderViewer({ open: true, initialSelection: { start_index: 6, end_index: 99 } });
       expect(screen.queryByTestId("comments-panel")).toBeNull();

@@ -781,9 +781,8 @@ function FileViewerBody({
   }, []);
   const setFramedViewerRoot = useInertRef<HTMLElement>(!open, setViewerRoot);
   const [contentWidth, setContentWidth] = useState<number | null>(null);
-  // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
-  // to decide whether to preserve the pending mark when the user clicks away.
-  // The comment being typed, as the panel writes it; whether it has text is kept as state.
+  // The comment being typed, which the comment layers read before dropping a pending mark; its
+  // setter keeps whether it has text as state, for the leave guard.
   const [hasCommentDraft, setHasCommentDraft] = useState(Boolean(savedDraft?.body?.trim()));
   const [pendingBodyRef] = useState(() => {
     let body = savedDraft?.body ?? "";
@@ -1002,8 +1001,8 @@ function FileViewerBody({
     };
   }, [isEditorDirty, registerLeaveGuard, guardDirty, showPendingAction]);
 
-  // Leaving the file asks before a session file's unsent comment goes, which nothing keeps.
-  // Hiding the comments drops it, as the box goes with them.
+  // A session file's draft isn't saved anywhere: leaving asks first, and hiding the comments,
+  // which unmounts the box, clears it.
   const unsentComment = hasCommentDraft && !project;
   useEffect(() => {
     if (!commentsOpen && !project) pendingBodyRef.current = "";
@@ -1697,7 +1696,7 @@ function FileViewerBody({
       return;
     }
     const { start_index, end_index } = initialSelection;
-    // Words a link's offsets don't reach aren't there to comment on.
+    // Offsets past the file's end, as a link can hold, give no words, which resolve as moved.
     const anchor =
       initialSelection.anchor_content ??
       (end_index <= fileContent.length ? fileContent.slice(start_index, end_index) : "");
