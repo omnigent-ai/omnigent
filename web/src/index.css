@@ -1928,11 +1928,11 @@ html[data-electron-mac] .breadcrumb-folder {
     font-family: var(--font-mono);
   }
   /* Highlights inherit from the parent's, so only elements that set the tokens (theme roots,
-   * inline overrides) need these rules; lib/highlightInheritance.ts turns the per-element
-   * rule on where inheritance can't be relied on. */
+   * [data-highlight-root] blocks) need these rules; lib/highlightInheritance.ts turns the
+   * per-element rule on where inheritance can't be relied on. */
   :root::selection,
   .dark::selection,
-  [style*="--selection-"]::selection,
+  [data-highlight-root]::selection,
   :root:where([data-no-highlight-inheritance]) ::selection {
     background: var(--selection-background);
     color: var(--selection-foreground);

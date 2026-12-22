@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { scopeCss } from "../vite.embed.config";
 import { OmnigentApp } from "./embed";
 import { getEmbedRoot } from "./lib/host";
-import { terminalSurfaceStyle } from "./lib/terminalPalette";
+import { terminalSurfaceProps } from "./lib/terminalPalette";
 import { authenticatedFetch } from "./lib/identity";
 
 // Exercise the embed's real providers and native detection without loading
@@ -310,12 +310,12 @@ describe("scopeCss highlight selectors", () => {
   }
 
   // The theme roots, the per-element rule for pages where highlight inheritance can't be relied
-  // on, and for ::selection the elements whose inline style sets its tokens (terminal surfaces).
-  function highlightRootForms(pseudo: string, inlineToken?: string): string[] {
+  // on, and for ::selection the blocks that set its tokens inline (terminal surfaces).
+  function highlightRootForms(pseudo: string, markedBlocks = false): string[] {
     return [
       `.omnigent-app${pseudo}`,
       `.omnigent-app .dark${pseudo}`,
-      ...(inlineToken ? [`.omnigent-app [style*=${inlineToken}]${pseudo}`] : []),
+      ...(markedBlocks ? [`.omnigent-app [data-highlight-root]${pseudo}`] : []),
       `.omnigent-app:where([data-no-highlight-inheritance]) ${pseudo}`,
     ];
   }
@@ -333,7 +333,7 @@ describe("scopeCss highlight selectors", () => {
       names.flatMap((name) => highlightRootForms(`::highlight(${name})`)).sort(),
     );
     expect(highlightSelectors("::selection")).toEqual(
-      highlightRootForms("::selection", "--selection-").sort(),
+      highlightRootForms("::selection", true).sort(),
     );
   });
 
@@ -341,15 +341,11 @@ describe("scopeCss highlight selectors", () => {
     // Descendants inherit highlight styles from the nearest element these rules match, so an
     // element that sets one of their tokens must match them itself.
     const read = new Map<string, Set<string>>();
-    const inlinePrefixes = new Map<string, string[]>();
+    const marked = new Set<string>();
     css.walkRules((rule) => {
       if (!rule.selectors.some((selector) => /::(?:highlight\(|selection)/.test(selector))) return;
-      inlinePrefixes.set(
-        rule.selector,
-        rule.selectors.flatMap((selector) =>
-          [...selector.matchAll(/\[style\*=([\w-]+)\]/g)].map(([, prefix]) => prefix),
-        ),
-      );
+      if (rule.selectors.some((selector) => selector.includes("[data-highlight-root]")))
+        marked.add(rule.selector);
       rule.walkDecls((declaration) => {
         for (const [, token] of declaration.value.matchAll(/var\((--[\w-]+)/g))
           read.set(token, (read.get(token) ?? new Set()).add(rule.selector));
@@ -384,8 +380,8 @@ describe("scopeCss highlight selectors", () => {
             misplaced.push(`${file}: ${selector} { ${declaration.prop} }`);
       });
     }
-    // Script may set them only as an inline style (a style object key or style.setProperty);
-    // every rule that reads a token set that way must match it with a `[style*=]` form.
+    // Script may set them only as an inline style through terminalSurfaceProps(), which also marks
+    // the block [data-highlight-root]; every rule reading a token set that way must match the mark.
     const names = tokens.join("|");
     const stylesheetText = new RegExp(`(?<!["'\`\\w-])(?:${names})\\s*:`);
     const inlineStyle = new RegExp(
@@ -398,20 +394,21 @@ describe("scopeCss highlight selectors", () => {
         .split("\n")
         .forEach((line, index) => {
           if (stylesheetText.test(line)) misplaced.push(`${file}:${index + 1}: ${line.trim()}`);
-          for (const [, property, key] of line.matchAll(inlineStyle))
+          for (const [, property, key] of line.matchAll(inlineStyle)) {
+            if (file !== "lib/terminalPalette.ts")
+              misplaced.push(`${file}:${index + 1}: sets ${property ?? key} without the mark`);
             inlineTokens.add(property ?? key);
+          }
         });
     }
     expect(misplaced).toEqual([]);
     expect([...inlineTokens].sort()).toEqual(["--selection-background", "--selection-foreground"]);
-    const uncovered = [...inlineTokens].flatMap((token) =>
+    const unmarked = [...inlineTokens].flatMap((token) =>
       [...read.get(token)!]
-        .filter(
-          (selector) => !inlinePrefixes.get(selector)!.some((prefix) => token.startsWith(prefix)),
-        )
+        .filter((selector) => !marked.has(selector))
         .map((selector) => `${selector}: ${token}`),
     );
-    expect(uncovered).toEqual([]);
+    expect(unmarked).toEqual([]);
   });
 
   it("makes a terminal surface, which sets its own selection colors, a highlight root", () => {
@@ -424,15 +421,16 @@ describe("scopeCss highlight selectors", () => {
       destructive: "#ff0000",
       selection: "#3366ff",
     };
-    const { container } = render(
+    const { getByTestId } = render(
       <div className="omnigent-app">
-        <div data-testid="surface" style={terminalSurfaceStyle(colors, true)} />
+        <div data-testid="surface" {...terminalSurfaceProps(colors, true)} />
       </div>,
     );
-    const inlineRoot = highlightSelectors("::selection")
-      .find((selector) => selector.includes("[style*="))!
+    const markedRoot = highlightSelectors("::selection")
+      .find((selector) => selector.includes("[data-highlight-root]"))!
       .replace("::selection", "");
-    expect(container.querySelector('[data-testid="surface"]')!.matches(inlineRoot)).toBe(true);
+    expect(getByTestId("surface").matches(markedRoot)).toBe(true);
+    expect(getByTestId("surface").style.getPropertyValue("--selection-background")).toBe("#3366ff");
   });
 
   it("marks the scope root where highlight inheritance is missing", () => {
