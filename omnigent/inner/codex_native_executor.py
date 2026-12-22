@@ -94,6 +94,7 @@ from omnigent.inner.native_attachments import (
     FRAMEWORK_NOTICE_BLOCK_TYPE,
     attachment_reference_line,
     codex_resize_metadata_path,
+    framework_notices,
     materialize_attachment,
     parse_data_uri,
     unresolved_attachment_marker,
@@ -1235,6 +1236,7 @@ class CodexNativeExecutor(Executor):
                         client, bridge_dir=self._bridge_dir, state=state, command=shell_command
                     )
                 else:
+                    await _inject_framework_context(client, state, content)
                     await _inject_codex_turn(
                         client,
                         bridge_dir=self._bridge_dir,
@@ -1578,6 +1580,7 @@ class CodexNativeExecutor(Executor):
                                 await _set_codex_goal(
                                     client, thread_id=state.thread_id, objective=goal_objective
                                 )
+                            await _inject_framework_context(client, state, latest_user_content)
                             native_acceptance = await _inject_codex_turn(
                                 client,
                                 bridge_dir=self._bridge_dir,
@@ -1782,6 +1785,33 @@ def _latest_user_content(messages: list[Message]) -> object:
         if message.get("role") == "user":
             return message.get("content")
     return None
+
+
+async def _inject_framework_context(
+    client: CodexAppServerClient, state: CodexNativeBridgeState, content: object
+) -> None:
+    """Keep server-written context out of the native user's prompt and transcript echo."""
+    notices = (
+        framework_notices(
+            [block for block in content if isinstance(block, dict) and "context" in block]
+        )
+        if isinstance(content, list)
+        else []
+    )
+    if notices:
+        await client.request(
+            "thread/inject_items",
+            {
+                "threadId": state.thread_id,
+                "items": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": "\n\n".join(notices)}],
+                    }
+                ],
+            },
+        )
 
 
 def _content_to_input_items(content: object, bridge_dir: Path) -> list[dict[str, object]]:

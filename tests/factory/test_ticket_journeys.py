@@ -1795,6 +1795,140 @@ async def test_list_card_stall_clock_follows_the_scanner(
         assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
 
 
+@pytest.mark.parametrize("scenario", ["behind-session", "healthy-session", "factory-off"])
+async def test_role_backlog_note_and_router_grace(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Guard delivery-only notes, cooldown and scanner grace across the real event route."""
+    import asyncio
+
+    from starlette.datastructures import Headers
+
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.board_scan import BoardScan
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.server.routes._sessions.common import _runner_relay_tasks
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import (
+        create_test_agent,
+        install_recording_runner,
+        register_test_runner,
+    )
+    from tests.server.routes.test_sessions_runner_relay import _HeartbeatStreamResponse
+
+    clock = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    factory, app = board.factory, board.app
+    role = factory.identities.create_identity(board.project, actor_user_id=ALICE, name="Builder")
+    agent = await create_test_agent(board.client, user=ALICE)
+    store, inputs = factory.conversation_store, app.state.session_inputs
+    for identity in (LEAD_IDENTITY_UUID, role.id):
+        created = await board.client.post(
+            "/v1/sessions",
+            headers=AS_ALICE,
+            json={"agent_id": agent["id"], "project_id": board.project},
+        )
+        assert created.status_code == 201, created.text
+        session = created.json()["id"]
+        store.update_conversation(session, harness_override="openai-agents")
+        store.set_conversation_project(session, board.project)
+        store.set_labels(session, {PROJECT_IDENTITY_LABEL_KEY: identity})
+        factory.identities.set_active_session(board.project, identity, session)
+    clock[0] -= 3600 if scenario != "healthy-session" else 0
+    ticket = await board.request(
+        "POST",
+        title="Stuck work",
+        stage_id="in_progress",
+        labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+    )
+    for index in range(5 if scenario != "healthy-session" else 1):
+        await inputs.enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"Waiting message {index}"}],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+    clock[0] += 3600 if scenario != "healthy-session" else 0
+    existing = app.state.factory_push._board_scan
+    scanner = BoardScan(
+        factory,
+        existing._owner_scope,
+        existing._digest_writes,
+        existing._router,
+        clock=lambda: clock[0],
+        monotonic=lambda: clock[0],
+    )
+    if scenario == "factory-off":
+        await scanner.maybe_scan(leased=False)
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    with recorded_statements(db_uri) as scan_sql:
+        await scanner.maybe_scan(leased=False)
+    if scenario == "factory-off":
+        assert scan_sql == []
+    clock[0] += 1200  # The note lands well after the scanner's first role reminder.
+    store.set_runner_id(session, "backlog-runner")
+    register_test_runner(app, "backlog-runner", owner=ALICE)
+    received = []
+
+    async def answer(request: Any) -> Any:
+        import httpx
+
+        if request.url.path.endswith("/events"):
+            received.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, answer)
+    release = asyncio.Event()
+    monkeypatch.setattr(
+        runner.client, "stream", lambda *args, **kwargs: _HeartbeatStreamResponse(release)
+    )
+    async with runner.client:
+        try:
+            assert await inputs.deliver_pending(app, session)
+            await poll_until_async(
+                lambda: len(received) == (5 if scenario != "healthy-session" else 1), timeout_s=15
+            )
+            notes = [
+                note
+                for event in received
+                for note in framework_notices(event.get("content"))
+                if note.startswith("Factory catch-up:")
+            ]
+            assert len(notes) == (1 if scenario == "behind-session" else 0)
+            if notes:
+                assert "5 waiting messages" in notes[0] and ticket["id"] in notes[0]
+                assert all(
+                    "Factory catch-up:" not in str(item.data)
+                    for item in store.list_items(session).data
+                )
+                for elapsed, expected in ((601, 1), (1200, 2)):
+                    clock[0] += elapsed
+                    await scanner.maybe_scan(leased=False)
+                    events = factory.tickets.list_events(board.project, ticket["id"]).items
+                    reminders = [
+                        event
+                        for event in events
+                        if event.payload.get("system_actor") == "board-stall-scanner"
+                    ]
+                    assert len(reminders) == expected
+        finally:
+            await inputs.shutdown()
+            release.set()
+            if handle := _runner_relay_tasks.pop(session, None):
+                handle.task.cancel()
+                await asyncio.gather(handle.task, return_exceptions=True)
+
+
 async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_uri: str) -> None:
     """Guards the stall clock's read budget: a page costs the same reads at one card or many."""
     from omnigent.factory.assignees import identity_assignee

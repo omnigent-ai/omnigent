@@ -8972,6 +8972,8 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
+    factory: FactoryRuntime | None = None,
+    waiting_inputs: Sequence[ConversationItem] = (),
     name_sender: bool = False,
     sender: str | None = None,
     user_authored: bool = False,
@@ -9024,6 +9026,8 @@ async def _forward_native_terminal_message(
 
         # Claude Code types the content as sent; the sender rides beside it for one turn.
         event["content"] = claude_native_content_with_sender(event["content"], sender)
+    if factory is not None and isinstance(event.get("content"), list):
+        event["content"] = factory.backlog.content(conv, event["content"], waiting_inputs, harness)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9129,6 +9133,8 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed: {failure}",
         )
+    if factory is not None:
+        factory.backlog.delivered(conv, event.get("content", []))
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
     # injected into the live terminal rather than dispatched as a discrete turn.
@@ -9703,6 +9709,7 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
+    waiting_inputs: Sequence[ConversationItem] = (),
     sender_context: bool = False,
     *,
     user_authored: bool,
@@ -10214,6 +10221,18 @@ async def _forward_event_to_runner(
         runner_body["content"] = runner_message_content(
             runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
         )
+    if (
+        factory_live
+        and factory is not None
+        and body.type == "message"
+        and isinstance(runner_body.get("content"), list)
+    ):
+        runner_body["content"] = factory.backlog.content(
+            conv,
+            runner_body["content"],
+            waiting_inputs,
+            _effective_harness or _resolve_harness(conv),
+        )
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
         forwarded_ids.append(persisted_items[0].id)
@@ -10275,6 +10294,8 @@ async def _forward_event_to_runner(
             )
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
+        if factory_live and factory is not None:
+            factory.backlog.delivered(conv, runner_body.get("content", []))
         _publish_input_consumed(session_id, persisted_items[0])
         _logger.info(
             "turn dispatched to runner for session=%s",
@@ -11089,6 +11110,8 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
+                factory=factory if factory_live else None,
+                waiting_inputs=startup_input.waiting_inputs if startup_input else (),
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
                 user_authored=user_authored,
@@ -11188,6 +11211,7 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
+        waiting_inputs=startup_input.waiting_inputs if startup_input else (),
         sender_context=sender_context,
         user_authored=user_authored and (startup_input is None or startup_input.user_authored),
         factory=factory,

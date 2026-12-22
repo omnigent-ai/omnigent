@@ -255,6 +255,7 @@ class BoardScan:
         self._owned_projects = owned_projects
         self._delivery = delivery
         self._clock = clock
+        runtime.backlog.enabled = self._open
         self._monotonic = monotonic
         self._holder = uuid.uuid4().hex
         self._next_at = 0.0
@@ -646,6 +647,15 @@ class BoardScan:
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
+                    noted_at = self._runtime.backlog.observe(
+                        project_id,
+                        ticket.id,
+                        roles.sessions.get(assignee_role(ticket.labels)),
+                        reminder_key,
+                        not triage
+                        and age >= max(minutes * 60, UNTIMED_WAIT_QUIET_SECONDS if quiet else 0),
+                        self._clock(),
+                    )
                     if quiet and age < UNTIMED_WAIT_QUIET_SECONDS:
                         continue
                     # Which key the first reminder used says whether a live role got it.
@@ -663,7 +673,7 @@ class BoardScan:
                     # after that reminder, not after the genuine activity.
                     if reminded and (
                         first_reminder is None
-                        or self._clock() - first_reminder.created_at < minutes * 60
+                        or self._clock() < max(first_reminder.created_at, noted_at) + minutes * 60
                     ):
                         continue
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:

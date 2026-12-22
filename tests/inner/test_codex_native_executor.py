@@ -2466,6 +2466,9 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
     tmp_path: Path,
 ) -> None:
     """Codex receives resize metadata without adding user-visible text."""
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.next_turn = 1
     monkeypatch.setattr(
@@ -2487,6 +2490,7 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
                             "source_metadata": {"width": 4600, "height": 3400},
                         },
                         {"type": "input_text", "text": "inspect this"},
+                        framework_text_notice_block(RECOVERY_GUIDANCE),
                     ],
                 },
             ],
@@ -2505,6 +2509,17 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
     assert "downscaled-from-4600x3400" in image["path"]
     assert start["input"][1] == {"type": "text", "text": "inspect this"}
     assert len(start["input"]) == 2
+
+    context = next(
+        params
+        for method, params in _FakeCodexNativeClient.requests
+        if method == "thread/inject_items"
+    )
+    assert context["items"][0] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": RECOVERY_GUIDANCE}],
+    }
 
 
 def test_resize_paths_preserve_multiple_images_and_cached_originals(tmp_path: Path) -> None:

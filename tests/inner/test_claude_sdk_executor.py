@@ -10011,3 +10011,13 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
     )
     monkeypatch.setattr(os, "environ", runner_env)
     assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
+
+
+def test_backlog_notice_is_transient_turn_context() -> None:
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.claude_sdk_executor import _current_turn_notices
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    turn = {"role": "user", "content": [framework_text_notice_block(RECOVERY_GUIDANCE)]}
+    assert _current_turn_notices([turn]) == RECOVERY_GUIDANCE
+    assert _current_turn_notices([turn, {"role": "assistant", "content": "Caught up"}]) == ""
