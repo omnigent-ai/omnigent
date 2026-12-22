@@ -130,32 +130,36 @@ export function FilesPageViewer({
     localSelection && localSelection.externalId === commentSelection?.id
       ? localSelection.request
       : commentSelection;
-  const [resolved, setResolved] = useState<{
-    id: string;
-    selection?: ActiveSelection;
-    position?: FilePosition;
-  }>();
+  // The ref keeps an effect run twice from handling a request twice; the state redraws.
   const processedRequest = useRef<string | undefined>(undefined);
+  const [processedId, setProcessedId] = useState<string>();
+  // An accepted selection outlives the request that brought it, which a later open of this
+  // file clears; only its comment ending, or a newer selection, takes the viewer down.
+  const [accepted, setAccepted] = useState<{
+    id: string;
+    selection: ActiveSelection;
+    position?: FilePosition;
+    ended?: boolean;
+  }>();
   const content = file.data ? fileContentText(file.data) : null;
   useEffect(() => {
     if (!request || request.path !== path || !file.data || file.isFetching) return;
     if (processedRequest.current === request.id) return;
     processedRequest.current = request.id;
+    setProcessedId(request.id);
     const outcome = content === null ? null : resolveCommentSelection(request, content);
     if (!outcome || outcome.kind === "moved" || content === null) {
-      setResolved({ id: request.id });
       toast.error("The selected text has changed since; select it again to comment.");
       return;
     }
-    setResolved({
+    setAccepted({
       id: request.id,
       selection: outcome.selection,
       position: commentSelectionLines({ ...request, ...outcome.selection, text: content }),
     });
   }, [request, path, content, file.data, file.isFetching]);
-  const resolving = request?.path === path && resolved?.id !== request.id;
-  const applied =
-    resolved && resolved.id === request?.id && resolved.selection ? resolved : undefined;
+  const resolving = request?.path === path && processedId !== request.id;
+  const applied = accepted && !accepted.ended ? accepted : undefined;
   // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
   const rich =
     file.data != null &&
@@ -166,7 +170,7 @@ export function FilesPageViewer({
     linkedCommentId: commentId,
     initialSelection: applied?.selection,
     // Done commenting, a text file goes back to its editor.
-    onInitialSelectionEnd: applied && (() => setResolved({ id: applied.id })),
+    onInitialSelectionEnd: applied && (() => setAccepted({ ...applied, ended: true })),
     conversationId,
     path,
     position: applied?.position ?? position,
@@ -189,7 +193,7 @@ export function FilesPageViewer({
   // row: the app viewer's. Another linked comment opens its thread afresh.
   if (file.data && !resolving && text === null)
     return (
-      <ComparisonFileViewer key={`${commentId ?? ""}:${applied?.id ?? ""}`} {...viewerProps} />
+      <ComparisonFileViewer key={`${commentId ?? ""}:${accepted?.id ?? ""}`} {...viewerProps} />
     );
   // A failed refresh keeps the last content, so an open editor and its edits stay.
   if (file.isError && !file.data) {

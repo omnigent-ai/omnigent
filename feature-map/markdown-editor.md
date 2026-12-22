@@ -78,6 +78,9 @@ and the recording protocol for comparing revisions.
   groups file tabs under **Files**, whose **Close all** (⌘K: **Close all file tabs**)
   keeps pinned tabs and asks once about unsaved edits; cancelling closes none. A file tab's
   breadcrumb lists each folder's files; picking one opens it in the same tab.
+  **Add comment** on a selection in a text file's editor, or in the Changes tab's
+  uncommitted diff, opens the file in the app's viewer with the comment box on that
+  selection; once the comment is posted or dismissed, a text file returns to its editor.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment

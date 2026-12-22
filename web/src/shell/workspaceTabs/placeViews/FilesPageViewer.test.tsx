@@ -453,6 +453,31 @@ describe("FilesPageViewer", () => {
     expect(screen.queryByTestId("file-viewer")).toBeNull();
   });
 
+  it.each(["src/app.ts", "docs/notes.md"])(
+    "keeps %s's comment viewer when a later open of the file clears the request",
+    (path) => {
+      const text = "const a = 1;\n";
+      const request = {
+        id: "review",
+        path,
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "const",
+        text,
+      };
+      const { rerender, onClose } = renderViewer(
+        path,
+        { data: file(path, text) },
+        { commentSelection: request },
+      );
+      const viewer = screen.getByTestId("file-viewer");
+      // Opening the same file again replaces the tab's request with one that has no selection.
+      rerender(<FilesPageViewer conversationId="conv_1" path={path} active onClose={onClose} />);
+      expect(screen.getByTestId("file-viewer")).toBe(viewer);
+      expect(captured.viewer?.initialSelection?.anchor_content).toBe("const");
+    },
+  );
+
   it("keeps the editor and reports a selection that has moved away", () => {
     vi.mocked(toast.error).mockClear();
     const request = {
