@@ -77,6 +77,7 @@ import {
   MessageSquareTextIcon,
   MoreHorizontalIcon,
   PencilLineIcon,
+  RefreshCwIcon,
   RowsIcon,
   SearchIcon,
   Share2Icon,
@@ -1004,6 +1005,28 @@ function FileViewerBody({
       console.warn("Open in new tab: the browser blocked the popup window.");
     }
   }, [fileQuery.data, path]);
+
+  // Refresh re-reads the file now, including files too large to poll. An HTML
+  // preview whose source didn't change reloads its frame instead, re-running its scripts.
+  const [refreshingPath, setRefreshingPath] = useState<string | null>(null);
+  const [previewReloadToken, setPreviewReloadToken] = useState(0);
+  const refetchFile = fileQuery.refetch;
+  const shownPathRef = useRef(path);
+  shownPathRef.current = path;
+  const refreshFile = useCallback(async () => {
+    const before = fileQuery.data?.content;
+    setRefreshingPath(path);
+    try {
+      const result = await refetchFile();
+      // A read that finishes after the user opened another file must not reload that file's frame.
+      const stillShown = shownPathRef.current === path;
+      if (stillShown && !result.isError && result.data?.content === before) {
+        setPreviewReloadToken((t) => t + 1);
+      }
+    } finally {
+      setRefreshingPath((current) => (current === path ? null : current));
+    }
+  }, [fileQuery.data?.content, path, refetchFile]);
 
   const copyFileLink = useCallback(() => {
     const url = new URL(fileLink ?? window.location.href);
@@ -2188,6 +2211,17 @@ function FileViewerBody({
         }),
     });
   }
+  if (!project && !isDeletedFile && fileQuery.data && viewMode !== "diff") {
+    const refreshing = refreshingPath === path;
+    toolbarActions.push({
+      key: "refresh-file",
+      label: refreshing ? "Refreshing file" : "Refresh file",
+      tooltip: "Refresh file",
+      icon: <RefreshCwIcon className={cn("size-4", refreshing && "animate-spin")} />,
+      disabled: refreshing,
+      onSelect: () => void refreshFile(),
+    });
+  }
   // HTML artifacts can be popped out into their own browser tab for full-window
   // viewing. The artifact still runs in the same sandboxed, opaque-origin iframe
   // as the in-app preview (isolated from the host app) — just full-screen.
@@ -2973,6 +3007,7 @@ function FileViewerBody({
                         : undefined
                     }
                     attachToAgent={attachToAgent}
+                    previewReloadToken={previewReloadToken}
                   />
                 )
               )}
