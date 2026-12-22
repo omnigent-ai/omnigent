@@ -1551,7 +1551,7 @@ function WorkspaceTabsPanelImpl({
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
                 onReveal?.();
               }}
-              // The Changes review's Add comment opens its file at the selection, to comment on.
+              // Editors only: the file's comment box, where the selection opens, writes comments.
               onCommentOnFile={
                 isEditorLevel(permissionLevel)
                   ? ({ id, path, start_index: start, end_index: end, anchor_content: anchor }) => {

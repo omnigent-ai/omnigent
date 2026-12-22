@@ -807,9 +807,6 @@ describe("FileViewer comments panel open/close semantics", () => {
       });
       fireEvent.click(await screen.findByRole("button", { name: "Keep writing" }));
       await expect(answer!).resolves.toBe("cancel");
-      act(() => {
-        answer = guard();
-      });
       // A second question answers the first, which a newer leave replaced.
       let replaced: Promise<"leave" | "cancel">;
       act(() => {
