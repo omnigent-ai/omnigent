@@ -6186,9 +6186,9 @@ def register_core_routes(
                 session_triggers.notify("session.archived", session_id)
             elif body.archived is False and archived_before:
                 session_triggers.notify("session.unarchived", session_id)
-        # Empty values delete pins, mutes and the retired project label. Clients older
-        # than 0.27.0 and 0.27–0.28 runners send ""; in 0.29.0, remove the runner send,
-        # store family clears and server delete together.
+        # Empty values delete pins, mutes and the retired project label. Web clients and
+        # 0.27–0.28 runners still send ""; in 0.29.0, remove those sends, the store's
+        # family clears and this delete together.
         for _clear_key in (
             RETIRED_PROJECT_LABEL_KEY,
             pinned_label_key(user_id),
