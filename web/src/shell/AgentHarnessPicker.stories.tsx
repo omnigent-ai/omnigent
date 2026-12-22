@@ -155,6 +155,30 @@ async function openPicker(canvasElement: HTMLElement): Promise<void> {
   await userEvent.click(within(canvasElement).getByTestId("new-chat-landing-agent-select"));
 }
 
+// Upward-opening menus can still move after mounting; wait before anchoring a submenu.
+async function waitForPickerPosition(canvasElement: HTMLElement): Promise<void> {
+  const menu = await within(canvasElement.ownerDocument.body).findByRole("menu");
+  let previous = menu.getBoundingClientRect();
+  let stableFrames = 0;
+  for (let frame = 0; frame < 60; frame += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- compares one frame with the next
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => resolve());
+    });
+    const current = menu.getBoundingClientRect();
+    stableFrames =
+      current.x === previous.x &&
+      current.y === previous.y &&
+      current.width === previous.width &&
+      current.height === previous.height
+        ? stableFrames + 1
+        : 0;
+    if (stableFrames >= 3) return;
+    previous = current;
+  }
+  throw new Error("Picker menu position did not settle within 60 frames");
+}
+
 export const ReadyOnHost: Story = {
   play: async ({ canvasElement }) => openPicker(canvasElement),
 };
@@ -191,6 +215,7 @@ export const NeedsSetupBadges: Story = {
   ],
   play: async ({ canvasElement }) => {
     await openPicker(canvasElement);
+    await waitForPickerPosition(canvasElement);
     // The badged rows live behind the harness overflow flyout now.
     const page = within(canvasElement.ownerDocument.body);
     await userEvent.click(await page.findByTestId("new-chat-landing-harness-more"));
@@ -286,7 +311,7 @@ export const MobileMorePage: Story = {
   beforeEach: () => {
     const original = window.matchMedia.bind(window);
     window.matchMedia = (query) => {
-      if (query !== "(max-width: 767.98px)" && query !== "(pointer: coarse)")
+      if (query !== "(max-width: 1180.98px)" && query !== "(pointer: coarse)")
         return original(query);
       return {
         media: query,
@@ -322,6 +347,7 @@ export const CustomAgentsSubmenuOpen: Story = {
   args: { agentEntries: [polly, debby, customReviewer, ...manyCustomAgents.slice(0, 3)] },
   play: async ({ canvasElement }) => {
     await openPicker(canvasElement);
+    await waitForPickerPosition(canvasElement);
     await userEvent.click(
       await within(canvasElement.ownerDocument.body).findByTestId("new-chat-landing-custom-agents"),
     );
@@ -332,6 +358,7 @@ export const LongLists: Story = {
   args: { harnessEntries: allHarnesses, agentEntries: [polly, debby, ...manyCustomAgents] },
   play: async ({ canvasElement }) => {
     await openPicker(canvasElement);
+    await waitForPickerPosition(canvasElement);
     await userEvent.click(
       await within(canvasElement.ownerDocument.body).findByTestId("new-chat-landing-custom-agents"),
     );
@@ -342,6 +369,7 @@ export const LongHarnessList: Story = {
   args: { harnessEntries: allHarnesses, agentEntries: [polly, debby, ...manyCustomAgents] },
   play: async ({ canvasElement }) => {
     await openPicker(canvasElement);
+    await waitForPickerPosition(canvasElement);
     await userEvent.click(
       await within(canvasElement.ownerDocument.body).findByTestId("new-chat-landing-harness-more"),
     );
@@ -375,6 +403,7 @@ export const LongNames: Story = {
   },
   play: async ({ canvasElement }) => {
     await openPicker(canvasElement);
+    await waitForPickerPosition(canvasElement);
     await userEvent.click(
       await within(canvasElement.ownerDocument.body).findByTestId("new-chat-landing-custom-agents"),
     );
