@@ -908,6 +908,7 @@ TOOLS: tuple[_Tool, ...] = (
         TicketCreate,
         _receipted(tickets.create_ticket, TicketCreateRequest),
     ),
+    # Factory isn't deployed yet, so accepting and advertising ship together.
     _Tool(
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
@@ -916,6 +917,7 @@ TOOLS: tuple[_Tool, ...] = (
         "owner or a current project Reviewer using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
+        "Pass choices in ask_options; keep them readable in the question too. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
         "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,
