@@ -383,7 +383,8 @@ export function AskUserQuestionForm({
     // An open overlay keeps the keys even when focus wandered back into the form behind it.
     if (isKeyOwningOverlayOpen(rootRef.current)) return;
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (isImeCompositionKeyEvent({ nativeEvent: event }) || isFocusInDialogOrMenu()) return;
+    if (isImeCompositionKeyEvent({ nativeEvent: event }) || isFocusInDialogOrMenu(rootRef.current))
+      return;
     // An open /btw side answer keeps every key.
     if (document.querySelector("[data-btw-overlay]") !== null) return;
 

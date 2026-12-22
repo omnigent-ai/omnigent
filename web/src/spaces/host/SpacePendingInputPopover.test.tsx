@@ -87,6 +87,36 @@ function Harness({
   );
 }
 
+/** The space's area stays mounted while the popover opens and closes inside it. */
+function ToggledPopover({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: (returnFocus: boolean) => void;
+}) {
+  const areaRef = useRef<HTMLDivElement>(null);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return (
+    <QueryClientProvider client={queryClient}>
+      <div ref={areaRef} tabIndex={-1} data-testid="space-frame-host">
+        <iframe data-testid="space-frame" title="space" sandbox="allow-scripts" />
+        {open && (
+          <SpacePendingInputPopover
+            spaceName="Board"
+            title="Deploy check"
+            items={items(conversation(), ["eli_1", "Deploy to staging?"])}
+            snapshotVersionKey="1"
+            anchor={{ x: 10, y: 10, width: 40, height: 20 }}
+            areaRef={areaRef}
+            onClose={onClose}
+          />
+        )}
+      </div>
+    </QueryClientProvider>
+  );
+}
+
 function AnsweredIds() {
   const { answeredElicitationIds } = useLocalElicitationResolutions();
   return <output data-testid="answered">{[...answeredElicitationIds].join(",")}</output>;
@@ -290,6 +320,72 @@ describe("SpacePendingInputPopover", () => {
     expect(screen.getByLabelText(/^Vue/)).toBeChecked();
   });
 
+  it("arms once when controlled radios re-render without changing the content", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = questionItems("eli_radio_rerender");
+      const { setItems } = renderPopover(list);
+      await act(async () => {});
+      const cards = screen.getByTestId("space-pending-input-cards");
+      const changes: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => changes.push(...records));
+      observer.observe(cards, { attributes: true, attributeFilter: ["data-armed"] });
+      try {
+        await act(async () => {
+          vi.advanceTimersByTime(250);
+        });
+        expect(armed()).toBe(true);
+        setItems(list);
+        await act(async () => {});
+        await act(async () => {
+          vi.advanceTimersByTime(1000);
+        });
+        expect(armed()).toBe(true);
+        expect(changes).toHaveLength(1);
+      } finally {
+        observer.disconnect();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores transient radio attribute rewrites but re-arms for a lasting change", async () => {
+    renderPopover(questionItems("eli_radio_attributes"));
+    await waitUntilArmed();
+    const first = screen.getByLabelText(/^React/) as HTMLInputElement;
+    const second = screen.getByLabelText(/^Vue/) as HTMLInputElement;
+    const name = first.name;
+
+    await act(async () => {
+      first.name = "";
+      first.name = name;
+      first.type = "radio";
+    });
+    expect(armed()).toBe(true);
+
+    await act(async () => {
+      first.name = "";
+      first.name = name;
+      second.name = `${name}-changed`;
+    });
+    expect(armed()).toBe(false);
+
+    await waitUntilArmed();
+    await act(async () => {
+      first.name = "";
+      first.name = name;
+      first.name = `${name}-changed`;
+    });
+    expect(armed()).toBe(false);
+
+    await waitUntilArmed();
+    await act(async () => {
+      first.setAttribute("aria-label", "Changed option");
+    });
+    expect(armed()).toBe(false);
+  });
+
   it("doesn't count a press that went down before it armed and came up after", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
@@ -358,6 +454,28 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
+  it("says an answer wasn't sent when the viewer is offline, and resends it on Retry", async () => {
+    vi.mocked(sessionsApi.approve).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
+    await waitUntilArmed();
+
+    press(approveButton);
+    expect(await screen.findByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+
+    // The notice changes the popover, so Retry is pressed once it has armed again.
+    await waitUntilArmed();
+    press(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(sessionsApi.approve).mock.calls[1]).toEqual([
+      "sess_1",
+      "eli_1",
+      expect.objectContaining({ action: "accept" }),
+    ]);
+  });
+
   it("lets a keyboard press through: focus reaches its controls only by the viewer's own action", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     // It takes focus itself, outside the cards: Enter there answers nothing.
@@ -396,7 +514,65 @@ describe("SpacePendingInputPopover", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.pointerDown(document.body);
 
-    expect(onClose).toHaveBeenCalledTimes(3);
+    // Escape and Close ask for focus back; a click outside leaves it where the viewer put it.
+    expect(onClose.mock.calls).toEqual([[true], [true], [false]]);
+  });
+
+  it("hands focus to the space container when an answer removes it while focus is inside it", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<ToggledPopover open onClose={onClose} />);
+    const frameHost = screen.getByTestId("space-frame-host");
+    const frame = screen.getByTestId("space-frame") as HTMLIFrameElement;
+    const hostFocusSpy = vi.spyOn(frameHost, "focus");
+    const frameFocusSpy = vi.spyOn(frame, "focus");
+
+    // The popover takes focus on mount; removing it (as an answer does) moves focus to the
+    // space's container, not the iframe, so Tab enters the space without granting a gesture.
+    rerender(<ToggledPopover open={false} onClose={onClose} />);
+
+    expect(hostFocusSpy).toHaveBeenCalledTimes(1);
+    expect(frameFocusSpy).not.toHaveBeenCalled();
+  });
+
+  it("leaves focus where a click outside put it when the popover is removed", () => {
+    const onClose = vi.fn();
+    const { rerender, unmount } = render(<ToggledPopover open onClose={onClose} />);
+    const frameHost = screen.getByTestId("space-frame-host");
+    const focusSpy = vi.spyOn(frameHost, "focus");
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    act(() => elsewhere.focus());
+
+    // The viewer clicked elsewhere, which closes the popover and leaves focus on that element.
+    rerender(<ToggledPopover open={false} onClose={onClose} />);
+
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
+    unmount();
+
+    // If a focused child inside the popover is removed (focus falls back to body) and the viewer
+    // then moves focus to an outside control without a pointerdown, unmount must not steal it.
+    const onClose2 = vi.fn();
+    const view2 = render(<ToggledPopover open onClose={onClose2} />);
+    const frameHost2 = view2.getByTestId("space-frame-host");
+    const focusSpy2 = vi.spyOn(frameHost2, "focus");
+    const closeBtn = view2.getByRole("button", { name: "Close" });
+    act(() => closeBtn.focus());
+    // Removing the focused child drops focus to document.body without an outside-node blur.
+    act(() => {
+      closeBtn.remove();
+      document.body.focus();
+    });
+    const shortcutTarget = document.createElement("input");
+    document.body.append(shortcutTarget);
+    act(() => shortcutTarget.focus());
+
+    view2.rerender(<ToggledPopover open={false} onClose={onClose2} />);
+
+    expect(focusSpy2).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(shortcutTarget);
+    shortcutTarget.remove();
   });
 
   it("says so when the session's prompts couldn't be loaded, instead of loading forever", () => {

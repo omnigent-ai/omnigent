@@ -226,3 +226,52 @@ def test_a_fifo_planted_as_the_checkouts_exclude_file_is_refused_without_waiting
 
     assert not stuck
     assert read == [b""]
+
+
+async def test_a_capture_that_starts_while_its_store_is_being_evicted_gets_a_whole_new_store(
+    data: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another checkout evicts this one's idle store, and this one starts capturing meanwhile."""
+    monkeypatch.setattr(snapshot_store, "MAX_STORES", 1)
+    stores = SnapshotStores(SnapshotInstance.create())
+    first = await _checkout(_repository(tmp_path / "first"))
+    second = await _checkout(_repository(tmp_path / "second"))
+    await stores.store_for(first, first.top_level, Deadline(10))
+    first_path = stores.path_for(first.top_level)
+    deleting, finish_deleting = threading.Event(), threading.Event()
+    real_remove = snapshot_store._remove_tree
+
+    def held_removal(path: Path) -> None:
+        if path == first_path and not deleting.is_set():
+            deleting.set()  # the eviction has chosen it and is deleting it now
+            assert finish_deleting.wait(10)
+        real_remove(path)
+
+    remaking = threading.Event()
+    real_wait = stores._wait_until_removed
+
+    def observed_wait(path: Path) -> None:
+        if path == first_path:
+            remaking.set()  # the capture is making its store again, behind the deletion
+        real_wait(path)
+
+    monkeypatch.setattr(snapshot_store, "_remove_tree", held_removal)
+    monkeypatch.setattr(stores, "_wait_until_removed", observed_wait)
+    try:
+        evicting = asyncio.ensure_future(stores.store_for(second, second.top_level, Deadline(10)))
+        assert await asyncio.to_thread(deleting.wait, 10)
+
+        with stores.in_use(first.top_level):
+            returning = asyncio.ensure_future(
+                stores.store_for(first, first.top_level, Deadline(10))
+            )
+            # It isn't handed the store being deleted; it waits to make one where it was.
+            assert await asyncio.to_thread(remaking.wait, 10)
+            assert not returning.done()
+            finish_deleting.set()
+            store = await returning
+            await evicting
+
+            assert store.intact() and first_path.is_dir()
+    finally:
+        finish_deleting.set()  # never leave the deleting thread waiting
