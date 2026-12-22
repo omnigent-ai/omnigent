@@ -1063,8 +1063,8 @@ def create_hosts_router(
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
         # Liveness freshness window: a deployment can configure it
-        # (create_app(host_liveness_ttl_s=...)), for example to match a slower
-        # host ping cadence; falls back to the module default when unset.
+        # (create_app(host_liveness_ttl_s=...)); falls back to the module
+        # default when unset.
         _ttl_fn = getattr(request.app.state, "host_liveness_ttl_s", None)
         ttl_s = int(_ttl_fn()) if _ttl_fn is not None else None
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
