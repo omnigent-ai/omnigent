@@ -2002,10 +2002,14 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         scope = self._cwd / subdir if subdir else self._cwd
         try:
-            pathspec = scope.resolve().relative_to(self._git_root).as_posix()
+            try:
+                resolved_scope = scope.resolve(strict=True)
+            except FileNotFoundError:
+                # A missing working-tree directory can still have indexed files.
+                resolved_scope = scope.resolve()
+            pathspec = resolved_scope.relative_to(self._git_root).as_posix()
         except (ValueError, OSError, RuntimeError):
-            # Outside the repository, or unresolvable (a symlink loop raises
-            # RuntimeError on Python 3.12 and OSError on later versions).
+            # Outside the repository, or an unreadable scope such as a symlink loop.
             return None
         argv = ["git", "-C", str(self._git_root), "-c", "core.fsmonitor=false", "ls-files", "-z"]
         if pathspec != ".":

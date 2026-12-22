@@ -95,6 +95,7 @@ const OFFERED_MODES: Record<
  * @param harness - The role's harness, e.g. ``"pi-native"``.
  * @param roleModes - The server's declared role modes (``useFactoryRoleModes``); a
  *   server that doesn't declare one for Pi can't launch Pi in a mode that asks.
+ *   `undefined`, while they load, offers Pi none.
  */
 export function identityPermissionModes(
   harness: string | null | undefined,
@@ -398,7 +399,12 @@ function OwnerSettings({
   const agentId = ownAgent || projectConfig?.agent_id || "";
   const available = useAvailableAgents({ pinnedAgentIds: agentId ? [agentId] : [] });
   const agents = available.data ?? [];
-  const resolved = project.isSuccess && available.isSuccess && !available.isPlaceholderData;
+  // Wait on the server's declared role modes too, which decide whether Pi offers any.
+  const resolved =
+    project.isSuccess &&
+    available.isSuccess &&
+    !available.isPlaceholderData &&
+    roleModes !== undefined;
   const settingsFailed = project.isError || available.isError;
   const agentFor = (id: string) => agents.find((agent) => agent.id === id);
   const harnessOf = (id: string) =>

@@ -112,7 +112,9 @@ permission prompt or an approval request in a session's own chat.
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
-Match enabled approvals by requester, risk and kind. For no_kind, include tickets
+Match any one group of an enabled approval. Within a group, match requester, kind and
+all label checks. Match each key and optional exact value, reversing the match for exclude.
+The risk field checks the label named risk. For no_kind, include tickets
 with no kind or a kind outside the current registry.
 Ask for required decisions before starting work for ask_at=start or before completing
 for ask_at=completion. Check existing decisions first. Informational approvals never
@@ -124,6 +126,11 @@ Agents never add `product-ok`, `risk-ok`, `push-ok` or `owner-ok`. A person with
 access gives the first three and the owner gives `owner-ok`. Only the owner or the
 project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
 a sign-off, ask for it with `needs-human`.
+
+Automatic follow-ups use the source ticket's owner as requester and owner. A deliberate
+human request uses that person instead. Ordinary sign-off rules use the chosen requester;
+no source approvals are copied. Ticket owner context in notifications is a snapshot, not
+the event author or permission to act as that owner. Read the current source before filing.
 
 ### Finishing a ticket
 Move a ticket to a `done` end stage only when the agreed outcome is delivered and checked,
@@ -207,6 +214,13 @@ answer is not an approval or sign-off.
 - Split work into separate tickets only for outcomes tracked on their own, and connect
   them with `related_ids`. A link implies no order or blocking;
   `omnigent_factory__ticket_related` lists them.
+- When you decide to extend an existing ticket, pass its `source_ticket_id` to
+  `omnigent_factory__ticket_create`. The server uses that ticket's current owner for
+  both requester and owner, and relates the source. The source must be in this project.
+  When a person explicitly requests the new ticket, also pass `follow_up_for="caller"`
+  to use the person this session acts for. Choose from the current request context;
+  a source link alone does not mean a human request was autonomous. Never supply an
+  arbitrary user identity; if someone else asked, name them in the description.
 - When you file for someone else, such as a person in Slack, say who asked in the
   description.
 

@@ -1,6 +1,7 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
+import { DocumentTitle, joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import {
   useCallback,
   useEffect,
@@ -104,6 +105,7 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
@@ -196,6 +198,9 @@ function FactoryBoardPlaceholder({
     </div>
   );
 }
+/** A project page's views, as its tabs and the browser tab title name them. */
+const PROJECT_VIEW_LABELS = { home: "Home", board: "Board", rules: "Config" } as const;
+
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -212,9 +217,18 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
+  // Until the project's settings load, name the view the link asks for.
+  const [searchParams] = useSearchParams();
+  const requestedView = searchParams.get("tab");
+  const placeholderView =
+    requestedView === "home" || requestedView === "rules" ? requestedView : "board";
+  const placeholderTitle = (
+    <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
+  );
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div className="flex flex-1 justify-center py-10">
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading project" />
         </div>
@@ -224,6 +238,7 @@ export function FactoryProjectGate({
   if (error) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
           <p>
             {error instanceof AmbiguousFactoryProjectError
@@ -429,9 +444,11 @@ function FactoryProjectHome({
     searchParams.get("tab") === "rules" &&
     !composerOpen;
   const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  useDocumentTitle(joinTitle(projectName, PROJECT_VIEW_LABELS[selectedView]));
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   if (
     homeSpaceDialogOpen &&
     (!owner || !spacesEnabled || settings.data?.beta_available === false)
@@ -448,6 +465,7 @@ function FactoryProjectHome({
   const unlinkHomeSpace = useMutation({
     mutationFn: () => setHomeSpace(projectId, null),
     onSuccess: (updated) => {
+      setRemoveHomeSpaceFor(null);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       if (activeHomeProject.current !== projectId) return;
@@ -461,6 +479,13 @@ function FactoryProjectHome({
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
     },
   });
+  if (
+    removeHomeSpaceFor !== null &&
+    removeHomeSpaceFor !== homeSpaceId &&
+    !unlinkHomeSpace.isPending
+  ) {
+    setRemoveHomeSpaceFor(null);
+  }
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
@@ -909,11 +934,11 @@ function FactoryProjectHome({
                   >
                     {(
                       [
-                        ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
-                        ["board", "Board", PanelsTopLeftIcon],
-                        ["rules", "Config", ScrollTextIcon],
+                        ...(homeSpaceId !== null ? ([["home", HouseIcon]] as const) : []),
+                        ["board", PanelsTopLeftIcon],
+                        ["rules", ScrollTextIcon],
                       ] as const
-                    ).map(([view, label, Icon]) => (
+                    ).map(([view, Icon]) => (
                       <Link
                         key={view}
                         to={viewHref(view)}
@@ -923,7 +948,7 @@ function FactoryProjectHome({
                         onClick={() => useProjectComposerStore.getState().setOpen(false)}
                       >
                         <Icon className="size-3.5" aria-hidden="true" />
-                        {label}
+                        {PROJECT_VIEW_LABELS[view]}
                       </Link>
                     ))}
                   </nav>
@@ -940,7 +965,7 @@ function FactoryProjectHome({
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
-                    onUnlink={() => unlinkHomeSpace.mutate()}
+                    onUnlink={() => setRemoveHomeSpaceFor(homeSpaceId)}
                   />
                 ) : null
               }
@@ -1127,6 +1152,14 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {removeHomeSpaceFor !== null && (
+        <FactoryRemoveHomeSpaceDialog
+          projectName={projectName}
+          pending={unlinkHomeSpace.isPending}
+          onClose={() => setRemoveHomeSpaceFor(null)}
+          onConfirm={() => unlinkHomeSpace.mutate()}
+        />
+      )}
       {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
         <FactoryHomeSpaceDialog
           projectId={projectId}

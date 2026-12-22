@@ -1417,7 +1417,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
         actor=ticket_store.EventActor(user_id=ALICE),
     )
     headers = {**AS_ALICE, **({header: "present"} if header else {})}
-    listeners, allowed = len(runtime._activity_listeners), header is None
+
+    def watched() -> bool:
+        return any(
+            key_project == project for _workspace, key_project in runtime._activity_by_project
+        )
+
+    allowed = header is None
+    assert not watched()
     watch = {
         "type": "watch",
         "session_ids": [],
@@ -1433,14 +1440,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 snapshots, deadline = 0, time.monotonic() + 5
                 while snapshots < 2:
                     snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
-                assert len(runtime._activity_listeners) == listeners + 1
+                assert watched()
         else:
             with pytest.raises(WebSocketDisconnect) as rejected:
                 with TestClient(app).websocket_connect("/v1/factory/updates", headers=headers):
                     pytest.fail("Agent requests must be rejected before accepting the socket")
             assert rejected.value.code == 1008
         assert any("FROM project_tickets" in sql for sql in statements) is allowed
-    assert len(runtime._activity_listeners) == listeners
+    assert not watched()
     # Old ticket watch fields must not disrupt ordinary session snapshots or read Factory data.
     with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
         with recorded_statements(db_uri) as statements:
@@ -1449,7 +1456,7 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 "type": "snapshot",
                 "items": [],
             }
-            assert len(runtime._activity_listeners) == listeners
+            assert not watched()
         assert not any("FROM project_tickets" in sql for sql in statements)
 
 

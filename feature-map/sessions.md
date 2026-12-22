@@ -183,11 +183,13 @@ the header menu), and each place is a separate entry point.
   New session. Each opens the folder menu's own dialog. A rename keeps the
   folder expanded, and the new-session view follows a rename or leaves once the
   project is deleted. A session filed in a project the viewer doesn't have,
-  such as a shared one, offers none, and a session's project label counts only
-  on the viewer's own session. Owned project homes offer these actions; shared
+  such as a shared one, offers none. Membership uses the session's project id.
+  Owned project homes offer these actions; shared
   Factory homes and homes with unresolved access offer no project commands.
-  A confirmed new personal project name can offer New session. Cached ownership
-  keeps owner commands available during a refresh.
+  A confirmed new personal project name can offer New session; submitting the
+  composer creates its project first and files the new session by id. A failed
+  session create reuses that project on retry. Cached ownership keeps owner
+  commands available during a refresh.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
@@ -244,9 +246,9 @@ the header menu), and each place is a separate entry point.
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the spend control in the project title row on desktop
-  and the board controls row on phones is marked **Beta** and shows the last seven
-  UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the **Total spend** control in the project title row on
+  desktop and the board controls row on phones shows the last seven UTC days of
+  spend; its popover heading is marked **Beta**. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -554,7 +556,10 @@ the header menu), and each place is a separate entry point.
   elsewhere. A Pi Lead starts in Omnigent's `ask` mode: the server asks before
   Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
   and `sys_session_create`, and before `project_ticket_file` files on another
-  board. Other Factory tools follow Omnigent policy only.
+  board. Other Factory tools follow Omnigent policy only. The skill asks one
+  question per turn (goal, scope, review, then the plan), skipping what the brief
+  answers, and ends each on a question block.
+  Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -934,15 +939,19 @@ browser.
   them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
-  When available, select the spend control marked **Beta** to open its seven-day
+  When available, select **Total spend** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. Role and linked-session cards open the full session
-  page at every screen size through **Open chat** or **Respond**; browser Back
-  returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
-  the project side pane; Escape or **Close** returns to the ticket. The link button
+  sessions from ticket detail. In narrow layouts, role and linked-session rows show
+  the status on the name's line, with the description below. Wide layouts use name,
+  description, and right-aligned status columns. **Needs response** means a real
+  question or approval is waiting; **May need input** means a wait
+  inferred only from the terminal. Clicking the whole row opens the full session
+  page at every screen size; browser Back returns to the selected ticket. A
+  `?ticket=<ticket-id>&chat=<session-id>` URL opens the project side pane; Escape or
+  **Close** returns to the ticket. The link button
   copies the ticket's URL. Long labels stay on one line, with the full text on hover or
   focus. Editors use **+** after the labels to open a checklist with separate key
   and value columns; long values show their full text on hover. Checking or
@@ -1016,6 +1025,15 @@ browser.
   included. A retired role or one without a session says so on its name's line. An invalid block, a role not on the session's project's team, an
   unreadable team or a project without beta stays a code block
   (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
+  A Lead's `factory-question` block (`Question:` and an optional `Suggested answer:`
+  line) shows as a question card (`web/src/components/blocks/FactoryQuestionCard.test.tsx`).
+  While the newest reply ends on one, the main and side-chat composers get an accent
+  outline and a "The Lead asked a question" tray, which clears on send or when a newer
+  reply ends without one (`web/src/lib/factoryReply.test.ts`). An empty composer, but
+  not a grid cell's, is pre-filled with the suggested answer, muted until edited; it is
+  taken back if the question closes unedited. The open question's card has **Use this**,
+  which sends the suggestion and leaves any draft alone, and comes back if the send fails
+  (`web/src/components/chat/SideChatPane.test.tsx`, `web/src/pages/ChatPage.composer.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -1665,9 +1683,12 @@ shrinks it back on close. It moves left or caps at the screen edge, leaves
 maximized and full-screen windows alone (closing there shrinks once restored),
 and does not apply to the grid's shared panel. Covered by
 `web/electron/e2e/desktop_right_sidebar_widens_window.e2e.js`.
-While a side chat works, typing a follow-up turns Interrupt into Send, which
-queues or steers it as the main composer does; Escape still interrupts. Its queue
-strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or
+While a side chat's own turn runs, typing a follow-up turns Interrupt into Send,
+which queues or steers it as the main composer does; Escape still interrupts.
+After that turn ends with only sub-agents or workers it started still running, a
+generic side chat keeps its working indicator but shows Send, and Escape does not
+interrupt, including after a reload; a native Codex side chat still shows
+Interrupt. Its queue strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or
 queues the draft when Always steer is on.
 Closing the side chat discards the follow-ups queued on that device. Other
 devices keep their tabs and queued work. Closing still stops the chat's running

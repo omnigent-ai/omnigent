@@ -104,7 +104,11 @@ from omnigent.factory.work_rules import (
     work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
-from omnigent.stores.project_store import APPROVAL_MEMBERSHIP, FACTORY_CONFIG_KEY
+from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
+    FACTORY_CONFIG_KEY,
+    factory_config_enabled,
+)
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.factory_seal import (
     PLAIN_SETTINGS_KEYS,
@@ -188,8 +192,7 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def factory_enabled(config: Mapping[str, Any]) -> bool:
     """Whether the project's Factory settings turn Factory on. Never opens the seal."""
-    settings = config.get(FACTORY_CONFIG_KEY)
-    return isinstance(settings, dict) and settings.get("enabled") is True
+    return factory_config_enabled(config)
 
 
 def project_config_view(
@@ -378,24 +381,23 @@ def _check_approvers(
     config: dict[str, Any],
     settings: dict[str, Any],
     previous: dict[str, Any],
-    enabled: Callable[[], bool],
+    uses_sql_sharing: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
 
-    def selections(config: dict[str, Any]) -> dict[str, set[str]]:
-        work = project_work_rules(config)
-        if not isinstance(work, WorkRules):
-            return {}
+    def selections(work: WorkRules) -> dict[str, set[str]]:
         return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
 
-    selected = selections(settings)
+    work = project_work_rules(settings)
+    selected = selections(work) if isinstance(work, WorkRules) else {}
+    if selected and not uses_sql_sharing():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
-    if not enabled():
-        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
-    old = selections(previous)
+    before = project_work_rules(previous)
+    old = selections(before) if isinstance(before, WorkRules) else {}
     revision = config.get(APPROVAL_MEMBERSHIP)
     if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
         config[APPROVAL_MEMBERSHIP] = uuid4().hex
@@ -517,9 +519,9 @@ class SqlAlchemyFactorySettingsStore:
         storage_location: str,
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
-        approval_delegation_enabled: Callable[[], bool] | None = None,
+        uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
-        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
+        self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -695,6 +697,25 @@ class SqlAlchemyFactorySettingsStore:
                 )
             unchanged = dict(settings)
             previous_membership = config.get(APPROVAL_MEMBERSHIP)
+            proposed = checked.get("board_readers")
+            if isinstance(proposed, list) and proposed:
+                added = set(proposed) - set(settings.get("board_readers") or [])
+                if added:
+                    # Only the caller's own projects are checked: another owner's can't be
+                    # inspected here, and the read side grants a plain project nothing.
+                    readers = session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(added),
+                            SqlProject.user_id == actor_user_id,
+                        )
+                    )
+                    for reader in readers:
+                        if not factory_enabled(decode_config(reader.config)):
+                            raise _invalid(
+                                f"{reader.name} isn't a Factory project, "
+                                "so it has no Lead to read this board"
+                            )
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
                     "Project deletion is in progress; retry deletion before changing settings",
@@ -734,7 +755,7 @@ class SqlAlchemyFactorySettingsStore:
                             config,
                             settings,
                             unchanged,
-                            self._approval_delegation_enabled,
+                            self._uses_sql_sharing,
                         )
                     continue
                 if value is None:

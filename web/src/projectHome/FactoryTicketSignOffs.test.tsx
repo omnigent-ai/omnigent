@@ -344,7 +344,7 @@ it("shows each approval once and withdraws the owner's decision with the current
     ];
   });
   fireEvent.click(await screen.findByRole("button", { name: "Approve Legal" }));
-  expect(screen.getByText("Approvers · Managers or @alex@example.com")).toBeVisible();
+  expect(screen.getByText("Approvers · Managers, @alex@example.com")).toBeVisible();
   expect(await screen.findByText("Approved by alex@example.com")).toBeVisible();
   expect(screen.getAllByText("Risk approval")).toHaveLength(1);
   fireEvent.click(await screen.findByRole("button", { name: "Withdraw Legal" }));
