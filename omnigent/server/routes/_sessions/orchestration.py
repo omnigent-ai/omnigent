@@ -4291,7 +4291,9 @@ async def _persist_external_conversation_item_unlocked(
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"content": unlabelled_content})}
                 )
-            item = _merge_pending_file_blocks(item, drained.content, text_matched=text_matched)
+            item = _merge_pending_file_blocks(
+                item, drained.content, text_matched=text_matched, claude_echo=is_claude
+            )
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
             if drained.created_by is not None and item.created_by is None and text_matched:

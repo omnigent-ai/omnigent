@@ -5560,6 +5560,7 @@ def _merge_pending_file_blocks(
     pending_content: list[dict[str, Any]],
     *,
     text_matched: bool,
+    claude_echo: bool = False,
 ) -> NewConversationItem:
     """
     Prepend a pending entry's file blocks onto a user-message item.
@@ -5568,10 +5569,11 @@ def _merge_pending_file_blocks(
     input keeps the original file blocks, so restore those references before
     persisting its text echo. This keeps uploaded previews intact on reload.
 
-    Each attachment kind is restored when the echo has none of it. A
-    text-matched entry with at least as many images as the echo also replaces
-    the echo's images with its own uploads: the echo can point at an earlier
-    upload of the same bytes, and any missing ones reached Claude as file
+    Other harnesses keep the original rule: nothing is merged when the echo already
+    carries file blocks. For a Claude Code echo, each attachment kind is restored when
+    the echo has none of it, and a text-matched entry with at least as many images as
+    the echo also replaces the echo's images with its own uploads: the echo can point at
+    an earlier upload of the same bytes, and any missing ones reached Claude as file
     references.
 
     :param item: The parsed user-message item about to be persisted.
@@ -5583,12 +5585,29 @@ def _merge_pending_file_blocks(
         "filename": "a.png"}, {"type": "input_text", "text": "hi"}]``.
     :param text_matched: Whether the echo's text identified this entry. A
         positional drain passes ``False``.
+    :param claude_echo: Whether the echo is Claude Code's, whose mirror stores and
+        counts its images; other harnesses echo their own image bytes, which stand.
     :returns: A copy of *item* with the file blocks prepended, or *item*
         unchanged when there is nothing to merge.
     """
     if not isinstance(item.data, MessageData):
         return item
     native_content = item.data.content
+    if not claude_echo:
+        if any(
+            isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+            for block in native_content
+        ):
+            return item
+        file_blocks = [
+            block
+            for block in pending_content
+            if isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        ]
+        if not file_blocks:
+            return item
+        merged = item.data.model_copy(update={"content": [*file_blocks, *native_content]})
+        return item.model_copy(update={"data": merged})
     if text_matched and sum(
         isinstance(block, dict) and block.get("type") == "input_image" for block in pending_content
     ) >= sum(

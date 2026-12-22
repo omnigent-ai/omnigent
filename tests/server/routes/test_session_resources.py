@@ -8435,17 +8435,15 @@ async def test_other_native_harnesses_keep_their_existing_echo_matching(
 ) -> None:
     from omnigent.native.native_coding_agents import native_coding_agent_for_harness
     from omnigent.runtime import pending_inputs
-    from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes.sessions import _persist_external_conversation_item
 
     native_agent = native_coding_agent_for_harness(harness)
     assert native_agent is not None
-    monkeypatch.setattr(
-        orchestration, "_native_coding_agent_for_session", lambda _conv: native_agent
-    )
     pending_inputs.reset_for_tests()
     store = _ConversationStore()
     sid = "64a784c3aa907d1774f44313546947c6"
+    # Resolved through the session's own wrapper label, as the server resolves it.
+    store._conversations[sid].labels["omnigent.wrapper"] = native_agent.wrapper_label
     conv = store.get_conversation(sid)
     assert conv is not None
     pending_inputs.record(sid, [{"type": "input_text", "text": "lost"}])
@@ -8477,6 +8475,11 @@ async def test_other_native_harnesses_keep_their_existing_echo_matching(
         await _persist_external_conversation_item(sid, conv, body, store)  # type: ignore[arg-type]
         assert [item.type for item in store.appended_items] == ["message", "error", "message"]
         assert store.appended_items[-1].created_by == "sender@example.test"
+        # The harness echoed its own image, which stands: no queued upload replaces it.
+        assert store.appended_items[-1].data.content == [
+            {"type": "input_image", "file_id": "native_png"},
+            {"type": "input_text", "text": "check this"},
+        ]
         assert pending_inputs.snapshot_for(sid) == []
     finally:
         pending_inputs.reset_for_tests()
