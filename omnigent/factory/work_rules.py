@@ -2,7 +2,7 @@
 
 The settings API and advisory policy readers share this document. Ticket filing,
 classification authority and stage moves remain independent of it. Start rules
-are guidance text. Approval conditions are configurable. Signer authority remains separate.
+are guidance text. Approval conditions are configurable.
 """
 
 from __future__ import annotations
@@ -67,6 +67,24 @@ APPROVAL_NAMES = {
 }
 
 
+class Approvers(_Rule):
+    """Any one selected person or exact project role may approve."""
+
+    roles: list[Literal["owner", "manager", "editor"]] = Field(default_factory=list, max_length=3)
+    members: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
+        default_factory=list, max_length=20
+    )
+    revision: str = Field(default="", pattern="^([a-f0-9]{32})?$")
+
+    @model_validator(mode="after")
+    def check_choices(self) -> Approvers:
+        if not self.roles and not self.members:
+            raise ValueError("select at least one approver")
+        if len(set(self.roles)) != len(self.roles) or len(set(self.members)) != len(self.members):
+            raise ValueError("choose each approver once")
+        return self
+
+
 class ApprovalRule(_Rule):
     """Stable decision identity, independent of display name and applicability."""
 
@@ -75,6 +93,7 @@ class ApprovalRule(_Rule):
     enabled: bool = True
     required: bool = False
     ask_at: Literal["start", "completion"] = "completion"
+    approvers: Approvers | None = Field(default=None, exclude_if=lambda value: value is None)
     when: list[ApprovalCondition] = Field(min_length=1, max_length=8)
 
 
@@ -212,6 +231,10 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
         ) from exc
     if not draft and any(not rule.key for rule in rules.approvals or ()):
         raise OmnigentError("Missing stored approval key", code=ErrorCode.INVALID_INPUT)
+    if not draft and any(
+        rule.approvers and not rule.approvers.revision for rule in rules.approvals
+    ):
+        raise OmnigentError("Missing approver revision", code=ErrorCode.INVALID_INPUT)
     registry = rules.model_dump(exclude={"approvals"})
     if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
         raise OmnigentError(
@@ -400,7 +423,26 @@ def check_work_rules_change(
     ):
         raise OmnigentError("Add a ticket kind by name", code=ErrorCode.INVALID_INPUT)
     saved = after.document()
-    for rule in saved["approvals"]:
+    prior = {r.key: r for r in before.approvals} if isinstance(before, WorkRules) else {}
+    for candidate, rule in zip(after.approvals, saved["approvals"], strict=True):
+        old = prior.get(candidate.key)
+        choices = candidate.approvers
+        if old and old.approvers and not choices:
+            raise OmnigentError("Select approvers for this rule", code=ErrorCode.INVALID_INPUT)
+        if choices:
+            unchanged = (
+                old
+                and old.approvers
+                and set(old.approvers.roles) == set(choices.roles)
+                and set(old.approvers.members) == set(choices.members)
+                and old.enabled == candidate.enabled
+                and old.when == candidate.when
+                and old.required == candidate.required
+                and old.ask_at == candidate.ask_at
+            )
+            rule["approvers"]["revision"] = (
+                old.approvers.revision if unchanged and old and old.approvers else uuid4().hex
+            )
         rule["key"] = rule["key"] or uuid4().hex
         rule["name"] = rule["name"].strip()
     return validate_work_rules(saved).document()
@@ -414,21 +456,46 @@ class TicketKindChange(_Rule):
     start: StartRules = Field(default_factory=StartRules)
 
 
-def _change_kind(settings: dict[str, Any], change: TicketKindChange) -> dict[str, Any]:
+class NewTicketKind(_Rule):
+    """A ticket kind before the server assigns its stable ID."""
+
+    name: str = Field(min_length=1, max_length=80)
+    start: StartRules = Field(default_factory=StartRules)
+
+
+class AddTicketKinds(_Rule):
+    """Create selected kinds together under the work rules lock."""
+
+    action: Literal["add_kinds"]
+    kinds: list[NewTicketKind] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
+
+
+KindEdit = TicketKindChange | AddTicketKinds
+
+
+def _change_kind(settings: dict[str, Any], change: KindEdit) -> dict[str, Any]:
     rules = project_work_rules(settings)
     if isinstance(rules, InvalidWorkRules):
         raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
     document = rules.document()
     kinds = document["kinds"]
-    if change.action == "add":
-        name = change.value.strip()
-        if not name or any(
-            kind.name.strip().casefold() == name.casefold() for kind in rules.kinds
-        ):
-            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
-        # Kind IDs can appear in the plain filter column. Keep user text out of them.
-        kind = KindRule(id=f"kind-{uuid4().hex}", name=name, start=change.start)
-        kinds.append(kind.model_dump(mode="json"))
+    if change.action != "remove":
+        additions = (
+            change.kinds
+            if isinstance(change, AddTicketKinds)
+            else [NewTicketKind(name=change.value, start=change.start)]
+        )
+        names = {kind.name.strip().casefold() for kind in rules.kinds}
+        for addition in additions:
+            name = addition.name.strip()
+            if not name or name.casefold() in names:
+                raise OmnigentError(
+                    "Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT
+                )
+            names.add(name.casefold())
+            # Kind IDs can appear in the plain filter column. Keep user text out of them.
+            kind = KindRule(id=f"kind-{uuid4().hex}", name=name, start=addition.start)
+            kinds.append(kind.model_dump(mode="json"))
         return validate_work_rules(document).document()
 
     target = change.value
@@ -452,7 +519,7 @@ def store_work_rules(settings: dict[str, Any], document: object, *, owner: bool 
     """Persist a validated edit under the project lock."""
     saved = (
         _change_kind(settings, document)
-        if isinstance(document, TicketKindChange)
+        if isinstance(document, KindEdit)
         else check_work_rules_change(settings, document, owner=owner)
     )
     settings[WORK_RULES_SETTING] = saved

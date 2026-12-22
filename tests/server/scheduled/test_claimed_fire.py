@@ -3395,7 +3395,7 @@ async def test_a_timer_stops_without_waking_a_session_it_may_no_longer_wake(
             _timer_session(
                 archived=problem == "archived",
                 labels=labels,
-                title="researcher:auth:closed:conv_abc123" if problem == "closed_title" else None,
+                title=f"researcher:auth:closed:{_CONV_ID}" if problem == "closed_title" else None,
             )
         )
     )

@@ -6,7 +6,8 @@ import asyncio
 import json
 import threading
 import uuid
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -176,6 +177,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         account_store: Any = None,
         mount_factory_gateway: bool = False,
         space_store: Any = None,
+        factory_owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
     ) -> httpx.AsyncClient:
         """A server with *features*. Without *authenticated*, it has no sign-in, like a
         local server for one person."""
@@ -210,6 +212,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
             space_store=space_store,
+            factory_owner_scope=factory_owner_scope,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
         clients.append(client)
@@ -2671,6 +2674,7 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
         "revoked-stop",
         "manager-default-agent",
         "manager-empty-object",
+        "manager-owner-scope",
     ],
 )
 async def test_lead_lifecycle_actor_grid(
@@ -2680,7 +2684,16 @@ async def test_lead_lifecycle_actor_grid(
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-    client = client_for("factory")
+    owner_scope_entries: list[str | None] = []
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        owner_scope_entries.append(owner_id)
+        yield
+
+    client = client_for(
+        "factory", factory_owner_scope=owner_scope if actor == "manager-owner-scope" else None
+    )
     app = client._transport.app
     project_id, other_role = await _project_with_identity(client, db_uri, factory_on=True)
     host_id = _online_host(app, monkeypatch)
@@ -2691,6 +2704,11 @@ async def test_lead_lifecycle_actor_grid(
         config.pop("agent_id")
     projects.update(project_id, config=config, user_id=ALICE)
     _use_role_form(client, form)
+    if actor == "manager-owner-scope":
+        _share(db_uri, project_id, LEVEL_READ)
+        refused = await _start(client, project_id, "orchestrator", AS_BOB)
+        assert refused.status_code == 403, refused.text
+        assert owner_scope_entries == []
     _share(
         db_uri, project_id, {"editor": LEVEL_EDIT, "viewer": LEVEL_READ}.get(actor, LEVEL_MANAGE)
     )
@@ -2707,7 +2725,12 @@ async def test_lead_lifecycle_actor_grid(
         headers = _from_agent(db_uri, BOB)
     headers = {**headers, "X-Omnigent-Browser-Agent-Tools": "on"}
     url = f"/v1/projects/{project_id}/identities/orchestrator/session"
-    manager = actor in {"manager", "manager-default-agent", "manager-empty-object"}
+    manager = actor in {
+        "manager",
+        "manager-default-agent",
+        "manager-empty-object",
+        "manager-owner-scope",
+    }
     allowed = actor == "owner" or manager
     expected = 200 if allowed else 404 if actor == "revoked" else 403
     store = app.state.factory.conversation_store
@@ -2756,6 +2779,8 @@ async def test_lead_lifecycle_actor_grid(
         assert response.status_code == expected, (phase, response.text)
         if not allowed:
             continue
+        if actor == "manager-owner-scope":
+            assert owner_scope_entries and set(owner_scope_entries) == {ALICE}
         session_id = response.json()["session_id"]
         session = store.get_conversation(session_id)
         assert store.get_session_owner(session_id, owner_only=True) == ALICE

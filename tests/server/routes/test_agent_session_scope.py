@@ -503,9 +503,9 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
         ("named", {"Own"}),
         ("token_only", {"Own", "Other"}),
         ("unverified", set()),
-        ("person", {"Own", "Other", "Empty", "Legacy"}),
-        ("factory_off", {"Own", "Other", "Empty", "Legacy"}),
-        ("unfiled", {"Own", "Other", "Empty", "Legacy"}),
+        ("person", {"Own", "Other", "Empty"}),
+        ("factory_off", {"Own", "Other", "Empty"}),
+        ("unfiled", {"Own", "Other", "Empty"}),
     ],
 )
 async def test_session_project_summaries_follow_the_callers_scope(
@@ -541,8 +541,6 @@ async def test_session_project_summaries_follow_the_callers_scope(
 
     if caller in {"person", "factory_off"}:
         monkeypatch.setattr(AgentSessionScope, "source", unreachable)
-    elif caller in {"named", "token_only", "unverified"}:
-        monkeypatch.setattr(SqlAlchemyConversationStore, "list_projects", unreachable)
 
     with recorded_statements(db_uri) as statements:
         response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
@@ -554,9 +552,7 @@ async def test_session_project_summaries_follow_the_callers_scope(
         assert project_reads == []
     assert response.status_code == 200, response.text
     assert {project["name"] for project in response.json()} == expected
-    assert all(
-        project["id"] is not None for project in response.json() if project["name"] != "Legacy"
-    )
+    assert all(project["id"] is not None for project in response.json())
 
 
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(

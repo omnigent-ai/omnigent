@@ -31,6 +31,15 @@ def side_chat_forks(page: Page, seeded_session: tuple[str, str]) -> Iterator[lis
     child_ids: list[str] = []
     pattern = f"**/v1/sessions/{session_id}/fork"
 
+    # The shared server leaves the flag off so the visual baselines stay unchanged.
+    def advertise_anchors(route: Route) -> None:
+        response = route.fetch()
+        body = response.json()
+        body.setdefault("features", {})["side_chat_anchors"] = True
+        route.fulfill(response=response, json=body)
+
+    page.route("**/v1/info", advertise_anchors)
+
     def track_fork(route: Route) -> None:
         assert route.request.post_data_json["side_chat"] is True
         response = route.fetch()
@@ -45,6 +54,7 @@ def side_chat_forks(page: Page, seeded_session: tuple[str, str]) -> Iterator[lis
         # A recording run closes the page when the test body ends.
         if not page.is_closed():
             page.unroute(pattern, track_fork)
+            page.unroute("**/v1/info", advertise_anchors)
         for child_id in child_ids:
             httpx.delete(f"{base_url}/v1/sessions/{child_id}", timeout=10.0).raise_for_status()
 
@@ -324,6 +334,12 @@ def test_side_chat_sends_with_stale_branch_metadata(
     child.raise_for_status()
     assert child.json()["runner_id"] == runner_id
     expect(pane.get_by_text(parent_reply, exact=True)).to_have_count(0)
+    # Only "Side chat from here" anchors a side chat; these entry points copy the whole
+    # history and leave no link under the parent's reply.
+    listed = httpx.get(f"{base_url}/v1/sessions/{session_id}/side_chats", timeout=10.0)
+    listed.raise_for_status()
+    assert [row["source_response_id"] for row in listed.json()["data"]] == [None]
+    expect(page.locator('main [data-testid="side-chat-link"]')).to_have_count(0)
 
     expect(pane.get_by_role("button", name="Side chat model and effort")).to_have_count(0)
 
