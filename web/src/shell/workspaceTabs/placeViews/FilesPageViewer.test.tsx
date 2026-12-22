@@ -404,6 +404,81 @@ describe("FilesPageViewer", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for text, then opens a fresh composer for each selection request", () => {
+    const request = {
+      id: "first",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+      text: "const a = 1;\n",
+    };
+    const { rerender, onClose } = renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", request.text), isFetching: true },
+      { commentSelection: request },
+    );
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
+    expect(screen.queryByTestId("editor")).toBeNull();
+    expect(screen.getByLabelText("Loading src/app.ts")).toBeInTheDocument();
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "// header\nconst a = 1;\n"),
+    } as FileResult);
+    const page = (id: string) => (
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active
+        onClose={onClose}
+        commentSelection={{ ...request, id }}
+      />
+    );
+    rerender(page("first"));
+    const firstViewer = screen.getByTestId("file-viewer");
+    expect(captured.viewer?.initialSelection).toEqual({
+      start_index: 10,
+      end_index: 15,
+      anchor_content: "const",
+    });
+    expect(captured.viewer?.position).toEqual({ line: 2 });
+    rerender(page("second"));
+    expect(screen.getByTestId("file-viewer")).not.toBe(firstViewer);
+    expect(captured.viewer?.initialSelection?.anchor_content).toBe("const");
+  });
+
+  it("keeps the editor and reports a selection that has moved away", () => {
+    vi.mocked(toast.error).mockClear();
+    const request = {
+      id: "moved",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+      text: "const a = 1;",
+    };
+    const { rerender, onClose } = renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "let a = 1;") },
+      { commentSelection: request },
+    );
+    expect(screen.getByTestId("editor")).toBeInTheDocument();
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
+    expect(toast.error).toHaveBeenCalledWith(
+      "The selected text has changed since; select it again to comment.",
+    );
+    rerender(
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active
+        onClose={onClose}
+        commentSelection={request}
+      />,
+    );
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
   it("marks a text file's open comments in the editor, and opens a mark's thread on a click", () => {
     const comment = (id: string, extra: Partial<Comment>): Comment => ({
       id,
@@ -439,14 +514,22 @@ describe("FilesPageViewer", () => {
 
     const options = captured.editor!.commentOptions!;
     expect(options.comments.map((each) => each.id)).toEqual(["open"]);
-    expect(options.canComment).toBe(false);
-    act(() =>
-      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
-    );
-    expect(onOpenComment).not.toHaveBeenCalled();
+    expect(options.canComment).toBe(true);
     // The editor reports a click on a mark as the comment's range, without its ID.
     act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
     expect(onOpenComment).toHaveBeenCalledWith("open");
+    act(() => options.onSetActiveSelection(null));
+    expect(onOpenComment).toHaveBeenCalledTimes(1);
+    act(() =>
+      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
+    );
+    expect(screen.queryByTestId("editor")).toBeNull();
+    expect(captured.viewer?.initialSelection).toEqual({
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+    });
+    expect(captured.viewer?.position).toEqual({ line: 1 });
   });
 
   it("drops the marks and ignores a click on one while the file has unsaved edits", () => {

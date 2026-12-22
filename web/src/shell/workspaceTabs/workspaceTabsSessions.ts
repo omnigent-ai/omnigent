@@ -9,6 +9,7 @@ import { recordRecentWorkspaceFile } from "@/lib/recentWorkspaceFiles";
 import { toast } from "sonner";
 
 import type { FilePosition } from "@/shell/FileViewerContext";
+import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
 import { citedFilePosition } from "@/shell/filePositionState";
 import { reviewMembership, settledShownReview } from "@/lib/reviewFileLinks";
 import { browseLocationChanges } from "@/shell/filesPane/browseLocations";
@@ -45,6 +46,7 @@ export type LeaveGuard = () => Promise<"leave" | "cancel">;
  */
 export interface FileNavigationRequest {
   position?: FilePosition;
+  commentSelection?: CommentSelectionRequest;
 }
 
 export interface WorkspaceTabsSession {

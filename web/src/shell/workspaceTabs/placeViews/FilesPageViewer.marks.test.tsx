@@ -4,15 +4,27 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { type ReactNode, useState } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Comment } from "@/hooks/useComments";
 import { type FileContentResponse, useFileContent } from "@/hooks/useFileContent";
+import type { FileViewer } from "@/shell/FileViewer";
 
 import { FilesPageViewer } from "./FilesPageViewer";
+
+const viewer = vi.hoisted(() => ({ props: null as ComponentProps<typeof FileViewer> | null }));
+vi.mock("@/shell/FileViewer", () => ({
+  FileViewer: (props: ComponentProps<typeof FileViewer>) => {
+    viewer.props = props;
+    return <div data-testid="app-viewer" />;
+  },
+}));
+vi.mock("@/hooks/useComparisonFileDiff", () => ({
+  useComparisonFileDiff: () => ({ base: "head" }),
+}));
 
 // What the host holds, as the editor reads it back before a save.
 const host = vi.hoisted(() => ({ content: "" }));
@@ -146,6 +158,25 @@ it("opens a comment's thread from a click on its mark in the editor", async () =
   const view = EditorView.findFromDOM(mark)!;
   clickAt(view, mark, view.posAtDOM(mark) + 1);
   expect(onOpenComment).toHaveBeenCalledWith("c1");
+});
+
+it("hands a new editor selection to the app viewer", async () => {
+  const { container, onOpenComment } = renderCommentedFile();
+  const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+  vi.spyOn(view, "coordsAtPos").mockReturnValue({ left: 40, right: 41, top: 80, bottom: 96 });
+  act(() => {
+    view.focus();
+    view.dispatch({ selection: { anchor: 0, head: 3 } });
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+  expect(screen.getByTestId("app-viewer")).toBeInTheDocument();
+  expect(onOpenComment).not.toHaveBeenCalled();
+  expect(viewer.props?.initialSelection).toEqual({
+    start_index: 0,
+    end_index: 3,
+    anchor_content: "def",
+  });
+  expect(viewer.props?.position).toEqual({ line: 1 });
 });
 
 it("neither marks nor opens a comment while the file has unsaved edits", async () => {

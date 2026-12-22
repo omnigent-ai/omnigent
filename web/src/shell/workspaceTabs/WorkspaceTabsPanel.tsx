@@ -1,6 +1,7 @@
 // The workspace sidebar's tab strip and the selected place's content.
 
 import { WorkspacePlaceView } from "./placeViews/WorkspacePlaceView";
+import { changedFileViewed } from "./placeViews/placeViewActions";
 import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
 import { useTerminalTabConnections } from "./useTerminalTabConnection";
@@ -1551,6 +1552,27 @@ function WorkspaceTabsPanelImpl({
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
                 onReveal?.();
               }}
+              onCommentOnFile={
+                isEditorLevel(permissionLevel)
+                  ? (request) => {
+                      const action = changedFileViewed(request.path);
+                      if (action.type !== "open") return;
+                      void store.open(action.link, action.options).then(async (result) => {
+                        reportRefusal(result);
+                        if (!result.ok) return;
+                        // Reusing this same file does not navigate, but the handoff unmounts its editor.
+                        if (session.dirtyTabIds().has(result.tabId)) {
+                          const planned = store.revision();
+                          if ((await session.requestLeave([result.tabId], "navigate")) === "cancel")
+                            return;
+                          if (store.revision() !== planned) return;
+                        }
+                        session.setFileRequest(result.tabId, { commentSelection: request });
+                      });
+                      onReveal?.();
+                    }
+                  : undefined
+              }
               files={{
                 sort: filesPanelSort,
                 onSortChange,
@@ -1559,6 +1581,7 @@ function WorkspaceTabsPanelImpl({
                 permissionLevel,
               }}
               position={session.fileRequest(tab.id)?.position}
+              commentSelection={session.fileRequest(tab.id)?.commentSelection}
               landing={store.landing(tab.id)}
               registerLeaveGuard={leaveGuardRegistrar(tab.id)}
             />

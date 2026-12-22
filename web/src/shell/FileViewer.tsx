@@ -423,6 +423,8 @@ interface FileViewerProps {
   syncUrl?: boolean;
   /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
   linkedCommentId?: string;
+  /** A new comment selection to activate once the file loads. */
+  initialSelection?: ActiveSelection;
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -540,6 +542,7 @@ function FileViewerBody({
   projectFallback,
   syncUrl = true,
   linkedCommentId,
+  initialSelection,
   position,
   open,
   mediaActive = true,
@@ -592,7 +595,7 @@ function FileViewerBody({
   const initialDiffRef = useRef(syncUrl && searchParams.get("diff") === "1");
   const linkedFileRef = useRef(initialDiffRef.current ? { conversationId, path } : null);
   const initialCommentIdRef = useRef(
-    linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null),
+    initialSelection ? null : (linkedCommentId ?? (syncUrl ? searchParams.get("comment") : null)),
   );
   // Seeded from the parent's persisted state on remount (e.g. returning to a
   // tab); defaults closed on a fresh open. The linked-comment / fresh-open
@@ -699,6 +702,7 @@ function FileViewerBody({
   ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
+  const initialSelectionAppliedRef = useRef(false);
   const [linkedCommentStatus, setLinkedCommentStatus] = useState<string | null>(null);
   useEffect(() => {
     if (!projectDocument) return;
@@ -1631,7 +1635,9 @@ function FileViewerBody({
     () => initialDiffRef.current || persistedPrefsRef.current.diffActive,
   );
   // A comment link shows the file its thread is on, this visit only; the saved preference stays.
-  const [commentLinkFileView, setCommentLinkFileView] = useState(linkedCommentId !== undefined);
+  const [commentLinkFileView, setCommentLinkFileView] = useState(
+    linkedCommentId !== undefined || initialSelection !== undefined,
+  );
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
     open && isActiveViewport && effectiveDiffActive && !isImage && !isPdf && !isVideo && !isModel;
@@ -1945,6 +1951,14 @@ function FileViewerBody({
     }
     viewModeInitializedRef.current = true;
   }, [viewMode, handleDirtyChange, projectDocument]);
+
+  useEffect(() => {
+    if (!open || !initialSelection || !fileQuery.data || initialSelectionAppliedRef.current) return;
+    initialSelectionAppliedRef.current = true;
+    commentsInitializedRef.current = true;
+    setCommentsOpen(true);
+    setActiveSelection(initialSelection);
+  }, [open, initialSelection, fileQuery.data]);
 
   // Sync diff state to URL. Skip when already in sync to avoid clobbering ?file=
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,

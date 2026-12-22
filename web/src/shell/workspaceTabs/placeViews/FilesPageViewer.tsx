@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 
 import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { Button } from "@/components/ui/button";
@@ -34,9 +35,15 @@ import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { randomUUID } from "@/lib/randomUUID";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
+import {
+  type CommentSelectionRequest,
+  commentSelectionLines,
+  resolveCommentSelection,
+} from "@/shell/commentSelectionHandoff";
 import { type ActiveSelection, type SaveStatus, hasRichPreview } from "@/shell/codeViewerHelpers";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
@@ -58,6 +65,8 @@ export interface FilesPageViewerProps {
   path: string;
   /** A cited line to reveal; a new object reveals it again. */
   position?: FilePosition;
+  /** A selection made in another view to open in the comment composer. */
+  commentSelection?: CommentSelectionRequest;
   /** The tab is selected and the sidebar is open, so the file stays current. */
   active: boolean;
   /** Shown last in the toolbar, over the tree it toggles. */
@@ -83,6 +92,7 @@ export function FilesPageViewer({
   conversationId,
   path,
   position,
+  commentSelection,
   active,
   toolbarTrailing,
   onClose,
@@ -112,15 +122,52 @@ export function FilesPageViewer({
   const sandbox = useSandboxResume(conversationId);
   const contentType = file.data?.content_type;
   const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
+  const [localSelection, setLocalSelection] = useState<{
+    request: CommentSelectionRequest;
+    externalId: string | undefined;
+  }>();
+  const request =
+    localSelection && localSelection.externalId === commentSelection?.id
+      ? localSelection.request
+      : commentSelection;
+  const [resolved, setResolved] = useState<{
+    id: string;
+    selection?: ActiveSelection;
+    position?: FilePosition;
+  }>();
+  const processedRequest = useRef<string | undefined>(undefined);
+  const content = file.data ? fileContentText(file.data) : null;
+  useEffect(() => {
+    if (!request || request.path !== path || !file.data || file.isFetching) return;
+    if (processedRequest.current === request.id) return;
+    processedRequest.current = request.id;
+    const outcome = content === null ? null : resolveCommentSelection(request, content);
+    if (!outcome || outcome.kind === "moved" || content === null) {
+      setResolved({ id: request.id });
+      toast.error("The selected text has changed since; select it again to comment.");
+      return;
+    }
+    setResolved({
+      id: request.id,
+      selection: outcome.selection,
+      position: commentSelectionLines({ ...request, ...outcome.selection, text: content }),
+    });
+  }, [request, path, content, file.data, file.isFetching]);
+  const resolving = request?.path === path && resolved?.id !== request.id;
+  const applied =
+    resolved && resolved.id === request?.id && resolved.selection ? resolved : undefined;
   // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
   const rich =
     file.data != null &&
-    (commentId !== undefined || hasRichPreview(path, contentType, { chartsEnabled }));
+    (commentId !== undefined ||
+      applied !== undefined ||
+      hasRichPreview(path, contentType, { chartsEnabled }));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
+    initialSelection: applied?.selection,
     conversationId,
     path,
-    position,
+    position: applied?.position ?? position,
     open: active,
     frameless: true,
     besideSidebar: true,
@@ -131,14 +178,17 @@ export function FilesPageViewer({
     permissionLevel,
     pathHeader: breadcrumbs,
   };
-  const text = file.data && !rich ? fileContentText(file.data) : null;
+  const text = !rich && !resolving ? content : null;
   const [searchOpen, setSearchOpen] = useState(false);
   // Each Find in file bumps it, so a repeat refocuses a find bar that is already open.
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   // A rich file, or bytes that aren't text under a name that doesn't say so, has one toolbar
   // row: the app viewer's. Another linked comment opens its thread afresh.
-  if (file.data && text === null) return <ComparisonFileViewer key={commentId} {...viewerProps} />;
+  if (file.data && !resolving && text === null)
+    return (
+      <ComparisonFileViewer key={`${commentId ?? ""}:${applied?.id ?? ""}`} {...viewerProps} />
+    );
   // A failed refresh keeps the last content, so an open editor and its edits stay.
   if (file.isError && !file.data) {
     return (
@@ -212,6 +262,9 @@ export function FilesPageViewer({
           onSearchOpenChange={setSearchOpen}
           onSaveStatusChange={setSaveStatus}
           onOpenComment={onOpenComment}
+          onCommentSelection={(selection) =>
+            setLocalSelection({ request: selection, externalId: commentSelection?.id })
+          }
         />
       )}
     </FilesPage>
@@ -293,6 +346,7 @@ function TextFile({
   onSearchOpenChange,
   onSaveStatusChange,
   onOpenComment,
+  onCommentSelection,
 }: {
   conversationId: string;
   path: string;
@@ -307,31 +361,31 @@ function TextFile({
   onSearchOpenChange: (open: boolean) => void;
   onSaveStatusChange: (status: SaveStatus) => void;
   onOpenComment?: (commentId: string) => void;
+  onCommentSelection: (request: CommentSelectionRequest) => void;
 }) {
   const [dirty, setDirty] = useState(false);
   const openComments = useOpenFileComments(conversationId, path, content);
   // Comments anchor to the saved file, and opening one leaves the editor, so unsaved edits
   // show no marks and a click opens nothing.
   const comments = dirty ? NO_COMMENTS : openComments;
-  // Marks only: a click on one opens its thread; new comments start in the app's viewer.
+  // A mark opens its thread; a new selection opens the app viewer's composer.
   const commentOptions = useMemo(
     () => ({
       comments,
       activeSelection: null,
-      // A click on a mark reports the comment's range; the comment it marks is the one to open.
       onSetActiveSelection: (selection: ActiveSelection | null) => {
-        const clicked =
-          selection &&
-          comments.find(
-            (comment) =>
-              comment.start_index === selection.start_index &&
-              comment.end_index === selection.end_index,
-          );
+        if (!selection || dirty) return;
+        const clicked = comments.find(
+          (comment) =>
+            comment.start_index === selection.start_index &&
+            comment.end_index === selection.end_index,
+        );
         if (clicked) onOpenComment?.(clicked.id);
+        else onCommentSelection({ id: randomUUID(), path, ...selection, text: content });
       },
-      canComment: false,
+      canComment: true,
     }),
-    [comments, onOpenComment],
+    [comments, content, dirty, onCommentSelection, onOpenComment, path],
   );
   const stickyScroll = useStickyScroll();
   const leave = useUnsavedChangesQuestion();

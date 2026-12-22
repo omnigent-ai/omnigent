@@ -716,6 +716,83 @@ describe("a changed file's own Diffs tab", () => {
 });
 
 describe("WorkspaceTabsPanel diff links", () => {
+  it("opens a review's comment selection in the file tab", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const request = {
+      id: "selection-1",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toEqual(request),
+    );
+    const fileTab = session.store
+      .tabs()
+      .find(
+        (tab) => "place" in tab && tab.place.kind === "files" && tab.place.path === request.path,
+      );
+    expect(fileTab && session.fileRequest(fileTab.id)?.commentSelection).toEqual(request);
+  });
+
+  it("does not offer review comments to a read-only viewer", async () => {
+    const sessionId = "s-review-comment-read-only";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_READ }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")).toBeDefined());
+    expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeUndefined();
+  });
+
+  it("keeps unsaved edits when the reused file tab refuses a comment handoff", async () => {
+    const sessionId = "s-review-comment-dirty";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    let fileTabId = "";
+    await act(async () => {
+      const result = await openWorkspaceFile(sessionId, "src/app.ts", undefined, "user");
+      if (result.ok) fileTabId = result.tabId;
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const earlier = {
+      id: "earlier",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    session.setFileRequest(fileTabId, { commentSelection: earlier });
+    const guard = vi.fn(async () => "cancel" as const);
+    session.registerLeaveGuard(fileTabId, guard);
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () =>
+      placeViews.latest.get("changes:")!.onCommentOnFile!({
+        id: "selection-1",
+        path: "src/app.ts",
+        start_index: 0,
+        end_index: 4,
+        anchor_content: "code",
+        text: "code",
+      }),
+    );
+    await waitFor(() => expect(guard).toHaveBeenCalledTimes(1));
+    expect(session.fileRequest(fileTabId)?.commentSelection).toEqual(earlier);
+  });
+
   it("opens a diff link's cited lines in the review, replacing an earlier citation", async () => {
     const sessionId = "s-diff-link";
     renderPanels([{ conversationId: sessionId }]);

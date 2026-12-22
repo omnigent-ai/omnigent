@@ -142,6 +142,7 @@ function renderView(
     active = true,
     onCommentOnFile,
     position,
+    commentSelection,
     registerLeaveGuard,
     permissionLevel,
     keyboardTarget,
@@ -153,6 +154,7 @@ function renderView(
       | "active"
       | "onCommentOnFile"
       | "position"
+      | "commentSelection"
       | "registerLeaveGuard"
       | "keyboardTarget"
     > & {
@@ -200,6 +202,7 @@ function renderView(
           },
         }}
         position={position}
+        commentSelection={commentSelection}
         registerLeaveGuard={registerLeaveGuard}
         keyboardTarget={keyboardTarget}
       />
@@ -891,6 +894,19 @@ describe("Changes tab", () => {
     renderView({ kind: "changes" }, { onCommentOnFile });
     await screen.findByTestId("changes-review");
     expect(captured.review?.onCommentOnFile).toBe(onCommentOnFile);
+    const request = {
+      id: "selection-1",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    captured.review!.onCommentOnFile!(request);
+    expect(onCommentOnFile).toHaveBeenCalledWith(request);
+    cleanup();
+    renderView({ kind: "files", path: request.path }, { commentSelection: request });
+    expect(captured.viewer?.commentSelection).toBe(request);
   });
 });
 

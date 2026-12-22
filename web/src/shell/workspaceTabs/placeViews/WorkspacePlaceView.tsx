@@ -115,6 +115,7 @@ export interface WorkspacePlaceViewProps {
   files: PlaceViewFileSettings;
   /** A citation's position for a file, which the tab's request gives; else the place's line. */
   position?: FilePosition;
+  commentSelection?: CommentSelectionRequest;
   /** Registers the question the tab asks before it leaves a file's unsaved edits. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
 }
@@ -281,6 +282,7 @@ function FilesPlaceView({
   onOpen,
   files,
   position,
+  commentSelection,
   registerLeaveGuard,
   filesTab,
   keyboardTarget = true,
@@ -395,6 +397,7 @@ function FilesPlaceView({
           conversationId={conversationId}
           path={place.path}
           position={shownPosition}
+          commentSelection={commentSelection}
           active={active}
           toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}

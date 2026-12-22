@@ -172,7 +172,7 @@ function CodeMirrorFileEditorSession({
       commentOptions={
         commentOptions && {
           ...commentOptions,
-          canComment: commentOptions.canComment && !isDirty,
+          canComment: commentOptions.canComment && !isDirty && hasEditAccess,
         }
       }
       banner={
