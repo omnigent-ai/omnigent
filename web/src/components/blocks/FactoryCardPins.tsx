@@ -17,6 +17,7 @@ import type { AnyBlock } from "@/lib/blocks";
 import { subscribeUnpinnedTeams, teamPinKey, unpinnedTeam, unpinTeam } from "@/lib/factoryCardPins";
 import type { FactoryFence, TeamFence } from "@/lib/factoryFences";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { FactoryReplyItemContext } from "@/lib/factoryQuestionAnswer";
 import { newestReplyItemFences } from "@/lib/factoryReply";
 import { cn } from "@/lib/utils";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
@@ -45,9 +46,6 @@ const NO_PINS: FactoryCardPins = { conversationId: null, cards: [] };
 
 /** The chat's pins, for its reply to show stubs for. Outside a pinning chat, there are none. */
 const FactoryCardPinsContext = createContext<FactoryCardPins>(NO_PINS);
-
-/** The reply text item a fenced block renders in, so a pinned card's own block shows its stub. */
-export const FenceTextItemContext = createContext<string | null>(null);
 
 /** Gives a chat's replies and pinned cards its *pins*, and one memory for their proposal cards. */
 export function FactoryCardPinsProvider({
@@ -204,5 +202,5 @@ export function PinnedFactoryCards({ pins }: { pins: FactoryCardPins }) {
 /** The kind of card the chat pinned in the shown fenced block's place, or `null` if none. */
 export function usePinnedFence(fence: FactoryFence): PinnedCard["kind"] | null {
   const pins = useContext(FactoryCardPinsContext);
-  return pinnedCard(pins, useContext(FenceTextItemContext), fence)?.kind ?? null;
+  return pinnedCard(pins, useContext(FactoryReplyItemContext), fence)?.kind ?? null;
 }
