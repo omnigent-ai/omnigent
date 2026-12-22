@@ -89,7 +89,8 @@ function identitySessionRow(
     status:
       session.state === "running" || session.state === "waiting for approval"
         ? "running"
-        : session.state === "error" || session.state === "failed"
+        : // The roster's "failed" also covers a disconnected session; only "error" is a failure.
+          session.state === "error"
           ? "failed"
           : "idle",
     pending_elicitations_count:

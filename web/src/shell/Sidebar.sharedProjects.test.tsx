@@ -10,7 +10,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { wireListRow, WIRE_STREAMED_ROW } from "@/test/sessionListWire";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -430,6 +430,22 @@ it.each(["shared", "owned"] as const)(
     act(() => socket.emit({ type: "changed", items: [row] }));
     await waitFor(() => expect(within(folder).queryByText(row.title)).toBeNull());
     expect(socket.sent).toHaveLength(watchMessageCount);
+    // A disconnected session also reports a failed status, but it isn't listed as a failure.
+    act(() =>
+      socket.emit({
+        type: "changed",
+        items: [{ ...failedRow, labels: { "omnigent.latest_activity_error": "disconnected" } }],
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        client
+          .getQueryData<{ data: ProjectIdentity[] }>(rosterKey)
+          ?.data.find((role) => role.active_session?.id === row.id)?.active_session?.state,
+      ).toBe("failed"),
+    );
+    await act(async () => {});
+    expect(within(folder).queryByText(row.title)).toBeNull();
     expect(sharing.requests.some((path) => path.startsWith(`/v1/sessions/${row.id}`))).toBe(false);
     expect(
       sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
