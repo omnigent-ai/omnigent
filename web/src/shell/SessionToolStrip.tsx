@@ -15,6 +15,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { SuppressBrowserView } from "@/hooks/useSuppressBrowserView";
+import { type MenuCloseHandOff, useMenuCloseHandOff } from "@/hooks/useMenuCloseHandOff";
 import { cn } from "@/lib/utils";
 import { isStorageEventFor } from "@/lib/storedChoicePreference";
 
@@ -31,7 +32,7 @@ export interface SessionTool {
 interface SessionToolStripProps {
   tools: readonly SessionTool[];
   activeId: string | null;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, menu?: MenuCloseHandOff) => void;
   onCollapse: () => void;
 }
 
@@ -126,6 +127,7 @@ function moveTool(
 export function SessionToolStrip({ tools, activeId, onSelect, onCollapse }: SessionToolStripProps) {
   const [preferences, updatePreferences] = useToolPreferences();
   const [open, setOpen] = useState(false);
+  const menu = useMenuCloseHandOff();
   const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; after: boolean } | null>(null);
   const [announcement, setAnnouncement] = useState("");
@@ -348,6 +350,7 @@ export function SessionToolStrip({ tools, activeId, onSelect, onCollapse }: Sess
               if (intentRef.current === "interactive") focusFirstTool();
             }}
             onCloseAutoFocus={(event) => {
+              menu.onCloseAutoFocus(event);
               if (intentRef.current === "hover") event.preventDefault();
             }}
             onPointerEnter={cancelClose}
@@ -467,7 +470,7 @@ export function SessionToolStrip({ tools, activeId, onSelect, onCollapse }: Sess
                         data-tool-open=""
                         onClick={() => {
                           changeOpen(false);
-                          onSelect(tool.id);
+                          onSelect(tool.id, menu);
                         }}
                       >
                         <span
