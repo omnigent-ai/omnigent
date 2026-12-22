@@ -102,13 +102,14 @@ export function useSetupPromptVisible(
   mandate: string | undefined,
   eligible: boolean,
 ): boolean | undefined {
-  const { data, isPending } = useFactoryLead(projectId, eligible);
+  const { data } = useFactoryLead(projectId, eligible);
   const run = useSetupRun(projectId);
   // Until the proposals are read, one may already be waiting, so the prompt holds back.
   const proposals = usePendingMandateProposalsState(projectId, eligible, eligible);
   const noProposal = proposals.known && proposals.count === 0;
   const canShow = eligible && !run.sent && run.target === null;
-  if (canShow && (!proposals.known || (noProposal && isPending))) return undefined;
+  // A roster that hasn't loaded, or failed to, can't show that setup is hidden.
+  if (canShow && (!proposals.known || (noProposal && data === undefined))) return undefined;
   return canShow && noProposal && projectNeedsSetup(mandate, data?.data);
 }
 

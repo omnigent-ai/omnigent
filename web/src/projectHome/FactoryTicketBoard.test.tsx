@@ -5471,6 +5471,39 @@ describe("Set up my project", () => {
     expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
   });
 
+  it("holds notices back after a failed roster read, then shows setup once it loads", async () => {
+    let rosterDown = true;
+    const roster = serveRoster();
+    const proposalsPath = `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`;
+    const rosterPath = `/v1/projects/${PROJECT_ID}/identities`;
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (path === proposalsPath) return [200, { items: [], next_cursor: null }];
+        if (method === "GET" && path === rosterPath && rosterDown)
+          return [503, { detail: "Unavailable" }];
+        return roster(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    await screen.findByRole("region", { name: "Open" });
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.identities(PROJECT_ID))?.status).toBe("error"),
+    );
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
+    rosterDown = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+    });
+    expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+  });
+
   it("says why the Lead didn't start even after the viewer opened another view", async () => {
     const error = vi.spyOn(toast, "error");
     let failStart: (() => void) | undefined;
