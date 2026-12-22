@@ -550,7 +550,7 @@ describe("Factory files", () => {
       if (management) {
         await manage();
         fill("Move to folder", "archive");
-        if (source === "delete") click("Delete file…");
+        if (source === "delete") click("Delete file");
         const oldControl = button(source === "move" ? "Move" : "Delete permanently");
         expect(oldControl).toBeEnabled();
         act(downgrade);
@@ -983,7 +983,7 @@ describe("Factory files", () => {
       ["/?artifact=file&comment=comment"],
     );
     await manage();
-    click("Delete file…");
+    click("Delete file");
     let confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(
       within(confirm.closest<HTMLElement>('[role="dialog"]')!).getByRole("button", {
@@ -991,7 +991,7 @@ describe("Factory files", () => {
       }),
     );
     expect(writes(state)).toEqual([]);
-    click("Delete file…");
+    click("Delete file");
     confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(confirm);
     fireEvent.keyDown(document, { key: "Escape" });
@@ -1055,7 +1055,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
         await screen.findByLabelText("Name");
         fill("Name", "Revised title");
         fill("URL", "https://example.com/revised");
@@ -1092,7 +1092,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to" }));
         fill("Move to folder", "archive");
         click("Move");
       } else {
@@ -2100,7 +2100,7 @@ describe("project comment draft lifetimes", () => {
       }
       const finish = status === 500 ? holdRequest(state, "DELETE") : null;
       await manage();
-      click("Delete file…");
+      click("Delete file");
       fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
       if (finish) {
         cleanup();

@@ -142,6 +142,37 @@ async def test_delete_session_removes_native_bridge_dir(
     assert not cached.exists()
 
 
+async def test_delete_session_forgets_qwen_stops_only_after_its_forwarder_is_gone(
+    client: httpx.AsyncClient,
+) -> None:
+    """A deleted qwen session drops its pending Stops, but not while its forwarder still runs."""
+    import asyncio
+
+    from omnigent.harnesses.qwen_native import bridge as qwen_bridge
+    from omnigent.runner.native import orchestration as native_orchestration
+
+    session_id = f"conv_{uuid.uuid4().hex}"
+    bridge_dir = qwen_bridge_dir(session_id)
+    qwen_bridge.mark_turn_interrupted(bridge_dir)
+    seen_at_cancel: list[bool] = []
+
+    async def forwarder() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            seen_at_cancel.append(str(bridge_dir) in qwen_bridge._INTERRUPTED_TURNS)
+            raise
+
+    native_orchestration._AUTO_FORWARDER_TASKS[session_id] = asyncio.create_task(forwarder())
+    await asyncio.sleep(0)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+
+    assert resp.status_code == 200
+    assert seen_at_cancel == [True]
+    assert str(bridge_dir) not in qwen_bridge._INTERRUPTED_TURNS
+
+
 async def test_session_teardown_preserves_host_identity_on_same_boot_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

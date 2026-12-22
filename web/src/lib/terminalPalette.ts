@@ -188,15 +188,15 @@ export function subscribeTerminalSurfaceColors(listener: () => void): () => void
 }
 
 /**
- * Style that repaints a DOM block in the terminal's colors by overriding the
- * theme variables its utilities read, for when the terminal theme setting
- * differs from the app's.
+ * Props that repaint a DOM block in the terminal's colors by overriding the theme variables its
+ * utilities read, for when the terminal theme setting differs from the app's. The block is also a
+ * highlight root (index.css), so selections inside it use the terminal's selection colors.
  */
-export function terminalSurfaceStyle(
+export function terminalSurfaceProps(
   colors: TerminalSurfaceColors,
   isDark: boolean,
-): CSSProperties {
-  return {
+): { style: CSSProperties; "data-highlight-root": "" } {
+  const style = {
     colorScheme: isDark ? "dark" : "light",
     "--background": colors.background,
     "--foreground": colors.foreground,
@@ -208,4 +208,5 @@ export function terminalSurfaceStyle(
     "--selection-background": colors.selection,
     "--selection-foreground": colors.selectionForeground ?? colors.foreground,
   } as CSSProperties;
+  return { style, "data-highlight-root": "" };
 }
