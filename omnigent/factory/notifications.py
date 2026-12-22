@@ -432,7 +432,8 @@ class FactoryNotifications:
 
     :param runtime: The server's Factory runtime.
     :param deliver: Hands a turn to a session.
-    :param owner_scope: Binds an owner for request pushes and BoardScan.
+    :param owner_scope: Binds an owner for notification passes, request pushes and BoardScan.
+    :param default_owner_scope: Scope for pushes and BoardScan when no owner hook is supplied.
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
@@ -452,7 +453,8 @@ class FactoryNotifications:
         runtime: FactoryRuntime,
         deliver: DeliverTurn,
         *,
-        owner_scope: Callable[[str | None], AbstractContextManager[object]] = (
+        owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
+        default_owner_scope: Callable[[str | None], AbstractContextManager[object]] = (
             owner_account_scope
         ),
         background_enabled: Callable[[], bool] = lambda: True,
@@ -473,7 +475,8 @@ class FactoryNotifications:
         self._on_write = on_write
         self._stop_when_closed = False
         self._deliver = deliver
-        self._owner_scope = owner_scope
+        self._project_owner_scope = owner_scope
+        self._owner_scope = owner_scope if owner_scope is not None else default_owner_scope
         self._clock = clock
         self._monotonic = monotonic
         self._owned_projects = owned_projects
@@ -490,7 +493,7 @@ class FactoryNotifications:
         self._board_deliveries = 0
         self._board_scan = BoardScan(
             runtime,
-            owner_scope,
+            self._owner_scope,
             batch_writes_enabled,
             self._router,
             clock=clock,
@@ -966,7 +969,7 @@ class FactoryNotifications:
     ) -> bool:
         try:
             async with project_background_scope(
-                self._runtime, workspace_id, project_id
+                self._runtime, workspace_id, project_id, owner_scope=self._project_owner_scope
             ) as project:
                 if project is None:
                     await self._settle_all(events, NOTIFICATION_SKIPPED)

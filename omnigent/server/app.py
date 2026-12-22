@@ -2696,6 +2696,7 @@ def create_app(
     owner_cache_single_process: bool = False,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
+    factory_owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
     factory_owned_projects: OwnedProjects | None = None,
     factory_board_scan_delivery: BoardScanDelivery | None = None,
     turn_delivery: "TurnDelivery | None" = None,
@@ -2773,6 +2774,11 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
+    :param factory_owner_scope: Owner context for Factory work; ``None`` uses account authority.
+        Entered for each project on every notification page and at other per-call sites,
+        so it must be cheap, work without a workspace request and accept a ``None`` owner.
+        Revocation depends on the generation it binds: bind the owner's live saved
+        generation, never a cached one or ``None``, and supply it on every replica.
     :param factory_owned_projects: Async batch ownership lookup for the Factory outbox,
         board scan and deleted-project sweep. It must resolve deleted ids too. Each replica
         polls its outbox and boards every minute and sweeps its projects every ten minutes.
@@ -3229,6 +3235,7 @@ def create_app(
             app.state.factory,
             deliver_factory_turn,
             owner_scope=factory_owner_scope,
+            default_owner_scope=default_factory_owner_scope,
             owned_projects=factory_owned_projects,
             counts_expired=not project_plane,
             board_scan_delivery=factory_board_scan_delivery,
@@ -3683,7 +3690,7 @@ def create_app(
                 app.state.factory,
                 conversation_store,
                 app.state.turn_delivery,
-                owner_scope=factory_owner_scope,
+                owner_scope=resolved_factory_owner_scope,
                 running_sessions=running_session_ids,
             )
             if (
@@ -3872,7 +3879,7 @@ def create_app(
             ),
         )
 
-    def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
+    def default_factory_owner_scope(owner_id: str | None) -> AbstractContextManager[object]:
         """A project owner's account scope, at their account's current generation."""
         account = (
             permission_store.get_user(owner_id)
@@ -3882,8 +3889,11 @@ def create_app(
         generation = account.account_generation if account is not None else None
         return account_authority_scope(owner_id, generation)
 
+    resolved_factory_owner_scope = (
+        default_factory_owner_scope if factory_owner_scope is None else factory_owner_scope
+    )
     app.state.permission_store = permission_store
-    app.state.factory_owner_scope = factory_owner_scope
+    app.state.factory_owner_scope = resolved_factory_owner_scope
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
@@ -4125,6 +4135,7 @@ def create_app(
             app.state.factory,
             deliver_factory_turn,
             owner_scope=factory_owner_scope,
+            default_owner_scope=default_factory_owner_scope,
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
