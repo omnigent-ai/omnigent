@@ -165,6 +165,9 @@ async def test_timer_delivery_logs_http_error_status(caplog: pytest.LogCaptureFi
             self.post_seen = asyncio.Event()
 
         async def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                # The timer reads the session's turn actor when it is set; only the firing fails.
+                return httpx.Response(200, json={})
             self.posts.append({"url": request.url.path, "method": request.method})
             self.post_seen.set()
             return httpx.Response(500, text="internal error")
@@ -215,6 +218,9 @@ async def test_a_rate_limited_timer_wake_waits_out_the_limit(
     done = asyncio.Event()
 
     def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # The timer's turn-actor read is not under test here; only the wake is.
+            return httpx.Response(200, json={})
         posts.append(request)
         if persistent or len(posts) == 1:
             return httpx.Response(429, headers={"Retry-After": "2"})
@@ -343,7 +349,10 @@ async def test_a_timer_the_server_wont_save_stays_in_the_runner_and_says_so(
         # The runner cancels its own timer without asking the server.
         cancelled = await _call(client, "sys_timer_cancel", {"timer_id": result["timer_id"]})
     assert cancelled == {"timer_id": result["timer_id"], "status": "cancelled"}
-    assert [method for method, _path, _body in server.requests] == methods
+    # A runner-kept timer also reads the session's turn actor, whose firings name it.
+    assert [
+        method for method, path, _body in server.requests if path != "/v1/sessions/conv_parent"
+    ] == methods
 
 
 @pytest.mark.asyncio

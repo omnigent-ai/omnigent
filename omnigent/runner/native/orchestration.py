@@ -2186,24 +2186,34 @@ async def _auto_create_opencode_terminal(
         # exported. Environment variables are inherited by the agent's shell and
         # can be printed into transcripts.
         from omnigent.harnesses.opencode_native.bridge import write_opencode_policy_headers
-        from omnigent.runner._entry import _make_auth_token_factory
 
-        _policy_factory = await asyncio.to_thread(_make_auth_token_factory)
-        _policy_token = (
-            await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
-        )
-        _policy_headers: dict[str, str] | None = None
-        if _policy_token:
-            from omnigent.cli_auth import databricks_request_headers
+        # The agent's shell runs as the runner's uid, so it can read the 0600 headers
+        # file too. With OMNIGENT_OPENCODE_POLICY_RELAY_ONLY=1 no bearer is written and
+        # the plugin denies any policy call the relay cannot carry. Off by default:
+        # calls made before the relay starts are refused.
+        if os.environ.get("OMNIGENT_OPENCODE_POLICY_RELAY_ONLY", "").strip() == "1":
+            write_opencode_policy_headers(bridge_dir, None)
+            policy_env["OMNIGENT_POLICY_REQUIRE_RELAY"] = "1"
+            _logger.info("opencode policy plugin: relay only, no fallback bearer provisioned")
+        else:
+            from omnigent.runner._entry import _make_auth_token_factory
 
-            _policy_headers = databricks_request_headers(
-                runner_server_url, bearer_token=_policy_token
+            _policy_factory = await asyncio.to_thread(_make_auth_token_factory)
+            _policy_token = (
+                await asyncio.to_thread(_policy_factory) if _policy_factory is not None else None
             )
-        headers_file = write_opencode_policy_headers(bridge_dir, _policy_headers)
-        # Export the path only when headers exist: the plugin fails closed on a
-        # provisioned file it cannot read, so an unset path must mean "no credentials".
-        if _policy_headers:
-            policy_env["OMNIGENT_POLICY_HEADERS_FILE"] = str(headers_file)
+            _policy_headers: dict[str, str] | None = None
+            if _policy_token:
+                from omnigent.cli_auth import databricks_request_headers
+
+                _policy_headers = databricks_request_headers(
+                    runner_server_url, bearer_token=_policy_token
+                )
+            headers_file = write_opencode_policy_headers(bridge_dir, _policy_headers)
+            # Export the path only when headers exist: the plugin fails closed on a
+            # provisioned file it cannot read, so an unset path must mean "no credentials".
+            if _policy_headers:
+                policy_env["OMNIGENT_POLICY_HEADERS_FILE"] = str(headers_file)
 
     # opencode 2.0 ignores config ``instructions``; the per-session global AGENTS.md is read.
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
@@ -7639,6 +7649,7 @@ async def _auto_create_antigravity_terminal(
         agy_home_dir,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
+        mint_agy_launch_id,
         prepare_bridge_dir,
         seed_isolated_agy_home,
         write_agent_instructions,
@@ -7716,6 +7727,8 @@ async def _auto_create_antigravity_terminal(
     # Clear stale turn/conversation state so the reader binds this run's real agy
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)
+    # Before the terminal starts: its watcher may see agy's trust menu during cold start.
+    mint_agy_launch_id(bridge_dir)
 
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
