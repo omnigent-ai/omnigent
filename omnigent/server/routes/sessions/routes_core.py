@@ -7494,6 +7494,16 @@ def register_core_routes(
                     "which can't be changed.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            if (
+                saved_profile is not None
+                and body.sandbox_profile_id is not None
+                and body.sandbox_profile_revision is not None
+                and body.sandbox_profile_revision != saved_profile["revision"]
+            ):
+                # Same answer the catalog gives a stale revision for an unsaved choice.
+                raise HTTPException(
+                    status_code=409, detail="Sandbox profile changed. Choose a profile again."
+                )
             choose_profile = saved_profile is None and body.sandbox_profile_id is not None
             if sandbox_config is not None and factory_active is not None:
                 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -7623,8 +7633,10 @@ def register_core_routes(
 
                 async def save_chosen_profile() -> None:
                     # Saved like a create-time selection, so the launch and later
-                    # wakes use it. Only once nothing before the launch can fail:
-                    # the rollback can't unsave an immutable profile.
+                    # wakes use it. Saved last, because the rollback can't unsave an
+                    # immutable profile. A request cancelled here can still leave it
+                    # saved without a launch; the rollback frees the session, and a
+                    # retry launches on the saved profile.
                     await _settled_write(
                         session_id,
                         request.app.state.sandbox_profiles.bind_session,

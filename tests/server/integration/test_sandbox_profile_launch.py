@@ -494,7 +494,10 @@ async def test_attach_that_fails_to_start_leaves_the_profile_unchosen(env, monke
     assert env.recording.allocations == [_PROVIDER_CONFIG]
 
 
-@pytest.mark.parametrize("reason", ["has a host", "saved profile differs", "revision changed"])
+@pytest.mark.parametrize(
+    "reason",
+    ["has a host", "saved profile differs", "revision changed", "saved revision differs"],
+)
 async def test_attach_refuses_a_profile_the_session_cannot_take(env, reason):
     session_id = await _hostless_session(env)
     profile = {"sandbox_profile_id": "build"}
@@ -505,14 +508,20 @@ async def test_attach_refuses_a_profile_the_session_cannot_take(env, reason):
     elif reason == "saved profile differs":
         env.catalog.bind_session(session_id, env.profile)
         profile = {"sandbox_profile_id": "other"}
+    elif reason == "saved revision differs":
+        env.catalog.bind_session(session_id, env.profile)
+        profile = {"sandbox_profile_id": "build", "sandbox_profile_revision": "release/2026.09+1"}
     else:
         profile["sandbox_profile_revision"] = "release/2026.09+1"
     before = env.conversations.get_conversation(session_id)
+    saved_before = env.catalog.get_session_snapshot(session_id)
 
     response = await _attach(env, session_id, **profile)
 
-    assert response.status_code == (409 if reason == "revision changed" else 400), response.text
+    conflict = reason in ("revision changed", "saved revision differs")
+    assert response.status_code == (409 if conflict else 400), response.text
     assert env.conversations.get_conversation(session_id) == before
+    assert env.catalog.get_session_snapshot(session_id) == saved_before
     assert env.app.state.managed_launches.get(session_id) is None
     assert env.recording.allocations == []
 
