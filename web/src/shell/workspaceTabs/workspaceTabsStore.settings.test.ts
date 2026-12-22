@@ -307,3 +307,16 @@ describe("a strip following the Workspace settings, at its edges", () => {
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
   });
 });
+
+describe("the settings page a tab shows", () => {
+  it("names a page's own tab and the first Files tab, and no other tab", async () => {
+    const { store } = makeStore();
+    store.applyTabSettings(settings(["files", "changes"], "files"), showsAll);
+    const [files, changes] = store.tabs();
+    expect(store.settingsPageOf(files.id)).toBe("files");
+    expect(store.settingsPageOf(changes.id)).toBe("changes");
+    const other = await store.open({ place: { kind: "search" } }, { opener: "user" });
+    if (!other.ok) throw new Error("the search tab opens");
+    expect(store.settingsPageOf(other.tabId)).toBeUndefined();
+  });
+});

@@ -1,8 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
-import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
+import {
+  type DefaultWorkspaceTab,
+  PINNED_WORKSPACE_TABS_STORAGE_KEY,
+  readPinnedWorkspaceTabs,
+  writePinnedWorkspaceTabs,
+} from "@/lib/workspaceTabPreferences";
 
-import { parseAppliedTabSettings, tabSettingsChange } from "./workspaceTabSettings";
+import {
+  parseAppliedTabSettings,
+  setPinnedForEverySession,
+  tabSettingsChange,
+} from "./workspaceTabSettings";
 
 const showsAll = () => true;
 /** A strip on its empty New tab, with room for every page. */
@@ -138,5 +147,29 @@ describe("parseAppliedTabSettings", () => {
     expect(parseAppliedTabSettings(undefined)).toBeUndefined();
     expect(parseAppliedTabSettings({ initial: "files" })).toBeUndefined();
     expect(parseAppliedTabSettings(["files"])).toBeUndefined();
+  });
+});
+
+describe("setPinnedForEverySession", () => {
+  afterEach(() => window.localStorage.clear());
+
+  const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+
+  it("stores what Settings stores for the same pages, in Settings order", () => {
+    writePinnedWorkspaceTabs(["files", "tasks"]);
+    writePinnedWorkspaceTabs(["files", "subagents", "tasks"]);
+    const fromSettings = stored();
+    writePinnedWorkspaceTabs(["files", "tasks"]);
+    setPinnedForEverySession("subagents", true);
+    expect(stored()).toBe(fromSettings);
+    expect(readPinnedWorkspaceTabs()).toEqual(["files", "subagents", "tasks"]);
+  });
+
+  it("unpins one page and keeps the others", () => {
+    setPinnedForEverySession("changes", false);
+    expect(readPinnedWorkspaceTabs()).toEqual(["files", "github", "subagents", "tasks"]);
+    // Pinning it back is the product default again, which Settings stores as no value.
+    setPinnedForEverySession("changes", true);
+    expect(stored()).toBeNull();
   });
 });

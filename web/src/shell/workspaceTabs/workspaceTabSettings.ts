@@ -6,10 +6,12 @@ import { useMemo, useSyncExternalStore } from "react";
 
 import {
   type DefaultWorkspaceTab,
+  defaultWorkspaceTabs,
   isDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
   subscribeWorkspaceTabPreferences,
+  writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
 
 import type { WorkspacePlace } from "./workspacePlace";
@@ -58,6 +60,14 @@ export function useWorkspaceTabSettings(): WorkspaceTabSettings {
       initial: isDefaultWorkspaceTab(initial) ? initial : null,
     };
   }, [key]);
+}
+
+/** Pin or unpin `page` in Settings, as its Sidebar tabs toggle does, for every session. */
+export function setPinnedForEverySession(page: DefaultWorkspaceTab, pinned: boolean): void {
+  const current = readPinnedWorkspaceTabs();
+  writePinnedWorkspaceTabs(
+    defaultWorkspaceTabs.filter((tab) => (tab === page ? pinned : current.includes(tab))),
+  );
 }
 
 /** The place a settings page shows as a tab. */
