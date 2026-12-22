@@ -1227,6 +1227,8 @@ class _InboxWakeDelivery:
     stable_id: str
     is_rewake: bool
     notice_key: str
+    deadline: float | None = None
+    eligible: Callable[[], bool] | None = None
 
 
 def _taken_input_identities(body: Mapping[str, Any]) -> set[str]:
@@ -6536,17 +6538,31 @@ def create_runner_app(
         *,
         delivery: _InboxWakeDelivery,
     ) -> None:
-        if delivery.trigger_id.startswith("child_question:") and not child_questions_stamp():
-            if _stranded_wake_kinds.get(parent_id) is delivery:
-                _subagent_wake_pending.discard(parent_id)
-                _stranded_wake_parents.discard(parent_id)
-                _stranded_wake_kinds.pop(parent_id, None)
-            return
-        outcome = await _post_subagent_wake(
-            server_client, parent_id, notice, created_by=created_by, stable_id=delivery.stable_id
-        )
+        if delivery.deadline is None:
+            outcome = await _post_subagent_wake(
+                server_client,
+                parent_id,
+                notice,
+                created_by=created_by,
+                stable_id=delivery.stable_id,
+            )
+        else:
+            outcome = await _post_subagent_wake(
+                server_client,
+                parent_id,
+                notice,
+                created_by=created_by,
+                stable_id=delivery.stable_id,
+                deadline=delivery.deadline,
+                eligible=delivery.eligible,
+            )
         # A delayed reply from an older episode must not clear its recovery wake.
         if _stranded_wake_kinds.get(parent_id) is not delivery:
+            return
+        if outcome is WakeOutcome.INELIGIBLE:
+            _subagent_wake_pending.discard(parent_id)
+            _stranded_wake_parents.discard(parent_id)
+            _stranded_wake_kinds.pop(parent_id, None)
             return
         if outcome is WakeOutcome.NOT_RUN and created_by is not None:
             # No turn will start to clear the pending flag, so clear it here, settle the
@@ -6588,6 +6604,8 @@ def create_runner_app(
         trigger_id: str,
         created_by: str | None,
         is_rewake: bool = False,
+        deadline: float | None = None,
+        eligible: Callable[[], bool] | None = None,
     ) -> None:
         inbox = _session_inboxes.get(session_id)
         if inbox is None:
@@ -6618,6 +6636,8 @@ def create_runner_app(
                 ).hex,
                 is_rewake=is_rewake,
                 notice_key=notice_key,
+                deadline=deadline,
+                eligible=eligible,
             )
         _subagent_wake_pending.add(session_id)
         _stranded_wake_kinds[session_id] = delivery
@@ -6649,6 +6669,8 @@ def create_runner_app(
             trigger_id=f"child_question:{question['generation']}",
             created_by=None,
             is_rewake=is_rewake,
+            deadline=question["parent_deadline"],
+            eligible=child_questions_stamp,
         )
 
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:

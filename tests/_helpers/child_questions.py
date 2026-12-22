@@ -97,6 +97,8 @@ async def question_family(
     answer_gate: asyncio.Event | None = None,
     parent_answerable_questions: bool = True,
     bound_agent_id: str | None = None,
+    delivery_cancelled: asyncio.Event | None = None,
+    delivery_cancel_gate: asyncio.Event | None = None,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -145,7 +147,14 @@ async def question_family(
             deliveries.append(payload)
             delivered.set()
             if delivery_gate is not None:
-                await delivery_gate.wait()
+                try:
+                    await delivery_gate.wait()
+                except asyncio.CancelledError:
+                    if delivery_cancelled is not None:
+                        delivery_cancelled.set()
+                    if delivery_cancel_gate is not None:
+                        await delivery_cancel_gate.wait()
+                    raise
             return httpx.Response(
                 200,
                 json={

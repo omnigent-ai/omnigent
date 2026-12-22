@@ -1320,7 +1320,10 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery_state", ["ready", "disabled_during_reload", "side_chat"])
+@pytest.mark.parametrize(
+    "delivery_state",
+    ["ready", "disabled_during_reload", "side_chat", "wake_expired", "wake_disabled"],
+)
 async def test_child_question_queues_and_wakes_without_completing_child(
     _clean_subagent_registry: None,
     delivery_state: str,
@@ -1337,10 +1340,40 @@ async def test_child_question_queues_and_wakes_without_completing_child(
     reload_spec = False
     resolving = asyncio.Event()
     release_resolver = asyncio.Event()
+    delivery_ready = asyncio.Event()
+    rate_limited = asyncio.Event()
+    wake_attempts: list[dict[str, Any]] = []
+    clock = [time.time()]
+    if delivery_state in ("wake_expired", "wake_disabled"):
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    async def wake_transport(request: httpx.Request) -> httpx.Response:
+        wake_attempts.append(json.loads(request.content))
+        if len(wake_attempts) == 1:
+            await delivery_ready.wait()
+            if delivery_state == "wake_expired":
+                clock[0] += 61
+            else:
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={**payload, "child_questions_to_parent": False},
+                )
+                assert response.status_code == 204
+            rate_limited.set()
+            return httpx.Response(429, headers={"Retry-After": "0.01"})
+        notices.append(wake_attempts[-1])
+        posted.set()
+        return httpx.Response(200, json={"queued": True})
 
     class QuestionServer(_SnapshotServerClient):
         async def post(self, url: str, **kwargs: Any) -> Any:
             if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                if delivery_state in ("wake_expired", "wake_disabled"):
+                    async with httpx.AsyncClient(
+                        transport=httpx.MockTransport(wake_transport),
+                        base_url="http://example.com",
+                    ) as peer:
+                        return await peer.post(url, **kwargs)
                 notices.append(kwargs["json"])
                 posted.set()
             return await super().post(url, **kwargs)
@@ -1391,10 +1424,30 @@ async def test_child_question_queues_and_wakes_without_completing_child(
                 "child_question": payload["generation"],
                 "parent_answerable_questions": True,
             }
+        delivery_ready.set()
+        if delivery_state in ("wake_expired", "wake_disabled"):
+            await asyncio.wait_for(rate_limited.wait(), 5)
+            wake_tasks = [
+                task
+                for task in asyncio.all_tasks()
+                if getattr(task.get_coro(), "__qualname__", "").endswith(
+                    "._post_subagent_wake_notice"
+                )
+            ]
+            assert len(wake_tasks) == 1
+            await asyncio.wait_for(asyncio.gather(*wake_tasks), 5)
+            assert len(wake_attempts) == 1 and notices == []
+            # A fresh question must wake the parent: the old pending wake was cleared.
+            payload.update(generation=uuid.uuid4().hex, parent_deadline=time.time() + 60)
+            response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=payload)
+            assert response.status_code == 200
+            await asyncio.wait_for(posted.wait(), 5)
+            assert len(wake_attempts) == 2
+            assert wake_attempts[0]["data"]["stable_id"] != wake_attempts[1]["data"]["stable_id"]
         await asyncio.wait_for(posted.wait(), 3)
         assert len(notices) == 1
         inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
-        assert inbox.qsize() == 1
+        assert inbox.qsize() == (2 if delivery_state in ("wake_expired", "wake_disabled") else 1)
         if delivery_state == "side_chat":
             from omnigent.entities import Conversation
             from omnigent.harnesses.codex_native import app_server, bridge

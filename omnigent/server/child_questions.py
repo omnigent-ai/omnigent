@@ -11,7 +11,6 @@ import json
 import logging
 import math
 import secrets
-import threading
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -58,7 +57,6 @@ class _Handoff:
 _handoffs: WorkspaceScopedCache[tuple[str, str], _Handoff] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=4096)
 )
-_lock = threading.RLock()
 _registration_tasks: WorkspaceScopedCache[tuple[str, str], set[asyncio.Task[None]]] = (
     WorkspaceScopedCache(dict)
 )
@@ -74,25 +72,36 @@ async def cancel_child_question_tasks(tasks: Iterable[asyncio.Task[None]]) -> No
     """Cancel and join registrations owned by a hook, relay or server teardown."""
     owned = tuple(tasks)
     for task in owned:
-        if not task.done():
+        if not task.done() and not task.cancelling():
             task.cancel()
     await asyncio.gather(*owned, return_exceptions=True)
+
+
+def cancel_child_question_registrations(
+    session_id: str | None = None, elicitation_id: str | None = None
+) -> tuple[asyncio.Task[None], ...]:
+    """Request cancellation without yielding ownership of the current question."""
+    if session_id is None:
+        _stopping_registration_loops.add(asyncio.get_running_loop())
+    groups = (
+        _registration_tasks.all_values()
+        if session_id is None
+        else [_registration_tasks.get((session_id, elicitation_id or ""), set())]
+    )
+    tasks = tuple({task for group in groups for task in group})
+    for task in tasks:
+        if not task.done() and not task.cancelling():
+            task.cancel()
+    return tasks
 
 
 async def stop_child_question_registrations(
     session_id: str | None = None, elicitation_id: str | None = None
 ) -> None:
     """Join a resolved question's deliveries, or every delivery at server shutdown."""
-    if session_id is None:
-        _stopping_registration_loops.add(asyncio.get_running_loop())
-    with _lock:
-        groups = (
-            _registration_tasks.all_values()
-            if session_id is None
-            else [_registration_tasks.get((session_id, elicitation_id or ""), set())]
-        )
-        tasks = {task for group in groups for task in group}
-    await cancel_child_question_tasks(tasks)
+    await cancel_child_question_tasks(
+        cancel_child_question_registrations(session_id, elicitation_id)
+    )
 
 
 def child_questions_enabled() -> bool:
@@ -267,7 +276,7 @@ def _matches_question(session_id: str, elicitation_id: str, handoff: _Handoff) -
 
 
 def _transition(handoff: _Handoff, action: str) -> str | None:
-    """Serialize parent claims, human resolution and lazy fallback under _lock."""
+    """Serialize parent claims, human resolution and lazy fallback on the owning loop."""
     if action == "human":
         if handoff.state in ("answered", "human", "answering", "terminal"):
             return "stale"
@@ -293,29 +302,28 @@ def claim_question_resolution(
     verdict: dict[str, Any] | None = None,
 ) -> bool | str:
     """Let the shared resolver accept only the winning human or parent verdict."""
-    with _lock:
-        handoff = _handoffs.get((session_id, elicitation_id))
-        if (
-            handoff is not None
-            and handoff.state in ("answered", "human")
-            and not pending_elicitations.matches(session_id, elicitation_id, lambda _event: True)
-        ):
+    handoff = _handoffs.get((session_id, elicitation_id))
+    if (
+        handoff is not None
+        and handoff.state in ("answered", "human")
+        and not pending_elicitations.matches(session_id, elicitation_id, lambda _event: True)
+    ):
+        return False
+    if handoff is not None and not _matches_question(session_id, elicitation_id, handoff):
+        _handoffs.pop((session_id, elicitation_id), None)
+        handoff = None
+    if handoff is None:
+        return claim is None
+    try:
+        ElicitationResult.model_validate(verdict)
+    except ValidationError:
+        return False
+    if claim is not None:
+        if handoff.generation != claim or handoff.state != "answering":
             return False
-        if handoff is not None and not _matches_question(session_id, elicitation_id, handoff):
-            _handoffs.pop((session_id, elicitation_id), None)
-            handoff = None
-        if handoff is None:
-            return claim is None
-        try:
-            ElicitationResult.model_validate(verdict)
-        except ValidationError:
-            return False
-        if claim is not None:
-            if handoff.generation != claim or handoff.state != "answering":
-                return False
-            handoff.state = "answered"
-            return handoff.generation
-        return handoff.generation if _transition(handoff, "human") is None else False
+        handoff.state = "answered"
+        return handoff.generation
+    return handoff.generation if _transition(handoff, "human") is None else False
 
 
 def finish_child_question(
@@ -327,44 +335,42 @@ def finish_child_question(
     elicitation_id = event.get("elicitation_id")
     if not isinstance(elicitation_id, str) or not elicitation_id:
         return
-    with _lock:
-        handoff = _handoffs.get((session_id, elicitation_id))
-        if handoff is not None:
-            if handoff.state in ("answered", "human") and claim_complete != handoff.generation:
-                return
-            if claim_complete is not None and handoff.generation != claim_complete:
-                return
-            if event.get("reason") == "unanswered":
-                handoff.state = "unanswered"
-            else:
-                _handoffs.pop((session_id, elicitation_id), None)
+    handoff = _handoffs.get((session_id, elicitation_id))
+    if handoff is not None:
+        if handoff.state in ("answered", "human") and claim_complete != handoff.generation:
+            return
+        if claim_complete is not None and handoff.generation != claim_complete:
+            return
+        if event.get("reason") == "unanswered":
+            handoff.state = "unanswered"
+        else:
+            _handoffs.pop((session_id, elicitation_id), None)
 
 
 def _publish_assignment(session_id: str, elicitation_id: str, handoff: _Handoff) -> None:
     from omnigent.server.routes._sessions.helpers import _targeted_elicitation_event
 
-    with _lock:
-        if _handoffs.get((session_id, elicitation_id)) is not handoff:
-            return
-        if not _matches_question(session_id, elicitation_id, handoff):
-            return
-        found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-        if found is None:
-            return
-        event = found[1]
-        params = event["params"]
-        params.pop("assigned_parent", None)
-        params.pop("parent_deadline", None)
-        params.pop("parent_pass_up_reason", None)
-        if handoff.state == "active":
-            params.update(assigned_parent=handoff.parent_id, parent_deadline=handoff.deadline)
-        elif handoff.state == "passed_up" and handoff.reason:
-            params["parent_pass_up_reason"] = handoff.reason
-        session_stream.publish(session_id, event)
-        for ancestor_id in handoff.ancestor_ids:
-            session_stream.publish(
-                ancestor_id, _targeted_elicitation_event(event, target_session_id=session_id)
-            )
+    if _handoffs.get((session_id, elicitation_id)) is not handoff:
+        return
+    if not _matches_question(session_id, elicitation_id, handoff):
+        return
+    found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    if found is None:
+        return
+    event = found[1]
+    params = event["params"]
+    params.pop("assigned_parent", None)
+    params.pop("parent_deadline", None)
+    params.pop("parent_pass_up_reason", None)
+    if handoff.state == "active":
+        params.update(assigned_parent=handoff.parent_id, parent_deadline=handoff.deadline)
+    elif handoff.state == "passed_up" and handoff.reason:
+        params["parent_pass_up_reason"] = handoff.reason
+    session_stream.publish(session_id, event)
+    for ancestor_id in handoff.ancestor_ids:
+        session_stream.publish(
+            ancestor_id, _targeted_elicitation_event(event, target_session_id=session_id)
+        )
 
 
 def disable_child_question(arguments: dict[str, Any]) -> dict[str, str]:
@@ -372,10 +378,9 @@ def disable_child_question(arguments: dict[str, Any]) -> dict[str, str]:
     child_id = arguments.get("conversation_id")
     elicitation_id = arguments.get("elicitation_id")
     if isinstance(child_id, str) and isinstance(elicitation_id, str):
-        with _lock:
-            handoff = _handoffs.get((child_id, elicitation_id))
-            if handoff is not None and handoff.state == "active":
-                handoff.state = "disabled"
+        handoff = _handoffs.get((child_id, elicitation_id))
+        if handoff is not None and handoff.state == "active":
+            handoff.state = "disabled"
         if handoff is not None:
             _publish_assignment(child_id, elicitation_id, handoff)
     return {"error": "disabled"}
@@ -412,15 +417,13 @@ def schedule_child_question(
         name=f"child-question-{session_id}",
     )
     key = (session_id, elicitation_id)
-    with _lock:
-        tasks = _registration_tasks.setdefault(key, set())
-        tasks.add(task)
+    tasks = _registration_tasks.setdefault(key, set())
+    tasks.add(task)
 
     def finished(completed: asyncio.Task[None]) -> None:
-        with _lock:
-            tasks.discard(completed)
-            if not tasks and _registration_tasks.get(key) is tasks:
-                _registration_tasks.pop(key, None)
+        tasks.discard(completed)
+        if not tasks and _registration_tasks.get(key) is tasks:
+            _registration_tasks.pop(key, None)
 
     task.add_done_callback(finished)
     track_background_task(
@@ -456,17 +459,16 @@ async def register_child_question(
     fingerprint = _fingerprint(params)
     if fingerprint is None:
         return
-    with _lock:
-        previous = _handoffs.get((session_id, elicitation_id))
-        repark = (
-            previous
-            if previous is not None
-            and previous.fingerprint == fingerprint
-            and previous.state not in ("answered", "human", "terminal")
-            else None
-        )
-        if repark is not None:
-            _transition(repark, "check")
+    previous = _handoffs.get((session_id, elicitation_id))
+    repark = (
+        previous
+        if previous is not None
+        and previous.fingerprint == fingerprint
+        and previous.state not in ("answered", "human", "terminal")
+        else None
+    )
+    if repark is not None:
+        _transition(repark, "check")
     if repark is not None:
         _publish_assignment(session_id, elicitation_id, repark)
         return
@@ -539,27 +541,26 @@ async def register_child_question(
         return
     if client is None or not child_questions_enabled():
         return
-    with _lock:
-        # Concurrent re-parks share the first registration's deadline and identity.
-        handoff = _handoffs.get((session_id, elicitation_id))
-        if (
-            handoff is not None
-            and handoff.fingerprint == fingerprint
-            and handoff.state not in ("answered", "human", "terminal")
-        ):
-            return
-        handoff = _Handoff(
-            parent.id,
-            fingerprint,
-            secrets.token_hex(16),
-            time.time() + PARENT_QUESTION_WINDOW_S,
-            schema,
-            tuple(ancestor_ids or (parent.id,)),
-            request_params=json.loads(fingerprint),
-        )
-        if not _matches_question(session_id, elicitation_id, handoff):
-            return
-        _handoffs[(session_id, elicitation_id)] = handoff
+    # Concurrent re-parks share the first registration's deadline and identity.
+    handoff = _handoffs.get((session_id, elicitation_id))
+    if (
+        handoff is not None
+        and handoff.fingerprint == fingerprint
+        and handoff.state not in ("answered", "human", "terminal")
+    ):
+        return
+    handoff = _Handoff(
+        parent.id,
+        fingerprint,
+        secrets.token_hex(16),
+        time.time() + PARENT_QUESTION_WINDOW_S,
+        schema,
+        tuple(ancestor_ids or (parent.id,)),
+        request_params=json.loads(fingerprint),
+    )
+    if not _matches_question(session_id, elicitation_id, handoff):
+        return
+    _handoffs[(session_id, elicitation_id)] = handoff
     _publish_assignment(session_id, elicitation_id, handoff)
     payload = {
         "type": "child_question",
@@ -583,11 +584,10 @@ async def register_child_question(
     except (httpx.HTTPError, ValueError):
         pass
     finally:
-        with _lock:
-            if not delivered and handoff.state == "active":
-                handoff.state = "unavailable"
-            elif handoff.state == "active":
-                _transition(handoff, "check")
+        if not delivered and handoff.state == "active":
+            handoff.state = "unavailable"
+        elif handoff.state == "active":
+            _transition(handoff, "check")
         if handoff.state != "active":
             _publish_assignment(session_id, elicitation_id, handoff)
 
@@ -613,11 +613,10 @@ async def answer_child_question(
     reason = arguments.get("reason")
     if reason is not None and (not isinstance(reason, str) or len(reason) > 2000):
         return {"error": "invalid_arguments"}
-    with _lock:
-        handoff = _handoffs.get((child_id, elicitation_id))
-        if handoff is None:
-            return {"error": "stale"}
-        failure = _transition(handoff, "check")
+    handoff = _handoffs.get((child_id, elicitation_id))
+    if handoff is None:
+        return {"error": "stale"}
+    failure = _transition(handoff, "check")
     if failure is not None:
         _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure}
@@ -652,12 +651,11 @@ async def answer_child_question(
         or validate_content_against_schema(content, handoff.schema) is None
     ):
         return {"error": "invalid_content"}
-    with _lock:
-        if _handoffs.get((child_id, elicitation_id)) is not handoff:
-            return {"error": "stale"}
-        failure = _transition(handoff, "answering" if action == "answer" else "passed_up")
-        if failure is None and action == "pass_up":
-            handoff.reason = reason
+    if _handoffs.get((child_id, elicitation_id)) is not handoff:
+        return {"error": "stale"}
+    failure = _transition(handoff, "answering" if action == "answer" else "passed_up")
+    if failure is None and action == "pass_up":
+        handoff.reason = reason
     if failure is not None or action == "pass_up":
         _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure} if failure else {"status": "passed_up"}

@@ -1315,6 +1315,8 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
         "overlapping",
         "legacy_parent",
         "ancestor_failure",
+        "worker_unanswered",
+        "replaced_during_cancel",
     ],
 )
 async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome: str) -> None:
@@ -1325,14 +1327,31 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
     from tests._helpers.child_questions import question_event, question_family
 
     answer_gate = asyncio.Event() if outcome == "overlapping" else None
+    delivery_gate = asyncio.Event() if outcome == "replaced_during_cancel" else None
+    delivery_cancelled = asyncio.Event()
+    delivery_cancel_gate = asyncio.Event()
     async with question_family(
         db_uri,
         "claude-native",
         answer_gate=answer_gate,
         parent_answerable_questions=outcome != "legacy_parent",
+        delivery_gate=delivery_gate,
+        delivery_cancelled=delivery_cancelled,
+        delivery_cancel_gate=delivery_cancel_gate if delivery_gate is not None else None,
     ) as family:
         event = question_event("claude-native", "Color?", ["Blue"])
-        await family.offer(event, "claude-native")
+        if delivery_gate is not None:
+            from omnigent.runtime import session_stream
+            from omnigent.server.child_questions import schedule_child_question
+
+            session_stream.publish(family.child_id, event)
+            registration = schedule_child_question(
+                family.child_id, event, "claude-native", family.store, None
+            )
+            assert registration is not None
+            await asyncio.wait_for(family.delivered.wait(), 5)
+        else:
+            await family.offer(event, "claude-native")
         handoff = _handoffs[(family.child_id, "question")]
         await family.offer(event, "claude-native")
         assert len(family.deliveries) == 1
@@ -1342,19 +1361,115 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             "action": "accept",
             "content": {"Color?": "Green"},
         }
+        if outcome == "replaced_during_cancel":
+            from dataclasses import replace
+
+            from omnigent.server._elicitation_registry import (
+                _harness_elicitation_owners,
+                _harness_elicitation_registry,
+                _harness_parked_elicitations,
+                _ParkedHarnessElicitation,
+            )
+            from omnigent.server.routes._sessions.helpers import (
+                _publish_elicitation_request_to_ancestors,
+            )
+            from omnigent.server.routes._sessions.orchestration import (
+                _harness_elicitation_request_fingerprint,
+            )
+            from omnigent.server.schemas import ElicitationRequestParams
+
+            original_future = asyncio.get_running_loop().create_future()
+            original_parked = _ParkedHarnessElicitation(
+                session_id=family.child_id,
+                tool_name="AskUserQuestion",
+                tool_input=None,
+                resolved_elsewhere=asyncio.Event(),
+                request_fingerprint=_harness_elicitation_request_fingerprint(
+                    ElicitationRequestParams.model_validate(event["params"])
+                ),
+            )
+            _harness_elicitation_registry["question"] = original_future
+            _harness_elicitation_owners["question"] = family.child_id
+            _harness_parked_elicitations["question"] = original_parked
+            resolving = asyncio.create_task(
+                _resolve_elicitation(family.child_id, verdict, None, family.store)
+            )
+            try:
+                await asyncio.wait_for(delivery_cancelled.wait(), 5)
+                replacement = question_event("claude-native", "Shape?", ["Circle"])
+                replacement_future = asyncio.get_running_loop().create_future()
+                replacement_parked = replace(
+                    original_parked,
+                    resolved_elsewhere=asyncio.Event(),
+                    request_fingerprint=_harness_elicitation_request_fingerprint(
+                        ElicitationRequestParams.model_validate(replacement["params"])
+                    ),
+                )
+                _harness_elicitation_registry["question"] = replacement_future
+                _harness_parked_elicitations["question"] = replacement_parked
+                session_stream.publish(family.child_id, replacement)
+                await asyncio.to_thread(
+                    _publish_elicitation_request_to_ancestors,
+                    family.store,
+                    family.child_id,
+                    replacement,
+                )
+                delivery_cancel_gate.set()
+                await asyncio.wait_for(asyncio.shield(resolving), 5)
+                assert not replacement_future.done()
+                assert not replacement_parked.resolved_elsewhere.is_set()
+                for session_id in (family.child_id, family.parent_id):
+                    pending = pending_elicitations.lookup("question", conversation_id=session_id)
+                    assert pending is not None and pending[1]["params"]["message"] == "Shape?"
+                await _resolve_elicitation(
+                    family.child_id,
+                    {"elicitation_id": "question", "action": "decline"},
+                    None,
+                    family.store,
+                )
+                assert replacement_future.result().action == "decline"
+            finally:
+                delivery_cancel_gate.set()
+                if not resolving.done():
+                    resolving.cancel()
+                await asyncio.gather(resolving, registration, return_exceptions=True)
         if outcome == "expired":
             handoff.deadline = time.time() - 1
         if outcome == "disabled":
             family.flags[0] = False
-        if outcome == "unanswered":
-            finish_child_question(
-                family.child_id,
-                {
-                    "type": "response.elicitation_resolved",
-                    "elicitation_id": "question",
-                    "reason": "unanswered",
-                },
-            )
+        if outcome in ("unanswered", "worker_unanswered"):
+            resolution = {
+                "type": "response.elicitation_resolved",
+                "elicitation_id": "question",
+                "reason": "unanswered",
+            }
+            if outcome == "worker_unanswered":
+                import threading
+
+                from omnigent.runtime import session_stream
+                from omnigent.server.routes._sessions.orchestration import (
+                    configure_subagent_block_notifier,
+                )
+
+                reason_threads: list[int] = []
+
+                class TracedResolution(dict[str, Any]):
+                    def get(self, key: str, default: Any = None) -> Any:
+                        if key == "reason":
+                            reason_threads.append(threading.get_ident())
+                        return super().get(key, default)
+
+                uninstall = configure_subagent_block_notifier(family.store, None)
+                try:
+                    await asyncio.to_thread(
+                        session_stream.publish, family.child_id, TracedResolution(resolution)
+                    )
+                    assert reason_threads == [threading.get_ident()]
+                    assert handoff.state == "unanswered"
+                finally:
+                    uninstall()
+            else:
+                finish_child_question(family.child_id, resolution)
             await family.offer(event, "claude-native")
         if outcome == "ancestor_failure":
             from sqlite3 import OperationalError
@@ -1401,11 +1516,25 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             if outcome == "pass_up"
             else {
                 "error": "stale"
-                if outcome in ("human", "unanswered", "legacy_parent", "ancestor_failure")
+                if outcome
+                in (
+                    "human",
+                    "unanswered",
+                    "worker_unanswered",
+                    "legacy_parent",
+                    "ancestor_failure",
+                    "replaced_during_cancel",
+                )
                 else outcome
             }
         )
-        if outcome not in ("answer", "human", "overlapping", "ancestor_failure"):
+        if outcome not in (
+            "answer",
+            "human",
+            "overlapping",
+            "ancestor_failure",
+            "replaced_during_cancel",
+        ):
             pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
             assert pending is not None and "assigned_parent" not in pending[1]["params"]
             if outcome == "pass_up":

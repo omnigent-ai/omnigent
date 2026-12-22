@@ -3433,16 +3433,18 @@ async def _resolve_elicitation(
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
     from omnigent.server.child_questions import (
+        cancel_child_question_registrations,
+        cancel_child_question_tasks,
         claim_question_resolution,
-        stop_child_question_registrations,
     )
 
     resolution_claim = claim_question_resolution(session_id, elicitation_id, question_claim, data)
     if resolution_claim is False:
         return
+    registration_tasks: tuple[asyncio.Task[None], ...] = ()
     try:
         if isinstance(elicitation_id, str):
-            await stop_child_question_registrations(session_id, elicitation_id)
+            registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
         content = data.get("content")
         if (
             isinstance(elicitation_id, str)
@@ -3619,6 +3621,7 @@ async def _resolve_elicitation(
                 {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
                 claim_complete=resolution_claim,
             )
+        await cancel_child_question_tasks(registration_tasks)
 
 
 # tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
@@ -13974,7 +13977,16 @@ def configure_subagent_block_notifier(
     def _observe(conversation_id: str, event: dict[str, Any]) -> None:
         from omnigent.server.child_questions import finish_child_question
 
-        finish_child_question(conversation_id, event)
+        if event.get("type") == "response.elicitation_resolved":
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is loop:
+                finish_child_question(conversation_id, event)
+            else:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(finish_child_question, conversation_id, event)
         notifier.observe(conversation_id, event)
         session_triggers.observe_elicitation(conversation_id, event)
 
