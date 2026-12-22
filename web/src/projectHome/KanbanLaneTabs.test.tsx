@@ -1,6 +1,5 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { tabsTriggerClassName } from "@/components/ui/tabs";
 import type { StatusBucket } from "@/shell/sidebarNav";
 import { KanbanLaneTabs } from "./ProjectKanbanBoard";
 import { KANBAN_COLUMNS } from "./projectKanban";
@@ -17,24 +16,40 @@ function renderTabs(counts: Partial<Record<StatusBucket, number>>) {
 }
 
 describe("KanbanLaneTabs", () => {
-  it("highlights only the selected lane with the view switcher's theme classes", () => {
+  it("fills only the selected lane while keeping the strip transparent", () => {
     renderTabs({ Working: 2 });
     const activeTab = screen.getByRole("tab", { name: /Working/ });
     const inactiveTab = screen.getByRole("tab", { name: /Draft/ });
-    const selectionClasses = [
-      "data-active:bg-background",
-      "dark:data-active:bg-input/30",
-      "dark:data-active:border-input",
+    const fillClasses = [
+      "group-data-[variant=line]/tabs-list:data-active:bg-muted",
+      "dark:group-data-[variant=line]/tabs-list:data-active:bg-muted",
     ];
+    // The line variant's own transparent fill would outrank the muted one on the active tab.
+    const lineVariantClearFills = [
+      "group-data-[variant=line]/tabs-list:data-active:bg-transparent",
+      "dark:group-data-[variant=line]/tabs-list:data-active:bg-transparent",
+    ];
+    const selectedShape = ["rounded-md", "-mx-3", "px-3", "border-b-0"];
 
-    for (const className of selectionClasses) {
-      expect(tabsTriggerClassName("gap-1.5 px-3").split(" ")).toContain(className);
-      expect(activeTab).toHaveClass(className);
+    expect(activeTab).toHaveClass(...fillClasses, ...selectedShape);
+    for (const className of lineVariantClearFills) {
+      expect(activeTab).not.toHaveClass(className);
     }
-    expect(screen.getByRole("tablist")).toHaveAttribute("data-variant", "default");
-    expect(screen.getByRole("tablist")).toHaveClass("bg-muted");
-    expect(activeTab).toHaveAttribute("data-active", "");
-    expect(inactiveTab).not.toHaveAttribute("data-active");
+    for (const className of [...fillClasses, ...selectedShape]) {
+      expect(inactiveTab).not.toHaveClass(className);
+    }
+    // Unselected tabs keep main's look, including the bottom border that shows keyboard focus.
+    expect(inactiveTab).toHaveClass(
+      "px-0",
+      "border-b-2",
+      "border-transparent",
+      "focus-visible:border-foreground",
+    );
+    expect(within(activeTab).getByText("2")).toHaveClass("bg-background");
+    expect(within(inactiveTab).getByText("0")).not.toHaveClass("bg-background");
+    expect(screen.getByRole("tablist")).toHaveAttribute("data-variant", "line");
+    expect(screen.getByRole("tablist")).toHaveClass("bg-transparent");
+    expect(screen.getByRole("tablist")).not.toHaveClass("bg-muted");
     expect(activeTab).toHaveAttribute("aria-selected", "true");
     expect(activeTab).toHaveAttribute("data-state", "active");
     expect(inactiveTab).toHaveAttribute("aria-selected", "false");

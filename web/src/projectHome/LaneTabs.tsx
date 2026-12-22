@@ -3,6 +3,7 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { cn } from "@/lib/utils";
 
 // Room left between a lane tab scrolled into view and the strip's edge, matching its padding.
 const LANE_TAB_EDGE_PX = 16;
@@ -56,20 +57,32 @@ export function LaneTabs({
         className="no-scrollbar shrink-0 overflow-x-auto overflow-y-hidden border-b border-border"
       >
         <TabsList
+          variant="line"
           aria-label="Lanes"
-          className="h-10 w-max min-w-full justify-start gap-5 rounded-none px-4 py-1"
+          className="h-10 w-max min-w-full justify-start gap-5 rounded-none px-4 py-0"
         >
           {lanes.map((lane) => (
+            // The scrolling strip would clip a focus ring, so a focused tab draws its own bottom
+            // border. Focus follows selection, so the selected tab's muted fill marks focus instead;
+            // its negative margin keeps tabs in place.
             <TabsTrigger
               key={lane.id}
               value={lane.id}
-              data-active={value === lane.id ? "" : undefined}
               data-testid={`${testIdPrefix}${lane.id}`}
-              className="flex-none px-3 after:hidden"
+              className={cn(
+                "h-full flex-none rounded-none border-0 border-b-2 border-transparent px-0 after:hidden focus-visible:border-foreground focus-visible:ring-0 focus-visible:outline-none data-[state=active]:text-foreground dark:data-[state=active]:text-foreground",
+                value === lane.id &&
+                  "-mx-3 h-7 rounded-md border-b-0 px-3 group-data-[variant=line]/tabs-list:data-active:bg-muted dark:group-data-[variant=line]/tabs-list:data-active:bg-muted",
+              )}
             >
               {lane.label}
               {lane.count !== undefined && (
-                <Badge className="border-transparent bg-muted text-muted-foreground tabular-nums">
+                <Badge
+                  className={cn(
+                    "border-transparent bg-muted text-muted-foreground tabular-nums",
+                    value === lane.id && "bg-background",
+                  )}
+                >
                   {lane.count}
                 </Badge>
               )}
