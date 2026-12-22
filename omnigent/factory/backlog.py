@@ -54,6 +54,7 @@ class RoleBacklog:
         self.stalls: LRUCache[tuple[int, str, str], _Stall] = LRUCache(1024)
         self.notes: LRUCache[tuple[int, str], _Note] = LRUCache(1024)
         self.attempts: LRUCache[str, _Note] = LRUCache(1024)
+        self.reservations: LRUCache[tuple[int, str], str] = LRUCache(1024)
 
     def observe(
         self,
@@ -99,7 +100,7 @@ class RoleBacklog:
             return content
         now = time.time()
         key = (current_workspace_id(), conversation.id)
-        if key in self.notes and 0 < self.notes[key].accepted_at > now - NOTE_COOLDOWN_SECONDS:
+        if self._unavailable(key, now):
             return content
         stalled: dict[str, str] = {}
         for ticket_key, stall in list(self.stalls.items()):
@@ -117,10 +118,7 @@ class RoleBacklog:
             return content
         if not await asyncio.to_thread(self.enabled):
             return content
-        if (
-            key in self.notes
-            and 0 < self.notes[key].accepted_at > time.time() - NOTE_COOLDOWN_SECONDS
-        ):
+        if self._unavailable(key, time.time()):
             return content
         note = (
             f"Factory catch-up: {len(queued)} waiting messages; oldest {int(age // 60)} min. "
@@ -128,7 +126,20 @@ class RoleBacklog:
         )
         attempt = _Note(uuid.uuid4().hex, key, conversation.project_id, note, stalled)
         self.notes[key] = self.attempts[attempt.id] = attempt
+        self.reservations[key] = attempt.id
         return [{**framework_text_notice_block(note), "context_id": attempt.id}, *content]
+
+    def _unavailable(self, key: tuple[int, str], now: float) -> bool:
+        note = self.notes.get(key)
+        return key in self.reservations or (
+            note is not None and 0 < note.accepted_at > now - NOTE_COOLDOWN_SECONDS
+        )
+
+    def release(self, conversation: Conversation, content: list[dict[str, Any]]) -> None:
+        """Release only this forward's reservation, retaining attempts for delayed receipts."""
+        key = (current_workspace_id(), conversation.id)
+        if self.reservations.get(key) in framework_context_ids(content):
+            self.reservations.pop(key, None)
 
     def delivered(
         self,
@@ -148,6 +159,8 @@ class RoleBacklog:
                 self.confirmed(conversation.id, attempt_id)
 
     def _accepted(self, note: _Note) -> None:
+        if self.reservations.get(note.key) == note.id:
+            self.reservations.pop(note.key, None)
         if not note.accepted_at:
             note.accepted_at = time.time()
         current = self.notes.get(note.key)

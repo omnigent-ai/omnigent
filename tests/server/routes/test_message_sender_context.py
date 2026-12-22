@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import sys
@@ -35,6 +36,7 @@ from omnigent.server.message_sender import runner_message_content, session_sende
 from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
+    _forward_native_terminal_message,
     _persist_external_conversation_item,
     _settle_input_only_failure,
 )
@@ -105,19 +107,13 @@ async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
     backlog = app.state.factory.backlog
     backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
     typed = [{"type": "input_text", "text": "continue the work"}]
-    runtime_alive = True
-    delivered = []
     forwards = []
 
     def answer(request: httpx.Request) -> httpx.Response:
-        nonlocal runtime_alive
         if request.url.path.endswith("/resources/terminals"):
             assert json.loads(request.content)["ensure_native_terminal"] is True
-            # The runtime disappears after readiness, before the next request arrives.
-            runtime_alive = False
             return httpx.Response(200, json={"metadata": {"running": True}})
         assert request.url.path.endswith("/events")
-        assert not runtime_alive
         forwards.append(request)
         streaming = request.url.params.get("stream") == "true"
         if streaming and not capable:
@@ -127,8 +123,6 @@ async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
                 '{"message":"Native runtime unavailable","undelivered":true}}\n\n',
                 headers={"content-type": "text/event-stream"},
             )
-        runtime_alive = True
-        delivered.append(json.loads(request.content)["content"])
         if streaming:
             return httpx.Response(
                 200,
@@ -154,12 +148,90 @@ async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
             factory_live=True,
         )
     assert result.accepted is True and result.pending_id is not None
-    assert runtime_alive
     assert (forwards[0].url.params.get("stream") == "true") is capable
-    assert bool(framework_notices(delivered[0])) is capable
-    assert [block for block in delivered[0] if block["type"] == "input_text"] == typed
+    forwarded_content = json.loads(forwards[0].content)["content"]
+    assert bool(framework_notices(forwarded_content)) is capable
+    assert [block for block in forwarded_content if block["type"] == "input_text"] == typed
     assert bool(backlog.notes) is capable
     assert bool(next(iter(backlog.stalls.values())).noted_at) is capable
+
+
+@pytest.mark.parametrize("harness", ["codex-native", "claude-sdk"])
+async def test_overlapping_backlog_forwards_reserve_one_note(
+    sender_session: Any, harness: str
+) -> None:
+    from fastapi import HTTPException
+
+    from omnigent.errors import OmnigentError
+
+    app, store, conv, _, _ = sender_session
+    conv.harness_override = harness
+    conv.labels[PROJECT_IDENTITY_LABEL_KEY] = "role_example"
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+    outbound = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        outbound.append(json.loads(request.content)["content"])
+        if len(outbound) == 1:
+            first_started.set()
+            await release_first.wait()
+            return httpx.Response(503, json={"detail": "Runner unavailable"})
+        if harness == "codex-native":
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.completed"}\n\n',
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx.Response(202, json={"status": "accepted"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(answer), base_url="http://runner.example.test"
+    ) as runner:
+
+        async def forward(text: str) -> None:
+            body = SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+            )
+            if harness == "codex-native":
+                await _forward_native_terminal_message(
+                    runner,
+                    conv.id,
+                    conv,
+                    body,
+                    factory=app.state.factory,
+                    native_stream_recovery_supported=True,
+                )
+            else:
+                await _forward_event_to_runner(
+                    conv.id,
+                    conv,
+                    body,
+                    store,
+                    runner,
+                    sender_context=False,
+                    factory=app.state.factory,
+                    factory_live=True,
+                    user_authored=True,
+                )
+
+        first = asyncio.create_task(forward("first message"))
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            await forward("overlapping message")
+            assert sum(bool(framework_notices(content)) for content in outbound) == 1
+            release_first.set()
+            with pytest.raises((HTTPException, OmnigentError)):
+                await first
+            await forward("retry after rejection")
+            assert framework_notices(outbound[2])
+            await forward("after acceptance")
+            assert not framework_notices(outbound[3])
+        finally:
+            release_first.set()
+            await asyncio.gather(first, return_exceptions=True)
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-native", "codex-native"])

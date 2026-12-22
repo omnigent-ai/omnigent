@@ -9029,17 +9029,6 @@ async def _forward_native_terminal_message(
 
         # Claude Code types the content as sent; the sender rides beside it for one turn.
         event["content"] = claude_native_content_with_sender(event["content"], sender)
-    backlog_note_pending = False
-    if (
-        native_stream_recovery_supported
-        and factory is not None
-        and isinstance(event.get("content"), list)
-    ):
-        original_content = event["content"]
-        event["content"] = await factory.backlog.content(
-            conv, original_content, waiting_inputs, harness
-        )
-        backlog_note_pending = event["content"] is not original_content
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9084,6 +9073,17 @@ async def _forward_native_terminal_message(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    backlog_note_pending = False
+    if (
+        native_stream_recovery_supported
+        and factory is not None
+        and isinstance(event.get("content"), list)
+    ):
+        original_content = event["content"]
+        event["content"] = await factory.backlog.content(
+            conv, original_content, waiting_inputs, harness
+        )
+        backlog_note_pending = event["content"] is not original_content
     forward_options: dict[str, Any] = {}
     if backlog_note_pending:
         # Native turns finish after injection; wait for its explicit context receipt.
@@ -9107,6 +9107,38 @@ async def _forward_native_terminal_message(
             resp.text[:500],
             extra={"session_id": session_id},
         )
+        failure = _extract_claude_native_runner_failure(resp)
+        if backlog_note_pending and factory is not None and 200 <= resp.status_code < 300:
+            context_acknowledged = False
+            delivery_acknowledged = False
+            context_injected = False
+            for line in resp.text.splitlines():
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    receipt = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if not isinstance(receipt, dict):
+                    continue
+                if receipt.get("framework_context_injected") is True:
+                    context_acknowledged = True
+                if receipt.get("type") == "response.completed" and failure is None:
+                    delivery_acknowledged = True
+                    context_injected = context_acknowledged
+            try:
+                acknowledgement = resp.json()
+            except ValueError:
+                acknowledgement = None
+            if isinstance(acknowledgement, dict):
+                delivery_acknowledged = (
+                    acknowledgement.get("status") in ("accepted", "duplicate")
+                    or acknowledgement.get("queued") is True
+                )
+            if context_acknowledged or delivery_acknowledged:
+                factory.backlog.delivered(
+                    conv, event.get("content", []), context_injected=context_injected
+                )
     except (httpx.HTTPError, ConnectionError) as exc:
         # WSTunnelTransport raises bare ConnectionError on tunnel close;
         # map it to the same 502 as an httpx transport failure so a
@@ -9122,6 +9154,9 @@ async def _forward_native_terminal_message(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed",
         ) from exc
+    finally:
+        if backlog_note_pending and factory is not None:
+            factory.backlog.release(conv, event.get("content", []))
     if resp.status_code >= 400:
         _logger.warning(
             "%s terminal message forward rejected for session=%s status=%s body=%s",
@@ -9134,27 +9169,6 @@ async def _forward_native_terminal_message(
         raise HTTPException(
             status_code=502,
             detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
-        )
-    failure = _extract_claude_native_runner_failure(resp)
-    if backlog_note_pending and factory is not None and 200 <= resp.status_code < 300:
-        context_injected = False
-        for line in resp.text.splitlines():
-            if not line.startswith("data:"):
-                continue
-            try:
-                receipt = json.loads(line[5:])
-            except ValueError:
-                continue
-            if (
-                isinstance(receipt, dict)
-                and receipt.get("type") == "response.completed"
-                and failure is None
-                and receipt.get("framework_context_injected") is True
-            ):
-                context_injected = True
-                break
-        factory.backlog.delivered(
-            conv, event.get("content", []), context_injected=context_injected
         )
     if failure is not None:
         _logger.warning(
@@ -10439,6 +10453,9 @@ async def _forward_event_to_runner(
             "The runner may be restarting — retry or spawn a new session.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         ) from exc
+    finally:
+        if factory_live and factory is not None:
+            factory.backlog.release(conv, runner_body.get("content", []))
 
     return persisted_items[0].id
 

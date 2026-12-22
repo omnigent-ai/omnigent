@@ -2584,6 +2584,7 @@ def test_resize_notice_and_framework_context_preserve_native_input(
                     error = failed["response"]["error"]
                     assert error["code"] == "codex_settings_update_failed"
                     assert error["undelivered"] is True
+                    assert failed["framework_context_injected"] is True
                     assert "Settings rejected" in error["message"]
                     await _forward_native_terminal_message(
                         client,
@@ -4809,11 +4810,18 @@ async def test_context_transport_failure_preserves_active_turn_through_scaffold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_failure: str
 ) -> None:
     """Failed context delivery cannot cancel an independent turn or prevent a retry."""
-    import httpx
+    import time
 
-    from omnigent.factory.backlog import RECOVERY_GUIDANCE
-    from omnigent.inner.native_attachments import framework_text_notice_block
+    import httpx
+    from fastapi import HTTPException
+
+    from omnigent.entities import Conversation
+    from omnigent.factory.backlog import RoleBacklog
+    from omnigent.inner.native_attachments import framework_context_ids, framework_notices
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     monkeypatch.setattr(codex_native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setenv(codex_native_executor.CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR, "conv_123")
@@ -4864,15 +4872,46 @@ async def test_context_transport_failure_preserves_active_turn_through_scaffold(
         app = adapter.build()
         app.state.conversation_id = state.session_id
         app.state.harness_auth_token = "spawn-token"
-        message = {
-            "type": "message",
-            "role": "user",
-            "model": "codex-native",
-            "content": [
-                framework_text_notice_block(RECOVERY_GUIDANCE),
-                {"type": "input_text", "text": "continue the work"},
-            ],
-        }
+        now = int(time.time())
+        conversation = Conversation(
+            id=state.session_id,
+            root_conversation_id=state.session_id,
+            created_at=now,
+            updated_at=now,
+            project_id="project_example",
+            harness_override="codex-native",
+            labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+        )
+        backlog = RoleBacklog()
+        backlog.enabled = lambda: True
+        backlog.observe(
+            "project_example", "ticket_example", conversation.id, "generation", True, now
+        )
+        body = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": "continue the work"}],
+            },
+        )
+        responses = []
+        outbound = []
+
+        async def capture(response: httpx.Response) -> None:
+            await response.aread()
+            responses.append(response)
+            outbound.append(json.loads(response.request.content)["content"])
+
+        async def forward(client: httpx.AsyncClient) -> None:
+            await _forward_native_terminal_message(
+                client,
+                conversation.id,
+                conversation,
+                body,
+                factory=SimpleNamespace(backlog=backlog),
+                native_stream_recovery_supported=True,
+            )
+
         try:
             async with (
                 asyncio.timeout(5),
@@ -4880,10 +4919,13 @@ async def test_context_transport_failure_preserves_active_turn_through_scaffold(
                     transport=httpx.ASGITransport(app=app),
                     base_url="http://harness.example.test",
                     headers={"Authorization": "Bearer spawn-token"},
+                    event_hooks={"response": [capture]},
                 ) as client,
             ):
-                path = f"/v1/sessions/{state.session_id}/events"
-                response = await client.post(path, json=message)
+                with pytest.raises(HTTPException) as rejected:
+                    await forward(client)
+                assert rejected.value.status_code == 502
+                response = responses[0]
                 assert response.status_code == 200, response.text
                 if adapter._abandoned_executor_cleanup is not None:
                     await adapter._abandoned_executor_cleanup
@@ -4897,12 +4939,18 @@ async def test_context_transport_failure_preserves_active_turn_through_scaffold(
                 ]
                 failed = next(event for event in events if event["type"] == "response.failed")
                 assert failed["response"]["error"]["undelivered"] is True
+                assert not next(iter(backlog.notes.values())).accepted_at
+                assert all(not stall.noted_at for stall in backlog.stalls.values())
                 preserved = adapter._executor
                 assert preserved is not None
 
-                retry = await client.post(path, json=message)
+                await forward(client)
+                retry = responses[1]
                 assert retry.status_code == 200, retry.text
                 assert '"response.completed"' in retry.text, retry.text
+                assert all(framework_notices(content) for content in outbound)
+                assert framework_context_ids(outbound[0]) != framework_context_ids(outbound[1])
+                assert next(iter(backlog.notes.values())).accepted_at
                 assert delivered == [[{"type": "text", "text": "continue the work"}]]
                 assert "turn/start" not in requests
                 assert "turn/interrupt" not in requests

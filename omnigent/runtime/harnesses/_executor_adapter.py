@@ -545,6 +545,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, ExecutorError):
+                        ctx.framework_context_injected = event.framework_context_injected
                         _turn_outcome = "error"
                         log_input_event(
                             _logger,

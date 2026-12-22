@@ -95,6 +95,12 @@ class _HarnessCompletedEvent(CompletedEvent):
     framework_context_ids: list[str] | None = None
 
 
+class _HarnessFailedEvent(FailedEvent):
+    """Preserve context insertion acknowledged before a later input failure."""
+
+    framework_context_injected: bool | None = None
+
+
 # Cadence for ``response.heartbeat`` SSE events while a turn is
 # streaming. Matches the existing Omnigent cadence at
 # ``omnigent/runtime/workflow.py:3732`` — 15 seconds is short
@@ -2143,11 +2149,12 @@ class HarnessApp:
                 framework_context_ids=ctx.framework_context_ids,
             )
         elif status_value == "failed":
-            terminal = FailedEvent(
+            terminal = _HarnessFailedEvent(
                 type="response.failed",
                 source="harness",
                 response=response,
                 sequence_number=sequence,
+                framework_context_injected=ctx.framework_context_injected,
             )
         else:
             from omnigent.server.schemas import CancelledEvent

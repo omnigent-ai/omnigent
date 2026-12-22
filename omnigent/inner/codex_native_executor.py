@@ -1682,6 +1682,7 @@ class CodexNativeExecutor(Executor):
                 # Transport loss after submission stays ambiguous unless Codex
                 # explicitly rejected the input.
                 undelivered=undelivered,
+                framework_context_injected=framework_context_injected or None,
                 # Failed delivery does not own cancellation of an independent native turn.
                 preserve_session=preserve_session
                 or delivery_unconfirmed

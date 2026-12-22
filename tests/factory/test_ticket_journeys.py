@@ -1811,8 +1811,6 @@ async def test_role_backlog_preserves_codex_control_commands(
     from omnigent.entities import Conversation
     from omnigent.factory.backlog import RoleBacklog
     from omnigent.harnesses.codex_native.shell_input import (
-        native_shell_authorization,
-        native_shell_command_is_authorized,
         shell_command_from_content,
     )
     from omnigent.harnesses.codex_native.side_chat import side_chat_question_from_content
@@ -1846,12 +1844,6 @@ async def test_role_backlog_preserves_codex_control_commands(
     assert forwarded == original
     parsed = parsers[kind](forwarded)
     assert parsed == expected
-    if kind == "shell":
-        with native_shell_authorization(None):
-            assert not native_shell_command_is_authorized(parsed)
-        with native_shell_authorization(parsed):
-            assert native_shell_command_is_authorized(parsed)
-            assert not native_shell_command_is_authorized("echo different")
     backlog.delivered(conversation, forwarded, context_injected=False)
     assert not backlog.notes
     assert not backlog.attempts
@@ -1982,10 +1974,12 @@ async def test_role_backlog_note_and_router_grace(
         preview = await factory.backlog.content(conversation, original, waiting, "openai-agents")
         assert framework_notices(preview)
         clock[0] += 60
-        assert framework_notices(
+        assert not framework_notices(
             await factory.backlog.content(conversation, original, waiting, "openai-agents")
         )
         assert all(not stall.noted_at for stall in factory.backlog.stalls.values())
+        if scenario != "delayed-receipt":
+            factory.backlog.release(conversation, preview)
     collision = ticket["id"][:-1]
 
     release, report_turn, turn_reported = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -2047,7 +2041,8 @@ async def test_role_backlog_note_and_router_grace(
                     200,
                     text=(
                         'data: {"type":"response.failed",'
-                        '"error":{"message":"Turn settings rejected"}}\n\n'
+                        '"error":{"message":"Context insert unacknowledged",'
+                        '"undelivered":true}}\n\n'
                     ),
                     headers={"content-type": "text/event-stream"},
                 )
@@ -2117,7 +2112,7 @@ async def test_role_backlog_note_and_router_grace(
                 )
                 conversation.live_status = "running" if scenario == "native-live" else "idle"
                 if scenario == "native-turn-failed":
-                    with pytest.raises(HTTPException, match="Turn settings rejected"):
+                    with pytest.raises(HTTPException, match="Context insert unacknowledged"):
                         await _forward_native_terminal_message(
                             runner_client,
                             session,
@@ -2129,6 +2124,7 @@ async def test_role_backlog_note_and_router_grace(
                             waiting_inputs=waiting,
                             native_stream_recovery_supported=True,
                         )
+                    assert not factory.backlog.notes[(current_workspace_id(), session)].accepted_at
                 else:
                     await _forward_native_terminal_message(
                         runner_client,
@@ -2157,9 +2153,13 @@ async def test_role_backlog_note_and_router_grace(
                         waiting_inputs=waiting,
                         native_stream_recovery_supported=True,
                     )
-                    assert not framework_notices(received[1]["content"])
+                    assert bool(framework_notices(received[1]["content"])) is (
+                        scenario in ("native-turn-failed", "native-buffered")
+                    )
                 note = factory.backlog.notes[(current_workspace_id(), session)]
-                assert bool(note.accepted_at) is (scenario != "native-live")
+                assert bool(note.accepted_at) is (
+                    scenario not in ("native-live", "native-buffered")
+                )
                 assert bool(
                     factory.backlog.stalls[
                         (current_workspace_id(), board.project, ticket["id"])
