@@ -895,15 +895,15 @@ describe("Expanded Factory ticket", () => {
         },
       });
       renderHome(true);
-      const board = await screen.findByTestId("factory-ticket-board");
+      const laneBoard = await screen.findByTestId("factory-ticket-board");
       if (search) {
         act(() => useProjectBoardSearchStore.getState().setQuery("login"));
         await screen.findByTestId("factory-ticket-search-result");
+        expect(laneBoard).not.toBeInTheDocument();
       }
+      const board = search ? screen.getByTestId("factory-ticket-search-results") : laneBoard;
       const card = await within(board).findByRole("link", { name: /Fix the login redirect/ });
-      const scroller = search
-        ? screen.getByTestId("factory-ticket-search-results")
-        : screen.getByTestId("factory-lane-open").lastElementChild!;
+      const scroller = search ? board : screen.getByTestId("factory-lane-open").lastElementChild!;
       fireEvent.pointerDown(scroller);
       scroller.scrollTop = 160;
       fireEvent.scroll(scroller);
@@ -930,7 +930,9 @@ describe("Expanded Factory ticket", () => {
       expect(back).toHaveAttribute("href", "/projects/Payments");
       back.focus();
       fireEvent.click(back);
-      expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+      expect(
+        screen.getByTestId(search ? "factory-ticket-search-results" : "factory-ticket-board"),
+      ).toBe(board);
       expect(board).toBeVisible();
       if (!search) expect(screen.getByRole("tab", { selected: true })).toHaveTextContent("Open");
       expect(scroller.scrollTop).toBe(160);

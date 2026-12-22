@@ -345,6 +345,12 @@ describe("ticket card metadata", () => {
         await user.unhover(trigger);
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       } else if (input === "focus") {
+        await user.click(trigger);
+        expect(list).toBeVisible();
+        await user.click(trigger);
+        expect(screen.queryByRole("dialog")).toBeNull();
+        await user.keyboard("{Enter}");
+        expect(screen.getByRole("dialog")).toBeVisible();
         await user.keyboard("{Escape}");
         expect(screen.queryByRole("dialog")).toBeNull();
         await user.keyboard("{Enter}");
@@ -464,7 +470,12 @@ describe("ticket card metadata", () => {
     });
     const link = screen.getByRole("link", { name: "Inbox filter by project" });
     const card = link.parentElement!;
-    expect(card).toHaveClass("pointer-events-none");
+    expect(card).toHaveClass(
+      "pointer-events-none",
+      "[&_button]:pointer-events-auto",
+      "[&_button]:relative",
+      "[&_button]:z-10",
+    );
     expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
     const owner = card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!;
     for (const target of [

@@ -471,6 +471,7 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const openBeforePress = useRef(false);
+  const openedByFocus = useRef(false);
   const contentId = useId();
   function leave(event: MouseEvent<HTMLElement>) {
     const next = event.relatedTarget;
@@ -479,10 +480,17 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
       (triggerRef.current?.contains(next) || document.getElementById(contentId)?.contains(next))
     )
       return;
+    openedByFocus.current = false;
     setOpen(false);
   }
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) openedByFocus.current = false;
+        setOpen(next);
+      }}
+    >
       <PopoverTrigger asChild>
         <button
           ref={triggerRef}
@@ -491,17 +499,27 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
           {...CARD_TOOLTIP_GUARDS}
           onMouseEnter={() => setOpen(true)}
           onMouseLeave={leave}
-          onFocus={() => setOpen(true)}
+          onFocus={() => {
+            if (!open) openedByFocus.current = true;
+            setOpen(true);
+          }}
           onKeyDown={(event) => event.stopPropagation()}
           onPointerDown={(event) => {
             event.stopPropagation();
             openBeforePress.current = open;
           }}
-          // Focus opens before click; toggle from the state before the press.
+          // The first activation after focus keeps the newly opened list visible.
           onClick={(event) => {
             event.stopPropagation();
             event.preventDefault();
-            setOpen(event.detail === 0 ? !open : !openBeforePress.current);
+            setOpen(
+              openedByFocus.current && open
+                ? true
+                : event.detail === 0
+                  ? !open
+                  : !openBeforePress.current,
+            );
+            openedByFocus.current = false;
           }}
           className="pointer-events-auto relative z-10 shrink-0 rounded-full border px-2 py-0.5 text-xs outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
         >
