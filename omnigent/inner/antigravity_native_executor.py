@@ -127,8 +127,8 @@ _TURN_COMPLETION_TIMEOUT_S = 3000.0
 _IDLE_WATCHDOG_MARGIN_S = 60.0
 # A short watchdog keeps this share of itself as its margin, leaving the turn a window.
 _IDLE_WATCHDOG_MARGIN_FRACTION = 0.25
-# The least time one read of agy gets, even with the wait budget spent.
-_TURN_READ_GRACE_S = 1.0
+# How long the turn may still look at agy once when delivery spent its whole budget.
+_TURN_READ_GRACE_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -155,9 +155,7 @@ async def _read_within(deadline: float, read: Callable[..., _T], *args: object) 
     """
     Run a blocking read of agy in a thread, giving up on it at *deadline*.
 
-    The read still gets :data:`_TURN_READ_GRACE_S` once the deadline has passed, so a
-    spent budget can still see agy's state once. An abandoned read finishes in its
-    thread and its result is dropped.
+    An abandoned read finishes in its thread and its result is dropped.
 
     :param deadline: When to give up, on :func:`time.monotonic`.
     :param read: Blocking function, e.g. ``agy_terminal_alive``.
@@ -165,10 +163,11 @@ async def _read_within(deadline: float, read: Callable[..., _T], *args: object) 
     :returns: What *read* returned.
     :raises _ReadOutlastedBudget: When *read* is still running at the deadline.
     """
+    remaining_s = deadline - time.monotonic()
+    if remaining_s <= 0:
+        raise _ReadOutlastedBudget
     task = asyncio.ensure_future(asyncio.to_thread(read, *args))
-    done, _ = await asyncio.wait(
-        {task}, timeout=max(deadline - time.monotonic(), _TURN_READ_GRACE_S)
-    )
+    done, _ = await asyncio.wait({task}, timeout=remaining_s)
     if not done:
         task.cancel()
         raise _ReadOutlastedBudget
@@ -219,6 +218,7 @@ class AntigravityNativeExecutor(Executor):
         # wait can tell that a steer followed the input it is waiting on.
         self._deliveries = 0
         self._last_delivery_typed_at: datetime | None = None
+        self._last_delivery_began = 0.0
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` — assistant output is emitted by the RPC read driver."""
@@ -384,9 +384,11 @@ class AntigravityNativeExecutor(Executor):
         A turn still running when the wait budget ends is unconfirmed and fails,
         including while a read of agy is still outstanding.
         A permission prompt keeps the cascade running, and a steer being typed holds
-        the turn open. While the status cannot be read, the reader's completion
-        record confirms the turn only for its own input: not while a steer is being
-        typed, and once a steer was typed, only for input at or after that steer.
+        the turn open. Once typed, a steer keeps holding it until agy's status
+        records input at or after it, for up to :data:`_TURN_START_TIMEOUT_S`.
+        While the status cannot be read, the reader's completion record confirms
+        the turn only for its own input: not while a steer is being typed, and once
+        a steer was typed, only for input at or after that steer.
 
         One of agy's own commands, such as ``/clear``, never starts a turn. It is done
         after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
@@ -416,8 +418,9 @@ class AntigravityNativeExecutor(Executor):
             )
             return f"agy's turn was still running after {budget_s:.0f}s"
 
-        # A read of agy that outlasts the budget ends the wait before the watchdog can.
-        deadline = turn_began + budget_s
+        # One deadline bounds every read and sleep, so the wait ends before the watchdog.
+        # A delivery that spent the whole budget still gets one short look at agy.
+        deadline = max(turn_began + budget_s, began + _TURN_READ_GRACE_S)
         try:
             while True:
                 status = await _read_within(deadline, self._read_agy_run_status)
@@ -458,6 +461,17 @@ class AntigravityNativeExecutor(Executor):
                         and status.user_input_at >= typed_at
                     ):
                         expected_input_at = status.user_input_at
+                    # A delivered steer agy has not recorded yet would be lost to an
+                    # idle read of the input before it, so it holds the turn for a while.
+                    steer_unseen = (
+                        self._deliveries != deliveries
+                        and self._last_delivery_typed_at is not None
+                        and (
+                            status.user_input_at is None
+                            or status.user_input_at < self._last_delivery_typed_at
+                        )
+                        and now - self._last_delivery_began < _TURN_START_TIMEOUT_S
+                    )
                     if self._send_lock.locked():
                         idle_reads = 0
                     elif status.running:
@@ -466,7 +480,7 @@ class AntigravityNativeExecutor(Executor):
                         started = started or (
                             status.user_input_at is not None and status.user_input_at >= typed_at
                         )
-                        idle_reads = idle_reads + 1 if started else 0
+                        idle_reads = idle_reads + 1 if started and not steer_unseen else 0
                         if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
                             return None
                 if started or not agy_command or self._send_lock.locked():
@@ -481,7 +495,9 @@ class AntigravityNativeExecutor(Executor):
                     return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
                 if now - turn_began >= budget_s:
                     return budget_spent()
-                await asyncio.sleep(_TURN_POLL_INTERVAL_S)
+                await asyncio.sleep(
+                    max(0.0, min(_TURN_POLL_INTERVAL_S, deadline - time.monotonic()))
+                )
         except _ReadOutlastedBudget:
             return budget_spent()
 
@@ -557,6 +573,7 @@ class AntigravityNativeExecutor(Executor):
         async with self._send_lock:
             self._deliveries += 1
             self._last_delivery_typed_at = datetime.now(UTC)
+            self._last_delivery_began = time.monotonic()
             # The runner seeds bridge state before launching the terminal, so a
             # missing file means broken wiring (not a first turn) and is surfaced
             # as such.

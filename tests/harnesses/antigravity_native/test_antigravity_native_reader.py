@@ -3334,6 +3334,82 @@ async def test_clean_turn_close_records_reader_completion(
     assert bridge.read_completed_agy_turn(bridge_dir) == (_CASCADE_ID, user_input_at)
 
 
+@pytest.mark.asyncio
+async def test_idle_backstop_records_only_the_turn_it_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    The idle backstop records the turn it closed, not one opened during its idle POST.
+
+    The reader body keeps mirroring while the backstop posts idle. A newer input it
+    processes then must keep its own tracking and not be recorded as finished, or
+    the web turn waiting on it could end while agy is still running it.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    older_input = copy.deepcopy(_load("user_input"))
+    older_input["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 1
+    older_input["metadata"]["createdAt"] = "2026-06-01T12:00:01Z"
+    newer_input = copy.deepcopy(_load("user_input"))
+    newer_input["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 5
+    newer_input["metadata"]["createdAt"] = "2026-06-01T12:00:05Z"
+    turn_open = asyncio.Event()
+    idle_posting = asyncio.Event()
+    newer_processed = asyncio.Event()
+    backstop_done = asyncio.Event()
+    tracked: dict[str, object] = {}
+
+    async def _post(_client: object, _session_id: str, event: object) -> None:
+        if event == reader._status_event(reader._STATUS_IDLE):
+            idle_posting.set()
+            await newer_processed.wait()
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    async def _body(*, state: Any, client: Any, session_id: str, **_kw: object) -> None:
+        for step, opened in ((older_input, turn_open), (newer_input, newer_processed)):
+            if step is newer_input:
+                await idle_posting.wait()
+            await reader._process_committed_step(
+                step,
+                client=client,
+                session_id=session_id,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=cast(Any, _noop_pending),
+            )
+            opened.set()
+        await backstop_done.wait()
+        tracked["turn_active"] = state.turn_active
+        tracked["input_at"] = state.active_turn_input_at
+
+    async def _watch(*, on_quiescent: Any, **_kw: object) -> None:
+        await turn_open.wait()
+        await on_quiescent()
+        backstop_done.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(reader, "_post_event", _post)
+    monkeypatch.setattr(reader, "_stream_loop", _body)
+    monkeypatch.setattr(reader, "_watch_for_rotation", _watch)
+
+    await asyncio.wait_for(
+        reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=cast(httpx.AsyncClient, object()),
+            on_pending_interaction=cast(Any, _noop_pending),
+            poll_interval_s=0.0,
+        ),
+        timeout=10,
+    )
+
+    assert bridge.read_completed_agy_turn(bridge_dir) == (_CASCADE_ID, "2026-06-01T12:00:01Z")
+    assert tracked == {"turn_active": True, "input_at": "2026-06-01T12:00:05Z"}
+
+
 def test_turn_close_false_for_streamed_planner_that_dispatched_a_tool() -> None:
     """
     REGRESSION: a STREAMED tool dispatch must not fire the IDLE edge.

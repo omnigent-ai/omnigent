@@ -1044,11 +1044,14 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
     """
     A steer typed into the running turn holds it open, and the turn completes once.
 
-    agy can read idle for a moment while Alt+M sends a steer; ending the turn there
-    would report it done before agy starts the steered work.
+    agy can read idle for a moment while Alt+M sends a steer, and can still report
+    the input before it once the steer is typed; ending the turn on either would
+    report it done before agy starts the steered work.
     """
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("RUNNING"), _summary("IDLE")]
+    # Reads 1-5 are idle on the input before the steer; from read 6 agy shows the steer.
+    agy_status.entries = [_summary("RUNNING")] + [_summary("IDLE")] * 5
+    agy_status.entries.append(_summary("IDLE", _FRESH_INPUT_AT))
     steer_typing = threading.Event()
     release_steer = threading.Event()
 
@@ -1077,8 +1080,8 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
 
     events, steered = asyncio.run(_drive())
     assert steered is True
-    # Idle counts only after the steer is typed: reads 4 and 5 at the earliest.
-    assert agy_status.reads >= 6
+    # Idle counts only once agy shows the steer: reads 6 and 7 at the earliest.
+    assert agy_status.reads >= 8
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
 
@@ -1163,34 +1166,57 @@ def test_turn_wait_budget_stays_under_the_harness_idle_watchdog(
     assert executor_mod._turn_wait_budget_s() == budget_s
 
 
-def test_run_turn_fails_before_the_watchdog_when_a_status_read_stalls(
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("run the tests", "still running"), ("/clear", "did not start a turn")],
+    ids=["stalled-status-read", "slow-reads-in-sequence"],
+)
+def test_run_turn_fails_before_the_watchdog_when_reads_of_agy_are_slow(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    expected: str,
 ) -> None:
     """
-    A status read agy never answers ends the turn inside its budget.
+    Reads of agy that stall, or are each slow in turn, end the turn inside its budget.
 
-    Waiting the read out would run past the harness idle watchdog, which replays the
+    Waiting them out would run past the harness idle watchdog, which replays the
     turn and types the prompt into agy a second time.
     """
     _seed_state(tmp_path)
     watchdog_s = 4.0
     monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", watchdog_s)
-    agy_status.entries = [_summary("RUNNING")]
     unstall = threading.Event()
+    if expected == "still running":
+        agy_status.entries = [_summary("RUNNING")]
 
-    def _stall(index: int) -> None:
-        if index == 1:
-            assert unstall.wait(timeout=10)
+        def _stall(index: int) -> None:
+            if index == 1:
+                assert unstall.wait(timeout=10)
 
-    agy_status.before_read = _stall
+        agy_status.before_read = _stall
+    else:
+        # Each read answers, but status, liveness and screen together outlast the budget.
+        agy_status.entries = [httpx.ConnectError("connection refused")]
+        agy_status.before_read = lambda _index: time.sleep(1.0)
+
+        def _slow_alive(_bridge_dir: Path) -> bool:
+            time.sleep(0.9)
+            return True
+
+        def _slow_screen(_bridge_dir: Path) -> bool | None:
+            time.sleep(0.9)
+            return None
+
+        monkeypatch.setattr(executor_mod, "agy_terminal_alive", _slow_alive)
+        monkeypatch.setattr(executor_mod, "agy_turn_on_screen", _slow_screen)
 
     async def _drive() -> tuple[list[ExecutorEvent], float]:
         began = time.monotonic()
         try:
-            events = await _run(_executor(tmp_path), "run the tests")
+            events = await _run(_executor(tmp_path), text)
         finally:
             unstall.set()
         return events, time.monotonic() - began
@@ -1201,7 +1227,7 @@ def test_run_turn_fails_before_the_watchdog_when_a_status_read_stalls(
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert events[0].preserve_session is True
-    assert "still running" in events[0].message
+    assert expected in events[0].message
 
 
 # ---------------------------------------------------------------------------

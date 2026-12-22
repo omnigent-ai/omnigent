@@ -1302,6 +1302,12 @@ async def supervise_reader(
         if not state.turn_active:
             return
         state.turn_active = False
+        # Detach the closing turn's identity before any await: the reader body keeps
+        # running and may open a newer turn, whose identity must stay its own.
+        completion_cascade_id = state.active_turn_cascade_id or cascade_id
+        user_input_at = state.active_turn_input_at
+        state.active_turn_cascade_id = None
+        state.active_turn_input_at = None
         _logger.info(
             "agy reader closing a turn agy reports finished but Omnigent still had "
             "open (step-based close was missed): session=%s cascade=%s",
@@ -1309,14 +1315,10 @@ async def supervise_reader(
             cascade_id,
         )
         await _post_event(client, session_id, _status_event(_STATUS_IDLE))
-        completion_cascade_id = state.active_turn_cascade_id or cascade_id
-        user_input_at = state.active_turn_input_at
         if user_input_at is not None and state.turn_completion_recorder is not None:
             await asyncio.to_thread(
                 state.turn_completion_recorder, completion_cascade_id, user_input_at
             )
-        state.active_turn_cascade_id = None
-        state.active_turn_input_at = None
 
     def _body_should_stop() -> bool:
         # The reader body stops either on the caller's stop OR once a rotation was
