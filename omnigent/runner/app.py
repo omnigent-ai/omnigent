@@ -3927,21 +3927,13 @@ def create_runner_app(
         ):
             spec_cache_generation += 1
 
-        legacy_model_override: str | None = None
-        legacy_launch_args: list[str] | None = None
-        if init_context.envelope is None:
-            legacy_model_override, legacy_launch_args = await _fetch_session_legacy_fields(
-                session_id
-            )
-        if init_context.envelope is not None:
-            genie_mode = genie_session_permission_mode(
-                init_context.envelope.snapshot.terminal_launch_args
-            )
-        elif legacy_launch_args is not None:
-            genie_mode = genie_session_permission_mode(legacy_launch_args)
-        else:
-            # The session's args couldn't be read, so its mode isn't known.
-            genie_mode = GENIE_UNKNOWN_PERMISSION_MODE
+        # A legacy (no-envelope) init reads the session's args just before it spawns, so a
+        # refused init costs no extra session read. Until then its mode isn't known.
+        genie_mode = (
+            genie_session_permission_mode(init_context.envelope.snapshot.terminal_launch_args)
+            if init_context.envelope is not None
+            else GENIE_UNKNOWN_PERMISSION_MODE
+        )
         _session_genie_modes[session_id] = genie_mode
         spec: AgentSpec | None = None
         spec_entry: _SpecEntry | None = None
@@ -4044,14 +4036,20 @@ def create_runner_app(
             # model-pinned session's first turn doesn't force a wasteful
             # model-switch respawn. Current servers ship the override in the
             # init envelope (read fresh each init); legacy (no-envelope) servers
-            # fall back to a one-shot uncached GET. Both sources are read fresh
-            # so a later /model switch can't reseed a stale model. Native
-            # harnesses no-op (_build_spawn_env_from_spec guards on env=None).
-            _model_override = (
-                init_context.envelope.snapshot.model_override
-                if init_context.envelope is not None
-                else legacy_model_override
-            )
+            # fall back to a one-shot uncached GET, which also reads the launch
+            # args for the Genie mode. Both sources are read fresh so a later
+            # /model switch can't reseed a stale model. Native harnesses no-op
+            # (_build_spawn_env_from_spec guards on env=None).
+            if init_context.envelope is not None:
+                _model_override = init_context.envelope.snapshot.model_override
+            else:
+                _model_override, legacy_launch_args = await _fetch_session_legacy_fields(
+                    session_id
+                )
+                # Args that couldn't be read leave the mode unknown, so a Genie session asks.
+                if legacy_launch_args is not None:
+                    genie_mode = genie_session_permission_mode(legacy_launch_args)
+                    _session_genie_modes[session_id] = genie_mode
             try:
                 spawn_env = _build_spawn_env_from_spec(
                     spec,
