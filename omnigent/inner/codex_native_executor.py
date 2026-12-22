@@ -817,8 +817,6 @@ async def _run_codex_shell_command(
     except (CodexAppServerResponseError, _CodexNativeInputUndelivered):
         clear_pending_shell_command(bridge_dir, request_id)
         raise
-    # Notifications cannot correlate a shell item with this submission. Keep
-    # the marker until a core queue fence proves prompts are safe again.
     await _wait_for_shell_completion(
         client, bridge_dir, state, wait_seconds=_SHELL_TURN_WAIT_SECONDS, require_idle=False
     )
@@ -831,11 +829,9 @@ async def _reconcile_shell_command(
     state: CodexNativeBridgeState,
     timeout_seconds: float,
 ) -> None:
-    """Probe core turn state after earlier shell operations, without adding input."""
+    """Probe the current turn without adding input or draining queued shell requests."""
     expected_turn_id = f"omnigent-shell-fence-{uuid.uuid4().hex}"
     try:
-        # Shell and steer requests share Codex's per-thread FIFO. Unlike the
-        # shell ack or thread/read, steer waits for the core operation to run.
         async with asyncio.timeout(timeout_seconds):
             await client.request(
                 "turn/steer",
@@ -865,7 +861,12 @@ async def _wait_for_shell_completion(
     wait_seconds: float | None = None,
     require_idle: bool = True,
 ) -> CodexNativeBridgeState:
-    """Retain prompts until a standalone shell turn can no longer swallow steering."""
+    """Retain prompts until a standalone shell turn can no longer swallow steering.
+
+    An idle thread can still have a queued shell command. During the bounded
+    post-submit wait, let the bridge observe a turn change before probing it.
+    A short command can start and finish between reads, advancing the revision.
+    """
     deadline = asyncio.get_running_loop().time() + (
         _SHELL_COMPLETION_WAIT_SECONDS if wait_seconds is None else wait_seconds
     )
@@ -889,9 +890,15 @@ async def _wait_for_shell_completion(
             if not require_idle:
                 return current
             raise _CodexNativeInputUndelivered(_CODEX_SHELL_WAIT_FAILURE)
-        await _reconcile_shell_command(
-            client, bridge_dir, current, min(_SHELL_RECONCILIATION_RPC_SECONDS, remaining)
+        awaiting_start = (
+            not require_idle
+            and current.pending_shell_parent_turn_id is None
+            and current.active_turn_revision == state.active_turn_revision
         )
+        if not awaiting_start:
+            await _reconcile_shell_command(
+                client, bridge_dir, current, min(_SHELL_RECONCILIATION_RPC_SECONDS, remaining)
+            )
         remaining = deadline - asyncio.get_running_loop().time()
         await asyncio.sleep(min(_SHELL_TURN_POLL_SECONDS, max(0, remaining)))
 

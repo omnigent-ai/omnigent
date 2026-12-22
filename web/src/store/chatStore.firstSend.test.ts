@@ -4341,6 +4341,16 @@ describe("chatStore — first message during native model startup", () => {
         }),
       ]),
     );
+
+    // The model never reported, so the retry posts rather than waiting out another deadline.
+    void useChatStore.getState().send(original, "agent_xyz");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(eventBodies()).toEqual([
+      {
+        type: "message",
+        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
+      },
+    ]);
   });
 
   it("does not count a sandbox launch against the model wait", async () => {

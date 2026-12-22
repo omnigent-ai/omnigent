@@ -70,8 +70,8 @@ from omnigent.server.session_orchestration import (
 from omnigent.spaces.access import (
     SpaceAccess,
     account_registrations,
+    account_space_registration,
     one_registration_read,
-    workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
@@ -89,6 +89,10 @@ from omnigent.spaces.service import (
 )
 from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+)
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.space_store import (
     Busy,
@@ -123,6 +127,7 @@ from omnigent.telemetry.events import (
     SpaceRevisionPublishedEvent as _TelSpaceRevisionPublishedEvent,
 )
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _log = logging.getLogger(__name__)
@@ -784,6 +789,17 @@ def _space_route_class(owner_gate: Callable[[Request, str | None], _OwnerDecisio
     return _Routed
 
 
+# The labels a Home-space router check reads: whether the session is still its identity's,
+# pending or closed. Fixed, so the read never scans every label the session has.
+HOME_SESSION_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+)
+# A session with more grants counts as shared, bounding each router grant check to one page.
+HOME_SESSION_GRANT_LIMIT = 1000
+
+
 def viewer_can_read_session(
     user_id: str,
     session_id: str,
@@ -1059,6 +1075,7 @@ def create_spaces_router(
     user_invalidations: list[Callable[[str], None]] | None = None,
     owner_cache_max_age_seconds: float | None = None,
     owner_cache_single_process: bool = False,
+    home_router: Callable[[str, str, str], Any] | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -1075,6 +1092,9 @@ def create_spaces_router(
         the cache is filled or served.
     :param owner_cache_max_age_seconds: The longest a cached entry is served after it was filled;
         an older entry is refilled from the store. Defaults to the module's value.
+    :param home_router: Returns the router conversation a project's Home space sends its
+        actions to, as ``home_router(space_id, project_id, viewer_id)``; ``None`` when there is
+        none. See :meth:`omnigent.spaces.service.SpaceService.get_space_session`.
     :param owner_cache_single_process: Attests that this is the only process with access to the
         space storage, so the default provider's owner cache may serve reads. Ignored when
         *space_ownership* is given: that provider attests for itself.
@@ -1577,32 +1597,10 @@ def create_spaces_router(
     )
 
     def _viewer(user_id: str) -> SpaceViewer:
-        # Spaces belong to the account's registration, which a password change keeps. A
-        # database read, so it runs in the request's worker thread.
+        # A database read, so it runs in the request's worker thread.
         # Scoped to the request's workspace, so the same user ID in another workspace is
         # someone else.
-        raw = (
-            account_registrations(permission_store, [user_id]).get(user_id)
-            if permission_store is not None
-            else None
-        )
-        if (
-            raw is None
-            and permission_store is not None
-            and (
-                user_id in permission_store.outlived_accounts([user_id])
-                or user_id in permission_store.deleted_accounts([user_id])
-            )
-        ):
-            # The account this request authenticated as is gone (deleted, or its name
-            # registered again since). Its writes would land where no cleanup looks, or
-            # under the new account: refused, before the workspace names a fallback. A live
-            # account without a registration (activated from a sharing placeholder) is
-            # still itself, and goes on with none, like an SSO identity.
-            raise OmnigentError(
-                "This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED
-            )
-        registration = workspace_registration(raw)
+        registration = account_space_registration(permission_store, user_id)
         return SpaceViewer(user_id, registration)
 
     def _still_reads(space: Any, user_id: str) -> bool:
@@ -1722,7 +1720,31 @@ def create_spaces_router(
                 conversation_store,
             )
 
-        def can_take_actions(session_id: str) -> bool:
+        def can_take_home(conversation: Any, project_input_checked: bool) -> bool:
+            # The Home router's test, on the conversation the lookup already loaded: owner-private
+            # on a bounded grant scan (a scan past its budget refuses it). Owning the session
+            # implies reading it, so the owner check also stands in for the read check. Its
+            # project's input was checked by the lookup when project_input_checked is set.
+            if auth_provider is None or permission_store is None or user_id == RESERVED_USER_LOCAL:
+                return True
+            try:
+                require_owned_session(
+                    conversation.id,
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                    private=True,
+                    owner_private=True,
+                    label_keys=HOME_SESSION_LABEL_KEYS,
+                    conversation_cache={conversation.id: conversation},
+                    grant_page_limit=HOME_SESSION_GRANT_LIMIT,
+                    checked_project_id=conversation.project_id if project_input_checked else None,
+                )
+            except (OmnigentError, ValueError):
+                return False
+            return True
+
+        def can_take_actions(session_id: str, checked_project_id: str | None = None) -> bool:
             # The same test an agent's space call from that session must pass.
             if auth_provider is None or permission_store is None or user_id == RESERVED_USER_LOCAL:
                 return True
@@ -1734,13 +1756,21 @@ def create_spaces_router(
                     permission_store,
                     private=True,
                     owner_private=True,
+                    checked_project_id=checked_project_id,
                 )
             except (OmnigentError, ValueError):
                 return False
             return True
 
         owned_by = None if auth_provider is None else user_id
-        return SessionStateReader(conversation_store, can_read, owned_by, can_take_actions)
+        return SessionStateReader(
+            conversation_store,
+            can_read,
+            owned_by,
+            can_take_actions,
+            can_take_home,
+            can_take_actions_with_project=can_take_actions,
+        )
 
     def _display_names(user_ids: Sequence[str]) -> dict[str, str]:
         if permission_store is None:
@@ -1801,6 +1831,7 @@ def create_spaces_router(
                 on_access_lost=lambda space_id: _access_lost_elsewhere(request, space_id),
                 cached_space=app_id,
                 on_created=owner_cache.drop_space,
+                home_router=home_router,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.
@@ -2172,10 +2203,18 @@ def create_spaces_router(
             await run(request, lambda service: service.delete_comment(app_id, comment_id))
         )
 
-    @router.get("/spaces/{app_id}/session")
+    @router.get(
+        "/spaces/{app_id}/session",
+        openapi_extra={"parameters": [{"name": "project_id", "in": "query", "schema": _STRING}]},
+    )
     async def get_space_session(app_id: str, request: Request) -> Response:
-        """The caller's space session: ``{"session_id", "version"}``."""
-        return _json(await run(request, lambda service: service.get_space_session(app_id)))
+        """The caller's space session: ``{"session_id", "version"}``. With ``project_id`` (the
+        Home tab), also ``home_session_id``, the project's router session when it routes this
+        space's actions there. This read changes nothing."""
+        project_id = request.query_params.get("project_id")
+        return _json(
+            await run(request, lambda service: service.get_space_session(app_id, project_id))
+        )
 
     @router.put(
         "/spaces/{app_id}/session",

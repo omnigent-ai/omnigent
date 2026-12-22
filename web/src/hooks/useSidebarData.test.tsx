@@ -98,6 +98,33 @@ it("shares the two scope requests across consumers and includes old pins once", 
   expect(result.current.data.inboxCount).toBe(3);
 });
 
+it("keeps the capped summary watch set stable when a folder re-registers", async () => {
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.watchedIds).toContain("mine"));
+  const first = Array.from({ length: 100 }, (_, index) => `z-role-${index}`);
+  const second = Array.from({ length: 100 }, (_, index) => `a-role-${index}`);
+  act(() => {
+    result.current.registerFolder(
+      "loaded",
+      Array.from({ length: 350 }, (_, index) => row(`loaded-${index}`)),
+    );
+    result.current.registerSummarySessions("first", first);
+    result.current.registerSummarySessions("second", second);
+  });
+  const before = result.current.summarySessionIds;
+  expect(before).toHaveLength(200);
+  expect(result.current.watchedIds.length + before.length).toBeGreaterThan(500);
+  const capped = [...result.current.watchedIds, ...before].slice(0, 500);
+  act(() => {
+    result.current.registerSummarySessions("first", null);
+    result.current.registerSummarySessions("first", [...first]);
+  });
+  expect(result.current.summarySessionIds).toEqual(before);
+  expect([...result.current.watchedIds, ...result.current.summarySessionIds].slice(0, 500)).toEqual(
+    capped,
+  );
+});
+
 it("excludes cached shared rows when disabled and keeps inbox policy separate", async () => {
   let enabled = true;
   const wrap = ({ children }: { children: ReactNode }) => (
