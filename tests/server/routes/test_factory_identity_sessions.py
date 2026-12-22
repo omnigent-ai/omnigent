@@ -39,6 +39,7 @@ from omnigent.factory.session_overlay import (
     identity_launch_label_updates,
     identity_session_launch_window,
 )
+from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CLAUDE_NATIVE_CODING_AGENT,
@@ -1042,12 +1043,28 @@ def _start(
     )
 
 
-def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
+def _use_role_form(
+    client: httpx.AsyncClient,
+    form: str,
+    *,
+    pending_requests: list[asyncio.Task[httpx.Response]] | None = None,
+) -> None:
     if form == "http":
         app = client._transport.app
         internal = create_session_plane_app(app, auth=SharedTokenAuth("role-test-token"))
+        transport = httpx.ASGITransport(app=internal)
+        client_transport: httpx.AsyncBaseTransport = transport
+        if pending_requests is not None:
+            # A dispatched ASGI request outlives the client timeout; the test joins it.
+            class IndependentRolePlane(httpx.AsyncBaseTransport):
+                async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                    dispatched = asyncio.create_task(transport.handle_async_request(request))
+                    pending_requests.append(dispatched)
+                    return await asyncio.shield(dispatched)
+
+            client_transport = IndependentRolePlane()
         app.state.role_sessions = HttpRoleSessions(
-            token="role-test-token", transport=httpx.ASGITransport(app=internal)
+            token="role-test-token", transport=client_transport
         )
 
 
@@ -1225,7 +1242,10 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
-    _use_role_form(first, form)
+    plane_requests: list[asyncio.Task[httpx.Response]] = []
+    _use_role_form(
+        first, form, pending_requests=plane_requests if state.startswith("deadline-") else None
+    )
     if second is not first:
         _use_role_form(second, form)
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
@@ -1355,6 +1375,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             monkeypatch.setattr(runtime, "_ROLE_FINISH_TTL", 0.05)
         if state == "deadline-limit":
             monkeypatch.setattr(runtime, "_ROLE_FINISH_LIMIT", 0)
+        recovery_budget = HttpRoleSessions._timeout
         if form == "http":
             monkeypatch.setattr(HttpRoleSessions, "_timeout", 0.1)
         app = first._transport.app
@@ -1424,6 +1445,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     else:
                         retried = await retry
                         assert retried.status_code == 503, retried.text
+                if form == "http":
+                    # Initial starts use the short HTTP budget; recovery gets the default one.
+                    monkeypatch.setattr(HttpRoleSessions, "_timeout", recovery_budget)
                 if state == "deadline-expired":
                     await poll_until_async(lambda: "finisher expired" in caplog.text, timeout_s=5)
                 if state == "deadline-limit":
@@ -1478,7 +1502,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 await asyncio.gather(pending, return_exceptions=True)
                 await asyncio.wait_for(
                     asyncio.gather(
-                        *app.state.factory._role_finishers.values(), return_exceptions=True
+                        *app.state.factory._role_finishers.values(),
+                        *plane_requests,
+                        return_exceptions=True,
                     ),
                     10,
                 )
@@ -5122,7 +5148,18 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # A person's launch-args edit records the mode it chose as the launch memory.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                labels = dict(saved.labels)
+                remembered = labels.pop(launch_key, None)
+                expected = {**before.labels, **edit.get("labels", {})}
+                expected.pop(launch_key, None)
+                assert labels == expected
+                # An empty memory records an owner edit that picked no mode.
+                assert (remembered or None) in (
+                    None,
+                    claude_launch_permission_mode(saved.terminal_launch_args),
+                )
     if refused:
         # Launch args are bounded before any check scans them.
         oversized = ["--dangerously-skip-permissions"] * 257
@@ -5791,6 +5828,20 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert fork.status_code == 201, fork.text
         saved = conversations.get_conversation(fork.json()["id"])
         assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        # An unreadable pane's ``unknown`` keeps the role's validated launch args.
+        role_id = started.json()["id"]
+        conversations.set_labels(role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "unknown"})
+        fork = await client.post(f"{role}/fork", json={}, headers=HEADERS)
+        assert fork.status_code == 201, fork.text
+        saved = conversations.get_conversation(fork.json()["id"])
+        assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        previous_mode = before.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        if previous_mode is None:
+            conversations.delete_label(role_id, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        else:
+            conversations.set_labels(
+                role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: previous_mode}
+            )
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
     assert session is not None
     assert session.terminal_launch_args == (["--permission-mode", "auto"] if native else None)
@@ -5953,7 +6004,13 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # An owner's launch-args edit also records the remembered launch mode.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                assert {k: v for k, v in saved.labels.items() if k != launch_key} == {
+                    k: v
+                    for k, v in {**before.labels, **edit.get("labels", {})}.items()
+                    if k != launch_key
+                }
         archived = await client.patch(url, json={"archived": True}, headers=HEADERS)
         assert archived.status_code == 200, archived.text
     assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]
@@ -7451,7 +7508,12 @@ async def test_restart_stopped_role_sandbox(
             stop_runner = AsyncMock(return_value=True)
             monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_runner)
             end_grace.set()
-            await orchestration._pending_archive_stops[old.id]
+            try:
+                await orchestration._pending_archive_stops[old.id]
+            finally:
+                # An acknowledged stop keeps its marker until a disconnect consumes it, and
+                # none runs here. Drop it so later tests in this process see a clean cache.
+                sessions._intentional_stop_sessions.pop(old.id, None)
             assert stop_runner.await_args.args[:3] == (old.id, old.host_id, runner)
             assert launcher.stopped == ["sb-fake-1"]
         assert released == []

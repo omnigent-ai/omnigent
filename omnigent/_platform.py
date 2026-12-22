@@ -37,15 +37,15 @@ def _cli_fallback_dirs() -> tuple[Path, ...]:
 
     Includes nvm's version-specific bin dirs (``~/.nvm/versions/node/*/bin``),
     where npm global installs land under nvm — the common driver of a CLI that
-    a foreground shell sees but the daemon's frozen ``PATH`` doesn't.
+    a foreground shell sees but the daemon's frozen ``PATH`` doesn't. Windows
+    probes only the home-based dirs: ``/usr/local/bin`` there is a drive-root
+    path (``C:\\usr\\local\\bin``) that any local user can create.
     """
     home = Path.home()
-    dirs = [
-        home / ".local" / "bin",
-        Path("/usr/local/bin"),
-        Path("/opt/homebrew/bin"),
-        home / ".npm-global" / "bin",
-    ]
+    dirs = [home / ".local" / "bin"]
+    if not IS_WINDOWS:
+        dirs += [Path("/usr/local/bin"), Path("/opt/homebrew/bin")]
+    dirs.append(home / ".npm-global" / "bin")
     # nvm keeps global bins per Node version; newest first so a current install
     # wins over a stale one. Sort by parsed numeric version (so v10 > v9, not
     # the lexicographic order in which "v10" < "v9").
@@ -70,6 +70,33 @@ def _parse_node_version(name: str) -> tuple[int, ...]:
         return ()
 
 
+#: Extensions probed when ``PATHEXT`` is unset or empty: the CLI shim types
+#: from ``shutil.which``'s Windows default, without its script types
+#: (``.VBS;.JS;.WS;.MSC``).
+_WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD"
+
+
+def _fallback_candidate_names(name: str) -> list[str]:
+    """Return the basenames to probe for *name* in each fallback dir.
+
+    Mirrors :func:`shutil.which` with ``X_OK`` on Windows: the ``PATHEXT``
+    spellings, preceded by the name itself only when it already carries a
+    ``PATHEXT`` suffix. An extensionless file such as npm's ``codex`` sh shim
+    is never returned. POSIX probes the bare name only.
+    """
+    if not IS_WINDOWS:
+        return [name]
+    # PATHEXT is ``;``-delimited on Windows; ``or`` also covers an empty value.
+    pathext = os.environ.get("PATHEXT") or _WINDOWS_DEFAULT_PATHEXT
+    # Like ``shutil.which``, drop trailing dots (``.EXE.``); a lone ``.`` is
+    # dropped too, so it can't make extensionless shims match.
+    extensions = [ext.rstrip(".") for ext in pathext.split(";") if ext.rstrip(".")]
+    names = [name + ext for ext in extensions]
+    if any(name.upper().endswith(ext.upper()) for ext in extensions):
+        names.insert(0, name)
+    return names
+
+
 def resolve_cli_binary(
     name: str,
     *,
@@ -82,7 +109,9 @@ def resolve_cli_binary(
     on ``PATH``), then ``PATH`` via :func:`shutil.which`, then a ladder of
     common global install dirs (:func:`_cli_fallback_dirs`). This survives the
     host daemon's frozen ``PATH``, which omits nvm/npm/homebrew bin dirs that
-    only interactive shell init adds. Returns ``None`` when none resolve; the
+    only interactive shell init adds. On Windows the ladder probes the
+    ``PATHEXT`` spellings (``claude.exe``, ``codex.cmd``) in the order
+    :func:`shutil.which` uses. Returns ``None`` when none resolve; the
     caller decides whether that's fatal.
 
     :param name: The binary name, e.g. ``"codex"`` or ``"claude"``.
@@ -114,10 +143,13 @@ def resolve_cli_binary(
     on_path = which(name)
     if on_path is not None:
         return on_path
+    candidates = _fallback_candidate_names(name)
     for directory in _cli_fallback_dirs():
-        candidate = directory / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        for candidate_name in candidates:
+            candidate = directory / candidate_name
+            # os.path.isfile reads an unsearchable dir as absent; Path.is_file raises.
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return str(candidate)
     return None
 
 

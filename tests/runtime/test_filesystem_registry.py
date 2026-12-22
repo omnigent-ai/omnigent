@@ -2582,10 +2582,22 @@ def test_git_list_tracked_files_is_relative_to_the_requested_subdir(tmp_path: Pa
     # Anchored at the repository root, a missing directory is just an empty
     # scope, not a git failure.
     assert reg.list_tracked_files("missing-dir") == []
+    (tmp_path / "empty").mkdir()
+    assert reg.list_tracked_files("empty") == []
+    (tmp_path / "alias").symlink_to(tmp_path / "src", target_is_directory=True)
+    assert reg.list_tracked_files("alias") == ["app/main.py"]
+    # The index remains authoritative when a directory is absent from disk.
+    (tmp_path / "src" / "app" / "main.py").unlink()
+    (tmp_path / "src" / "app").rmdir()
+    (tmp_path / "src").rmdir()
+    assert reg.list_tracked_files("src") == ["app/main.py"]
     # A scope that cannot be resolved (a symlink loop) is a failure the caller
     # falls back from, not an exception that would abort the search.
     (tmp_path / "loop").symlink_to(tmp_path / "loop")
     assert reg.list_tracked_files("loop") is None
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "loop").symlink_to("loop")
+    assert reg.list_tracked_files("nested/loop/child") is None
 
 
 def test_agent_edit_registry_has_no_index_to_consult(

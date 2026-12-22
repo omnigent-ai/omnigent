@@ -1417,7 +1417,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
         actor=ticket_store.EventActor(user_id=ALICE),
     )
     headers = {**AS_ALICE, **({header: "present"} if header else {})}
-    listeners, allowed = len(runtime._activity_listeners), header is None
+
+    def watched() -> bool:
+        return any(
+            key_project == project for _workspace, key_project in runtime._activity_by_project
+        )
+
+    allowed = header is None
+    assert not watched()
     watch = {
         "type": "watch",
         "session_ids": [],
@@ -1433,14 +1440,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 snapshots, deadline = 0, time.monotonic() + 5
                 while snapshots < 2:
                     snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
-                assert len(runtime._activity_listeners) == listeners + 1
+                assert watched()
         else:
             with pytest.raises(WebSocketDisconnect) as rejected:
                 with TestClient(app).websocket_connect("/v1/factory/updates", headers=headers):
                     pytest.fail("Agent requests must be rejected before accepting the socket")
             assert rejected.value.code == 1008
         assert any("FROM project_tickets" in sql for sql in statements) is allowed
-    assert len(runtime._activity_listeners) == listeners
+    assert not watched()
     # Old ticket watch fields must not disrupt ordinary session snapshots or read Factory data.
     with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
         with recorded_statements(db_uri) as statements:
@@ -1449,7 +1456,7 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 "type": "snapshot",
                 "items": [],
             }
-            assert len(runtime._activity_listeners) == listeners
+            assert not watched()
         assert not any("FROM project_tickets" in sql for sql in statements)
 
 
@@ -1786,6 +1793,488 @@ async def test_list_card_stall_clock_follows_the_scanner(
         assert stall == {"idle_since": long_ago, "after_s": 1800}
     else:
         assert stall["after_s"] == 1800 and stall["idle_since"] > long_ago
+
+
+@pytest.mark.parametrize(
+    ("text", "kind", "expected"),
+    [
+        ("/side explain this", "side", "explain this"),
+        ("!pwd", "shell", "pwd"),
+        ("/goal finish the task", "goal", "finish the task"),
+    ],
+    ids=["side", "shell", "goal"],
+)
+async def test_role_backlog_preserves_codex_control_commands(
+    text: str, kind: str, expected: str
+) -> None:
+    """Guard command classification and cooldown when an assigned role is stalled."""
+    from omnigent.entities import Conversation
+    from omnigent.factory.backlog import RoleBacklog
+    from omnigent.harnesses.codex_native.shell_input import (
+        shell_command_from_content,
+    )
+    from omnigent.harnesses.codex_native.side_chat import side_chat_question_from_content
+    from omnigent.inner.codex_goal_command import goal_objective_from_content
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    now = int(time.time())
+    conversation = Conversation(
+        id="session_example",
+        root_conversation_id="session_example",
+        created_at=now,
+        updated_at=now,
+        project_id="project_example",
+        harness_override="codex-native",
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+    )
+    backlog = RoleBacklog()
+    backlog.enabled = lambda: True
+    backlog.observe(
+        conversation.project_id, "stalled_work", conversation.id, "generation", True, now
+    )
+    original = [{"type": "input_text", "text": text}]
+    forwarded = await backlog.content(conversation, original, (), "codex-native")
+    parsers = {
+        "side": side_chat_question_from_content,
+        "shell": shell_command_from_content,
+        "goal": goal_objective_from_content,
+    }
+    assert not framework_notices(forwarded)
+    assert forwarded == original
+    parsed = parsers[kind](forwarded)
+    assert parsed == expected
+    backlog.delivered(conversation, forwarded, context_injected=False)
+    assert not backlog.notes
+    assert not backlog.attempts
+    plain = [{"type": "input_text", "text": "Read the waiting messages"}]
+    assert framework_notices(await backlog.content(conversation, plain, (), "codex-native"))
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "behind-session",
+        "delayed-receipt",
+        "sdk-blocked",
+        "native-turn-failed",
+        "healthy-session",
+        "completed-before-forward",
+        "factory-off",
+        "native-injected",
+        "native-dropped",
+        "native-unsupported",
+        "native-unconfirmed",
+        "native-buffered",
+        "native-no-receipt",
+        "native-live",
+    ],
+)
+async def test_role_backlog_note_and_router_grace(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Guard delivery-only notes, cooldown and scanner grace across the real event route."""
+    import asyncio
+
+    import httpx
+    from fastapi import HTTPException
+    from starlette.datastructures import Headers
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.board_scan import BoardScan, reminder_id
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.inner.native_attachments import framework_context_ids, framework_notices
+    from omnigent.runner.transports.ws_tunnel.frames import CAP_NATIVE_STREAM_RECOVERY
+    from omnigent.server.routes._sessions.common import _runner_relay_tasks
+    from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import (
+        create_test_agent,
+        register_test_runner,
+    )
+
+    clock = [int(time.time())]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    factory, app = board.factory, board.app
+    role = factory.identities.create_identity(board.project, actor_user_id=ALICE, name="Builder")
+    agent = await create_test_agent(board.client, user=ALICE)
+    store, inputs = factory.conversation_store, app.state.session_inputs
+    for identity in (LEAD_IDENTITY_UUID, role.id):
+        created = await board.client.post(
+            "/v1/sessions",
+            headers=AS_ALICE,
+            json={"agent_id": agent["id"], "project_id": board.project},
+        )
+        assert created.status_code == 201, created.text
+        session = created.json()["id"]
+        store.update_conversation(
+            session,
+            harness_override="claude-sdk"
+            if scenario in ("behind-session", "sdk-blocked")
+            else "openai-agents",
+        )
+        store.set_conversation_project(session, board.project)
+        store.set_labels(session, {PROJECT_IDENTITY_LABEL_KEY: identity})
+        factory.identities.set_active_session(board.project, identity, session)
+    clock[0] -= 3600 if scenario != "healthy-session" else 0
+    ticket = await board.request(
+        "POST",
+        title="Stuck work",
+        stage_id="in_progress",
+        labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+    )
+    deleted_ticket = None
+    if scenario == "completed-before-forward":
+        deleted_ticket = await board.request(
+            "POST",
+            title="Removed work",
+            stage_id="in_progress",
+            labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+        )
+    for index in range(
+        0 if scenario == "completed-before-forward" else 5 if scenario != "healthy-session" else 1
+    ):
+        await inputs.enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": f"Waiting message {index}"}],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+    clock[0] += 3600 if scenario != "healthy-session" else 0
+    existing = app.state.factory_push._board_scan
+    scanner = BoardScan(
+        factory,
+        existing._owner_scope,
+        existing._digest_writes,
+        existing._router,
+        clock=lambda: clock[0],
+        monotonic=lambda: clock[0],
+    )
+    if scenario == "factory-off":
+        await scanner.maybe_scan(leased=False)
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    with recorded_statements(db_uri) as scan_sql:
+        await scanner.maybe_scan(leased=False)
+    if scenario == "factory-off":
+        assert scan_sql == []
+    clock[0] += 1200  # The note lands well after the scanner's first role reminder.
+    if scenario == "completed-before-forward":
+        assert deleted_ticket is not None
+        assert (current_workspace_id(), board.project, ticket["id"]) in factory.backlog.stalls
+        assert (
+            current_workspace_id(),
+            board.project,
+            deleted_ticket["id"],
+        ) in factory.backlog.stalls
+        await board.request(
+            "PATCH", f"/{ticket['id']}", stage_id="done", comment=FINAL, final=True
+        )
+        assert await asyncio.to_thread(factory.delete_ticket, board.project, deleted_ticket["id"])
+        clock[0] += 61
+        await scanner.maybe_scan(leased=False)
+        await inputs.enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Fresh message"}],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+    store.set_runner_id(session, "backlog-runner")
+    # The delayed receipt row drives acceptance explicitly, with no live runner.
+    if scenario != "delayed-receipt":
+        register_test_runner(
+            app,
+            "backlog-runner",
+            owner=ALICE,
+            harnesses=["openai-agents", "claude-sdk"],
+            capabilities=[CAP_NATIVE_STREAM_RECOVERY],
+        )
+    received = []
+    conversation = store.get_conversation(session)
+    waiting = store.list_pending_inputs(session)
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    if scenario not in ("healthy-session", "factory-off", "completed-before-forward"):
+        preview = await factory.backlog.content(conversation, original, waiting, "openai-agents")
+        assert framework_notices(preview)
+        clock[0] += 60
+        assert not framework_notices(
+            await factory.backlog.content(conversation, original, waiting, "openai-agents")
+        )
+        assert all(not stall.noted_at for stall in factory.backlog.stalls.values())
+        if scenario != "delayed-receipt":
+            factory.backlog.release(conversation, preview)
+    collision = ticket["id"][:-1]
+
+    release, report_turn, turn_reported = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class RunnerStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            await report_turn.wait()
+            blocked = scenario == "sdk-blocked"
+            event = {
+                "type": "response.failed" if blocked else "response.completed",
+                "response": {"id": "resp_backlog", "status": "failed" if blocked else "completed"},
+            }
+            if blocked:
+                event["error"] = {
+                    "code": "setup_failed",
+                    "message": "Turn blocked before model delivery",
+                }
+            else:
+                event.update(
+                    framework_context_injected=True,
+                    framework_context_ids=list(framework_context_ids(received[0]["content"])),
+                )
+            yield ("data: " + json.dumps(event) + "\n\n").encode()
+            turn_reported.set()
+            await release.wait()
+            yield b"data: [DONE]\n\n"
+
+    async def answer(request: Any) -> Any:
+        if request.url.path.endswith("/stream"):
+            return httpx.Response(200, stream=RunnerStream())
+
+        if request.url.path.endswith("/events"):
+            event = json.loads(request.content)
+            received.append(event)
+            if len(received) == 1 and framework_notices(event.get("content")):
+                factory.backlog.observe(
+                    board.project, collision, session, "generation", True, clock[0]
+                )
+            if scenario in ("native-injected", "native-dropped", "native-unsupported"):
+                if len(received) == 1:
+                    assert request.url.params.get("stream") == "true"
+                return httpx.Response(
+                    200,
+                    text="data: "
+                    + json.dumps(
+                        {
+                            "type": "response.completed",
+                            "framework_context_injected": None
+                            if scenario == "native-unsupported"
+                            else scenario == "native-injected",
+                        }
+                    )
+                    + "\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+            if scenario == "native-turn-failed" and len(received) == 1:
+                return httpx.Response(
+                    200,
+                    text=(
+                        'data: {"type":"response.failed",'
+                        '"error":{"message":"Context insert unacknowledged",'
+                        '"undelivered":true}}\n\n'
+                    ),
+                    headers={"content-type": "text/event-stream"},
+                )
+            if scenario in ("native-unconfirmed", "native-buffered"):
+                if len(received) == 1:
+                    assert request.url.params.get("stream") == "true"
+                if scenario == "native-buffered":
+                    return httpx.Response(
+                        202,
+                        json={
+                            "status": "buffered",
+                            "detail": "Message buffered; active turn will process it.",
+                        },
+                    )
+                return httpx.Response(204)
+            if scenario == "native-no-receipt":
+                return httpx.Response(202, json={"status": "accepted"})
+            if scenario == "native-live":
+                assert not request.url.params
+
+        return httpx.Response(202, json={"queued": True})
+
+    transport = httpx.MockTransport(answer)
+    original_send = httpx.AsyncClient.send
+
+    async def send(client, request, **kwargs):
+        if request.url.host != "runner":
+            return await original_send(client, request, **kwargs)
+        response = await transport.handle_async_request(request)
+        response.request = request
+        if not kwargs.get("stream"):
+            await response.aread()
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with httpx.AsyncClient(base_url="http://runner") as runner_client:
+        try:
+            if scenario == "delayed-receipt":
+                backlog = factory.backlog
+                stall_key = (current_workspace_id(), board.project, ticket["id"])
+                generation_a = backlog.stalls[stall_key].generation
+                attempt_a = framework_context_ids(preview)[0]
+                backlog.delivered(conversation, preview, context_injected=False)
+                clock[0] += 60
+                await board.request("POST", f"/{ticket['id']}/comments", text="Work resumed")
+                clock[0] += 1801
+                await scanner.maybe_scan(leased=False)
+                generation_b = backlog.stalls[stall_key].generation
+                assert generation_b != generation_a
+                content_b = await backlog.content(conversation, original, waiting, "openai-agents")
+                assert framework_context_ids(content_b)
+                attempt_b = framework_context_ids(content_b)[0]
+                clock[0] += 28 * 60
+                backlog.confirmed(session, attempt_a)
+                assert backlog.stalls[stall_key].noted_at == 0
+                clock[0] += 121
+                await scanner.maybe_scan(leased=False)
+                follow_up = reminder_id(
+                    current_workspace_id(),
+                    board.project,
+                    ticket["id"],
+                    generation_b,
+                    kind="stall-follow-up",
+                )
+                assert any(
+                    event.id == follow_up
+                    for event in factory.tickets.list_events(board.project, ticket["id"]).items
+                )
+                backlog.confirmed(session, attempt_b)
+                assert backlog.stalls[stall_key].noted_at == clock[0]
+                return
+            if scenario.startswith("native-"):
+                conversation.harness_override = (
+                    "claude-native" if scenario == "native-live" else "codex-native"
+                )
+                conversation.live_status = "running" if scenario == "native-live" else "idle"
+                if scenario == "native-turn-failed":
+                    with pytest.raises(HTTPException, match="Context insert unacknowledged"):
+                        await _forward_native_terminal_message(
+                            runner_client,
+                            session,
+                            conversation,
+                            SessionEventInput(
+                                type="message", data={"role": "user", "content": original}
+                            ),
+                            factory=factory,
+                            waiting_inputs=waiting,
+                            native_stream_recovery_supported=True,
+                        )
+                    assert not factory.backlog.notes[(current_workspace_id(), session)].accepted_at
+                else:
+                    await _forward_native_terminal_message(
+                        runner_client,
+                        session,
+                        conversation,
+                        SessionEventInput(
+                            type="message", data={"role": "user", "content": original}
+                        ),
+                        factory=factory,
+                        waiting_inputs=waiting,
+                        native_stream_recovery_supported=True,
+                    )
+                assert bool(framework_notices(received[0]["content"])) is (
+                    scenario != "native-live"
+                )
+                if scenario != "native-live":
+                    clock[0] += 60
+                    await _forward_native_terminal_message(
+                        runner_client,
+                        session,
+                        conversation,
+                        SessionEventInput(
+                            type="message",
+                            data={
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "Read the next waiting ticket"}
+                                ],
+                            },
+                        ),
+                        factory=factory,
+                        waiting_inputs=waiting,
+                        native_stream_recovery_supported=True,
+                    )
+                    assert bool(framework_notices(received[1]["content"])) is (
+                        scenario in ("native-turn-failed", "native-unconfirmed")
+                    )
+                note = factory.backlog.notes[(current_workspace_id(), session)]
+                assert bool(note.accepted_at) is (
+                    scenario not in ("native-live", "native-unconfirmed")
+                )
+                assert bool(
+                    factory.backlog.stalls[
+                        (current_workspace_id(), board.project, ticket["id"])
+                    ].noted_at
+                ) is (scenario == "native-injected")
+                assert all(
+                    "Factory catch-up:" not in str(item.data)
+                    for item in store.list_items(session).data
+                )
+                return
+            assert await inputs.deliver_pending(app, session)
+            await poll_until_async(
+                lambda: (
+                    len(received)
+                    == (1 if scenario in ("healthy-session", "completed-before-forward") else 5)
+                ),
+                timeout_s=15,
+            )
+            if scenario in ("behind-session", "sdk-blocked"):
+                report_turn.set()
+                await asyncio.wait_for(turn_reported.wait(), timeout=15)
+                note = factory.backlog.notes[(current_workspace_id(), session)]
+                assert note.accepted_at > 0
+                if scenario == "sdk-blocked":
+                    assert not factory.backlog.stalls[
+                        (current_workspace_id(), board.project, ticket["id"])
+                    ].noted_at
+            notes = [
+                note
+                for event in received
+                for note in framework_notices(event.get("content"))
+                if note.startswith("Factory catch-up:")
+            ]
+            assert len(notes) == (1 if scenario in ("behind-session", "sdk-blocked") else 0)
+            if scenario == "completed-before-forward":
+                assert not factory.backlog.notes
+                assert not factory.backlog.reservations
+            if notes:
+                assert "5 waiting messages" in notes[0] and ticket["id"] in notes[0]
+                assert all(
+                    "Factory catch-up:" not in str(item.data)
+                    for item in store.list_items(session).data
+                )
+                assert not factory.backlog.stalls[
+                    (current_workspace_id(), board.project, collision)
+                ].noted_at
+                for elapsed, expected in ((601, 2 if scenario == "sdk-blocked" else 1), (1200, 2)):
+                    clock[0] += elapsed
+                    await scanner.maybe_scan(leased=False)
+                    events = factory.tickets.list_events(board.project, ticket["id"]).items
+                    reminders = [
+                        event
+                        for event in events
+                        if event.payload.get("system_actor") == "board-stall-scanner"
+                    ]
+                    assert len(reminders) == expected
+        finally:
+            await inputs.shutdown()
+            release.set()
+            if handle := _runner_relay_tasks.pop(session, None):
+                handle.task.cancel()
+                await asyncio.gather(handle.task, return_exceptions=True)
 
 
 async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_uri: str) -> None:

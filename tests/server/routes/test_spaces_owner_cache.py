@@ -2736,7 +2736,11 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
         with pytest.raises(WebSocketDisconnect) as closed_once_off:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
-                assert socket.receive_json()["type"] == "snapshot"
+                snapshot = socket.receive_json()
+                # Keepalive runs independently and can send before the snapshot is ready.
+                while snapshot["type"] == "heartbeat":
+                    snapshot = socket.receive_json()
+                assert snapshot["type"] == "snapshot"
                 client.app.state.feature_flags = off
                 while True:
                     assert socket.receive_json()["type"] == "heartbeat"
@@ -2760,6 +2764,9 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             snapshot = socket.receive_json()
+            # Keepalive runs independently and can send before the snapshot is ready.
+            while snapshot["type"] == "heartbeat":
+                snapshot = socket.receive_json()
             second = _create(client, space, "Next", "c2")
             pushed = socket.receive_json()
             while pushed["type"] == "heartbeat":  # heartbeats are frequent in this test
