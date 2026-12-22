@@ -136,7 +136,10 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    TunnelRegistry,
+    tenant_scope_workspace_id,
+)
 from omnigent.runtime import (
     disconnect_outcome,
     get_policy_store,
@@ -157,7 +160,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage,
     load_session_usage_and_tree_usage,
 )
-from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -417,6 +420,7 @@ from omnigent.server.routes._sessions.helpers import (
     _query_host_runner_status,
     _read_state_entry,
     _record_daily_cost,
+    _refuse_foreign_harness_elicitation,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -678,6 +682,8 @@ async def _publish_and_wait_for_harness_elicitation(
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
     )
+    # Before any registry write, so a refused call cannot touch another session's entries.
+    _refuse_foreign_harness_elicitation(elicitation_id, session_id)
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
     _harness_parked_elicitations[elicitation_id] = parked
@@ -2287,6 +2293,7 @@ def _accumulate_session_usage(
     if llm_model:
         if (
             isinstance(provider_cost, (int, float))
+            and not isinstance(provider_cost, bool)
             and math.isfinite(provider_cost)
             and provider_cost >= 0
         ):
@@ -2314,7 +2321,7 @@ def _accumulate_session_usage(
                 # rates. Pass the validated locals, not the raw response usage
                 # — a forged negative / non-finite count must not reach the
                 # cost sum (compute_llm_cost multiplies without a lower bound).
-                cost_delta = compute_llm_cost(
+                computed_cost = compute_llm_cost(
                     {
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
@@ -2323,6 +2330,15 @@ def _accumulate_session_usage(
                     },
                     pricing,
                 )
+                # Never add a negative or non-finite catalog cost; the turn stays unpriced.
+                if math.isfinite(computed_cost) and computed_cost >= 0:
+                    cost_delta = computed_cost
+                else:
+                    priced = False
+                    _logger.warning(
+                        "dropped non-finite or negative computed LLM cost for session %s",
+                        session_id,
+                    )
 
     # Build the delta dict and atomically apply it to the persisted
     # session_usage in a single DB transaction (SELECT FOR UPDATE on
@@ -3361,6 +3377,26 @@ async def _resolve_elicitation(
     await _forward_approval_to_runner(session_id, data, runner_router)
 
 
+# tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
+# copy; the web card and the stored elicitation keep the full text.
+_POPUP_MESSAGE_LIMIT = 4000
+
+
+def _popup_message(message: str) -> str:
+    """*message* for the native popup, its paths line capped, saying where the full list is."""
+    lines = message.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith(PATHS_NEEDING_APPROVAL_PREFIX) and len(line) > _POPUP_MESSAGE_LIMIT:
+            head = line[:_POPUP_MESSAGE_LIMIT].rsplit(", ", 1)[0]
+            # Each remaining path follows a ", " separator.
+            more = line[len(head) :].count(", ")
+            lines[index] = (
+                f"{head}, ... and {more} more "
+                "(the full list is on the approval card in the session)"
+            )
+    return "\n".join(lines)
+
+
 def _spawn_native_approval_popup_forward(
     session_id: str, elicitation_id: str, message: str, policy_name: str | None = None
 ) -> None:
@@ -3396,7 +3432,7 @@ def _spawn_native_approval_popup_forward(
             {
                 "type": "cost_approval_popup",
                 "elicitation_id": elicitation_id,
-                "message": message,
+                "message": _popup_message(message),
                 "policy_name": policy_name,
             },
         )
@@ -7231,6 +7267,7 @@ async def ensure_runner_connected(
                         launch_attempt.runner_id,
                         _refusal_message,
                         owner=host_conn.owner,
+                        workspace_id=tenant_scope_workspace_id(host_conn.workspace_id),
                     )
             if _refusal_code is None:
                 relaunched_runner_id = launch_attempt.runner_id
