@@ -243,6 +243,9 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    # Only the MCP proxy can require a fresh check of the target at dispatch.
+    guarded_task_change: bool = False
+    claude_sdk_preapproved: bool = False
 
 
 @dataclass(frozen=True)
@@ -324,6 +327,40 @@ class PolicyResult:
         read ``.deciding_policy`` work without change.
         """
         return self.deciding_policies[0] if self.deciding_policies else None
+
+    def _reason_text(self) -> str:
+        """The reason as text; a stored policy may return a non-string such as ``7``."""
+        if self.reason is None:
+            return ""
+        return (self.reason if isinstance(self.reason, str) else str(self.reason)).strip()
+
+    @property
+    def denial_reason(self) -> str:
+        """User-facing denial text that names the deciding policy.
+
+        e.g. ``"Denied by policy 'block_shell': Shell is blocked."``.
+        Falls back to the bare reason (or ``"Denied by policy"``) when
+        no deciding policy is recorded. A reason that is only the
+        generic ``"Denied by policy."`` default is not repeated.
+        """
+        name = self.deciding_policy
+        reason = self._reason_text()
+        if not name:
+            return reason or "Denied by policy"
+        if not reason or reason.rstrip(".") == "Denied by policy":
+            return f"Denied by policy '{name}'."
+        return f"Denied by policy '{name}': {reason}"
+
+    @property
+    def denial_message(self) -> str:
+        """Like :attr:`denial_reason`, but always starts with ``"Denied by policy"``.
+
+        For text that is shown on its own rather than inside a
+        ``[Denied by policy: ...]`` sentinel, e.g. an MCP error message.
+        """
+        if self.deciding_policy:
+            return self.denial_reason
+        return f"Denied by policy: {self._reason_text() or 'no reason given'}"
 
 
 @dataclass(frozen=True)

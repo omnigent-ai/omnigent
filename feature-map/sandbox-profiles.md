@@ -17,6 +17,9 @@ Omnigent stores the provider/profile revision and trusted execution identity.
   the Sandbox profile menu beside the repository picker.
 - Mobile new session: close the navigation drawer if open and use the profile
   menu above the composer.
+- New space (Spaces → **New**, or `/space/new`): choose a sandbox provider in
+  the host menu under the description, then use the Sandbox profile menu in the
+  bar above it.
 - Clone on desktop/mobile: session actions → Clone session → sandbox destination
   → Sandbox profile. A same-provider fork defaults to the source profile and reports
   a newer offered revision. Starting/cloning requires an authorized choice.
@@ -84,6 +87,11 @@ integration evidence separately; the browser test does not exercise them.
 - The composer starts on the profile last picked on that provider (saved on pick, per
   provider in `localStorage`), resolved by id on its current revision, ahead of the
   default. A profile the provider no longer lists falls back to the default.
+- In the home composer's [project mode](composer.md#how-to-get-to-it-user-pov) the
+  picker shows the provider's default and can't change, ahead of any remembered pick,
+  because the project's sandboxes use the default. A provider with no default, or a
+  default it no longer lists, is refused before anything is created. If it lists
+  profiles, the picker reads **No default profile**; if none, **No profiles available**.
 - Discovery is scoped to the selected provider so unrelated outages do not block
   ordinary launches. Listing is advisory; the server reauthorizes selection.
 - A stale or revoked choice requires explicit reselection. Saved sessions cannot

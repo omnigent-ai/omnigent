@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { Profiler, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserMessageBlock } from "@/lib/blocks";
-import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT } from "@/pages/TranscriptScrollbar";
+import { DIFF_REVIEW_SCROLLBAR } from "@/components/diff-review/reviewLayout";
+import { TRANSCRIPT_SCROLLBAR_DRAG_EVENT, TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { useChatStore } from "@/store/chatStore";
 import {
   HistoryAutoLoader,
@@ -833,6 +834,41 @@ describe("HistoryAutoLoader", () => {
     expect(loadMoreHistory).toHaveBeenCalledTimes(2);
     button.remove();
     textarea.remove();
+    scrollRoot.remove();
+  });
+
+  it("doesn't count a press on another pane's overlay scrollbar as a press in the transcript", () => {
+    const loadMoreHistory = vi.fn(async () => {});
+    useChatStore.setState({ hasMoreHistory: true, loadMoreHistory });
+    const scrollRoot = document.createElement("div");
+    document.body.appendChild(scrollRoot);
+    setScrollMetrics(scrollRoot, { scrollTop: 800, scrollHeight: 3000, clientHeight: 700 });
+    stickContext.scrollRef.current = scrollRoot;
+    // A diff review beside the chat, drawing the same overlay bar under its own marker.
+    const diffRoot = document.createElement("div");
+    document.body.appendChild(diffRoot);
+    setScrollMetrics(diffRoot, { scrollTop: 0, scrollHeight: 3000, clientHeight: 700 });
+    const scroller = { el: diffRoot, stopScroll: () => undefined };
+
+    const { getByTestId } = render(
+      <>
+        <HistoryAutoLoader rowCount={1} />
+        <TranscriptScrollbar scroller={scroller} topInset={4} {...DIFF_REVIEW_SCROLLBAR} />
+        <TranscriptScrollbar scroller={{ el: scrollRoot, stopScroll: () => undefined }} />
+      </>,
+    );
+    // Grabbing the diff's thumb, then paging it with the keyboard, asks the chat for nothing.
+    fireEvent.pointerDown(getByTestId(`${DIFF_REVIEW_SCROLLBAR.testId}-thumb`));
+    fireEvent.keyDown(document.body, { key: "PageUp" });
+    fireEvent.keyDown(document.body, { key: "ArrowUp" });
+    fireEvent.keyDown(document.body, { key: "Home" });
+    expect(loadMoreHistory).not.toHaveBeenCalled();
+
+    // The chat's own thumb still counts, so the press above was told apart, not ignored.
+    fireEvent.pointerDown(getByTestId("transcript-scrollbar-thumb"));
+    fireEvent.keyDown(document.body, { key: "PageUp" });
+    expect(loadMoreHistory).toHaveBeenCalledTimes(1);
+    diffRoot.remove();
     scrollRoot.remove();
   });
 

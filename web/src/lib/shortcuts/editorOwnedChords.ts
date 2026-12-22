@@ -103,11 +103,14 @@ function readlineChords(mac: boolean): Chord[] {
 /** Bold and italic in a rich-text editor, which its toolbar names too. */
 export const BOLD_CHORD: Chord = { mod: true, code: "KeyB" };
 export const ITALIC_CHORD: Chord = { mod: true, code: "KeyI" };
+/** Insert or edit a link in the Markdown file editor; ⌘K is the command palette's. */
+export const LINK_CHORD: Chord = { mod: true, shift: true, code: "KeyU" };
 
-/** Formatting chords a rich-text editor keeps: bold, italic, code, strikethrough, lists, quote. */
+/** Formatting chords a rich-text editor keeps: bold, italic, link, code, strikethrough, lists, quote. */
 const FORMATTING_CHORDS: Chord[] = [
   BOLD_CHORD,
   ITALIC_CHORD,
+  LINK_CHORD,
   { mod: true, code: "KeyE" },
   { mod: true, shift: true, code: "KeyX" },
   { mod: true, shift: true, code: "Digit7" },

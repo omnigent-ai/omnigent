@@ -7,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 
 from tests.server.helpers import create_test_agent
+from tests.server.test_bundle_cel_policy_validation import GUARDED, cel_bundle
 from tests.server.test_bundles import _MIN_CONFIG, _make_bundle_bytes
 
 
@@ -46,3 +47,46 @@ async def test_local_http_upload_rejects_source_tools(
     unchanged = await client.get(f"/v1/sessions/{session_id}/agent")
     assert unchanged.status_code == 200, unchanged.text
     assert unchanged.json()["id"] == agent["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["create", "replace", "install"])
+async def test_http_upload_rejects_unguarded_cel_policy(
+    client: httpx.AsyncClient,
+    route: str,
+    app: FastAPI,
+) -> None:
+    agent = await create_test_agent(client, name="existing")
+    session_id = agent["_session_id"]
+    path = {
+        "create": "/v1/sessions",
+        "replace": f"/v1/sessions/{session_id}/agent",
+        "install": "/v1/agents",
+    }[route]
+
+    async def upload(expression: str, name: str = "existing") -> httpx.Response:
+        return await client.request(
+            "PUT" if route == "replace" else "POST",
+            path,
+            data={"metadata": json.dumps({"parent_session_id": session_id})}
+            if route == "create"
+            else {},
+            files={
+                "bundle": ("agent.tar.gz", cel_bundle(expression, name=name), "application/gzip")
+            },
+        )
+
+    rejected = await upload('event.data.arguments.command == "rm" ? {"result": "DENY"} : null')
+    assert rejected.status_code == 400, rejected.text
+    assert "block_rm" in rejected.text
+    assert "request event" in rejected.text  # names the failing event type
+    if route == "install":
+        assert app.state.agent_store.list_user_agents("local").data == []
+    else:
+        unchanged = await client.get(f"/v1/sessions/{session_id}/agent")
+        assert unchanged.json()["id"] == agent["id"]
+    # Positive control: the guarded form is accepted by the same route.
+    accepted = await upload(GUARDED, name="guarded" if route != "replace" else "existing")
+    assert accepted.status_code == {"create": 201, "replace": 200, "install": 200}[route], (
+        accepted.text
+    )

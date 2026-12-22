@@ -1,4 +1,4 @@
-// The ticket board split into lanes by owner. Lanes, counts and each cell's tickets come
+// The ticket board split into lanes by owner or kind. Lanes, counts and each cell's tickets come
 // from the server, so a lane shows even when none of its tickets is on a stage's first
 // page, and every cell pages on its own.
 
@@ -47,15 +47,26 @@ import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
-import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
+import {
+  BOARD_MENU_TRIGGER_CLASS,
+  BOARD_MENU_TRIGGER_OFF_CLASS,
+  BOARD_MENU_TRIGGER_ON_CLASS,
+  LANE_DIVIDER_CLASS,
+} from "./factoryBoardStyles";
 import { StageBadge } from "./FactoryStageAppearance";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
 
-const GROUP_LABELS: Record<TicketGroup, string> = { owner: "Owner" };
+const GROUP_LABELS: Record<TicketGroup, string> = {
+  owner: "Owner",
+  kind: "Kind",
+};
 
-const NO_VALUE_LABELS: Record<TicketGroup, string> = { owner: "No owner" };
+const NO_VALUE_LABELS: Record<TicketGroup, string> = {
+  owner: "No owner",
+  kind: "No kind",
+};
 
 // Dropped once unobserved, with any read still out cancelled through its abort signal, so
 // reopening a lane or returning to a grouping starts each cell from its first page. A
@@ -81,15 +92,23 @@ function groupKey(
   return [...factoryKeys.boardView(projectId, viewerId, actions), "group", group] as const;
 }
 
-/** Reports a 409: the server no longer offers this grouping, so settings need a fresh read. */
-function useReportRefusal(error: Error | null, onRefused: () => void) {
+/** Unsupported grouping responses require a fresh settings read. */
+function useReportRefusal(error: Error | null, onRefused: () => void, group: TicketGroup) {
   useEffect(() => {
-    if (error instanceof ApiError && error.status === 409) onRefused();
-  }, [error, onRefused]);
+    if (
+      error instanceof ApiError &&
+      (error.status === 409 || (group === "kind" && error.status === 422))
+    )
+      onRefused();
+  }, [error, onRefused, group]);
 }
 
 function laneLabel(group: TicketGroup, lane: TicketGroupLane): string {
-  return lane.no_value ? NO_VALUE_LABELS[group] : lane.value;
+  return lane.no_value
+    ? NO_VALUE_LABELS[group]
+    : group === "kind"
+      ? (lane.label ?? lane.value)
+      : lane.value;
 }
 
 /** A page's lanes by heading, the lane without a value last; pages keep the server's order. */
@@ -138,10 +157,8 @@ export function TicketGroupMenu({
       <DropdownMenuTrigger
         aria-label={group ? `Group: ${GROUP_LABELS[group]}` : "Group tickets into lanes"}
         className={cn(
-          "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium whitespace-nowrap ring-1 transition-colors ring-inset focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-          group
-            ? "bg-accent text-foreground ring-foreground/30"
-            : "text-muted-foreground ring-border hover:bg-accent hover:text-foreground",
+          BOARD_MENU_TRIGGER_CLASS,
+          group ? BOARD_MENU_TRIGGER_ON_CLASS : BOARD_MENU_TRIGGER_OFF_CLASS,
         )}
       >
         <Rows3Icon className="size-3.5" aria-hidden />
@@ -246,8 +263,8 @@ export function FactoryTicketGroups({
       .invalidateQueries({ queryKey: factoryKeys.settings(projectId) })
       .finally(() => setRefused(false));
   }, [refused, projectId, queryClient]);
-  useReportRefusal(lanePages.error, onRefused);
-  useReportRefusal(sharedCounts.error, onRefused);
+  useReportRefusal(lanePages.error, onRefused, group);
+  useReportRefusal(sharedCounts.error, onRefused, group);
   const columns: CSSProperties = {
     gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))${finished ? " 8rem" : ""}`,
   };
@@ -419,7 +436,7 @@ function GroupLane({
     enabled: open && sharedCounts === undefined,
     ...GROUP_QUERY,
   });
-  useReportRefusal(ownCounts.error, onRefused);
+  useReportRefusal(ownCounts.error, onRefused, group);
   const countsSource = sharedCounts ?? ownCounts;
   const counts = countsFor(countsSource.data, lane.value);
   const byStage = new Map((counts ?? []).map((count) => [count.id, count]));
@@ -550,7 +567,7 @@ function GroupCell({
     enabled: !countsPending && !empty,
     ...GROUP_QUERY,
   });
-  useReportRefusal(cell.error, onRefused);
+  useReportRefusal(cell.error, onRefused, group);
   let content: ReactNode = renderCards(
     empty ? [] : (cell.data?.pages ?? []).flatMap((page) => page.data),
     // A page can come back short while the cell has more.
