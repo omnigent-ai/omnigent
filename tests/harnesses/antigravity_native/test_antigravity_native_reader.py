@@ -6032,3 +6032,94 @@ async def test_subagent_idle_check_failure_keeps_mirroring(
 
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _raise)
     assert await reader._subagent_cascade_is_idle(4242, "child-aaa") is False
+
+
+@pytest.mark.asyncio
+async def test_declined_permission_continues_to_mirrored_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declined native permission reaches agy without cancelling the turn."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
+    from omnigent.server.schemas import ElicitationResult
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._launch_native_terminal", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(reader, "_post_external_elicitation_resolved", AsyncMock())
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda *_: [])
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    app, manager = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    waiting = _load("run_command_waiting")
+    delivered: list[dict[str, object]] = []
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": _SESSION_ID, "agent_id": "agent"}
+        )
+        assert created.status_code == 201, created.text
+
+        async def request_elicitation(eid: str, _params: object) -> ElicitationResult:
+            response = await client.post(
+                f"/v1/sessions/{_SESSION_ID}/events",
+                json={"type": "approval", "data": {"elicitation_id": eid, "action": "decline"}},
+            )
+            assert response.status_code in (200, 204), response.text
+            return ElicitationResult(action="decline")
+
+        async def get_steps() -> list[dict[str, object]]:
+            return [] if delivered else [waiting]
+
+        async def deliver(_port: int, _cascade: str, **kwargs: Any) -> None:
+            # A real interrupt prevents agy from processing the verdict and replying.
+            assert not any(
+                event["type"] == "interrupt" for event in manager._client.patched_events
+            )
+            delivered.append(kwargs["payload"])
+
+        async def on_pending(cascade: str, port: int, pending: PendingInteraction) -> None:
+            await bridge_interaction(
+                cascade,
+                pending,
+                port=port,
+                get_steps=get_steps,
+                request_elicitation=request_elicitation,
+                deliver=deliver,
+            )
+
+        state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT)
+        for step in (_load("user_input"), waiting):
+            await reader._process_committed_step(
+                step,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=on_pending,
+            )
+        task = state.interaction_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5)
+        assert delivered == [{"permission": {"allow": False}}]
+        for step in (_load("run_command_done"), _done_planner("DECLINED_DONE", step_index=8)):
+            await reader._process_committed_step(
+                step,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=on_pending,
+            )
+        assert sink.statuses() == ["running", "idle"]
+        assert any("DECLINED_DONE" in str(data) for _, data in sink.posts)
+        assert not any(
+            "turn_outcome" in data
+            for kind, data in sink.posts
+            if kind == "external_session_status"
+        )
+        for rescan in state.interaction_rescans:
+            rescan.cancel()

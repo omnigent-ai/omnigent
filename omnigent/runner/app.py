@@ -10476,6 +10476,8 @@ def create_runner_app(
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
+                # agy consumes the denied tool result and continues its own turn.
+                and _session_harness_name(conversation_id) != "antigravity-native"
                 and (
                     runner_owned_approval
                     or not (pi_dialog or claude_mcp_form or codex_hook_review)
