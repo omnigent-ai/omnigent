@@ -110,6 +110,10 @@ def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
 
 
+def test_claude_sdk_resumes_warm_like_claude_native() -> None:
+    assert harness_capabilities()["claude-sdk"].resume is Resume.WARM_REATTACH
+
+
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
     # The harness bench live-probes these four and declares them SUPPORTED for
     # interrupt + streaming; the capability declaration must match so the bench

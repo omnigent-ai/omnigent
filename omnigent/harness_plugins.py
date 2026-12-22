@@ -610,7 +610,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
     "claude-sdk": _C(
         _IM.SDK_IN_PROCESS,
         _EL.NONE,
-        _RS.COLD_ONLY,
+        # Resumes its Claude Code session while history matches; otherwise replays.
+        _RS.WARM_REATTACH,
         _EF.ANTHROPIC,
         _MF.CLAUDE,
         _AU.OMNIGENT_CREDENTIAL,
