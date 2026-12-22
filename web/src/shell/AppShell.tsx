@@ -3816,7 +3816,6 @@ function AppShellImpl() {
                 )}
                 style={
                   {
-                    "--workspace-panel-offset": headerRightOffset,
                     "--omnigent-header-height": headerClearanceHidden ? "0px" : undefined,
                   } as CSSProperties
                 }
@@ -3849,6 +3848,7 @@ function AppShellImpl() {
                     subAgentName={header.activeSession?.subAgentName ?? null}
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
+                    workspacePanelOffset={headerRightOffset}
                     // The switch reads the routed session's view, so it waits for the route.
                     viewToggleHidden={columnPending}
                     workingDirectory={
