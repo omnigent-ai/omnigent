@@ -1,4 +1,4 @@
-"""Integration test: full-text search works on the Cloudflare D1 dialect.
+"""Integration tests: full-text search and binary ids work on the Cloudflare D1 dialect.
 
 D1 is SQLite served over an HTTP REST API. The third-party `cloudflare_d1`
 SQLAlchemy dialect POSTs every statement to ``{base}/raw``. Here we mock that
@@ -18,9 +18,11 @@ import sqlite3
 import httpx
 import pytest
 import respx
+import sqlalchemy as sa
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import Uuid16
 from omnigent.db.utils import (
     _FTS_TABLE,
     _supports_fts5,
@@ -124,3 +126,13 @@ def test_fts_lifecycle_on_d1(d1_engine):
     with d1_engine.connect() as conn:
         remaining = conn.execute(text(f"SELECT count(*) FROM {_FTS_TABLE}")).scalar()
     assert remaining == 0
+
+
+def test_uuid16_id_reads_back_as_hex_on_d1(d1_engine):
+    """D1 stores binary ids as base64 text; reads must return the hex id that was written."""
+    ids = sa.Table("d1_ids", sa.MetaData(), sa.Column("id", Uuid16(), primary_key=True))
+    ids.create(d1_engine)
+    written_id = "2f62c1da9ea045dead1fe2460a94614b"
+    with d1_engine.begin() as conn:
+        conn.execute(ids.insert().values(id=written_id))
+        assert conn.execute(sa.select(ids.c.id)).scalar_one() == written_id
