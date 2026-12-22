@@ -41,6 +41,11 @@ import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
+import {
+  FactoryCardPinsContext,
+  PinnedFactoryCards,
+  useFactoryCardPins,
+} from "@/components/blocks/FactoryCardPins";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -361,6 +366,7 @@ function TranscriptImpl({
   ]);
 
   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
+  const factoryPins = useFactoryCardPins(blocks, conversationId);
   const hideSessionMessages = usePeerSessionMessageDisplay() === "hide";
   const streamBubbles = useMemo(
     () =>
@@ -577,19 +583,23 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <VirtualBubbleList
-                  bubbles={display.streamBubbles}
-                  scrollEl={scroller?.el ?? null}
-                  lastAssistantIndex={lastAssistantIndex}
-                  showsWorking={display.showsWorking}
-                  sessionIdle={sessionStatus === "idle"}
-                  conversationId={display.conversationId}
-                  hasTasks={display.hasTasks}
-                  loadingMoreHistory={display.loadingMoreHistory}
-                  disableVirtualization={disableVirtualization}
-                  messageId={messageId}
-                  onGeometryChange={onGeometryChange}
-                />
+                <FactoryCardPinsContext.Provider value={factoryPins}>
+                  <VirtualBubbleList
+                    bubbles={display.streamBubbles}
+                    scrollEl={scroller?.el ?? null}
+                    lastAssistantIndex={lastAssistantIndex}
+                    showsWorking={display.showsWorking}
+                    sessionIdle={sessionStatus === "idle"}
+                    conversationId={display.conversationId}
+                    hasTasks={display.hasTasks}
+                    loadingMoreHistory={display.loadingMoreHistory}
+                    disableVirtualization={disableVirtualization}
+                    messageId={messageId}
+                    onGeometryChange={onGeometryChange}
+                  />
+                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                  <PinnedFactoryCards pins={factoryPins} />
+                </FactoryCardPinsContext.Provider>
                 {/* Pending elicitation cards, floated to the bottom of the chat
                 so an outstanding question stays in view. Newest renders last,
                 nearest the composer. Above the Working… indicator. */}

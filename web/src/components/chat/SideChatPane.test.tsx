@@ -36,6 +36,7 @@ import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
+import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import type * as ChatStoreModule from "@/store/chatStore";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as PermissionsModule from "@/hooks/usePermissions";
@@ -4455,5 +4456,87 @@ describe("side-chat Factory question tray", () => {
     renderLead(options);
     expect(tray()).toBeNull();
     expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+});
+
+describe("the Factory cards a role's newest reply pins", () => {
+  const project = "0123456789abcdef0123456789abcdef";
+  const proposal = "a".repeat(32);
+
+  it.each([
+    ["pins its waiting mandate proposal at the end", false],
+    ["pins nothing in a composer-only pane", true],
+  ])("%s", async (_case, composerOnly) => {
+    mockSession.labels = { "omnigent.project_identity_id": "orchestrator" };
+    mockSession.snapshot = { projectId: project };
+    queryClient.setQueryData(["projects"], [{ id: project, name: "Payments" }]);
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        requests.push(path);
+        if (path === `/v1/projects/${project}/factory`)
+          return Response.json({
+            project_id: project,
+            enabled: true,
+            beta_available: true,
+            mandate: "",
+            stages: { stages: [{ id: "open", name: "Open" }] },
+            permission_level: LEVEL_MANAGE,
+          });
+        if (path === `/v1/projects/${project}/factory/mandate-proposals`)
+          return Response.json({
+            items: [{ id: proposal, text: "## Goals", source_session_id: childId, updated_at: 1 }],
+            next_cursor: null,
+          });
+        throw new Error(`Unexpected request: ${path}`);
+      }),
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    conversationRegistry.acquire(childId).setState({
+      sessionStatus: "idle",
+      blocks: itemsToBlocks([
+        {
+          id: "ask",
+          response_id: "turn",
+          type: "message",
+          role: "user",
+          status: "completed",
+          content: [{ type: "input_text", text: "Draft my mandate" }],
+        },
+        {
+          id: "draft",
+          response_id: "turn",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: `Review it:\n\n\`\`\`factory-mandate-proposal\n{"id": "${proposal}"}\n\`\`\``,
+            },
+          ],
+        },
+      ]),
+    });
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <MemoryRouter>
+          <SideChatPane childId={childId} fullSession composerOnly={composerOnly} />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    if (composerOnly) {
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      expect(requests).not.toContain(`/v1/projects/${project}/factory/mandate-proposals`);
+      expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+      return;
+    }
+    const tray = await screen.findByTestId("pinned-factory-cards");
+    expect(await within(tray).findByText("· Waiting for review")).toBeInTheDocument();
+    expect(screen.getByTestId("pinned-card-stub")).toHaveTextContent("Mandate proposal");
   });
 });

@@ -2,9 +2,10 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // The "team is ready" card a Lead's `factory-team` block renders as. The block names roles by
 // id; their names, avatars, harnesses and state come from the project's current team.
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { ChevronRightIcon, UsersIcon } from "lucide-react";
+import { ChevronRightIcon, UsersIcon, XIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { Button } from "@/components/ui/button";
 import { sessionQueryOptions } from "@/hooks/useSession";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import type { TeamFence } from "@/lib/factoryFences";
@@ -47,7 +48,16 @@ function projectLink(project: FactoryTeamCardProject, search: (base: URLSearchPa
  * The team card for a `factory-team` block in the shown role session's reply. With Factory
  * off, or outside a role's session, `useFenceCardProject` reads nothing and it stays code.
  */
-export function FactoryTeamCard({ fence, fallback }: { fence: TeamFence; fallback: ReactNode }) {
+export function FactoryTeamCard({
+  fence,
+  fallback,
+  onUnpin,
+}: {
+  fence: TeamFence;
+  fallback: ReactNode;
+  /** Unpins the card from above the composer; only a pinned card has it. */
+  onUnpin?: () => void;
+}) {
   const project = useFenceCardProject();
   const settings = project.settings.data;
   // Rows open the Rules view's team editor, which only beta projects have.
@@ -64,7 +74,9 @@ export function FactoryTeamCard({ fence, fallback }: { fence: TeamFence; fallbac
           chatSessionId: project.sessionId,
         }
       : null;
-  return <FactoryTeamCardView fence={fence} project={shown} fallback={fallback} />;
+  return (
+    <FactoryTeamCardView fence={fence} project={shown} fallback={fallback} onUnpin={onUnpin} />
+  );
 }
 
 /**
@@ -75,10 +87,12 @@ export function FactoryTeamCardView({
   fence,
   project,
   fallback,
+  onUnpin,
 }: {
   fence: Pick<TeamFence, "title" | "roles">;
   project: FactoryTeamCardProject | null | "loading";
   fallback: ReactNode;
+  onUnpin?: () => void;
 }) {
   const ready = project !== null && project !== "loading" ? project : null;
   // The same roster query as the board and Team panel, so the card shows the current team.
@@ -111,7 +125,11 @@ export function FactoryTeamCardView({
   if (ready === null || team.data === undefined || rows.length !== fence.roles.length)
     return fallback;
   return (
-    <TeamCardFrame title={title} status={rows.length === 1 ? "1 role" : `${rows.length} roles`}>
+    <TeamCardFrame
+      title={title}
+      status={rows.length === 1 ? "1 role" : `${rows.length} roles`}
+      onUnpin={onUnpin}
+    >
       {/* Not ul/li: the chat's markdown list styles would indent each row. */}
       <div
         role="list"
@@ -142,10 +160,12 @@ export function FactoryTeamCardView({
 function TeamCardFrame({
   title,
   status,
+  onUnpin,
   children,
 }: {
   title: string;
   status: string;
+  onUnpin?: () => void;
   children?: ReactNode;
 }) {
   return (
@@ -162,6 +182,17 @@ function TeamCardFrame({
         <UsersIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <span className="font-medium">{title}</span>
         <span className="text-muted-foreground">· {status}</span>
+        {onUnpin && (
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="-my-1 ml-auto size-6 text-muted-foreground"
+            aria-label="Unpin the team card"
+            onClick={onUnpin}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        )}
       </div>
       {children}
     </section>

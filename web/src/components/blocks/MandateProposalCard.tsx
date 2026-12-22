@@ -3,7 +3,7 @@
 // the proposal from the session's own project by id; it never trusts text in the reply.
 
 import { type ReactNode, useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckIcon, ChevronRightIcon, CopyIcon, ScrollTextIcon } from "lucide-react";
 import { FenceCardContext } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
@@ -53,6 +53,21 @@ const STATUS_LABEL: Record<CardState, string> = {
   gone: "No longer waiting",
 };
 
+/** *projectId*'s waiting proposals, as every chat card and pin reads them; `null` reads none. */
+export function mandateProposalsQuery(projectId: string | null) {
+  return queryOptions({
+    // The ⋯ menu's count reads the same list, so the card and the count agree.
+    queryKey: factoryKeys.mandateProposals(projectId ?? ""),
+    queryFn: () => listMandateProposals(projectId!),
+    enabled: projectId !== null,
+    staleTime: 30_000,
+    // Away from the project page nothing else re-reads it, so coming back to the chat does:
+    // another viewer's outcome or a newer proposal shows without a reload.
+    refetchOnWindowFocus: true,
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
+  });
+}
+
 export function MandateProposalCard({
   proposalId,
   fallback,
@@ -70,17 +85,7 @@ export function MandateProposalCard({
   } = useFenceCardProject();
   const known = settings.data?.enabled === true && settings.data.beta_available === true;
   const tracked = known && projectId !== null ? projectId : null;
-  const proposals = useQuery({
-    // The ⋯ menu's count reads the same list, so the card and the count agree.
-    queryKey: factoryKeys.mandateProposals(tracked ?? ""),
-    queryFn: () => listMandateProposals(tracked!),
-    enabled: tracked !== null,
-    staleTime: 30_000,
-    // Away from the project page nothing else re-reads it, so coming back to the chat does:
-    // another viewer's outcome or a newer proposal shows without a reload.
-    refetchOnWindowFocus: true,
-    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
-  });
+  const proposals = useQuery(mandateProposalsQuery(tracked));
   const listed = proposals.data?.items.find((item) => item.id === proposalId);
   // An older server still lists one its session replaced; the list sets it apart.
   const listedReplaced = proposals.data?.replaced?.find((item) => item.id === proposalId);

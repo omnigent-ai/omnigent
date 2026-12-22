@@ -40,6 +40,7 @@ import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
 import { renderFactoryFenceCard } from "./factoryFenceCards";
 import { FactoryReplyItemContext, FactoryReplyTextContext } from "@/lib/factoryQuestionAnswer";
+import { FenceTextItemContext } from "./FactoryCardPins";
 import { FenceCardContext } from "@/components/ai-elements/message";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
@@ -921,20 +922,22 @@ function renderItem(
           <FenceCardContext.Provider value={renderFactoryFenceCard}>
             <FactoryReplyTextContext.Provider value={item.text}>
               <FactoryReplyItemContext.Provider value={item.itemId}>
-                <FilePathAwareMessageResponse
-                  className="chat-markdown text-message"
-                  allowWorkspaceImages
-                  allowShellCommands
-                  allowCharts
-                  mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
-                  isStreaming={isTextStreaming}
-                  linkPullRequestRefs
-                  // Harnesses like Claude Code emit terminal-style bullets (• lines)
-                  // with single newlines; keep those lines from merging into a paragraph.
-                  breaks
-                >
-                  {item.text}
-                </FilePathAwareMessageResponse>
+                <FenceTextItemContext.Provider value={item.itemId}>
+                  <FilePathAwareMessageResponse
+                    className="chat-markdown text-message"
+                    allowWorkspaceImages
+                    allowShellCommands
+                    allowCharts
+                    mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
+                    isStreaming={isTextStreaming}
+                    linkPullRequestRefs
+                    // Harnesses like Claude Code emit terminal-style bullets (• lines)
+                    // with single newlines; keep those lines from merging into a paragraph.
+                    breaks
+                  >
+                    {item.text}
+                  </FilePathAwareMessageResponse>
+                </FenceTextItemContext.Provider>
               </FactoryReplyItemContext.Provider>
             </FactoryReplyTextContext.Provider>
           </FenceCardContext.Provider>

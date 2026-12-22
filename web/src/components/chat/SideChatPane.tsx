@@ -2,6 +2,11 @@ import { isTempConvId } from "@/lib/tempConversationId";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
+import {
+  FactoryCardPinsContext,
+  PinnedFactoryCards,
+  useFactoryCardPins,
+} from "@/components/blocks/FactoryCardPins";
 import { SideChatSettings } from "./SideChatSettings";
 import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
@@ -529,6 +534,8 @@ export function SideChatPane({
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
+  // A composer-only pane shows no transcript to pin cards in.
+  const factoryPins = useFactoryCardPins(visibleBlocks, pending || composerOnly ? null : childId);
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const allQueuedMessages = useChatStore((s) => s.queuedMessages);
   // From the blocks the pane shows, so a fork's copied or inherited history never opens one.
@@ -807,15 +814,19 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                {bubbles.map((bubble, index) => (
-                  <BubbleView
-                    key={bubbleKey(bubble)}
-                    bubble={bubble}
-                    isLastAssistant={index === lastAssistantIndex}
-                    showsWorking={showsWorking}
-                    recoveryDisabled={readOnly}
-                  />
-                ))}
+                <FactoryCardPinsContext.Provider value={factoryPins}>
+                  {bubbles.map((bubble, index) => (
+                    <BubbleView
+                      key={bubbleKey(bubble)}
+                      bubble={bubble}
+                      isLastAssistant={index === lastAssistantIndex}
+                      showsWorking={showsWorking}
+                      recoveryDisabled={readOnly}
+                    />
+                  ))}
+                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                  <PinnedFactoryCards pins={factoryPins} />
+                </FactoryCardPinsContext.Provider>
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (

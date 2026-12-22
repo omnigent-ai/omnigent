@@ -1,0 +1,311 @@
+// Guards the cards a Factory role's newest reply pins at the end of its chat, and their stubs.
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import type { AnyBlock, BlockContext } from "@/lib/blocks";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { factoryKeys } from "@/lib/factoryApi";
+import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
+import type { RenderItem } from "@/lib/renderItems";
+import { BlockRenderer } from "./BlockRenderer";
+import { FactoryCardPinsContext, PinnedFactoryCards, useFactoryCardPins } from "./FactoryCardPins";
+
+const PROJECT_ID = "0123456789abcdef0123456789abcdef";
+const PROJECT = `/v1/projects/${PROJECT_ID}`;
+const SESSION = "lead-session-42";
+const PROPOSAL = "a".repeat(32);
+const NEWER = "b".repeat(32);
+const ENGINEER = "c".repeat(32);
+
+const ctx = (itemId: string): BlockContext => ({
+  agent: null,
+  depth: 0,
+  turn: 1,
+  timestamp: 0,
+  responseId: "r1",
+  itemId,
+});
+const said = (itemId: string): AnyBlock => ({
+  type: "user_message",
+  ctx: ctx(itemId),
+  content: [{ type: "input_text", text: "Set up my project" }],
+});
+const replied = (itemId: string, fullText: string): AnyBlock => ({
+  type: "text_done",
+  ctx: ctx(itemId),
+  fullText,
+  hasCodeBlocks: true,
+});
+const fence = (language: string, body: unknown) =>
+  `\`\`\`${language}\n${JSON.stringify(body)}\n\`\`\``;
+const proposalText = (id = PROPOSAL) =>
+  `Review my draft:\n\n${fence("factory-mandate-proposal", { id })}`;
+const teamText = () =>
+  `Here's your team:\n\n${fence("factory-team", {
+    title: "Your team",
+    roles: [
+      { id: "orchestrator", summary: "Coordinates the project" },
+      { id: ENGINEER, summary: "Builds the interface" },
+    ],
+  })}`;
+
+/** Serves the project's settings, roster and waiting proposals; accepts and dismisses them. */
+function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL] } = {}) {
+  const state = {
+    pending: [...pending],
+    outcomes: new Map<string, string>(),
+    requests: [] as string[],
+  };
+  const proposals = `${PROJECT}/factory/mandate-proposals`;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method ?? "GET";
+      state.requests.push(`${method} ${url.pathname}`);
+      const json = (value: unknown, status = 200) => Response.json(value, { status });
+      if (url.pathname === `${PROJECT}/factory`)
+        return json({
+          project_id: PROJECT_ID,
+          enabled: true,
+          beta_available: true,
+          mandate: "## Goals\nShip weekly.",
+          stages: { stages: [{ id: "open", name: "Open" }] },
+          permission_level: level,
+        });
+      if (url.pathname === "/v1/factory/shared-projects")
+        return json({ data: [{ id: PROJECT_ID, name: "Payments" }], next_cursor: null });
+      if (url.pathname === `${PROJECT}/identities`)
+        return json({
+          data: [
+            { id: "orchestrator", name: "Otto", is_lead: true },
+            { id: ENGINEER, name: "Frontend Engineer", is_lead: false },
+          ].map((role) => ({
+            ...role,
+            instructions: "",
+            session_overrides: {},
+            active_session_id: null,
+            created_by_session_id: null,
+            router: false,
+            reviewer: false,
+            retired: null,
+          })),
+          next_cursor: null,
+          router_identity_id: null,
+        });
+      if (url.pathname === proposals)
+        return json({
+          items: state.pending.map((id, index) => ({
+            id,
+            text: "## Goals\nShip daily.",
+            source_session_id: SESSION,
+            updated_at: index + 1,
+          })),
+          next_cursor: null,
+        });
+      const action = new RegExp(`^${proposals}/([^/]+)(?:/(accept|dismiss))?$`).exec(url.pathname);
+      if (action) {
+        const [, id, verb] = action;
+        if (verb === undefined) {
+          const outcome = state.outcomes.get(id!);
+          return outcome
+            ? json({ id, state: outcome, text: "## Goals\nShip daily." })
+            : json({ error: { code: "not_found", message: "Not found" } }, 404);
+        }
+        state.pending = state.pending.filter((item) => item !== id);
+        state.outcomes.set(id!, verb === "accept" ? "accepted" : "dismissed");
+        return json(verb === "accept" ? { accepted: true } : { dismissed: true });
+      }
+      throw new Error(`Unexpected request: ${method} ${url.pathname}`);
+    }),
+  );
+  return state;
+}
+
+/** The reply items a transcript renders from *blocks*: one per text block. */
+function itemsOf(blocks: AnyBlock[]): RenderItem[] {
+  return blocks.flatMap((block): RenderItem[] =>
+    block.type === "text_done"
+      ? [{ kind: "text", itemId: block.ctx.itemId, text: block.fullText, final: true }]
+      : [],
+  );
+}
+
+/** A chat as the transcript shows it: its replies, then what the newest one pins. */
+function Chat({ blocks }: { blocks: AnyBlock[] }) {
+  const pins = useFactoryCardPins(blocks, SESSION);
+  return (
+    <FactoryCardPinsContext.Provider value={pins}>
+      <BlockRenderer items={itemsOf(blocks)} sessionStatus="idle" />
+      <PinnedFactoryCards pins={pins} />
+    </FactoryCardPinsContext.Provider>
+  );
+}
+
+function renderChat(blocks: AnyBlock[], { factory = true, owned = true } = {}) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+  });
+  client.setQueryData(["session", SESSION], {
+    projectId: PROJECT_ID,
+    labels: { "omnigent.project_identity_id": "orchestrator" },
+  });
+  // The viewer's own projects; a project shared with them is named from the shared list.
+  client.setQueryData(["projects"], owned ? [{ id: PROJECT_ID, name: "Payments" }] : []);
+  const wrap = (shown: AnyBlock[]) => (
+    <QueryClientProvider client={client}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+        <MemoryRouter>
+          <ConversationScopeContext.Provider value={SESSION}>
+            <Chat blocks={shown} />
+          </ConversationScopeContext.Provider>
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>
+  );
+  const view = render(wrap(blocks));
+  return { client, view, rerender: (next: AnyBlock[]) => view.rerender(wrap(next)) };
+}
+
+const pinned = () => screen.findByTestId("pinned-factory-cards");
+/** Waits until no read is out, so nothing is left that could still pin a card. */
+const settled = (client: QueryClient) => waitFor(() => expect(client.isFetching()).toBe(0));
+const stubs = () => screen.queryAllByTestId("pinned-card-stub").map((stub) => stub.textContent);
+const proposalCard = (scope: HTMLElement) =>
+  within(scope).getByRole("region", { name: "Mandate proposal" });
+
+beforeEach(() => window.localStorage.clear());
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("the pinned Factory cards", () => {
+  it("pin a waiting proposal above the team, with only the cards' names left in the reply", async () => {
+    serve();
+    renderChat([said("u1"), replied("t1", proposalText()), replied("t2", teamText())]);
+    const tray = await pinned();
+    const team = await within(tray).findByRole("region", { name: "Your team" });
+    await within(proposalCard(tray)).findByText("· Waiting for review");
+    expect(proposalCard(tray).compareDocumentPosition(team)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(stubs()).toEqual([
+      "Mandate proposal, pinned at the end of the chat",
+      "Team, pinned at the end of the chat",
+    ]);
+    // Only the team card can be unpinned.
+    expect(within(proposalCard(tray)).queryByRole("button", { name: /unpin/i })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Unpin the team card" })).toHaveLength(1);
+  });
+
+  it.each([
+    ["Accept", "Accepted"],
+    ["Dismiss", "Dismissed"],
+  ])("unpin a proposal once %sed there, showing it in the reply again", async (button, status) => {
+    serve();
+    renderChat([said("u1"), replied("t1", proposalText())]);
+    const tray = await pinned();
+    fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: button }));
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(stubs()).toEqual([]);
+    expect(await screen.findByText(`· ${status}`)).toBeInTheDocument();
+  });
+
+  it("unpin a proposal a newer one replaced", async () => {
+    const server = serve();
+    const { client } = renderChat([said("u1"), replied("t1", proposalText())]);
+    await pinned();
+    server.pending = [NEWER];
+    server.outcomes.set(PROPOSAL, "replaced");
+    await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(stubs()).toEqual([]);
+    expect(await screen.findByText("· Replaced by a newer proposal")).toBeInTheDocument();
+  });
+
+  it("unpin the team card with its X, remembered in this browser", async () => {
+    serve({ pending: [] });
+    const blocks = [said("u1"), replied("t1", teamText())];
+    const first = renderChat(blocks);
+    fireEvent.click(await screen.findByRole("button", { name: "Unpin the team card" }));
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(stubs()).toEqual([]);
+    expect(screen.getByRole("region", { name: "Your team" })).toBeInTheDocument();
+    first.view.unmount();
+
+    renderChat(blocks);
+    expect(await screen.findByRole("region", { name: "Your team" })).toBeInTheDocument();
+    expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Unpin the team card" })).toBeNull();
+  });
+
+  it("unpin the team card for the page when storage refuses, as in a host page's frame", async () => {
+    serve({ pending: [] });
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    renderChat([said("u1"), replied("t1", teamText())]);
+    fireEvent.click(await screen.findByRole("button", { name: "Unpin the team card" }));
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(screen.getByRole("region", { name: "Your team" })).toBeInTheDocument();
+  });
+
+  it("leave an older reply's cards in place", async () => {
+    serve();
+    const { client } = renderChat([
+      said("u1"),
+      replied("t1", proposalText()),
+      said("u2"),
+      replied("t2", "Done."),
+    ]);
+    expect(await screen.findByText("· Waiting for review")).toBeInTheDocument();
+    await settled(client);
+    expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+    expect(stubs()).toEqual([]);
+  });
+
+  it("move when a new reply arrives", async () => {
+    serve();
+    const { client, rerender } = renderChat([said("u1"), replied("t1", proposalText())]);
+    await pinned();
+    rerender([said("u1"), replied("t1", proposalText()), said("u2")]);
+    expect(await screen.findByText("· Waiting for review")).toBeInTheDocument();
+    await settled(client);
+    expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+    expect(stubs()).toEqual([]);
+  });
+
+  it("don't pin for a viewer who can't manage the project", async () => {
+    serve({ level: LEVEL_EDIT });
+    const { client } = renderChat(
+      [said("u1"), replied("t1", proposalText()), replied("t2", teamText())],
+      { owned: false },
+    );
+    expect(await screen.findByText("· Waiting for review")).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: "Your team" })).toBeInTheDocument();
+    await settled(client);
+    expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+    expect(stubs()).toEqual([]);
+  });
+
+  it("read nothing with Factory off", async () => {
+    const server = serve();
+    const { client, view } = renderChat([said("u1"), replied("t1", proposalText())], {
+      factory: false,
+    });
+    await waitFor(() =>
+      expect(view.container.querySelectorAll(".chat-code-block")).toHaveLength(1),
+    );
+    await settled(client);
+    expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+    expect(server.requests).toEqual([]);
+  });
+});
