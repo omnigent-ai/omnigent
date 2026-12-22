@@ -487,7 +487,7 @@ describe("ChatHeader — conversation breadcrumb", () => {
         );
     },
   );
-  it("keeps the phone header group visible when View board is its only control", () => {
+  it("counts links when the phone header group decides whether to hide", () => {
     isMobileMock.mockReturnValue(true);
     render(
       <MemoryRouter>
@@ -503,9 +503,8 @@ describe("ChatHeader — conversation breadcrumb", () => {
     const group = viewBoard.closest<HTMLElement>("[data-mobile-header-group]")!;
     expect(within(group).queryByRole("button")).toBeNull();
     expect(within(group).getAllByRole("link")).toEqual([viewBoard]);
+    // jsdom can't evaluate :has(), so pin the selector rather than rendered visibility.
     expect(group).toHaveClass("[&:not(:has(button,a))]:hidden");
-    expect(group).toBeVisible();
-    expect(viewBoard).toBeVisible();
   });
   it.each([
     { factoryAvailable: true, projectLinkTo: undefined },
