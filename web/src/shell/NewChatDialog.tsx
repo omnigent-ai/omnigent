@@ -7303,6 +7303,10 @@ function NewChatLandingContent({
         if (mcpServicesForLaunch.length) {
           metadata.mcp_registry_services = mcpServicesForLaunch;
         }
+        // An unflagged Genie session runs with full access, so the pick rides the bundle too.
+        if (geniePermissionPickable && !smartRoutingHarnessSelected) {
+          metadata.terminal_launch_args = genieLaunchArgs(approvalMode);
+        }
         // A config-seeded workspace is omitted on a `project_id` create so the
         // server default-fills it (same field semantics as the JSON path).
         if (

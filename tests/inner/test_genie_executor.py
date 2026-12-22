@@ -810,16 +810,24 @@ class TestModeFollowsTheAdminPolicy:
         assert params["sandbox"] == "workspace-write"
         assert params["approvalPolicy"] == "untrusted"
 
-    async def test_the_outer_sandbox_keeps_on_request_when_the_policy_forbids_untrusted(
-        self,
+    @pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
+    @pytest.mark.parametrize(
+        "policies",
+        # on-request asks almost nothing without the inner sandbox, and a policy that
+        # allows only it leaves Genie its own default, which is no safer.
+        [["on-request"], ["on-request", "never"]],
+    )
+    async def test_the_outer_sandbox_refuses_to_start_a_mode_that_asks_without_untrusted(
+        self, mode: str, policies: list[str]
     ) -> None:
-        params, _ = await TestPermissionModeThreadStart._thread_start_params(
-            "ask-for-approval",
-            contained=True,
-            requirements={"allowedApprovalPolicies": ["on-request"]},
+        ex = _genie_executor(permission_mode=mode)
+        session = TestAutoReviewCache._session_whose_check(
+            _reviewer_served, requirements={"allowedApprovalPolicies": policies}
         )
-        assert params["approvalPolicy"] == "on-request"
-        assert params["sandbox"] == "danger-full-access"
+        session._containment_confirmed = True
+
+        with pytest.raises(RuntimeError, match="can't ask before commands"):
+            await ex._thread_start_permissions(session)
 
     @pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
     async def test_a_mode_the_policy_allows_is_sent_as_is(self, mode: str) -> None:
@@ -864,6 +872,11 @@ class TestModeFollowsTheAdminPolicy:
         assert params == {"sandbox": "danger-full-access", "approvalPolicy": "never"}
 
 
+async def _reviewer_served(*_args: Any) -> dict[str, Any]:
+    """The reviewer check's answer when the workspace serves Genie's reviewer model."""
+    return {"result": {"autoReviewAvailable": True}}
+
+
 async def _no_reviewer_served(*_args: Any) -> dict[str, Any]:
     """The reviewer check's answer when the workspace doesn't serve Genie's reviewer model."""
     return {"result": {"autoReviewAvailable": False}}
@@ -893,12 +906,6 @@ class TestUnattendedApproveForMe:
         [
             # Without the inner sandbox, never would run every command unreviewed.
             pytest.param(True, None, {"approvalPolicy": "untrusted"}, id="contained"),
-            pytest.param(
-                True,
-                {"allowedApprovalPolicies": ["on-request", "never"]},
-                {"approvalPolicy": "on-request"},
-                id="contained-without-untrusted",
-            ),
             # The policy rules out never, so the policy's own approvals stand.
             pytest.param(False, _FORCES_APPROVAL, {"approvalPolicy": None}, id="forbids-never"),
         ],
@@ -936,15 +943,17 @@ class TestUnattendedApproveForMe:
         assert result.action == "decline"
         assert not shown, "an approval nobody can answer was shown to wait for a person"
 
-    async def test_a_session_that_can_neither_refuse_nor_ask_does_not_start(self) -> None:
+    @pytest.mark.parametrize("policies", [["never"], ["on-request", "never"]])
+    async def test_a_contained_session_that_cannot_ask_before_commands_does_not_start(
+        self, policies: list[str]
+    ) -> None:
         ex = _genie_executor(permission_mode="approve-for-me", unattended=True)
         session = TestAutoReviewCache._session_whose_check(
-            _no_reviewer_served,
-            requirements={"allowedApprovalPolicies": ["never"]},
+            _no_reviewer_served, requirements={"allowedApprovalPolicies": policies}
         )
         session._containment_confirmed = True
 
-        with pytest.raises(RuntimeError, match="can't refuse unreviewed commands"):
+        with pytest.raises(RuntimeError, match="can't ask before commands"):
             await ex._thread_start_permissions(session)
 
     async def test_an_attended_session_still_shows_its_approvals(self) -> None:

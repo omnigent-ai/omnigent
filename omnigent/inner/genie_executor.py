@@ -312,8 +312,8 @@ class GenieExecutor(CodexExecutor):
         enforces it, and otherwise every approval Genie asks for is declined. What Genie's
         admin policy disallows is narrowed or left to Genie (:func:`_within_admin_policy`).
 
-        :raises RuntimeError: When an unattended session can neither use ``never`` nor have
-            Genie ask, so nothing would stop an unreviewed command.
+        :raises RuntimeError: When a mode that asks runs under Omnigent's sandbox with full
+            access and the admin policy forbids ``untrusted``, so commands would go unreviewed.
         """
         self._declines_approvals = False
         settings = dict(self._permission_settings)
@@ -343,21 +343,20 @@ class GenieExecutor(CodexExecutor):
             if sandboxes is None or "danger-full-access" in sandboxes:
                 permitted["sandbox"] = "danger-full-access"
             policies = allowed.get("approvalPolicy")
-            if self._declines_approvals and permitted.get("approvalPolicy") == "never":
-                # Without the inner sandbox, never would run every command unreviewed.
-                # Genie asks instead, and the relay declines.
-                asking = [
-                    policy
-                    for policy in ("untrusted", "on-request")
-                    if policies is None or policy in policies
-                ]
-                if not asking:
+            asks = (
+                self._declines_approvals or self._permission_settings["approvalPolicy"] != "never"
+            )
+            if permitted["sandbox"] == "danger-full-access" and asks:
+                # With no inner sandbox, only untrusted asks before each command: on-request
+                # or the policy's own default would run them unreviewed. The relay declines
+                # what nobody can review.
+                if policies is not None and "untrusted" not in policies:
                     raise RuntimeError(
-                        "Genie can't refuse unreviewed commands in this automation: no reviewer "
-                        "is available and the admin policy doesn't let Genie ask"
+                        "Genie can't ask before commands under Omnigent's sandbox: the admin "
+                        "policy doesn't allow the untrusted approval policy"
                     )
-                permitted["approvalPolicy"] = asking[0]
-            if permitted.get("approvalPolicy") == "on-request" and (
+                permitted["approvalPolicy"] = "untrusted"
+            elif permitted.get("approvalPolicy") == "on-request" and (
                 policies is None or "untrusted" in policies
             ):
                 permitted["approvalPolicy"] = "untrusted"

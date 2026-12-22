@@ -7198,6 +7198,22 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
 
 
 @pytest.mark.parametrize(
+    ("harness", "expected"), [("genie", "full-access"), ("codex-native", None), (None, None)]
+)
+def test_a_harness_the_caller_resolved_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, harness: str | None, expected: str | None
+) -> None:
+    """An unflagged session's mode depends on its harness; a caller that has it skips the read."""
+    agent_store = Mock()
+    agent_store.get.side_effect = AssertionError("the session's agent was read again")
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", agent_store)
+    conv = _FakeConversation(id="conv-1", agent_id="ag_1", terminal_launch_args=None)
+
+    assert fire_mod.session_approval_skipping_mode(conv, harness=harness) == expected
+    agent_store.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
     ("launch_args", "harness_override", "refused"),
     [
         # An unflagged Genie session runs with full access, so an asking automation is refused.

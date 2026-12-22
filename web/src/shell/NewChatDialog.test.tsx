@@ -11853,6 +11853,46 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     await waitFor(() => expect(screen.queryByTestId("create-agent-dialog")).toBeNull());
   }
 
+  it("sends a pending custom Genie agent's mode with its bundle", async () => {
+    // An unflagged Genie session runs with full access, so the pick must reach the create.
+    const agentLabels = await import("@/lib/agentLabels");
+    const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      genie: "Genie",
+    });
+    onTestFinished(() => catalog.mockRestore());
+    // jsdom can't gzip, so only the bundle bytes are stubbed; the create request is real.
+    const agentBundle = await import("@/lib/agentBundle");
+    const build = vi
+      .spyOn(agentBundle, "buildAgentBundle")
+      .mockResolvedValue(new File(["x"], "bundle.tar.gz"));
+    onTestFinished(() => build.mockRestore());
+    mockHosts([genieModesHost()]);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new", agent_id: "ag_new" }),
+    } as unknown as Response);
+    renderLanding({ managed_sandboxes_enabled: true });
+    await createAndSelectPendingAgentOnHost("Genie");
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-permission-chip"), { button: 0 });
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Ask for approval/ }));
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "review the release notes" },
+    });
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() =>
+      expect(authenticatedFetchMock.mock.calls.some(([url]) => url === "/v1/sessions")).toBe(true),
+    );
+    const [, init] = authenticatedFetchMock.mock.calls.find(([url]) => url === "/v1/sessions")!;
+    const form = (init as RequestInit).body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(JSON.parse(form.get("metadata") as string).terminal_launch_args).toEqual([
+      "--genie-permission-mode",
+      "ask-for-approval",
+    ]);
+  });
+
   it("disables Plan for pending custom Codex agents and drops them on a sandbox switch", async () => {
     const agentLabels = await import("@/lib/agentLabels");
     const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
