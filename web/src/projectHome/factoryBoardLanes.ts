@@ -50,7 +50,7 @@ function storageKey(kind: string, projectId: string): string {
   return `omnigent.factoryBoard.${kind}.${projectId}`;
 }
 
-function readJson<T>(key: string, fallback: T): T {
+export function readJson<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
     return raw === null ? fallback : (JSON.parse(raw) as T);
@@ -60,7 +60,7 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown) {
+export function writeJson(key: string, value: unknown) {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {

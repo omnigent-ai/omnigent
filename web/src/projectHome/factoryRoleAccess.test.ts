@@ -7,7 +7,6 @@ import {
   listIdentities,
 } from "@/lib/factoryApi";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
-import { spendKeys } from "@/lib/factorySpendApi";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { currentWorkspaceAuthGeneration } from "@/lib/workspaceDraftOwner";
@@ -36,6 +35,11 @@ beforeEach(() => {
   vi.mocked(currentWorkspaceAuthGeneration).mockReturnValue(++generation);
 });
 
+const alternateIdentityKeys = {
+  root: (projectId: string) => ["factory", projectId, "alternate-identities"] as const,
+  names: (projectId: string) => [...alternateIdentityKeys.root(projectId), "names"] as const,
+};
+
 const snapshots = {
   settings: { enabled: true },
   identities: { data: [{ id: "role", name: "Reviewer" }], next_cursor: null },
@@ -44,7 +48,7 @@ const readers = { settings: getFactorySettings, identities: listIdentities };
 
 describe.each(["settings", "identities"] as const)("Factory %s role access", (resource) => {
   const otherResource = resource === "settings" ? "identities" : "settings";
-  const alternateKey = resource === "settings" ? factoryKeys.optIn : spendKeys.names;
+  const alternateKey = resource === "settings" ? factoryKeys.optIn : alternateIdentityKeys.names;
   const read = resource === "settings" ? getFactoryOptInSettings : listIdentities;
 
   it("shares actual reader outcomes across namespaces and clients without changing canonical data", async () => {
@@ -55,6 +59,10 @@ describe.each(["settings", "identities"] as const)("Factory %s role access", (re
       otherClient.clear();
     });
     const projectId = "project-one";
+    const changed = vi.fn();
+    const otherProjectChanged = vi.fn();
+    onTestFinished(subscribeFactoryRoleAccess(projectId, changed));
+    onTestFinished(subscribeFactoryRoleAccess("project-two", otherProjectChanged));
     const canonicalKey = factoryKeys[resource](projectId);
     client.setQueryData(canonicalKey, snapshots[resource]);
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(Response.json({}, { status: 403 }));
@@ -67,6 +75,8 @@ describe.each(["settings", "identities"] as const)("Factory %s role access", (re
     ).rejects.toMatchObject({ status: 403 });
     expect(factoryRoleAccessRefused(projectId, resource)).toBe(true);
     expect(factoryRoleAccessRefused("project-two", resource)).toBe(false);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(otherProjectChanged).not.toHaveBeenCalled();
     client.removeQueries({ queryKey: canonicalKey });
     client.setQueryData(canonicalKey, snapshots[resource]);
     expect(factoryRoleAccessRefused(projectId, resource)).toBe(true);
@@ -76,6 +86,8 @@ describe.each(["settings", "identities"] as const)("Factory %s role access", (re
       queryFn: async () => read(projectId),
     });
     expect(factoryRoleAccessRefused(projectId, resource)).toBe(false);
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(otherProjectChanged).not.toHaveBeenCalled();
     expect(client.getQueryData(canonicalKey)).toEqual(snapshots[resource]);
   });
 
@@ -184,30 +196,32 @@ describe("Factory alternate reader role access", () => {
     expect(factoryRoleAccessRefused(projectId, "settings")).toBe(false);
   });
 
-  it("records spend-names refusal before caller cancellation and ignores an aborted success", async () => {
+  it("records alternate-reader refusal before caller cancellation and ignores an aborted success", async () => {
     const client = new QueryClient();
     onTestFinished(() => client.clear());
-    const projectId = "spend-project";
+    const projectId = "alternate-reader-project";
     const key = factoryKeys.identities(projectId);
     client.setQueryData(key, snapshots.identities);
     const changed = vi.fn();
     onTestFinished(subscribeFactoryRoleAccess(projectId, changed));
+    const refusalBeforeCancellation = vi.fn();
     vi.mocked(authenticatedFetch).mockResolvedValueOnce(Response.json({}, { status: 403 }));
     await expect(
       client.fetchQuery({
-        queryKey: spendKeys.names(projectId),
+        queryKey: alternateIdentityKeys.names(projectId),
         queryFn: async ({ signal }) => {
           try {
             return await listIdentities(projectId, { signal });
           } catch (error) {
-            expect(factoryRoleAccessRefused(projectId, "identities")).toBe(true);
-            void client.cancelQueries({ queryKey: spendKeys.root(projectId) });
+            refusalBeforeCancellation(factoryRoleAccessRefused(projectId, "identities"));
+            void client.cancelQueries({ queryKey: alternateIdentityKeys.root(projectId) });
             throw error;
           }
         },
         retry: false,
       }),
     ).rejects.toBeDefined();
+    expect(refusalBeforeCancellation).toHaveBeenCalledExactlyOnceWith(true);
     expect(factoryRoleAccessRefused(projectId, "identities")).toBe(true);
     expect(changed).toHaveBeenCalledTimes(1);
     let resolveResponse!: (response: Response) => void;
@@ -218,7 +232,7 @@ describe("Factory alternate reader role access", () => {
     );
     let pendingRead: Promise<unknown> | undefined;
     const result = client.fetchQuery({
-      queryKey: spendKeys.names(projectId),
+      queryKey: alternateIdentityKeys.names(projectId),
       queryFn: ({ signal }) => {
         pendingRead = listIdentities(projectId, { signal });
         return pendingRead;
@@ -226,7 +240,7 @@ describe("Factory alternate reader role access", () => {
       retry: false,
     });
     const cancelled = expect(result).rejects.toBeDefined();
-    await client.cancelQueries({ queryKey: spendKeys.root(projectId) });
+    await client.cancelQueries({ queryKey: alternateIdentityKeys.root(projectId) });
     resolveResponse(Response.json(snapshots.identities));
     await cancelled;
     await pendingRead;

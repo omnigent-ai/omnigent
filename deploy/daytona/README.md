@@ -21,6 +21,14 @@ Daytona pulls and snapshots it.
 pip install 'omnigent[daytona]'   # installs the daytona SDK extra
 ```
 
+Omnigent uses the v0 namespace of Daytona SDK 2.x, which connects only to
+Daytona Cloud. For a self-hosted Daytona, use Omnigent 0.25, the last release
+on Daytona SDK 0.x, which honors `DAYTONA_API_URL`:
+
+```bash
+pip install 'omnigent[daytona]>=0.25,<0.26'
+```
+
 > [!IMPORTANT]
 > **Egress on Daytona is allowlisted, which shapes how you run hosts
 > (CLI-launched and managed alike).** Daytona
@@ -54,8 +62,7 @@ sandboxes:
 
 ```bash
 export DAYTONA_API_KEY=dtn_…
-# Optional: a non-default API endpoint or target region
-# export DAYTONA_API_URL=https://app.daytona.io/api
+# Optional: a target region
 # export DAYTONA_TARGET=us
 # export DAYTONA_OUTBOUND_PROXY_URL=https://user:pass@proxy.example.com:28431
 ```
@@ -202,6 +209,30 @@ env). See the [sandbox-runners config
 table](../kubernetes/overlays/sandbox-runners/README.md#configuration-sandbox-configyaml)
 for the shape.
 
+### Launch from a registered snapshot
+
+To skip the image build on the first managed launch, register a snapshot in the
+Daytona organization and region used by the server. Set `HOST_SHA` to the short
+commit hash from a published Omnigent host image tag.
+
+```sh
+daytona-v0 snapshot create "omnigent-host-${HOST_SHA}" \
+  --image "ghcr.io/omnigent-ai/omnigent-host:sha-${HOST_SHA}" \
+  --cpu 2 --memory 4 --disk 10
+```
+
+Set `sandbox.daytona.snapshot` to the registered name in your server config,
+for example `snapshot: omnigent-host-a1b2c3d`. The snapshot supplies the image
+and resources, so omit `image`, `cpu`, `memory`, and `disk` from the Daytona
+block. When upgrading, register a new snapshot from the new image tag and
+update the configured name for future launches. Daytona deactivates a snapshot
+after two weeks without use. By default Omnigent creates directly from the
+snapshot; if it is inactive, reactivate it in Daytona before retrying. To
+enable automatic reactivation, add `daytona_snapshot_reactivation` to the
+server's `OMNIGENT_FEATURES` and grant its API key `write:snapshots`.
+Omnigent then checks once per launch and polls at most once per second while
+waiting. Activation and sandbox creation share a 15-minute budget.
+
 ## Credentials for the sandbox (LLM keys, git tokens)
 
 For credentials the sandbox must read directly, `sandbox.daytona.env`
@@ -319,7 +350,7 @@ the Modal guide.
 | Variable | Where it's read | Purpose |
 |---|---|---|
 | `DAYTONA_API_KEY` | CLI machine / server | Daytona API credentials (required) |
-| `DAYTONA_API_URL` | CLI machine / server | Non-default Daytona API endpoint |
+| `DAYTONA_API_URL` | CLI machine / server | Not supported: a value other than `https://app.daytona.io/api` stops the launch. For a self-hosted Daytona, use Omnigent 0.25 |
 | `DAYTONA_TARGET` | CLI machine / server | Target region for new sandboxes |
 | `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Upstream HTTP(S) proxy for new sandboxes and their runners. The URL may embed credentials. Resumed sandboxes keep their original proxy |
 | `OMNIGENT_DAYTONA_HOST_IMAGE` | CLI machine / server | Override the host image ref (`sandbox.daytona.image` takes precedence) |

@@ -320,6 +320,72 @@ describe("SpacePendingInputPopover", () => {
     expect(screen.getByLabelText(/^Vue/)).toBeChecked();
   });
 
+  it("arms once when controlled radios re-render without changing the content", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = questionItems("eli_radio_rerender");
+      const { setItems } = renderPopover(list);
+      await act(async () => {});
+      const cards = screen.getByTestId("space-pending-input-cards");
+      const changes: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => changes.push(...records));
+      observer.observe(cards, { attributes: true, attributeFilter: ["data-armed"] });
+      try {
+        await act(async () => {
+          vi.advanceTimersByTime(250);
+        });
+        expect(armed()).toBe(true);
+        setItems(list);
+        await act(async () => {});
+        await act(async () => {
+          vi.advanceTimersByTime(1000);
+        });
+        expect(armed()).toBe(true);
+        expect(changes).toHaveLength(1);
+      } finally {
+        observer.disconnect();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores transient radio attribute rewrites but re-arms for a lasting change", async () => {
+    renderPopover(questionItems("eli_radio_attributes"));
+    await waitUntilArmed();
+    const first = screen.getByLabelText(/^React/) as HTMLInputElement;
+    const second = screen.getByLabelText(/^Vue/) as HTMLInputElement;
+    const name = first.name;
+
+    await act(async () => {
+      first.name = "";
+      first.name = name;
+      first.type = "radio";
+    });
+    expect(armed()).toBe(true);
+
+    await act(async () => {
+      first.name = "";
+      first.name = name;
+      second.name = `${name}-changed`;
+    });
+    expect(armed()).toBe(false);
+
+    await waitUntilArmed();
+    await act(async () => {
+      first.name = "";
+      first.name = name;
+      first.name = `${name}-changed`;
+    });
+    expect(armed()).toBe(false);
+
+    await waitUntilArmed();
+    await act(async () => {
+      first.setAttribute("aria-label", "Changed option");
+    });
+    expect(armed()).toBe(false);
+  });
+
   it("doesn't count a press that went down before it armed and came up after", async () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
     const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });

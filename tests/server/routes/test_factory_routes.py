@@ -1,10 +1,15 @@
-"""Factory's routes: one gate for every route, the opt-in, settings and stage edits."""
+"""Factory routes guard rollout, settings permissions and owner-scoped reader validation."""
 
 from __future__ import annotations
 
+import json
+import os
+import random
 import re
+import string
+import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +18,24 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
+from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlProject
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_CEILING
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
-from omnigent.factory.work_rules import default_work_rules
+from omnigent.factory.work_rules import (
+    default_work_rules,
+    software_template,
+    work_rules_fingerprint,
+)
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -29,7 +44,16 @@ from omnigent.runner.identity import (
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_store.factory_seal import (
+    SEALED_SETTINGS_KEY,
+    clear_opened_settings_cache,
+)
+from omnigent.stores.project_store.sqlalchemy_store import (
+    _CONFIG_MAX_SERIALIZED_LEN,
+    SqlAlchemyProjectStore,
+    decode_config,
+)
+from tests._helpers.factory_key import factory_row_open_audit  # noqa: F401
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
@@ -64,7 +88,11 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
 
 async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = True) -> str:
     name = f"Board {uuid.uuid4().hex[:8]}"
-    created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
+    created = await client.post(
+        "/v1/projects",
+        json={"name": name, "config": {"host_type": "managed"}},
+        headers=AS_ALICE,
+    )
     assert created.status_code == 200, created.text
     project_id = created.json()["id"]
     if opted_in:
@@ -72,6 +100,250 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
             project_id, actor_user_id=ALICE, changes={"enabled": True}
         )
     return project_id
+
+
+@pytest.mark.asyncio
+async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None:
+    """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
+    client, _provider, _app = await server("factory")
+    project = await _project(client, db_uri)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project,
+        actor_user_id=ALICE,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
+    _share(db_uri, project, LEVEL_MANAGE)
+    path = f"/v1/projects/{project}/tickets"
+    created = await client.post(
+        path, json={"title": "Rollout", "labels": [{"key": "risk"}]}, headers=AS_ALICE
+    )
+    assert created.status_code == 200, created.text
+    ticket = created.json()["id"]
+    action = path + f"/{ticket}/sign-offs"
+    read = await client.get(action, headers=AS_BOB)
+    assert read.status_code == 200, read.text
+    submission = {"key": "risk-ok", "snapshot": read.json()["snapshot"]}
+    assert (
+        await client.post(action, json=submission, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    other = await _project(client, db_uri)
+    foreign = f"/v1/projects/{other}/tickets/{ticket}/sign-offs"
+    assert (await client.get(foreign, headers=AS_ALICE)).status_code == 404
+    assert (await client.post(foreign, json=submission, headers=AS_ALICE)).status_code == 404
+    accepted = await client.post(action, json=submission, headers=AS_BOB)
+    assert accepted.status_code == 200 and accepted.json()["pending"] == []
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 409
+    events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
+    assert events[-1]["user_id"] == BOB and events[-1]["session_id"] is None
+    assert events[-1]["payload"]["sign_off"]["key"] == "risk-ok"
+    assert (
+        await client.post(action, json={**submission, "key": "owner-ok"}, headers=AS_ALICE)
+    ).status_code == 422
+    # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
+    _share(db_uri, project, LEVEL_READ)
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    settings = root + "/factory/settings"
+    opened = await _view(client, project)
+    assert opened["approval_delegation"]
+    assert opened["approval_label_filters"]
+    rules = opened["work_rules"]
+    assert not rules["kinds"] and not rules["approvals"]
+    rules = opened["software_template"]
+    rules["approvals"] = [
+        {"name": "Legal", "when": [{"risk": True, "kinds": ["feature"], "requester": "owner"}]},
+        {"name": "Editorial", "when": [{}], "required": True, "ask_at": "start"},
+    ]
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str] = AS_ALICE) -> httpx.Response:
+        return await client.patch(
+            settings,
+            headers={**headers, "If-Match": f'"{opened["work_rules_fingerprint"]}"'},
+            json={"work_rules": rules},
+        )
+
+    for headers in (AS_BOB, agent):
+        assert (await save(headers)).status_code == 403
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    assert (await save()).status_code == 409
+    opened = saved.json()
+    rules = opened["work_rules"]
+    created = await client.post(
+        root + "/tickets",
+        headers=AS_ALICE,
+        json={"title": "Launch", "labels": [{"key": "kind", "value": "feature"}, {"key": "risk"}]},
+    )
+    ticket = root + "/tickets/" + created.json()["id"]
+    url = ticket + "/sign-offs"
+
+    async def view() -> dict[str, Any]:
+        response = await client.get(url, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    state = await view()
+    assert [r["name"] for r in state["approvals"]] == ["Legal", "Editorial"]
+    assert [r["name"] for r in state["pending"]] == ["Editorial"]
+    assert state["pending"][0]["ask_at"] == "start"
+    legal = rules["approvals"][0]
+    decision = {"key": legal["key"], "snapshot": state["snapshot"]}
+    for headers in (AS_BOB, agent):
+        assert (await client.post(url, json=decision, headers=headers)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    manager_rules = opened["work_rules"]
+    manager_rules["kinds"][0]["start"]["instructions"] = "Read the brief"
+    assert (await save(AS_BOB)).status_code == 200
+    assert (await save()).status_code == 409
+    opened = await _view(client, project)
+    assert opened["work_rules"]["approvals"] == rules["approvals"]
+    rules = opened["work_rules"]
+    assert rules["kinds"][0]["start"]["instructions"] == "Read the brief"
+    assert (await view())["approvals"][0]["recorded"]
+    legal = rules["approvals"][0]
+    moved = await client.patch(
+        ticket,
+        headers=AS_ALICE,
+        json={"title": "New launch", "remove_labels": ["risk"], "stage_id": "done"},
+    )
+    assert moved.status_code == 200, moved.text
+    state = await view()
+    assert state["approvals"][0]["recorded"] and not state["approvals"][0]["applies"]
+    legal["name"] = "Counsel"
+    renamed = await save()
+    assert renamed.status_code == 200, renamed.text
+    opened = renamed.json()
+    decision.update(withdraw=True, snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    state = await view()
+    assert state["approvals"][0]["name"] == "Counsel"
+    decision.update(snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_BOB)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert [row["name"] for row in (await view())["approvals"]] == ["Editorial"]
+    restored = await client.patch(ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]})
+    assert restored.status_code == 200
+    assert not (await view())["approvals"][0]["recorded"]
+    rules["approvals"] = []
+    cleared = await save()
+    assert cleared.status_code == 200
+    assert (await view())["approvals"] == []
+    opened = cleared.json()
+    rules["approvals"] = [legal]
+    assert (await save()).status_code == 400
+    # Restored built-ins use their existing signer policy and audit label changes.
+    risk = next(
+        item for item in opened["software_template"]["approvals"] if item["key"] == "risk-ok"
+    )
+    rules["approvals"] = [{**risk, "required": False}]
+    assert (await save()).status_code == 200
+    for withdraw in (False, True):
+        state = await view()
+        assert not state["pending"]
+        action = {"key": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
+        response = await client.post(url, json=action, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        events = (await client.get(ticket + "/events", headers=AS_ALICE)).json()["data"]
+        payload = events[-1]["payload"]
+        assert payload["sign_off"]["key"] == "risk-ok"
+        assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
+
+    opened = await _view(client, project)
+    rules = {"action": "add", "value": "Incident"}
+    added = await save(AS_BOB)
+    assert added.status_code == 200, added.text
+    assert (await save()).status_code == 409
+    opened = added.json()
+    kind_id = opened["work_rules"]["kinds"][-1]["id"]
+    assert kind_id.startswith("kind-") and "incident" not in kind_id
+    rules = opened["work_rules"]
+    assert rules["kinds"][-1]["id"] == kind_id
+    rules["kinds"][-1]["name"] = "Outage"
+    rules["approvals"][0]["when"] = [{"kinds": [kind_id]}]
+    opened = (await save()).json()
+    # An Editor can select an existing kind at filing, without reclassification rights.
+    _share(db_uri, project, LEVEL_EDIT)
+    filing = {"title": "Investigate outage", "labels": [{"key": "kind", "value": kind_id}]}
+    filed = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
+    assert filed.is_success, filed.text
+    path = root + "/tickets/" + filed.json()["id"]
+    matched = (await client.get(path + "/sign-offs", headers=AS_BOB)).json()
+    assert [rule["key"] for rule in matched["approvals"]] == ["risk-ok"]
+    assert (
+        await client.patch(path, headers=AS_BOB, json={"remove_labels": ["kind"]})
+    ).status_code == 403
+    _share(db_uri, project, LEVEL_MANAGE)
+    rules = {"action": "remove", "value": kind_id}
+    refused = await save()
+    assert refused.status_code == 409 and risk["name"] in refused.text
+    assert (await _view(client, project))["work_rules"] == opened["work_rules"]
+    rules = opened["work_rules"]
+    rules["approvals"][0]["when"] = [{}]
+    opened = (await save()).json()
+    for value in ("feature", kind_id):
+        rules = {"action": "remove", "value": value}
+        removed = await save(AS_BOB)
+        assert removed.status_code == 200, removed.text
+        opened = removed.json()
+        assert all(kind["id"] != value for kind in opened["work_rules"]["kinds"])
+        assert opened["work_rules"]["approvals"][0]["key"] == "risk-ok"
+    _share(db_uri, project, LEVEL_EDIT)
+    stale = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
+    assert stale.status_code == 400 and "ticket kind" in stale.text
+
+    # A named Editor signs via the action, never through a Manager label or an agent.
+    rules = opened["work_rules"]
+    filters = [{"key": "draft", "exclude": True}]
+    rules["approvals"][0]["when"][0]["labels"] = filters
+    rules["approvals"][0]["approvers"] = {"members": [BOB]}
+    assert (await save(AS_BOB)).status_code == 403
+    rules["approvals"][0]["when"][0]["labels"] = [{"key": "waiting"}]
+    invalid = await save()
+    assert invalid.status_code == 422, invalid.text
+    rules["approvals"][0]["when"][0]["labels"] = filters
+    configured = await save()
+    assert configured.status_code == 200, configured.text
+    opened = configured.json()
+    rules = opened["work_rules"]
+    del rules["approvals"][0]["when"][0]["labels"]
+    assert (await save()).status_code == 409
+    rules["approvals"][0]["when"][0]["labels"] = []
+    cleared = await save()
+    assert cleared.status_code == 200, cleared.text
+    opened = cleared.json()
+    assert "labels" not in opened["work_rules"]["approvals"][0]["when"][0]
+    state = (await client.get(url, headers=AS_BOB)).json()
+    delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
+    assert (
+        await client.post(url, json=delegated, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    recorded = await client.post(url, json=delegated, headers=AS_BOB)
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()["approvals"][0]["approved_by"] == BOB
+    assert (await view())["approvals"][0]["recorded"]
+
+    # Simulate a pre-delegation writer removing the share without rotating the revision.
+    from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+
+    with Session(get_or_create_engine(db_uri)) as session, session.begin():
+        share = session.get(SqlProjectShare, (current_workspace_id(), project, BOB))
+        assert share
+        session.delete(share)
+    refreshed = await view()
+    assert refreshed["membership"] == recorded.json()["membership"]
+    assert not refreshed["approvals"][0]["recorded"]
 
 
 def _share(db_uri: str, project_id: str, level: int) -> None:
@@ -101,8 +373,9 @@ def _factory_routes(app: FastAPI) -> list[tuple[str, str]]:
     """Every route Factory mounts, as ``(method, path)``."""
     return sorted(
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.endpoint.__module__.startswith("omnigent.factory")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and original_route(route).endpoint.__module__.startswith("omnigent.factory")
         for method in route.methods
     )
 
@@ -124,7 +397,10 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
     SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=ALICE, changes={"work_rules": default_work_rules().document()}
+        project_id,
+        actor_user_id=ALICE,
+        changes={"work_rules": default_work_rules().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
     )
     assert OPT_IN in routes and len(routes) >= 5
     for method, path in routes:
@@ -200,16 +476,18 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     ).json()
     assert rest["next_cursor"] is None
     assert sorted(first + [entry["id"] for entry in rest["data"]]) == sorted(shared)
-    assert rest["data"][0]["permission_level"] == LEVEL_READ
+    # Shared listings preserve owner identity and access levels.
+    assert {
+        (entry["permission_level"], entry.get("owner_id"))
+        for entry in listing["shared_projects"] + rest["data"]
+    } == {(LEVEL_READ, ALICE)}
     # Alice owns them all, so she sees none as shared and gets no cursor.
     own = (await client.get("/v1/projects", headers=AS_ALICE)).json()
     assert "shared_next_cursor" not in own and len(own["data"]) == 3
     assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
 
-    # Legacy clients resolve a label-only folder by name from the owned data field.
+    # An owned project can share a name with a project shared to its owner.
     name = listing["shared_projects"][0]["name"]
-    session_id = _seed_session(db_uri, BOB)
-    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
     assert not any(entry["name"] == name for entry in listing["data"])
     promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
     assert promoted.status_code == 200, promoted.text
@@ -312,6 +590,8 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     assert response.status_code == 200, response.text
     assert response.json()["factory_enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["factory_enabled"] is False
+    invalid = await client.get(url, params={"limit": 0}, headers=AS_ALICE)
+    assert invalid.status_code == 422, invalid.text
     assert BOB in checked
     # The allowlist limits only who creates factories: a grantee whose own flag is off
     # still uses a shared one at their level, and the flag above only tells the owner.
@@ -370,6 +650,40 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
     assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
     assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_ticket_number_lookup_is_project_scoped_and_permission_safe(
+    server: Any, db_uri: str
+) -> None:
+    """Guards equal per-project numbers without turning them into a discovery path."""
+    client, _, _ = await server("factory")
+    first_project = await _project(client, db_uri)
+    second_project = await _project(client, db_uri)
+    first_url = f"/v1/projects/{first_project}/tickets"
+    second_url = f"/v1/projects/{second_project}/tickets"
+    first = (await client.post(first_url, json={"title": "First"}, headers=AS_ALICE)).json()
+    second = (await client.post(second_url, json={"title": "Second"}, headers=AS_ALICE)).json()
+    assert first["number"] == second["number"] == 1
+
+    resolved = await client.get(f"{first_url}/numbers/T-1", headers=AS_ALICE)
+    assert resolved.status_code == 200
+    assert resolved.json() == {
+        "id": first["id"],
+        "project_id": first_project,
+        "number": 1,
+    }
+    hidden = await client.get(f"{first_url}/numbers/T-1", headers=AS_BOB)
+    assert hidden.status_code == 404
+
+    _share(db_uri, second_project, LEVEL_READ)
+    visible = await client.get(f"{second_url}/numbers/t-1", headers=AS_BOB)
+    assert visible.status_code == 200 and visible.json()["id"] == second["id"]
+    missing = await client.get(f"{second_url}/numbers/T-99", headers=AS_BOB)
+    invalid = await client.get(f"{second_url}/numbers/T-0", headers=AS_BOB)
+    oversized = await client.get(f"{second_url}/numbers/T-1000000000000000", headers=AS_BOB)
+    assert missing.status_code == invalid.status_code == oversized.status_code == 404
+    assert missing.json() == invalid.json() == oversized.json()
 
 
 @pytest.mark.asyncio
@@ -570,10 +884,12 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_on.json()["enabled"] is True
     assert turned_on.json()["permission_level"] == LEVEL_MANAGE
     assert "board_readers" in turned_on.json()
+    assert turned_on.json()["home_space_id"] is None
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None
     managed = (await client.get(url, headers=AS_BOB)).json()
     assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
+    assert "home_space_id" not in managed
     # A Manager still can't turn it off; the owner can.
     assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
 
@@ -581,6 +897,70 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).status_code == 404
     assert (await client.put(url, json={"enabled": "yes"}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
+    server: Any,
+    db_uri: str,
+) -> None:
+    """Enable rejects an incomplete runtime while disable remains a recovery path."""
+    client, _provider, app = await server("factory")
+    created = await client.post(
+        "/v1/projects",
+        json={"name": "Incomplete runtime", "config": {"host_id": "host_abc"}},
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    url = f"/v1/projects/{project_id}/factory"
+
+    refused = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert "working directory" in refused.json()["error"]["message"]
+
+    app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": True})
+    disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["enabled"] is False
+    # With Factory off, the view carries no helper limit.
+    assert "max_concurrent_helpers" not in disabled.json()
+
+
+@pytest.mark.asyncio
+async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
+    server: Any, db_uri: str
+) -> None:
+    """Only newly added projects owned by the caller must have Factory enabled."""
+    client, _, app = await server("factory")
+    project = await _project(client, db_uri)
+    reader = await _project(client, db_uri, opted_in=False)
+    url = f"/v1/projects/{project}/factory/settings"
+    reader_name = (await client.get(f"/v1/projects/{reader}", headers=AS_ALICE)).json()["name"]
+    refused = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "invalid_input"
+    assert refused.json()["error"]["message"] == (
+        f"{reader_name} isn't a Factory project, so it has no Lead to read this board"
+    )
+    settings = app.state.factory.settings
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": True})
+    missing = uuid.uuid4().hex
+    saved = await client.patch(url, json={"board_readers": [reader, missing]}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": False})
+    retained = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert retained.status_code == 200, retained.text
+    assert retained.json()["board_readers"] == [reader]
+    summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+    markers = {item["id"]: item["factory_enabled"] for item in summaries}
+    assert markers[project] is True and markers[reader] is False
+    other = await client.post("/v1/projects", json={"name": "Other reader"}, headers=AS_BOB)
+    assert other.status_code == 200, other.text
+    readers = [reader, other.json()["id"]]
+    accepted = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["board_readers"] == readers
 
 
 @pytest.mark.asyncio
@@ -597,13 +977,23 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     url = f"/v1/projects/{project_id}/factory/settings"
     changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
     assert changed.status_code == status, changed.text
+    # The helper limit takes the same level as the mandate: a Manager, not a viewer or editor.
+    limited_by_bob = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_BOB)
+    assert limited_by_bob.status_code == status, limited_by_bob.text
     view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
+    assert "home_space_id" not in view
     other = uuid.uuid4().hex
     # The default stages' review stage, until the owner names another.
     assert view["review_stage"] == "review"
-    for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
+    # The helper limit defaults to ten until someone with the level sets it.
+    assert view["max_concurrent_helpers"] == (4 if status == 200 else 10)
+    for owner_only in (
+        {"board_readers": [other]},
+        {"review_stage": "review"},
+        {"home_space_id": "overview_1"},
+    ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
 
@@ -614,8 +1004,24 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
     reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
     assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
+    linked = await client.patch(url, json={"home_space_id": "overview_1"}, headers=AS_ALICE)
+    assert linked.status_code == 200 and linked.json()["home_space_id"] == "overview_1"
+    unlinked = await client.patch(url, json={"home_space_id": None}, headers=AS_ALICE)
+    assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
+    limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
+    assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
+    for refused_limit in (0, MAX_CONCURRENT_HELPERS_CEILING + 1):
+        out_of_range = await client.patch(
+            url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
+        )
+        assert out_of_range.status_code == 400, out_of_range.text
+    assert (
+        await client.patch(url, json={"max_concurrent_helpers": "4"}, headers=AS_ALICE)
+    ).status_code == 422
     invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
     assert invalid.status_code == 400
+    invalid_space = await client.patch(url, json={"home_space_id": "Bad Space"}, headers=AS_ALICE)
+    assert invalid_space.status_code == 400
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
@@ -734,83 +1140,673 @@ async def test_share_routes_apply_live_sharing_policy(server: Any, db_uri: str) 
 
 
 @pytest.mark.asyncio
-async def test_work_rules_settings_keep_authority_and_profile_history(
-    server: Any, db_uri: str
-) -> None:
-    # Guards policy adoption and downgrade history across real HTTP writes and locked storage.
+async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: str) -> None:
     client, _provider, _ = await server("factory")
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = default_work_rules().document()["kinds"]
-    document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
-    saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
-    assert saved.status_code == 200, saved.text
-    rules = saved.json()["work_rules"]
-    assert rules["kinds"][-1]["land"]["non_owner"] is None
-    assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
-        "work_rules"
-    ] == rules
-    chosen = {"allowed": True, "requires": ["approved", "product-ok"]}
-    rules["kinds"][-1]["land"]["non_owner"] = chosen
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
-        refused = await client.patch(url, json={"work_rules": rules}, headers=headers)
-        assert refused.status_code == 403, refused.text
-    selected = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert selected.status_code == 200, selected.text
-    rules["kinds"][-1]["land"]["non_owner"]["requires"] = ["approved"]
-    refused = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert refused.status_code == 409 and "incident" in refused.text and "reset" in refused.text
-    rules["kinds"][-1]["land"]["non_owner"] = {
-        "allowed": False,
-        "requires": ["approved", "product-ok", "risk-ok"],
-    }
-    stricter = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert stricter.status_code == 200, stricter.text
-    rules = stricter.json()["work_rules"]
-    for reset in (None, {"format": 1, "kinds": kinds}):
-        refused = await client.patch(url, json={"work_rules": reset}, headers=AS_ALICE)
-        assert refused.status_code == 409, refused.text
-    assert (await client.get(url.removesuffix("/settings"), headers=AS_ALICE)).json()[
-        "work_rules"
-    ] == rules
-
-    # Corrupt stored policy must stay readable and repairable without relaxing any gate.
-    from omnigent.db.db_models import SqlProject
-    from omnigent.stores.project_store.sqlalchemy_store import encode_config
-
-    projects = SqlAlchemyProjectStore(db_uri)
-    project = projects.get(project_id, user_id=ALICE)
-    assert project is not None
-    config = project.config
-    config["factory"]["work_rules"]["format"] = 99
-    with projects._session_immediate("seed_invalid_work_rules") as session:
-        row = session.get(SqlProject, (0, project_id))
-        row.config = encode_config(config)
-    for headers in (AS_ALICE, AS_BOB):
-        readable = await client.get(url.removesuffix("/settings"), headers=headers)
-        assert readable.status_code == 200, readable.text
-        assert readable.json()["work_rules_error"]
+    project_url = f"/v1/projects/{project_id}"
+    opened = await client.get(f"{project_url}/factory", headers=AS_ALICE)
+    assert opened.headers["ETag"] == f'"{opened.json()["work_rules_fingerprint"]}"'
+    defaults = opened.json()["work_rules"]
+    assert defaults == default_work_rules().document()
+    config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
+    assert "work_rules" not in config["factory"]
+    limits = opened.json()["approval_limits"]
+    assert limits["ordinary"] == 20 and limits["confirmation_key"]
+    rules = opened.json()["software_template"]
+    headers = {"If-Match": opened.headers["ETag"]}
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         _share(db_uri, project_id, level)
-        assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).status_code == 200
-        assert (
-            await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)
-        ).status_code == 403
-    assert (
-        await client.patch(url, json={"mandate": "Keep review."}, headers=AS_ALICE)
-    ).status_code == 200
-    assert (await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)).status_code == 403
-    assert (
-        await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    ).status_code == 409
-    for kind in rules["kinds"]:
-        kind["file_by"] = "owner"
-        for profile in ("owner", "non_owner"):
-            kind["land"][profile] = {
-                "allowed": False,
-                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
-            }
-    repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert repaired.status_code == 200, repaired.text
+        refused = await client.patch(
+            url, json={"work_rules": rules}, headers={**AS_BOB, **headers}
+        )
+        assert refused.status_code == 403
+    repaired = await client.patch(url, json={"work_rules": rules}, headers={**AS_ALICE, **headers})
+    assert repaired.status_code == 200
     assert repaired.json()["work_rules"] == rules
+    assert (
+        await client.patch(url, json={"work_rules": defaults}, headers={**AS_ALICE, **headers})
+    ).status_code == 409
+    add = {"work_rules": {"action": "add", "value": "Brief"}}
+    assert (await client.patch(url, json=add, headers=AS_ALICE)).status_code == 409
+    added = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{repaired.json()["work_rules_fingerprint"]}"'},
+    )
+    assert added.status_code == 200, added.text
+    assert added.json()["work_rules"]["kinds"][:-1] == rules["kinds"]
+    add["work_rules"]["value"] = " brief "
+    duplicate = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert duplicate.status_code == 400, duplicate.text
+    kind_id = added.json()["work_rules"]["kinds"][-1]["id"]
+    removed = await client.patch(
+        url,
+        json={"work_rules": {"action": "remove", "value": kind_id}},
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert removed.status_code == 200, removed.text
+    reused = await client.patch(
+        url,
+        json={"work_rules": added.json()["work_rules"]},
+        headers={**AS_ALICE, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'},
+    )
+    assert reused.status_code == 400 and "Add a ticket kind by name" in reused.text
+
+    # A manager can import kinds in one revision without editing the owner's approvals.
+    manager = {**AS_BOB, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'}
+    first = {"name": "Incident", "start": {"instructions": "Check impact first."}}
+    batch = {"action": "add_kinds", "kinds": [first, {"name": " incident "}]}
+    refused = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert refused.status_code == 400, refused.text
+    batch["kinds"] = [first, {"name": "Report"}]
+    imported = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert imported.status_code == 200, imported.text
+    saved = imported.json()["work_rules"]
+    assert saved["approvals"] == rules["approvals"]
+    assert saved["kinds"][:-2] == rules["kinds"]
+    incident, report = saved["kinds"][-2:]
+    assert incident == {**first, "id": incident["id"]}
+    assert report["name"] == "Report" and report["id"] != incident["id"]
+    assert imported.json()["kind_slots_available"] == 32 - len(saved["kinds"])
+    assert (
+        await client.patch(url, json={"work_rules": batch}, headers=manager)
+    ).status_code == 409
+
+
+class _CountingKeyService:
+    """An outside key service stand-in: counts its calls and gives each ciphertext a new nonce."""
+
+    def __init__(self) -> None:
+        self.fail_decrypt = False
+        self.threads: list[int] = []
+        self.reset()
+
+    def reset(self) -> None:
+        self.encrypts = 0
+        self.decrypts = 0
+        self.batch_sizes: list[int] = []
+
+    def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+        self.encrypts += 1
+        nonce = os.urandom(16)
+        return {"algorithm": "test-xor", "nonce": nonce.hex()}, _xor(plaintext, nonce)
+
+    def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        self.decrypts += 1
+        self.threads.append(threading.get_ident())
+        if self.fail_decrypt:
+            raise RuntimeError("key service offline")
+        return _xor(ciphertext, bytes.fromhex(metadata["nonce"]))
+
+    def decrypt_many(
+        self, workspace_id: int, items: list[tuple[dict[str, str], bytes]]
+    ) -> list[bytes]:
+        self.batch_sizes.append(len(items))
+        return [self.decrypt(metadata, ciphertext) for metadata, ciphertext in items]
+
+
+def _xor(data: bytes, key: bytes) -> bytes:
+    return bytes(byte ^ key[index % len(key)] for index, byte in enumerate(data))
+
+
+@pytest.fixture
+def key_service() -> Iterator[_CountingKeyService]:
+    service = _CountingKeyService()
+    set_envelope_cipher(service, domain=FACTORY_ENVELOPE_DOMAIN)
+    clear_opened_settings_cache()
+    yield service
+    set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+    clear_opened_settings_cache()
+
+
+async def _set_mandate(client: httpx.AsyncClient, project_id: str, mandate: str) -> None:
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
+    )
+    assert saved.status_code == 200, saved.text
+
+
+async def _view(client: httpx.AsyncClient, project_id: str) -> dict[str, Any]:
+    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _stored_text(db_uri: str, project_id: str) -> str | None:
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        return row.config
+
+
+def _stored_config(db_uri: str, project_id: str) -> dict[str, Any]:
+    """The project's config as the row holds it, before any cipher opens its Factory part."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        return decode_config(row.config)
+
+
+@pytest.mark.asyncio
+async def test_saved_factory_settings_are_sealed_with_enabled_in_plain_text(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """The row holds no plain mandate, and enabled stays readable for gates that need no key."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "The launch plan stays private.")
+    stored = _stored_config(db_uri, project_id)["factory"]
+    assert stored["enabled"] is True
+    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
+    assert "launch plan" not in json.dumps(stored)
+    assert (await _view(client, project_id))["mandate"] == "The launch plan stays private."
+
+
+@pytest.mark.asyncio
+async def test_a_warm_factory_read_makes_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A cold cache opens the settings once; the next read of the same ciphertext makes no call."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Ship weekly.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    cold = await _view(client, project_id)
+    assert key_service.decrypts == 1
+    key_service.reset()
+    warm = await _view(client, project_id)
+    assert warm == cold
+    assert key_service.decrypts == 0 and key_service.encrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_an_edit_on_one_replica_is_read_by_another(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A second replica that read the old settings sees the edit, with one key call."""
+    first, _provider, _ = await server("factory")
+    second, _other_provider, _ = await server("factory")
+    project_id = await _project(first, db_uri)
+    await _set_mandate(first, project_id, "First version.")
+    assert (await _view(second, project_id))["mandate"] == "First version."
+    await _set_mandate(first, project_id, "Second version.")
+    # Both apps share this process's cache. Clearing it leaves the second app with no
+    # entry for the new ciphertext, as a separate replica would have.
+    clear_opened_settings_cache()
+    key_service.reset()
+    assert (await _view(second, project_id))["mandate"] == "Second version."
+    assert key_service.decrypts == 1
+
+
+@pytest.mark.asyncio
+async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
+    server: Any, db_uri: str
+) -> None:
+    """With no cipher, the stored Factory settings are exactly the plain settings, as before."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Plain mandate.")
+    assert _stored_config(db_uri, project_id)["factory"] == {
+        "enabled": True,
+        "mandate": "Plain mandate.",
+        "reviewer_choice_open": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_plain_settings_written_before_encryption_read_back_and_seal_on_the_next_write(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Rows written before a cipher existed still read, and the next write seals them."""
+    set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Written before encryption.")
+    set_envelope_cipher(key_service, domain=FACTORY_ENVELOPE_DOMAIN)
+    clear_opened_settings_cache()
+    assert (await _view(client, project_id))["mandate"] == "Written before encryption."
+    assert SEALED_SETTINGS_KEY not in _stored_config(db_uri, project_id)["factory"]
+    await _set_mandate(client, project_id, "Sealed on the next write.")
+    stored = _stored_config(db_uri, project_id)["factory"]
+    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
+    assert (await _view(client, project_id))["mandate"] == "Sealed on the next write."
+
+
+@pytest.mark.asyncio
+async def test_a_mandate_over_the_sealed_limit_is_refused_with_its_plain_bytes(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A mandate whose plain text fits but whose seal is over the limit says its plain size."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    # Plain settings the seal does not cover, so only the mandate's seal pushes the total over.
+    plain_settings = {"host_type": "managed", "model": "m" * 33_000}
+    await client.patch(
+        f"/v1/projects/{project_id}", json={"config": plain_settings}, headers=AS_ALICE
+    )
+    rng = random.Random(3)
+    alphabet = string.ascii_letters + string.digits + string.punctuation
+    # Random text does not compress, so its seal is larger than the plain text.
+    mandate = "".join(rng.choice(alphabet) for _ in range(31_000))
+    refused = await client.patch(
+        f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
+    )
+    assert refused.status_code == 400, refused.text
+    named = re.search(r"the settings are ([\d,]+) bytes as plain text", refused.text)
+    assert named is not None, refused.text
+    assert len(mandate) + 33_000 <= int(named.group(1).replace(",", "")) < 65_536
+    assert "over the 65,536-byte limit once encrypted. Shorten it or the stages" in refused.text
+    assert (await _view(client, project_id)).get("mandate") != mandate
+
+
+@pytest.mark.asyncio
+async def test_a_project_config_write_is_measured_as_plain_text_beside_a_sealed_mandate(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A default-settings write is refused when its plain config is over the limit."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    # Compressible, so the sealed form stays small while the plain form is large.
+    await _set_mandate(client, project_id, "a" * 30_000)
+    refused = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"host_type": "managed", "model": "x" * 40_000}},
+        headers=AS_ALICE,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "project config too large" in refused.text
+
+
+@pytest.mark.asyncio
+async def test_reopening_factory_settings_with_no_change_writes_nothing(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A repeated opt-in leaves the stored config, its ciphertext and its timestamp alone."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Steady.")
+    before = _stored_text(db_uri, project_id)
+    key_service.reset()
+    again = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=AS_ALICE
+    )
+    assert again.status_code == 200, again.text
+    assert _stored_text(db_uri, project_id) == before
+    assert key_service.encrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_an_access_check_on_a_cold_cache_needs_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Sharing is decided from the plain flag and the Lead, so a key outage does not affect it."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Gate check.")
+    _share(db_uri, project_id, LEVEL_READ)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    try:
+        assert SqlProjectShareProvider(db_uri).level(project, BOB) == LEVEL_READ
+    finally:
+        key_service.fail_decrypt = False
+
+
+@pytest.mark.asyncio
+async def test_a_shared_project_in_the_list_opens_no_factory_settings(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A shared project is listed without its config, so the listing needs no key call."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Listed without config.")
+    _share(db_uri, project_id, LEVEL_READ)
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_BOB)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    shared = [item for item in listed.json()["shared_projects"] if item["id"] == project_id]
+    assert shared and shared[0]["config"] == {}
+
+
+@pytest.mark.asyncio
+async def test_turn_end_gate_and_usage_record_need_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Turn-end and usage work runs with no principal, so it reads only plain flags."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Background gate check.")
+    runtime = app.state.factory
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    key_service.reset()
+    try:
+        assert runtime.beta_open(project_id) is True
+        runtime.record_usage(
+            "turn.ended", project_id=project_id, user_id=ALICE, props={"status": "completed"}
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert key_service.decrypts == 0
+
+
+def _write_stored_config(db_uri: str, project_id: str, config: dict[str, Any]) -> None:
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        row.config = json.dumps(config, separators=(",", ":"))
+        session.commit()
+
+
+@pytest.mark.asyncio
+async def test_an_owner_with_factory_off_lists_without_opening_sealed_settings(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """With Factory off for the owner, the list makes no key call and still answers."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Retained while off.")
+    app.state.factory_enabled_for = lambda _user_id: False
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    item = next(entry for entry in listed.json()["data"] if entry["id"] == project_id)
+    assert "mandate" not in item["config"]["factory"]
+    assert key_service.decrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_a_list_survives_one_sealed_projects_key_failure(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A key failure on one sealed project lists that project without its Factory settings;
+    a plain project and a healthy Factory project still list in full."""
+    client, _provider, _app = await server("factory")
+    plain = await client.post("/v1/projects", json={"name": "Plain list"}, headers=AS_ALICE)
+    assert plain.status_code == 200, plain.text
+    broken_id = await _project(client, db_uri)
+    await _set_mandate(client, broken_id, "Broken.")
+    healthy_id = await _project(client, db_uri)
+    await _set_mandate(client, healthy_id, "Healthy.")
+    clear_opened_settings_cache()
+    # Warm only the healthy project, so the broken one misses when the key service fails.
+    await _view(client, healthy_id)
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    entries = {entry["id"]: entry for entry in listed.json()["data"]}
+    assert "factory" not in entries[plain.json()["id"]]["config"]
+    assert entries[broken_id]["config"]["factory"] == {"enabled": True}
+    assert entries[healthy_id]["config"]["factory"]["mandate"] == "Healthy."
+    assert key_service.decrypts == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rename_of_a_sealed_project_survives_a_key_outage(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A rename, and then opening the project, return 200 even when the sealed Factory settings
+    cannot be opened, since the responses then show only the plain Factory flags."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Kept through rename.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        renamed = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "Renamed project"}, headers=AS_ALICE
+        )
+        clear_opened_settings_cache()
+        opened = await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "Renamed project"
+    assert renamed.json()["config"]["factory"] == {"enabled": True}
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["name"] == "Renamed project"
+    assert opened.json()["config"]["factory"] == {"enabled": True}
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        assert row.name == "Renamed project"
+
+
+@pytest.mark.asyncio
+async def test_a_factory_settings_edit_still_fails_closed_during_a_key_outage(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A Factory settings edit cannot open the sealed settings, so it is refused and the stored
+    settings stay as they were."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Before outage.")
+    before = _stored_text(db_uri, project_id)
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        edited = await client.patch(
+            f"/v1/projects/{project_id}/factory/settings",
+            json={"mandate": "During outage."},
+            headers=AS_ALICE,
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert edited.status_code == 503, edited.text
+    assert _stored_text(db_uri, project_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """With Factory off, a defaults write keeps the sealed settings and calls no cipher."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Kept while off.")
+    before = _stored_text(db_uri, project_id)
+    app.state.factory_enabled_for = lambda _user_id: False
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        updated = await client.patch(
+            f"/v1/projects/{project_id}",
+            json={"config": {"host_type": "managed", "model": "example-model"}},
+            headers=AS_ALICE,
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert updated.status_code == 200, updated.text
+    assert key_service.encrypts == 0 and key_service.decrypts == 0
+    stored = _stored_config(db_uri, project_id)
+    assert stored["model"] == "example-model"
+    assert stored["factory"] == json.loads(before)["factory"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("projects", "disabled", "query", "outage", "batch_sizes"),
+    # A cold page is one key call; the unpaged list opens in page-sized chunks; an outage
+    # stops after its first failed call; a project with its own Factory off is not opened.
+    [
+        (3, 0, "?limit=50", False, [3]),
+        (201, 0, "", False, [200, 1]),
+        (201, 0, "", True, [200]),
+        (3, 2, "?limit=50", False, [3]),
+    ],
+)
+async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls(
+    server: Any,
+    db_uri: str,
+    key_service: _CountingKeyService,
+    projects: int,
+    disabled: int,
+    query: str,
+    outage: bool,
+    batch_sizes: list[int],
+) -> None:
+    client, _provider, _app = await server("factory")
+    mandates = {await _project(client, db_uri): f"Mandate {number}." for number in range(projects)}
+    for project_id, mandate in mandates.items():
+        await _set_mandate(client, project_id, mandate)
+    turned_off = [await _project(client, db_uri) for _ in range(disabled)]
+    for project_id in turned_off:
+        await _set_mandate(client, project_id, "Kept while off.")
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=ALICE, changes={"enabled": False}
+        )
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = outage
+    listed = await client.get(f"/v1/projects{query}", headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert key_service.batch_sizes == batch_sizes
+    factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
+    expected = {
+        project_id: {"enabled": True}
+        if outage
+        else {"enabled": True, "mandate": mandate, "reviewer_choice_open": True}
+        for project_id, mandate in mandates.items()
+    }
+    assert {project_id: factory[project_id] for project_id in mandates} == expected
+    assert [factory[project_id] for project_id in turned_off] == [{"enabled": False}] * disabled
+    if not outage:
+        # The opened page is cached, so listing it again makes no key call.
+        assert (await client.get(f"/v1/projects{query}", headers=AS_ALICE)).json() == listed.json()
+        assert key_service.batch_sizes == batch_sizes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["get", "empty_patch"])
+async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
+    server: Any, db_uri: str, key_service: _CountingKeyService, read: str
+) -> None:
+    """A cold settings read, from GET or an empty PATCH, decrypts in a worker thread, not on
+    the request's event loop."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Cold read.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.threads.clear()
+    loop_thread = threading.get_ident()
+    url = f"/v1/projects/{project_id}/factory"
+    if read == "get":
+        response = await client.get(url, headers=AS_ALICE)
+    else:
+        response = await client.patch(f"{url}/settings", json={}, headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    assert key_service.threads and loop_thread not in key_service.threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("factory_row_open_audit")
+async def test_factory_row_decrypts_run_off_the_event_loop(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri, opted_in=False)
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=AS_ALICE
+    )
+    assert enabled.status_code == 200, enabled.text
+    loop_thread = threading.get_ident()
+    key_service.threads.clear()
+    identities = f"/v1/projects/{project_id}/identities"
+    created_identity = await client.post(
+        identities, json={"name": "Reviewer", "instructions": "Review changes."}, headers=AS_ALICE
+    )
+    assert created_identity.status_code == 200, created_identity.text
+    assert key_service.threads and loop_thread not in key_service.threads
+    identity_id = created_identity.json()["id"]
+    key_service.threads.clear()
+    tickets = f"/v1/projects/{project_id}/tickets"
+    created_ticket = await client.post(
+        tickets,
+        json={"title": "Review change", "labels": [{"key": "assignee", "value": "Reviewer"}]},
+        headers=AS_ALICE,
+    )
+    assert created_ticket.status_code == 200, created_ticket.text
+    assert key_service.threads and loop_thread not in key_service.threads
+    ticket = f"{tickets}/{created_ticket.json()['id']}"
+    for method, url, body in (
+        ("GET", ticket, None),
+        ("POST", f"{ticket}/comments", {"text": "Ready for review."}),
+        ("GET", identities, None),
+        ("GET", f"{identities}/{identity_id}", None),
+    ):
+        key_service.threads.clear()
+        response = await client.request(method, url, json=body, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        assert key_service.threads and loop_thread not in key_service.threads, url
+
+
+@pytest.mark.asyncio
+async def test_a_plain_edit_beside_a_seal_is_refused_not_dropped(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """An older server's plain edit beside a seal fails the read, rather than being dropped."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Sealed mandate.")
+    stored = _stored_config(db_uri, project_id)
+    stored["factory"]["mandate"] = "Older server edit."
+    _write_stored_config(db_uri, project_id, stored)
+    clear_opened_settings_cache()
+    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert response.status_code != 200
+    assert "Older server edit." not in response.text
+    assert "Sealed mandate." not in response.text
+
+
+@pytest.mark.asyncio
+async def test_a_project_at_the_plain_cap_still_cleans_up(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Ticket cleanup works at the plain limit, since it only flips the Factory flag."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}"
+    await _set_mandate(client, project_id, "a" * 30_000)
+
+    async def opened_length() -> int:
+        config = (await client.get(url, headers=AS_ALICE)).json()["config"]
+        return len(json.dumps(config, separators=(",", ":")))
+
+    await client.patch(
+        url, json={"config": {"host_type": "managed", "model": "m"}}, headers=AS_ALICE
+    )
+    base = await opened_length()
+    model = "m" * (_CONFIG_MAX_SERIALIZED_LEN - base + 1)
+    filled = await client.patch(
+        url, json={"config": {"host_type": "managed", "model": model}}, headers=AS_ALICE
+    )
+    assert filled.status_code == 200, filled.text
+    assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN
+    assert app.state.factory.settings.disable_for_cleanup(project_id, actor_user_id=ALICE)
+    assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN + 1

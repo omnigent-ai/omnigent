@@ -168,7 +168,7 @@ export function WorkspaceTabSearch({
   trailing = false,
 }: {
   /**
-   * With floating panes the button ends the strip: it shows a chevron, and the list lines up
+   * In the wide strip the button ends it: it shows a chevron, and the list lines up
    * with its end. The strip that places it decides, so a drawer keeps the classic button.
    */
   trailing?: boolean;
@@ -190,7 +190,7 @@ export function WorkspaceTabSearch({
             className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
             aria-label="All tabs"
           >
-            {/* Floating panes open the list from a chevron, as a menu of the tabs. */}
+            {/* The wide strip opens the list from a chevron, as a menu of the tabs. */}
             {trailing ? <ChevronDownIcon className="size-4" /> : <LayersIcon className="size-4" />}
           </Button>
         </PopoverTrigger>

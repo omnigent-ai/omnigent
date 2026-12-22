@@ -24,6 +24,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     ListRepositoryRefsRequest,
     ListWorkingCopyChangesRequest,
     ReadBaseFileRequest,
+    ReadComparisonPatchRequest,
     ResolveWorkingCopyBaseRequest,
 )
 from omnigent.host.frames import HostWorkspaceCallFrame
@@ -45,17 +46,21 @@ _CALLS: dict[str, dict[str, object]] = {
     "ResolveWorkingCopyBase": {},
     "ListWorkingCopyChanges": {},
     "ReadBaseFile": {"commit": "a" * 40, "path": "a.txt", "object": "b" * 40},
+    "ReadComparisonPatch": {"base": "a" * 40, "head": "b" * 40},
     "ListRepositoryRefs": {},
     "ListBranchCommits": {},
     "ResolveRepositoryContext": {},
 }
-_STREAMING = {"SearchText", "ReadBaseFile"}
+_STREAMING = {"SearchText", "ReadBaseFile", "ReadComparisonPatch"}
 # The Git methods that take a repository folder, with a request naming one.
 _FOLDER_REQUESTS = {
     "ResolveWorkingCopyBase": ResolveWorkingCopyBaseRequest,
     "ListWorkingCopyChanges": ListWorkingCopyChangesRequest,
     "ReadBaseFile": lambda repository: ReadBaseFileRequest(
         commit="a" * 40, path="a.txt", object="b" * 40, repository=repository
+    ),
+    "ReadComparisonPatch": lambda repository: ReadComparisonPatchRequest(
+        base="a" * 40, head="b" * 40, repository=repository
     ),
     "ListRepositoryRefs": ListRepositoryRefsRequest,
     "ListBranchCommits": ListBranchCommitsRequest,
@@ -257,7 +262,7 @@ async def test_a_grant_for_one_workspace_cant_name_another_as_its_repository_fol
     http, key, workspace_a, workspace_b = socket_client
     outward = f"../{workspace_b.name}"
     body = {"repository": outward}
-    if method == "ReadBaseFile":
+    if method in ("ReadBaseFile", "ReadComparisonPatch"):
         body = {**_CALLS[method], **body}
 
     socket_reply = await _post(http, method, body, {"Authorization": _bearer(key, workspace_a)})
