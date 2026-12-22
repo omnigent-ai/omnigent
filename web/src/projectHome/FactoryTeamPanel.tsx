@@ -17,12 +17,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
+import type { ChildSessionsResponse } from "@/hooks/useChildSessions";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
 import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
+import { authenticatedFetch } from "@/lib/identity";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
+import { childStatus } from "@/shell/subagentStatus";
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
@@ -318,12 +321,87 @@ export function FactoryTeamPanel({
                   onOpenInTeam={() => onEditTeam(identity.id)}
                   onOpenSession={() => onOpenSession(identity)}
                 />
+                {identity.active_session_id && (
+                  <TeamWorkers sessionId={identity.active_session_id} roleName={identity.name} />
+                )}
               </li>
             ))}
           </ul>
         )}
       </div>
     </div>
+  );
+}
+
+async function fetchTeamWorkers(sessionId: string, signal: AbortSignal) {
+  const response = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/child_sessions?limit=20`,
+    { signal },
+  );
+  if ([401, 403, 404].includes(response.status)) return null;
+  if (!response.ok) throw new Error("Couldn’t load workers.");
+  return (await response.json()) as ChildSessionsResponse;
+}
+
+/** Mounted only with the open Team panel; one page, with no background refresh. */
+function TeamWorkers({ sessionId, roleName }: { sessionId: string; roleName: string }) {
+  const workers = useQuery({
+    queryKey: ["factory-team-workers", sessionId],
+    queryFn: ({ signal }) => fetchTeamWorkers(sessionId, signal),
+    staleTime: 0,
+    gcTime: 0,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  if (workers.isError)
+    return (
+      <p role="alert" className="ml-8 text-xs text-muted-foreground">
+        Couldn’t load workers.
+      </p>
+    );
+  if (!workers.data) return null;
+  const page = workers.data;
+  if (!page.data.length && !page.has_more) return null;
+  return (
+    <ul aria-label={`${roleName} workers`} className="ml-8 flex flex-col gap-1">
+      {page.data.slice(0, 20).map((worker) => {
+        const pending = worker.pending_elicitations_count ?? 0;
+        const status = childStatus({
+          ...worker,
+          task_summary: worker.task_summary ?? null,
+          last_message_preview: worker.last_message_preview ?? null,
+          pending_elicitations_count: pending,
+        });
+        return (
+          <li key={worker.id}>
+            <Link
+              to={`/c/${encodeURIComponent(worker.id)}`}
+              className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
+            >
+              <span className="min-w-0 flex-1 truncate">{worker.title || "Worker session"}</span>{" "}
+              {pending > 0 ? (
+                <Badge className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning">
+                  Needs attention ({pending})
+                </Badge>
+              ) : (
+                <span className="shrink-0 text-xs text-muted-foreground">{status.label}</span>
+              )}
+            </Link>
+          </li>
+        );
+      })}
+      {page.has_more && (
+        <li>
+          <Link
+            to={`/c/${encodeURIComponent(sessionId)}`}
+            className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}
+          >
+            More workers…
+          </Link>
+        </li>
+      )}
+    </ul>
   );
 }
 

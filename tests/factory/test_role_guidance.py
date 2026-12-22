@@ -309,6 +309,32 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert "proxying it through another session" in text
 
 
+@pytest.mark.parametrize("role", ["lead", "router", "worker"])
+def test_every_role_coordinates_independent_tickets_through_child_workers(role: str) -> None:
+    identity = SimpleNamespace(id=role, is_lead=role == "lead")
+    text = _flat(for_session(identity, router_id="router"))
+    for required in (
+        "When you have several independent tickets, work them in parallel",
+        "one worker per ticket as a child session of your main session",
+        "default `sys_session_create` placement",
+        "visible under your role",
+        "Title each worker with its ticket",
+        "T-12: fix login redirect",
+        "link it with `omnigent_factory__ticket_link_session`",
+        "Coordinate workers from your main session",
+        "advisory helper limit",
+        "keep approvals and sign-offs in your main session",
+    ):
+        assert required in text
+
+
+def test_lead_reuses_roles_for_parallel_tickets() -> None:
+    assert (
+        "Don't duplicate a role for parallelism; let its main session start workers "
+        "for independent tickets."
+    ) in _flat(COORDINATION_SECTION)
+
+
 DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
 HOME_SPACE_HEADING = "## Home space"
 OFFERED_TEXT = home_space_section(None)

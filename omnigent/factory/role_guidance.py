@@ -298,6 +298,8 @@ tool refuses, including for an Editor or Viewer asker, report the refusal to the
 ### The team
 The project's roles are its identities: persistent named roles, such as a PM or a
 Reviewer, each with its own instructions and exactly one live session.
+- Don't duplicate a role for parallelism; let its main session start workers for
+  independent tickets.
 - Give each substantial workstream one accountable role. Add a role with
   `omnigent_factory__identity_create` only when none owns the area and you expect steady
   work there, or when the owner asks for it. Give it a role's name, such as "Docs
@@ -482,6 +484,13 @@ def helper_limit_section(limit: int) -> str:
         "You're a long-lived session, and your context is the project's most expensive resource. "
         "You are recommended to focus on decisions and leverage helpers with fresh context and "
         "potentially cheaper models to take repeated or expensive actions.\n\n"
+        "When you have several independent tickets, work them in parallel: "
+        "start one worker per ticket as a child "
+        "session of your main session using the default `sys_session_create` placement, "
+        "so it is visible under your role. Title each worker with its ticket, for example "
+        "`T-12: fix login redirect`, and link it with `omnigent_factory__ticket_link_session`. "
+        "Coordinate workers from your main session, keep within the advisory helper limit "
+        "below, and keep approvals and sign-offs in your main session.\n\n"
         f"Keep to at most {limit} helper sessions at once. A helper is any background session "
         "or subagent you start for parallel work, including your harness's own subagents; your "
         "own session doesn't count. If the project's or your role's instructions name a lower "
