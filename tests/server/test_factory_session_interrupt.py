@@ -164,6 +164,7 @@ def _assert_bounded_label_reads(statements: list[str]) -> None:
         "remote-inherited",
         "remote-default",
         "remote-unreachable",
+        "remote-send-failed",
         "remote-timeout",
         "remote-unsupported",
         "remote-read-denied",
@@ -195,6 +196,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "ask-decline",
         "ask-moved",
         "remote-unreachable",
+        "remote-send-failed",
         "remote-timeout",
         "remote-unsupported",
         "remote-read-denied",
@@ -286,7 +288,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     name = f"{FACTORY_MCP_SERVICE}__session_interrupt"
 
     async def runner_ingress(request: httpx.Request) -> httpx.Response:
-        if state == "remote-unreachable" and request.url.path == f"/v1/sessions/{target}/events":
+        if state == "remote-send-failed" and request.url.path == f"/v1/sessions/{target}/events":
             raise httpx.ConnectError("runner unreachable", request=request)
         if state == "remote-runner-hangs" and request.url.path == f"/v1/sessions/{target}/events":
             assert target in _interrupt_fenced_sessions
@@ -324,6 +326,16 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         capabilities=[],
                     ),
                 )
+            if state == "remote-unreachable":
+                router = target_app.state.runner_router
+                resolve = router.client_for_session_control
+
+                def fail_fresh_lookup(session_id, *, conversation=None, label_keys=None):
+                    if conversation is None:
+                        raise LookupError("Runner unavailable after preflight")
+                    return resolve(session_id, conversation=conversation, label_keys=label_keys)
+
+                monkeypatch.setattr(router, "client_for_session_control", fail_fresh_lookup)
             if state == "remote-rebind":
                 register_test_runner(target_app, old_runner_id, harnesses=["claude-sdk"])
                 old_post = AsyncMock(return_value=httpx.Response(204))
@@ -471,6 +483,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             if no_stop:
                                 if state in (
                                     "remote-unreachable",
+                                    "remote-send-failed",
                                     "remote-timeout",
                                     "remote-runner-hangs",
                                 ):
@@ -503,14 +516,16 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                 assert not turn.done()
                                 assert store.get_item(target, saved.id) == (
                                     None
-                                    if state in ("remote-unreachable", "remote-runner-hangs")
+                                    if state in ("remote-send-failed", "remote-runner-hangs")
                                     else saved
                                 )
                                 assert pending_inputs.has_pending(target)
+                                assert queued in pending_inputs.pending_ids(target)
                                 assert len(plane_calls) == int(
                                     state
                                     in (
                                         "remote-unreachable",
+                                        "remote-send-failed",
                                         "remote-runner-hangs",
                                         "remote-timeout",
                                         "remote-unsupported",
@@ -527,13 +542,13 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             old_post.assert_not_called()
                         if remote:
                             _assert_bounded_label_reads(receiver_statements)
-                            # Snapshot and dispatch, plus project and access walks for a child.
+                            # Snapshot, two route checks and, for a child, two parent reads.
                             reads = [
                                 sql
                                 for sql in _conversation_point_reads(receiver_statements)
                                 if "FOR UPDATE" not in sql
                             ]
-                            assert len(reads) == (4 if state == "remote-inherited" else 2), reads
+                            assert len(reads) == (5 if state == "remote-inherited" else 3), reads
                     else:
                         if remote:
                             fences = set(_interrupt_fenced_sessions)

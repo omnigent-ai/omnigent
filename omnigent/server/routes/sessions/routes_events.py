@@ -2874,7 +2874,18 @@ def register_events_routes(
         runner_client = None
         resolved_early = False
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
-            if body.type == _INTERRUPT_TYPE and not codex_child and not internal_interrupt:
+            if internal_interrupt and not codex_child:
+                # Check routing before cancelling inputs, then recheck in case the runner moved.
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    for_control=True,
+                    label_keys=ROUTING_LABEL_KEYS,
+                    raise_wrong_replica=True,
+                )
+                if runner_client is None:
+                    raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+            elif body.type == _INTERRUPT_TYPE and not codex_child:
                 runner_client = await _get_runner_client(
                     session_id,
                     runner_router,
@@ -2954,7 +2965,6 @@ def register_events_routes(
             forward_completed = False
             try:
                 if internal_interrupt:
-                    # Read the binding again because the runner can change during cancellation.
                     runner_client = await _get_runner_client(
                         target_session_id,
                         runner_router,
