@@ -655,9 +655,11 @@ def test_a_page_reads_a_bounded_number_of_the_viewers_grants(
         assert "sqlite_autoindex_session_permissions" in plan, plan
         assert "TEMP B-TREE" not in plan, plan
         # Id lists hold at most the page's grants, and documents only a page's worth.
+        # A label read repeats its id list in each UNION ALL branch.
         for other, other_parameters in statements:
             if "IN (" in other:
-                assert len(other_parameters) <= 4 + 1, other  # type: ignore[arg-type]
+                branches = other.count("UNION ALL") + 1
+                assert len(other_parameters) <= (4 + 1) * branches, other  # type: ignore[arg-type]
             if "pull_requests" in other.split("FROM")[0]:
                 assert len(other_parameters) <= 2 + 1, other  # type: ignore[arg-type]
 

@@ -67,6 +67,9 @@ MAX_REFRESHES_PER_REQUEST = 20
 # The running roll-up is best effort: it checks only a session's newest
 # sub-agents, so an older one still running leaves the session idle here.
 CHILDREN_READ_PER_SESSION = 16
+# get_conversations' label read repeats its id list in each of two key-range
+# branches, so half of MAX_IDS_PER_QUERY keeps it under D1's 100 parameters.
+CONVERSATIONS_PER_READ = MAX_IDS_PER_QUERY // 2
 MAX_CURSOR_LENGTH = 512
 _CURSOR_ID = re.compile(r"[0-9a-f]{32}")
 _KNOWN_STATES = frozenset({"OPEN", "MERGED", "CLOSED"})
@@ -177,7 +180,7 @@ def register_pull_requests_page_routes(
                 )
                 by_id: dict[str, Conversation] = {}
                 for ids in batched(
-                    [each.conversation_id for each in page.sessions], MAX_IDS_PER_QUERY
+                    [each.conversation_id for each in page.sessions], CONVERSATIONS_PER_READ
                 ):
                     by_id.update(conversation_store.get_conversations(list(ids)))
             sessions = _without_side_chats(
