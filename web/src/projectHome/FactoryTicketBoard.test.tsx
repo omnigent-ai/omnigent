@@ -2610,7 +2610,8 @@ describe("Factory project navigation", () => {
     },
   );
 
-  it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
+  it("counts waiting mandate proposals on Rules and the phone header for a Manager", async () => {
+    viewport.phone = true;
     const roster = serveRoster();
     serve({
       owned: true,
@@ -2629,12 +2630,24 @@ describe("Factory project navigation", () => {
     });
     renderHome(true, "/projects/Payments?tab=rules&rules_section=mandate", {
       factoryAvailable: true,
+      title: true,
     });
     const content = await screen.findByTestId("factory-rules-content");
     const edit = await within(content).findByRole("button", {
       name: "Edit mandate, 1 proposal waiting",
     });
     expect(within(edit).getByTestId("attention-count")).toHaveTextContent("1");
+    const mandateButton = await screen.findByRole("button", {
+      name: "Mandate, 1 proposal waiting",
+    });
+    expect(mandateButton.querySelector("svg")?.parentElement).toHaveClass(
+      "size-8",
+      "rounded-full",
+      "bg-primary/15",
+      "text-primary",
+      "group-hover/button:bg-primary/20",
+      "group-active/button:bg-primary/20",
+    );
   });
 
   it("keeps the ticket draft and related link through Rules and side chat navigation", async () => {
@@ -7223,7 +7236,7 @@ describe("Factory project tools", () => {
     expect(within(panel).queryByRole("region", { name: "Needs attention" }) !== null).toBe(marked);
   });
 
-  it("marks the phone's project menu and its Team item until a reviewer is chosen", async () => {
+  it("opens Team from a phone header button until a reviewer is chosen, keeping the menu unmarked", async () => {
     viewport.phone = true;
     const reviewers = serveReviewers([]);
     serve({
@@ -7234,18 +7247,32 @@ describe("Factory project tools", () => {
       override: reviewers.override,
     });
     renderHome(true, undefined, { title: true });
-    const trigger = await screen.findByRole("button", {
-      name: "Project actions for Payments, Team: No reviewer set",
-    });
-    expect(within(trigger).getByTestId("attention-dot")).toBeInTheDocument();
+    const teamButton = await screen.findByRole("button", { name: "Team: No reviewer set" });
+    expect(teamButton.querySelector("svg")?.parentElement).toHaveClass(
+      "size-8",
+      "rounded-full",
+      "bg-primary/15",
+      "text-primary",
+      "group-hover/button:bg-primary/20",
+      "group-active/button:bg-primary/20",
+    );
+    const trigger = screen.getByRole("button", { name: "Project actions for Payments" });
+    expect(within(trigger).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(trigger, { button: 0 });
     const team = await screen.findByRole("menuitem", { name: "Team: No reviewer set" });
     expect(within(team).getByTestId("attention-dot")).toBeInTheDocument();
-    // With no rail, the menu's Team opens the panel full screen, which leads to the fix.
     fireEvent.click(team);
+    const fromMenu = await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.click(within(fromMenu).getByRole("button", { name: "Close team" }));
+    fireEvent.click(teamButton);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=team");
+    expect(within(panel).getByRole("heading", { name: "Team" })).toHaveFocus();
     fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
     await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Team: No reviewer set" })).toBeNull(),
+    );
     const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(cleared, { button: 0 });
