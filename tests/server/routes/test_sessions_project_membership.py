@@ -19,6 +19,7 @@ edit/read access to.
 
 from __future__ import annotations
 
+import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -454,3 +455,26 @@ def test_project_listing_is_owner_scoped(db_uri: str) -> None:
     # (Bob's) does not surface: the listing is owner-scoped.
     alice_list = client.get("/v1/sessions?project=Shared", headers=_hdr(ALICE))
     assert alice_list.json()["data"] == []
+
+
+@pytest.mark.parametrize("moving_out", [True, False])
+def test_factory_project_refuses_existing_session_moves(db_uri: str, moving_out: bool) -> None:
+    _ensure_agent(db_uri)
+    import uuid
+
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.create(uuid.uuid4().hex, "Work", None)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project.id, actor_user_id=None, changes={"enabled": True}
+    )
+    sessions = SqlAlchemyConversationStore(db_uri)
+    session = sessions.create_conversation(
+        agent_id=AGENT_ID, project_id=project.id if moving_out else None
+    )
+    with TestClient(_single_user_app(db_uri)) as client:
+        response = client.patch(
+            f"/v1/sessions/{session.id}", json={"project_id": "" if moving_out else project.id}
+        )
+    assert response.status_code == 403, response.text
+    assert "Factory project" in response.json()["error"]["message"]
+    assert sessions.get_conversation(session.id).project_id == session.project_id

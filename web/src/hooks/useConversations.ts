@@ -2783,6 +2783,7 @@ export interface ProjectSummary {
   icon?: string | null;
   /** Whether the viewer muted every session in the project (`config.muted`). */
   muted?: boolean;
+  factory_enabled?: boolean;
 }
 
 /** Fetch the caller's first-class projects, including empty folders. */

@@ -295,7 +295,7 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             await client.put(factory_url, json={"enabled": True}, headers=AS_ALICE)
         ).status_code == 404
         app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
-        assert await _level(client, session_id) == LEVEL_READ
+        assert await _level(client, session_id) is None
         app.state.permission_store.revoke(BOB, session_id)
         enabled_users.add(ALICE)
         assert await _level(client, session_id) == expected
@@ -342,7 +342,7 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
             levels.append(await _level(client, session_id))
             assert watched_level() == levels[-1]
     fallback = LEVEL_READ if direct_read else None
-    assert levels == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
+    assert levels == [LEVEL_EDIT, None, LEVEL_EDIT, fallback]
 
 
 @pytest.mark.asyncio
@@ -354,9 +354,13 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
     permissions = SqlAlchemyPermissionStore(db_uri)
     async with _client(app) as client:
         first, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
-        session_ids = [first] + [_seed_session(db_uri, ALICE) for _ in range(4)]
+        sessions = SqlAlchemyConversationStore(db_uri)
+        session_ids = [first] + [
+            sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id).id
+            for _ in range(4)
+        ]
         for session_id in session_ids:
-            await _file(client, session_id, project_id)
+            permissions.grant(ALICE, session_id, LEVEL_OWNER)
             permissions.grant(BOB, session_id, LEVEL_READ)
 
         provider.calls.clear()
@@ -445,3 +449,96 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
         assert runtime.shared_projects(caller) == []
         assert runtime.shared_projects(caller, [project_id]) == []
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_factory_session_refuses_route_tool_and_automation_shares(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    import json
+    import uuid
+
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.server.scheduled.run_sharing import share_new_run_session
+    from omnigent.spec.types import AgentSpec, SharePolicy
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    app, _ = _app(db_uri, tmp_path, "")
+    permissions = app.state.permission_store
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        # The plain project setting applies even without the owner's live feature flag.
+        for grantee in (BOB, RESERVED_USER_PUBLIC, "local"):
+            refused = await client.put(
+                f"/v1/sessions/{session_id}/permissions",
+                json={"user_id": grantee, "level": LEVEL_READ},
+                headers=AS_ALICE,
+            )
+            assert refused.status_code == 403, refused.text
+            assert "project's Share" in refused.json()["error"]["message"]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://example.com", headers=AS_ALICE
+        ) as server_client:
+            result = json.loads(
+                await execute_tool(
+                    tool_name="sys_session_share",
+                    arguments=json.dumps({"user_id": BOB}),
+                    server_client=server_client,
+                    conversation_id=session_id,
+                    agent_spec=AgentSpec(
+                        spec_version=1, agent_session_sharing=SharePolicy.NON_PUBLIC
+                    ),
+                )
+            )
+        assert result["error"] == "access_denied"
+        assert "project's Share" in result["detail"]
+        task = SqlAlchemyScheduledTaskStore(db_uri).create(
+            uuid.uuid4().hex, "daily", "work", "FREQ=HOURLY", None, AGENT_ID, "UTC"
+        )
+        permissions.ensure_user(BOB)
+        permissions.grant_for_scheduled_task(BOB, task.id, LEVEL_READ)
+        conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert conversation is not None
+        await share_new_run_session(
+            task,
+            conversation,
+            permission_store=permissions,
+            app_state=app.state,
+            host_registry=None,
+        )
+        assert permissions.get_direct(BOB, session_id) is None
+        # Turning Factory off makes the same session shareable again.
+        _set_opt_in(db_uri, project_id, enabled=False)
+        shared = await client.put(
+            f"/v1/sessions/{session_id}/permissions",
+            json={"user_id": BOB, "level": LEVEL_READ},
+            headers=AS_ALICE,
+        )
+        assert shared.status_code == 200, shared.text
+
+
+@pytest.mark.asyncio
+async def test_factory_session_legacy_share_is_hidden_but_project_viewer_still_reads(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        permissions = app.state.permission_store
+        permissions.ensure_user(BOB)
+        permissions.grant(BOB, session_id, LEVEL_MANAGE)
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+        )
+        assert await _level(client, session_id) is None
+        listed = await client.get("/v1/sessions?visibility=shared", headers=AS_BOB)
+        assert listed.status_code == 200, listed.text
+        assert session_id not in {row["id"] for row in listed.json()["data"]}
+        _shares(db_uri, project_id, LEVEL_READ)
+        assert await _level(client, session_id) == LEVEL_READ
+        # Stored grants survive, and become effective again when Factory is off.
+        _set_opt_in(db_uri, project_id, enabled=False)
+        assert await _level(client, session_id) == LEVEL_MANAGE

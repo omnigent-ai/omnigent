@@ -56,6 +56,32 @@ SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
 }
 
 
+def factory_project_ids(storage_location: str, project_ids: list[str]) -> set[str]:
+    """Factory-enabled projects among bounded primary-key candidates, without a Lead read."""
+    from itertools import batched
+
+    from omnigent.stores.project_store import factory_config_enabled
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    projects = SqlAlchemyProjectStore(storage_location)
+    return {
+        project.id
+        for chunk in batched(dict.fromkeys(project_ids), MAX_LEVELS_BATCH)
+        for project in projects.get_for_access(chunk).values()
+        if factory_config_enabled(project.config)
+    }
+
+
+def require_session_share_allowed(storage_location: str, project_id: str | None) -> None:
+    """Refuse session grants in a Factory project; its project's Share manages access."""
+    if project_id and factory_project_ids(storage_location, [project_id]):
+        raise OmnigentError(
+            "This session gets access from its Factory project. Use the project's Share instead.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 def is_reserved_grantee(user_id: str) -> bool:
     """Whether *user_id* names the local user or the public, ignoring case and outer space.
 

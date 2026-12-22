@@ -589,3 +589,90 @@ def test_only_the_owner_grant_on_the_root_makes_the_session_owner(
         assert is_session_owner(
             "viewer@example.com", child, auth_provider=auth, permission_store=None
         )
+
+
+@pytest.mark.parametrize("helper", ["check", "snapshot"])
+@pytest.mark.parametrize("owner,extra_statements", [(True, 0), (False, 1)])
+def test_factory_session_ignores_legacy_grants_with_one_project_read(
+    db_uri: str, perm_store, conv_store, helper: str, owner: bool, extra_statements: int
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.server.permissions import check_session_access
+    from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
+
+    project = SqlAlchemyProjectStore(db_uri).create(
+        uuid.uuid4().hex, "Work", "owner@example.com", {"factory": {"enabled": True}}
+    )
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project.id, actor_user_id="owner@example.com", changes={"enabled": True}
+    )
+    conv = conv_store.create_conversation(project_id=project.id)
+    user = "owner@example.com" if owner else "guest@example.com"
+    perm_store.ensure_user("owner@example.com")
+    perm_store.grant("owner@example.com", conv.id, LEVEL_OWNER)
+    perm_store.ensure_user(user)
+    perm_store.grant(user, conv.id, LEVEL_OWNER if owner else LEVEL_MANAGE)
+
+    def allowed(row):
+        if helper == "check":
+            return check_session_access(user, row.id, LEVEL_READ, perm_store, conv_store, row)
+        try:
+            require_access_and_level_sync(user, row.id, LEVEL_READ, perm_store, conv_store)
+            return True
+        except OmnigentError as error:
+            assert error.code == ErrorCode.NOT_FOUND
+            return False
+
+    unfiled = replace(conv, project_id=None)
+    if helper == "snapshot":
+        conv_store.set_conversation_project(conv.id, None)
+    assert allowed(unfiled)
+    with recorded_statements(db_uri) as baseline:
+        assert allowed(unfiled)
+    if helper == "snapshot":
+        conv_store.set_conversation_project(conv.id, project.id)
+    with recorded_statements(db_uri) as restricted:
+        assert allowed(conv) is owner
+    assert len(restricted) - len(baseline) == extra_statements
+    assert perm_store.get_direct(user, conv.id) is not None
+
+
+def test_factory_session_store_seam_retains_inherited_folder_access(
+    db_uri: str, conv_store
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.server.permissions import check_session_access
+    from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    class FolderPermissions(SqlAlchemyPermissionStore):
+        def filter_session_access(self, user_id, conversation_id, access, **options):
+            filtered = super().filter_session_access(user_id, conversation_id, access, **options)
+            if user_id == "viewer@example.com":
+                return replace(filtered, user_grant_level=LEVEL_READ)
+            return filtered
+
+    permissions = FolderPermissions(db_uri)
+    project = SqlAlchemyProjectStore(db_uri).create(
+        uuid.uuid4().hex, "Work", "owner@example.com", {"factory": {"enabled": True}}
+    )
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project.id, actor_user_id="owner@example.com", changes={"enabled": True}
+    )
+    conv = conv_store.create_conversation(project_id=project.id)
+    viewer = "viewer@example.com"
+    permissions.ensure_user(viewer)
+    permissions.grant(viewer, conv.id, LEVEL_MANAGE)
+    # This store supplies folder access; no project session_levels provider is installed.
+    assert check_session_access(viewer, conv.id, LEVEL_READ, permissions, conv_store)
+    assert not check_session_access(viewer, conv.id, LEVEL_EDIT, permissions, conv_store)
+    access = require_access_and_level_sync(viewer, conv.id, LEVEL_READ, permissions, conv_store)
+    assert access.level == LEVEL_READ

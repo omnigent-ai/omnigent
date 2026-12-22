@@ -676,6 +676,13 @@ function FactoryProjectHome({
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
+  useEffect(() => {
+    if (searchParams.get("share") !== "open") return;
+    setRulesDialog("share");
+    const next = new URLSearchParams(searchParams);
+    next.delete("share");
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
   if (
     rulesDialog !== null &&
     ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||

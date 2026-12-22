@@ -7449,7 +7449,11 @@ async def _session_share_via_rest(
     if resp.status_code == 404:
         return json.dumps({"error": "session_not_found", "session_id": target})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "session_id": target})
+        denied = {"error": "access_denied", "session_id": target}
+        detail = _omnigent_error_message(resp)
+        if detail is not None:
+            denied["detail"] = detail
+        return json.dumps(denied)
     if resp.status_code >= 400:
         # Surface the server's own message when present — e.g. the 400
         # rejecting a __public__ grant above read level carries "Public

@@ -15,6 +15,7 @@ from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
@@ -179,17 +180,18 @@ def check_session_access(
         incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    allowed = _check_session_access(
-        user_id,
-        conversation_id,
-        required_level,
-        permission_store,
-        conversation_store,
-        conversation,
-        label_keys=label_keys,
-        ancestry=ancestry,
-        max_ancestors=max_ancestors,
-    )
+    with shared_read_scope():
+        allowed = _check_session_access(
+            user_id,
+            conversation_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            conversation,
+            label_keys=label_keys,
+            ancestry=ancestry,
+            max_ancestors=max_ancestors,
+        )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
     return allowed
@@ -238,7 +240,12 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if permission_store.check_access(user_id, conv.id, required_level):
+    if permission_store.check_access(
+        user_id,
+        conv.id,
+        required_level,
+        **({"project_id": conv.project_id} if conv.project_id else {}),
+    ):
         return True
     via_project = project_level(user_id, conv, None)
     return via_project is not None and via_project >= required_level

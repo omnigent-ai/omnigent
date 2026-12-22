@@ -437,6 +437,11 @@ def require_access_and_level_sync(
         if ancestry is not None:
             ancestry[conv.id] = conv
 
+        if conv.parent_conversation_id is None and conv.project_id is not None:
+            access = permission_store.filter_session_access(
+                user_id, conv.id, access, project_id=conv.project_id
+            )
+            level = resolved_level(access)
         via_project: int | None = None
         if conv.parent_conversation_id is None:
             # Top-level session: the access-governing grant lives on this same

@@ -24,6 +24,7 @@ import { rowSessionState } from "@/hooks/useSessionState";
 import { joinTitle } from "@/lib/documentTitle";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import type { Session } from "@/lib/types";
+import { projectHomePath } from "./projectHomeNavigation";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -55,6 +56,18 @@ export function useIsFactoryLeadSession(
   const featureOn = useFactoryFeature();
   const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
   return featureOn && !!identityId && apiRoleId(identityId) === LEAD_IDENTITY_ID;
+}
+
+/** Use the existing project catalog; rendering session actions starts no request. */
+export function useFactorySessionProjectSharePath(
+  session: { project_id?: string | null } | null | undefined,
+): string | null {
+  const { data: projects } = useProjects({ enabled: false });
+  const projectId = session?.project_id;
+  if (!projectId) return null;
+  const project = projects?.find((candidate) => candidate.id === projectId);
+  if (project && !project.factory_enabled) return null;
+  return `${projectHomePath(project?.name ?? "Project", projectId)}&share=open`;
 }
 
 function roleSettings(projectId: string) {

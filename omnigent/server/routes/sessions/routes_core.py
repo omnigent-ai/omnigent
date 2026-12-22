@@ -57,6 +57,7 @@ from omnigent.entities import (
     Agent,
     CommentsFingerprint,
     Conversation,
+    ResolvedAccess,
     ScheduledTask,
     StoredFile,
     synthesize_conversation_title,
@@ -123,6 +124,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
     AuthProvider,
 )
 from omnigent.server.background_session_titles import (
@@ -352,6 +354,7 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import (
     CONTINUATION_MAX_GRANTS,
     drop_disallowed_continuation_grants,
+    factory_project_ids,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -441,6 +444,66 @@ _MAX_LABEL_KEYS = 16
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _filter_project_session_grants(
+    user_id: str | None,
+    conversations: Sequence[Conversation],
+    perms_by_conv: dict[str, list[SessionPermission]],
+    user_is_admin: bool,
+    permission_store: PermissionStore,
+) -> set[str]:
+    """Filter one page's session grants using bounded project PK reads, preserving owners."""
+    if user_is_admin or user_id is None:
+        return set()
+    candidates = [
+        conv
+        for conv in conversations
+        if conv.project_id
+        and (
+            level := _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
+        )
+        is not None
+        and level < LEVEL_OWNER
+    ]
+    enabled_projects = (
+        factory_project_ids(
+            permission_store.storage_location,
+            [conv.project_id for conv in candidates if conv.project_id],
+        )
+        if candidates
+        else set()
+    )
+    restricted_sessions: set[str] = set()
+    for conv in candidates:
+        if conv.project_id not in enabled_projects:
+            continue
+        restricted_sessions.add(conv.id)
+        grants = perms_by_conv.get(conv.id, [])
+        access = permission_store.filter_session_access(
+            user_id,
+            conv.id,
+            ResolvedAccess(
+                False,
+                max((grant.level for grant in grants if grant.user_id == user_id), default=None),
+                max(
+                    (grant.level for grant in grants if grant.user_id == RESERVED_USER_PUBLIC),
+                    default=None,
+                ),
+            ),
+            project_id=conv.project_id,
+            factory_project=True,
+        )
+        kept = [grant for grant in grants if grant.level == LEVEL_OWNER]
+        if access.user_grant_level is not None:
+            kept.append(SessionPermission(user_id, conv.id, access.user_grant_level))
+        if access.public_grant_level is not None:
+            kept.append(
+                SessionPermission(RESERVED_USER_PUBLIC, conv.id, access.public_grant_level)
+            )
+        perms_by_conv[conv.id] = kept
+
+    return restricted_sessions
 
 
 def _project_levels(
@@ -4027,16 +4090,34 @@ def register_core_routes(
                         if permission_store is not None
                         else {}
                     )
+                    restricted_sessions = (
+                        _filter_project_session_grants(
+                            user_id, list_batch, perms_by_conv, user_is_admin, permission_store
+                        )
+                        if permission_store is not None
+                        else set()
+                    )
+                    project_levels = (
+                        _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
+                        if permission_store is not None
+                        else {}
+                    )
+                    visible_batch = [
+                        conv
+                        for conv in list_batch
+                        if conv.id not in restricted_sessions
+                        or conv.id in project_levels
+                        or _permission_level_from_grants(
+                            user_id, perms_by_conv.get(conv.id, []), user_is_admin
+                        )
+                        is not None
+                    ]
                     batches.append(
                         _SessionBatchReads(
-                            conversations=list(list_batch),
+                            conversations=visible_batch,
                             conv_ids=conv_ids,
                             perms_by_conv=perms_by_conv,
-                            project_levels=(
-                                _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
-                                if permission_store is not None
-                                else {}
-                            ),
+                            project_levels=project_levels,
                             agents_by_id=_session_agents(list_batch),
                             child_ids_by_parent=(
                                 conversation_store.list_child_conversation_ids_by_parent(conv_ids)
@@ -4276,6 +4357,10 @@ def register_core_routes(
                     for cid in watched
                     if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
                 ]
+                if permission_store is not None:
+                    _filter_project_session_grants(
+                        user_id, convs, perms_by_conv, user_is_admin, permission_store
+                    )
                 project_levels = (
                     _project_levels(user_id, convs, perms_by_conv, user_is_admin)
                     if permission_store is not None
@@ -5914,6 +5999,7 @@ def register_core_routes(
                         "omit the field to leave membership unchanged",
                         code=ErrorCode.INVALID_INPUT,
                     )
+                target_factory = False
                 if body.project_id:
                     if project_store is None:
                         raise OmnigentError(
@@ -5925,6 +6011,25 @@ def register_core_routes(
                     )
                     if owned is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                    target_factory = factory_config_enabled(owned.config)
+                moving = [
+                    member
+                    for member in [pre_write_conv, *members]
+                    if member is not None and member.project_id != (body.project_id or None)
+                ]
+                if moving and (
+                    target_factory
+                    or await asyncio.to_thread(
+                        factory_project_ids,
+                        conversation_store.storage_location,
+                        [member.project_id for member in moving if member.project_id],
+                    )
+                ):
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project. "
+                        "Create a new session in the project instead.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
         if set_nest:
             from omnigent.server.session_orchestration import require_owned_session
 
@@ -5947,6 +6052,21 @@ def register_core_routes(
                 )
             factory = getattr(request.app.state, "factory", None)
             nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
+            nest_session = nest_rows[session_id]
+            if nest_source is not None and nest_source.project_id != nest_session.project_id:
+                if await asyncio.to_thread(
+                    factory_project_ids,
+                    conversation_store.storage_location,
+                    [
+                        project_id
+                        for project_id in (nest_session.project_id, nest_source.project_id)
+                        if project_id
+                    ],
+                ):
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
             if (
                 nest_source is not None
                 and body.nest_source_id != session_id

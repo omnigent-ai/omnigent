@@ -39,7 +39,10 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.helpers import _announce_session_added
 from omnigent.server.scheduled.task_policies import LaunchTree, resolve_launch_tree
-from omnigent.server.session_sharing import require_sharing_mode_allows_grant
+from omnigent.server.session_sharing import (
+    require_session_share_allowed,
+    require_sharing_mode_allows_grant,
+)
 from omnigent.server.sharing_settings import host_is_managed_sandbox
 from omnigent.stores import permission_store as permission_store_module
 from omnigent.stores.permission_store import PermissionStore
@@ -411,6 +414,11 @@ async def _share_best_effort(
     try:
         if permission_store is None or not permission_store.supports_scheduled_task_grants:
             return
+        await asyncio.to_thread(
+            require_session_share_allowed,
+            permission_store.storage_location,
+            getattr(session, "project_id", None),
+        )
         await _apply_task_grants(
             task,
             session,
@@ -421,6 +429,8 @@ async def _share_best_effort(
             revocation=revocation,
             visible_from=visible_from,
         )
+    except OmnigentError as exc:
+        _logger.info("automation %s: not sharing session %s: %s", task.id, session.id, exc)
     except Exception:
         _logger.exception("automation %s: could not share session %s", task.id, session.id)
 

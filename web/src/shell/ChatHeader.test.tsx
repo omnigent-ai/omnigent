@@ -181,6 +181,25 @@ afterEach(() => {
 });
 
 describe("ChatHeader — deployed Share presentation", () => {
+  it("replaces session sharing with its Factory project's Share link", () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(
+      ["projects"],
+      [{ id: "project", name: "Work", factory_enabled: true }],
+    );
+    renderHeader({
+      sidebarOpen: true,
+      queryClient,
+      canShare: true,
+      actionConversation: { id: "session", project_id: "project", labels: {} } as Conversation,
+    });
+    expect(screen.queryByRole("button", { name: "Share session" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Project Share" })).toHaveAttribute(
+      "href",
+      "/projects/Work?projectId=project&share=open",
+    );
+  });
+
   it("matches the compact Vercel action", () => {
     renderHeader({ sidebarOpen: true, canShare: true });
 
