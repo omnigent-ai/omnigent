@@ -18191,12 +18191,14 @@ async def _get_session_snapshot(
         routed_client: httpx.AsyncClient | None = None
         if runner_router is not None:
             try:
-                # Pass the authorized row: the router's own point read would be a
-                # second read of the conversation this snapshot already holds, and
-                # on a split-DB deployment that is one round trip per backend.
-                routed_client = runner_router.client_for_session_resources(
-                    session_id, conversation=conv
-                ).client
+                # Snapshots fall back on any miss. Older routers only expose
+                # the resource lookup, which also finds a host to retry on.
+                resolve = getattr(
+                    runner_router,
+                    "client_for_session_snapshot",
+                    runner_router.client_for_session_resources,
+                )
+                routed_client = resolve(session_id, conversation=conv).client
             except (LookupError, httpx.HTTPError, OmnigentError):
                 _logger.debug(
                     "No runner bound for session=%s on snapshot build",
