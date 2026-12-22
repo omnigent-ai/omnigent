@@ -39,7 +39,7 @@ import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
 import { renderFactoryFenceCard } from "./factoryFenceCards";
-import { FactoryReplyTextContext } from "@/lib/factoryQuestionAnswer";
+import { FactoryReplyItemContext, FactoryReplyTextContext } from "@/lib/factoryQuestionAnswer";
 import { FenceCardContext } from "@/components/ai-elements/message";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
@@ -920,20 +920,22 @@ function renderItem(
           {/* A Factory role's reply can show a card through a fenced block. */}
           <FenceCardContext.Provider value={renderFactoryFenceCard}>
             <FactoryReplyTextContext.Provider value={item.text}>
-              <FilePathAwareMessageResponse
-                className="chat-markdown text-message"
-                allowWorkspaceImages
-                allowShellCommands
-                allowCharts
-                mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
-                isStreaming={isTextStreaming}
-                linkPullRequestRefs
-                // Harnesses like Claude Code emit terminal-style bullets (• lines)
-                // with single newlines; keep those lines from merging into a paragraph.
-                breaks
-              >
-                {item.text}
-              </FilePathAwareMessageResponse>
+              <FactoryReplyItemContext.Provider value={item.itemId}>
+                <FilePathAwareMessageResponse
+                  className="chat-markdown text-message"
+                  allowWorkspaceImages
+                  allowShellCommands
+                  allowCharts
+                  mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
+                  isStreaming={isTextStreaming}
+                  linkPullRequestRefs
+                  // Harnesses like Claude Code emit terminal-style bullets (• lines)
+                  // with single newlines; keep those lines from merging into a paragraph.
+                  breaks
+                >
+                  {item.text}
+                </FilePathAwareMessageResponse>
+              </FactoryReplyItemContext.Provider>
             </FactoryReplyTextContext.Provider>
           </FenceCardContext.Provider>
           {item.previewInterrupted && item.itemId?.startsWith("live:") && (

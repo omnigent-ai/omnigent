@@ -123,8 +123,15 @@ export function openFactoryQuestion(
 export function openFactoryQuestionReply(
   blocks: readonly AnyBlock[],
   pendingUserMessageCount: number,
-): { itemId: string | null; text: string } | null {
-  if (openFactoryQuestion(blocks, pendingUserMessageCount) === null) return null;
+): { itemId: string | null; text: string; repeatsQuestion: boolean } | null {
+  const open = openFactoryQuestion(blocks, pendingUserMessageCount);
   const ending = endingText(blocks);
-  return ending === null ? null : { itemId: ending.ctx.itemId, text: ending.fullText };
+  if (open === null || ending === null) return null;
+  const copies = textFences(ending).fences.filter(
+    (fence) =>
+      fence.kind === "question" &&
+      fence.question === open.question &&
+      fence.suggestion === open.suggestion,
+  );
+  return { itemId: ending.ctx.itemId, text: ending.fullText, repeatsQuestion: copies.length > 1 };
 }

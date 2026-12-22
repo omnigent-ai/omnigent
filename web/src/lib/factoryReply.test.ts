@@ -101,13 +101,25 @@ describe("openFactoryQuestionReply", () => {
     const reply = ask("Who is it for?");
     const ending = { ...text(reply), ctx: { ...ctx, itemId: "msg_2" } } as AnyBlock;
     const blocks = [user("Go"), text("Reading."), ending, marker("response_end")];
-    expect(openFactoryQuestionReply(blocks, 0)).toEqual({ itemId: "msg_2", text: reply });
+    expect(openFactoryQuestionReply(blocks, 0)).toEqual({
+      itemId: "msg_2",
+      text: reply,
+      repeatsQuestion: false,
+    });
     expect(openFactoryQuestionReply(blocks, 1)).toBeNull();
     expect(openFactoryQuestionReply([user("Go"), text(reply)], 0)).toEqual({
       itemId: null,
       text: reply,
+      repeatsQuestion: false,
     });
     expect(openFactoryQuestionReply([user("Go"), text("Thanks.")], 0)).toBeNull();
+  });
+
+  it("says when the reply holds the open question's block more than once", () => {
+    const twice = `${ask("Who is it for?")}\n${ask("Who is it for?")}`;
+    const other = `${ask("Who reviews?")}\n${ask("Who is it for?")}`;
+    expect(openFactoryQuestionReply([user("Go"), text(twice)], 0)?.repeatsQuestion).toBe(true);
+    expect(openFactoryQuestionReply([user("Go"), text(other)], 0)?.repeatsQuestion).toBe(false);
   });
 });
 

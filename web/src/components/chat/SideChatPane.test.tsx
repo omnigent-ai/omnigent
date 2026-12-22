@@ -4382,6 +4382,33 @@ describe("side-chat Factory question tray", () => {
     expect(cards).toHaveLength(2);
     expect(within(cards[0]!).queryByTestId("factory-question-use-suggestion")).toBeNull();
     expect(within(cards[1]!).getByTestId("factory-question-use-suggestion")).toBeVisible();
+
+    // A newer reply with the very same text takes it from the older one.
+    const repeated = [
+      ...next,
+      message("u3", "user", "Not sure"),
+      message("r4", "assistant", asks("Who reviews?")),
+    ];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(repeated as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    const repeatedCards = screen.getAllByTestId("factory-question-card");
+    expect(repeatedCards).toHaveLength(3);
+    expect(within(repeatedCards[1]!).queryByTestId("factory-question-use-suggestion")).toBeNull();
+    expect(within(repeatedCards[2]!).getByTestId("factory-question-use-suggestion")).toBeVisible();
+  });
+
+  it("offers Use this on neither card when a reply holds the same question twice", () => {
+    const entry = renderLead();
+    const twice = message("r2", "assistant", `${asks("Who reviews?")}\n\n${asks("Who reviews?")}`);
+    const blocks = [FIRST, message("u1", "user", "Billing"), twice];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(blocks as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
+    expect(input()).toHaveValue("The billing service");
+    expect(screen.getAllByTestId("factory-question-card")).toHaveLength(3);
+    expect(useThis()).toBeNull();
   });
 
   it("shows no tray for a question only in the history a fork copied", () => {

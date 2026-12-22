@@ -8,6 +8,7 @@ import { useSession } from "@/hooks/useSession";
 import type { QuestionFence } from "@/lib/factoryFences";
 import {
   type FactoryQuestionAnswer,
+  FactoryReplyItemContext,
   FactoryReplyTextContext,
   useFactoryQuestionAnswer,
 } from "@/lib/factoryQuestionAnswer";
@@ -29,14 +30,17 @@ export function FactoryQuestionCard({
   const { session } = useSession(useFactoryFeature() ? sessionId : null);
   const isLead = useIsFactoryLeadSession(session);
   const answer = useFactoryQuestionAnswer(isLead ? sessionId : null);
+  const replyItemId = useContext(FactoryReplyItemContext);
   const replyText = useContext(FactoryReplyTextContext);
   // The offer a click sent, so a second click can't send it again; a failed send reopens the
   // question with a new offer, which shows the button again.
   const [usedOffer, setUsedOffer] = useState<FactoryQuestionAnswer | null>(null);
   const { suggestion } = fence;
-  // Only the open question takes "Use this": its reply's text, and the block that reply ends on.
+  // Only the open question takes "Use this": the block its reply ends on, in that reply.
   const isOpen =
     answer !== undefined &&
+    !answer.repeated &&
+    answer.replyItemId === replyItemId &&
     answer.replyText === replyText &&
     answer.question === fence.question &&
     answer.suggestion === (suggestion ?? null);

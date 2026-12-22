@@ -13,6 +13,8 @@ export interface OpenFactoryQuestion {
   replyItemId: string | null;
   /** The finished reply text that ends on the question. */
   replyText: string;
+  /** The reply holds the same block twice, so no card can tell which is the open one. */
+  repeated: boolean;
 }
 
 /** What a composer offers its chat's open question card. */
@@ -23,6 +25,9 @@ export interface FactoryQuestionAnswer extends OpenFactoryQuestion {
 
 /** The text a Factory block is in, so its card can tell the open question from a copy. */
 export const FactoryReplyTextContext = createContext<string | null>(null);
+
+/** The id of the reply text item a Factory block is in, when it has one. */
+export const FactoryReplyItemContext = createContext<string | null>(null);
 
 const useOfferedAnswers = create<Readonly<Record<string, FactoryQuestionAnswer>>>(() => ({}));
 // The reply each chat's owner cleared or changed the pre-fill for, so it doesn't come back.
@@ -43,6 +48,7 @@ export function openFactoryQuestionOf(
     suggestion: fence.suggestion ?? null,
     replyItemId: reply.itemId,
     replyText: reply.text,
+    repeated: reply.repeatsQuestion,
   };
 }
 
@@ -94,6 +100,7 @@ export function useFactoryQuestionComposer({
   const suggestion = open?.suggestion ?? null;
   const replyItemId = open?.replyItemId ?? null;
   const replyText = open?.replyText ?? null;
+  const repeated = open?.repeated ?? false;
   const prefillKey =
     open === null || suggestion === null ? null : `${open.replyItemId ?? ""}\n${open.replyText}`;
   useEffect(() => {
@@ -138,6 +145,7 @@ export function useFactoryQuestionComposer({
       suggestion,
       replyItemId,
       replyText,
+      repeated,
       send: (answer) => sendRef.current(answer),
     };
     useOfferedAnswers.setState((offers) => ({ ...offers, [conversationId]: offer }), true);
@@ -147,7 +155,7 @@ export function useFactoryQuestionComposer({
         const { [conversationId]: _withdrawn, ...rest } = offers;
         return rest;
       }, true);
-  }, [canAnswer, conversationId, question, suggestion, replyItemId, replyText]);
+  }, [canAnswer, conversationId, question, suggestion, replyItemId, replyText, repeated]);
 
   return prefill?.conversationId === conversationId && prefill.text === text;
 }
