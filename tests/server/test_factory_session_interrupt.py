@@ -15,6 +15,7 @@ import pytest
 from fastapi import Request
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import NewConversationItem
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -53,6 +54,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import _project
+from tests.server.test_factory_beta_slack_link import _sql_hook
 from tests.server.test_factory_tools import _rpc, _session_of, _with_tools
 from tests.server.test_project_access_provider import BOB, _seed_session
 
@@ -164,6 +166,7 @@ def _assert_bounded_label_reads(statements: list[str]) -> None:
         "remote-inherited",
         "remote-default",
         "remote-unreachable",
+        "remote-lost-after-cancel",
         "remote-send-failed",
         "remote-timeout",
         "remote-unsupported",
@@ -196,6 +199,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "ask-decline",
         "ask-moved",
         "remote-unreachable",
+        "remote-lost-after-cancel",
         "remote-send-failed",
         "remote-timeout",
         "remote-unsupported",
@@ -214,6 +218,24 @@ async def test_lead_interrupt_matches_a_persons_stop(
         _with_tools(target_client, db_uri)
     plane_calls = []
     receiver_statements: list[str] = []
+    router_reads = [0]
+    receiver_reads = 0
+    disconnect_at = {"remote-unreachable": 2, "remote-lost-after-cancel": 3}.get(state)
+
+    def observe_target(_conn, _cursor, sql, _params, context, _many):
+        nonlocal receiver_reads
+        if "FOR UPDATE" in sql or not _conversation_point_reads([sql]):
+            return
+        if context.compiled_parameters[0].get("conversation_id") != target:
+            return
+        if not plane_calls:
+            router_reads[-1] += 1
+            return
+        # After the snapshot, the receiver checks routing before and after cancellation.
+        receiver_reads += 1
+        if receiver_reads == disconnect_at:
+            target_app.state.tunnel_registry.deregister(runner_id, retire=False)
+
     runner_hanging = asyncio.Event()
     if state in ("remote-timeout", "remote-runner-hangs"):
         monkeypatch.setattr(
@@ -326,16 +348,6 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         capabilities=[],
                     ),
                 )
-            if state == "remote-unreachable":
-                router = target_app.state.runner_router
-                resolve = router.client_for_session_control
-
-                def fail_fresh_lookup(session_id, *, conversation=None, label_keys=None):
-                    if conversation is None:
-                        raise LookupError("Runner unavailable after preflight")
-                    return resolve(session_id, conversation=conversation, label_keys=label_keys)
-
-                monkeypatch.setattr(router, "client_for_session_control", fail_fresh_lookup)
             if state == "remote-rebind":
                 register_test_runner(target_app, old_runner_id, harnesses=["claude-sdk"])
                 old_post = AsyncMock(return_value=httpx.Response(204))
@@ -472,17 +484,18 @@ async def test_lead_interrupt_matches_a_persons_stop(
 
                             def before_answer(target=target, turn=turn):
                                 assert plane_calls == [] and not turn.done()
+                                router_reads.append(0)
                                 if state == "ask-moved":
                                     store.set_host_id(target, host_id, workspace="/work/target")
                                     app.state.tunnel_registry.deregister(runner_id)
 
                             accept = state != "ask-decline"
-                            result = await _answer_interrupt(
-                                client, proxy, spec, source, target, accept, before_answer
-                            )
+                            with _sql_hook(get_or_create_engine(db_uri), observe_target):
+                                result = await _answer_interrupt(
+                                    client, proxy, spec, source, target, accept, before_answer
+                                )
                             if no_stop:
-                                if state in (
-                                    "remote-unreachable",
+                                if disconnect_at is not None or state in (
                                     "remote-send-failed",
                                     "remote-timeout",
                                     "remote-runner-hangs",
@@ -495,12 +508,12 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     assert (target, "session.interrupted") not in published
                                     if state == "remote-runner-hangs":
                                         assert runner_hanging.is_set()
-                                        assert target not in _interrupt_fenced_sessions
-                                    error_type = (
-                                        "TimeoutError"
-                                        if state in ("remote-timeout", "remote-runner-hangs")
-                                        else "OmnigentError"
-                                    )
+                                    assert target not in _interrupt_fenced_sessions
+                                    error_type = {
+                                        "remote-timeout": "TimeoutError",
+                                        "remote-runner-hangs": "TimeoutError",
+                                        "remote-send-failed": "OmnigentError",
+                                    }.get(state, "WrongReplicaError")
                                     assert any(
                                         record.levelname == "WARNING"
                                         and f"{target} ({error_type})" in record.getMessage()
@@ -516,21 +529,17 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                 assert not turn.done()
                                 assert store.get_item(target, saved.id) == (
                                     None
-                                    if state in ("remote-send-failed", "remote-runner-hangs")
+                                    if state
+                                    in (
+                                        "remote-send-failed",
+                                        "remote-runner-hangs",
+                                        "remote-lost-after-cancel",
+                                    )
                                     else saved
                                 )
                                 assert pending_inputs.has_pending(target)
                                 assert queued in pending_inputs.pending_ids(target)
-                                assert len(plane_calls) == int(
-                                    state
-                                    in (
-                                        "remote-unreachable",
-                                        "remote-send-failed",
-                                        "remote-runner-hangs",
-                                        "remote-timeout",
-                                        "remote-unsupported",
-                                    )
-                                )
+                                assert len(plane_calls) == int(remote)
                                 continue
                         else:
                             result = json.loads(
@@ -541,6 +550,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         if state == "remote-rebind":
                             old_post.assert_not_called()
                         if remote:
+                            # Project, routing and scope run once before approval, then
+                            # again for retry preflight and execution.
+                            assert router_reads == [3, 6]
                             _assert_bounded_label_reads(receiver_statements)
                             # Snapshot, two route checks and, for a child, two parent reads.
                             reads = [

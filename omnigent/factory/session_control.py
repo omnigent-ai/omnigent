@@ -64,7 +64,7 @@ async def interrupt_session(
 ) -> dict[str, Any]:
     """Check the project's router before using the ordinary interrupt handler."""
 
-    def authorize() -> tuple[str, str, ConversationStore]:
+    def authorize() -> tuple[str, Conversation, str, ConversationStore]:
         refusal = OmnigentError(
             "Only the project's router can interrupt its sessions", code=ErrorCode.FORBIDDEN
         )
@@ -75,11 +75,14 @@ async def interrupt_session(
         if sessions is None:
             raise refusal
         target_id = normalize_uuid(session_id)
-        if target_id is None or session_in_project(sessions, target_id, project.id) is None:
+        if target_id is None:
             raise refusal
-        return target_id, project.id, sessions
+        target = session_in_project(sessions, target_id, project.id)
+        if target is None:
+            raise refusal
+        return target_id, target, project.id, sessions
 
-    target_id, project_id, sessions = await asyncio.to_thread(authorize)
+    target_id, target, project_id, sessions = await asyncio.to_thread(authorize)
     handler = getattr(request.app.state, "session_interrupt", None)
     if handler is None:
         raise OmnigentError(
@@ -114,6 +117,7 @@ async def interrupt_session(
             LEVEL_EDIT,
             request.app.state.permission_store,
             sessions,
+            loaded=target,
             label_keys=(),
         )
         if route_only:
