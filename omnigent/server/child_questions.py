@@ -30,7 +30,7 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.server.feature_flags import child_questions_to_parent_stamp
 from omnigent.server.schemas import ElicitationResult
-from omnigent.stores import ConversationStore
+from omnigent.stores import AgentStore, ConversationStore
 from omnigent.tools._elicitation_schema import validate_content_against_schema
 
 PARENT_QUESTION_WINDOW_S = 60.0
@@ -111,9 +111,8 @@ def child_questions_enabled() -> bool:
 
 
 def child_questions_turn_flag() -> dict[str, bool]:
-    """Stamp the server's current answer beside other optional tool features."""
-    stamp = child_questions_to_parent_stamp()
-    return {"child_questions_to_parent": stamp} if stamp is not None else {}
+    """Keep legacy turn bodies while off; missing stamps disable runner tools."""
+    return {"child_questions_to_parent": True} if child_questions_enabled() else {}
 
 
 def _question_schema(params: dict[str, Any], source: str | None) -> dict[str, Any] | None:
@@ -496,17 +495,18 @@ async def register_child_question(
             or child.root_conversation_id != parent.root_conversation_id
         ):
             return None
-        from omnigent.runtime._globals import _agent_store
+        from omnigent.runtime import _globals
 
+        agent_store: AgentStore | None = _globals._agent_store
         agents_by_id: dict[str, Agent] = {}
         agent_ids = {
             conversation.agent_id
             for conversation in (child, parent)
             if not conversation.harness_override and conversation.agent_id is not None
         }
-        if _agent_store is not None:
+        if agent_store is not None:
             for agent_id in agent_ids:
-                agent = _agent_store.get(agent_id)
+                agent = agent_store.get(agent_id)
                 if agent is not None:
                     agents_by_id[agent_id] = agent
         capabilities = harness_capabilities()
