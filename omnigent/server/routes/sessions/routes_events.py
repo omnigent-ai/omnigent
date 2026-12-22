@@ -21,6 +21,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
@@ -364,6 +365,7 @@ from omnigent.server.startup_inputs import (
     StartupDispatch,
     StartupInputContext,
     failed_managed_launch_reason,
+    restore_pending_inputs,
     session_inputs,
 )
 from omnigent.server.subagent_activity import (
@@ -384,6 +386,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -467,9 +470,77 @@ def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
     return _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
 
 
+def _claude_native_images_on(app: Any) -> bool:
+    """The server's in-memory ``claude_native_images`` flag; no flag set counts as off."""
+    flags = getattr(app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
+
+
+def _image_alone_echo_while_off(app: Any, body: SessionEventInput) -> int | None:
+    """
+    The image count of a host's marked labels-only echo of an image alone while off.
+
+    Decided from the in-memory flag and the event itself, before any lookup. ``None`` for
+    any other event, which is recorded as usual.
+    """
+    from omnigent.native.image_content import is_image_labels_only
+
+    data = body.data
+    count = data.get("native_image_count")
+    if (
+        body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE
+        and data.get("native_images_only") is True
+        and data.get("item_type") == "message"
+        and isinstance(item_data := data.get("item_data"), dict)
+        and item_data.get("role") == "user"
+        and is_image_labels_only(item_data.get("content"))
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and not _claude_native_images_on(app)
+    ):
+        return count
+    return None
+
+
 # Wire values the runner sends for deferred wakes (see ``subagent_work``).
 _DEFERRED_WAKE_ORIGIN = "deferred_wake"
 _DEFERRED_WAKE_NOT_RUN_KEY = "actor_without_edit"
+
+
+async def _settles_a_native_queued_image(
+    file_store: FileStore | None,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    session_id: str,
+    image_count: int,
+) -> bool:
+    """
+    Whether an off-flag image-only echo settles a queued chat image delivered natively.
+
+    True only when exactly one queued image-only message matches it in memory and its
+    images were uploaded for native delivery, which a primary-key read of each file shows.
+    A session's saved inputs are restored first, so one saved before a restart still matches.
+    An image uploaded while off reached Claude Code as a file path, so it never matches.
+    """
+    from omnigent.inner.native_attachments import DELIVERY_KEY, NATIVE_IMAGE_DELIVERY
+
+    if file_store is None:
+        return False
+    if STARTUP_LABEL in conv.labels:
+        await restore_pending_inputs(conversation_store, session_id)
+    candidates = pending_inputs.images_only_input_files(session_id, image_count)
+    if len(candidates) != 1 or not candidates[0]:
+        return False
+    # One read per file, though a message can attach the same image twice.
+    for file_id in dict.fromkeys(candidates[0]):
+        stored = await asyncio.to_thread(file_store.get, file_id, session_id)
+        metadata = stored.source_metadata if stored is not None else None
+        if (
+            not isinstance(metadata, Mapping)
+            or metadata.get(DELIVERY_KEY) != NATIVE_IMAGE_DELIVERY
+        ):
+            return False
+    return True
 
 
 def _is_batchable_external_item(event: SessionEventInput) -> bool:
@@ -1531,6 +1602,7 @@ def register_events_routes(
     )
     async def post_event(
         request: Request,
+        response: Response,
         session_id: str,
         body: SessionEventInput | list[SessionEventInput],
     ) -> dict[str, bool | str] | list[dict[str, bool | str]]:
@@ -1577,6 +1649,15 @@ def register_events_routes(
         await require_session_events(
             request, session_id, body if isinstance(body, list) else [body]
         )
+        if any(
+            event.type == "external_conversation_item"
+            for event in (body if isinstance(body, list) else [body])
+        ):
+            # A transcript forwarder reads the flag once per connection; this keeps it live.
+            from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
+
+            images_on = _claude_native_images_on(request.app)
+            response.headers[CLAUDE_NATIVE_IMAGES_HEADER] = "1" if images_on else "0"
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 # A sub-agent transcript arrives as one array of up to 100 items with a
@@ -1631,6 +1712,22 @@ def register_events_routes(
     router.include_router(event_router)
 
     async def ingest_runner_batch(
+        *,
+        app: Any,
+        headers: Headers,
+        owner: str | None,
+        runner_id: str,
+        batch: EventBatchFrame,
+    ) -> EventAckFrame:
+        """Apply runner events, stamping the image flag on an ack for transcript items."""
+        ack = await _ingest_runner_batch(
+            app=app, headers=headers, owner=owner, runner_id=runner_id, batch=batch
+        )
+        if any(event.get("type") == _EXTERNAL_CONVERSATION_ITEM_TYPE for event in batch.events):
+            ack.claude_native_images = _claude_native_images_on(app)
+        return ack
+
+    async def _ingest_runner_batch(
         *,
         app: Any,
         headers: Headers,
@@ -1937,6 +2034,13 @@ def register_events_routes(
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
+        if (
+            image_count := _image_alone_echo_while_off(request.app, body)
+        ) is not None and not await _settles_a_native_queued_image(
+            file_store, conversation_store, conv, session_id, image_count
+        ):
+            # Flag off: acknowledge an images-only echo without recording it.
+            return {"queued": False}
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -5232,7 +5336,7 @@ def register_events_routes(
             if route_only:
                 return {}
             return await post_event(
-                request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
+                request, Response(), session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )
 
         register_session_interrupt(interrupt_session)

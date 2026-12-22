@@ -7,6 +7,7 @@ import base64
 import contextlib
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -54,6 +55,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     RecordingRunner,
@@ -67,6 +69,7 @@ from tests.server.integration.test_managed_launch_failure_teardown import (
 from tests.server.integration.test_managed_launch_failure_teardown import (
     teardown_env as teardown_env,
 )
+from tests.server.integration.test_sessions_external_item_idempotency import _PNG
 from tests.server.integration.test_sessions_native_kickoff_duplicate import (
     _simulate_transcript_forwarder_echo,
 )
@@ -1140,6 +1143,34 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert base64.b64decode(file_data.split(",", 1)[1]) == b"context that outlives the tab"
 
 
+async def test_a_first_messages_images_add_no_agent_reads(startup_env: _Env, db_uri: str) -> None:
+    env = startup_env
+    # A custom Claude Code agent has no wrapper label, so its harness comes from its row.
+    agent = await create_test_agent(
+        env.client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    metadata = {"agent_id": agent["id"], "host_type": "managed", "initial_input": _INPUT}
+    agent_reads: dict[tuple[str, int], int] = {}
+    for features in ("", "claude_native_images"):
+        env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        for image_count in (1, 2):
+            files = [
+                ("initial_files", (f"image-{index}.png", f"image-{index}".encode(), "image/png"))
+                for index in range(image_count)
+            ]
+            with recorded_statements(db_uri) as statements:
+                response = await env.client.post(
+                    "/v1/sessions", data={"metadata": json.dumps(metadata)}, files=files
+                )
+            assert response.status_code == 201, response.text
+            agent_reads[features, image_count] = sum(
+                bool(re.search(r"\bFROM agents\b", sql)) for sql in statements
+            )
+
+    # Images read no agent row the create does not already read, with the flag on or off.
+    assert len(set(agent_reads.values())) == 1, agent_reads
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -1563,6 +1594,57 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         await runner.aclose()
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+
+async def test_a_marked_image_alone_echo_after_a_restart_settles_its_saved_input(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "claude_native_images"}
+    )
+    agent = await create_test_agent(
+        env.client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    metadata = {
+        "agent_id": agent["id"],
+        "host_type": "managed",
+        "initial_input": {"type": "message", "data": {"role": "user", "content": []}},
+    }
+    response = await env.client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps(metadata)},
+        files=[("initial_files", ("image.png", _PNG, "image/png"))],
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    saved = _bind(env, session_id)
+    runner = _stub_runner(monkeypatch, [])
+    try:
+        await env.app.state.startup_inputs._deliver(env.app, session_id, saved)
+        pending_inputs.reset_for_tests()
+        env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+        echo = await env.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "[Image #1]"}],
+                    },
+                    "response_id": "native-image",
+                    "source_id": "native-image",
+                    "native_image_count": 1,
+                    "native_images_only": True,
+                },
+            },
+        )
+        assert echo.status_code == 202, echo.text
+    finally:
+        await runner.aclose()
     assert env.conv_store.list_pending_inputs(session_id) == []
 
 

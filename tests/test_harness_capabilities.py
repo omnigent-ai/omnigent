@@ -110,6 +110,14 @@ def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
 
 
+def test_both_claude_harnesses_declare_image_input() -> None:
+    # claude-sdk sends image blocks; claude-native attaches them behind claude_native_images
+    # and otherwise passes file paths Claude Code reads, so both accept image input.
+    caps = harness_capabilities()
+    assert caps["claude-sdk"].images is True
+    assert caps["claude-native"].images is True
+
+
 def test_workspace_trust_preanswered_is_declared_by_the_four_native_harnesses() -> None:
     # Only harnesses whose runner answers the workspace trust prompt at launch
     # (or in the pane) may claim it; the web folder-trust notice keys off this.

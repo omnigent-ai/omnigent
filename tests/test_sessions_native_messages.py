@@ -287,7 +287,7 @@ def test_custom_native_harness_session_without_wrapper_label_is_native(
         agent_id="61fc939de6af22c5349fa22ba6e62aca",
         labels={},  # chat-first: no wrapper / ui presentation labels
     )
-    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c: "codex-native")
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c, **_kwargs: "codex-native")
     assert sessions_routes._is_native_terminal_session(conv) is True
     # The native dispatch branch resolves runtime strings from the SAME
     # resolver, so a label-less native session no longer raises
@@ -314,7 +314,7 @@ def test_custom_sdk_harness_session_is_not_native(
         agent_id="112e3284aa0a61b1b971de591fae1a26",
         labels={},
     )
-    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c: "claude-sdk")
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c, **_kwargs: "claude-sdk")
     assert sessions_routes._is_native_terminal_session(conv) is False
 
 

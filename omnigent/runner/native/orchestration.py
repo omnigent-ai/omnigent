@@ -11949,7 +11949,10 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.qwen_native.bridge import (
         bridge_dir_for_session_id as qwen_bridge_dir,
     )
-    from omnigent.inner.native_attachments import attachment_cache_dir
+    from omnigent.inner.native_attachments import (
+        attachment_cache_dir,
+        terminal_attachment_cache_dir,
+    )
     from omnigent.native.native_bridge_common import (
         bridge_dir_preparation_lock,
         bridge_serves_session,
@@ -12030,6 +12033,10 @@ async def _delete_native_bridge_dirs(
 
     for target in ownership:
         await asyncio.to_thread(remove_target, target)
+    # Pasted terminal images are cached per session, so no other session can own them.
+    await asyncio.to_thread(
+        shutil.rmtree, terminal_attachment_cache_dir(session_id), ignore_errors=True
+    )
 
 
 async def _claude_native_bridge_id_for_session(

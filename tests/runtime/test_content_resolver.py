@@ -1846,6 +1846,26 @@ def test_resolved_inline_block_drops_client_delivery() -> None:
     assert block["file_data"].startswith("data:text/plain;base64,")
 
 
+@pytest.mark.parametrize(
+    ("source_metadata", "claimed", "expected"),
+    [({"delivery": "native_image"}, None, "native_image"), (None, "native_image", None)],
+)
+def test_resolved_image_keeps_only_a_recorded_native_delivery(
+    source_metadata: dict[str, Any] | None, claimed: str | None, expected: str | None
+) -> None:
+    fs, arts = _stores_with(
+        "file_png", "shot.png", "image/png", b"png", source_metadata=source_metadata
+    )
+    block = {"type": "input_image", "file_id": "file_png"}
+    if claimed is not None:
+        block["delivery"] = claimed
+
+    result = resolve_content_references([_make_conversation_item([block])], fs, arts)  # type: ignore[arg-type]
+
+    assert isinstance(result[0].data, MessageData)
+    assert result[0].data.content[0].get("delivery") == expected
+
+
 def test_resolved_block_takes_its_filename_from_the_stored_file() -> None:
     """Delivery uses the stored filename even when the message supplies another extension."""
     fs, arts = _stores_with("file_txt", "payload.txt", "text/plain", b"hello")

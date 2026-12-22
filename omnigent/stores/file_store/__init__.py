@@ -83,6 +83,26 @@ class FileStore(ABC):
         ...
 
     @abstractmethod
+    def create_with_preferred_id(
+        self,
+        filename: str,
+        bytes: int,
+        content_type: str,
+        session_id: str,
+        file_id: str,
+        blob_key: str,
+        source_metadata: dict[str, Any] | None = None,
+    ) -> StoredFile:
+        """
+        Record a new file under *file_id*, or under a fresh id when another file has it.
+
+        The caller has already stored the bytes under *blob_key*, a key of the file's
+        own, so the row never names missing bytes, and deleting an earlier file that
+        had *file_id* cannot remove them.
+        """
+        ...
+
+    @abstractmethod
     def is_blob_key_orphaned(self, blob_key: str) -> bool:
         """
         Whether no file row references *blob_key* any more.
@@ -151,6 +171,8 @@ class FileStore(ABC):
         self,
         file_id: str,
         session_id: str | None = None,
+        *,
+        expected_blob_key: str | None = None,
     ) -> bool:
         """
         Delete file metadata.
@@ -162,6 +184,9 @@ class FileStore(ABC):
         :param file_id: Unique file identifier.
         :param session_id: If set, verify ownership before
             deleting. ``None`` deletes any file.
+        :param expected_blob_key: If set, only deletes while the row still
+            names these bytes, so a row re-created under the same id since
+            the caller read it is kept.
         :returns: ``True`` if deleted, ``False`` otherwise.
         """
         ...

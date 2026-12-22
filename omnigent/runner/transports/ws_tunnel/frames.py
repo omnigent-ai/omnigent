@@ -251,6 +251,9 @@ class EventAckFrame:
     applied: int
     error: str | None = None
     retryable: bool = False
+    # The server's live ``claude_native_images`` flag for a batch of transcript items, which
+    # the runner stamps on the synthetic reply as HTTP would; absent from older servers.
+    claude_native_images: bool | None = None
 
 
 Frame = (
@@ -401,6 +404,11 @@ def encode_frame(frame: Frame) -> str:
                 "applied": frame.applied,
                 "error": frame.error,
                 "retryable": frame.retryable,
+                **(
+                    {"claude_native_images": frame.claude_native_images}
+                    if frame.claude_native_images is not None
+                    else {}
+                ),
             }
         )
     raise TypeError(f"unknown frame type: {type(frame).__name__}")
@@ -506,6 +514,7 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
                 applied=applied,
                 error=_optional_nullable_str(msg, "error"),
                 retryable=_optional_bool(msg, "retryable", False),
+                claude_native_images=_optional_nullable_bool(msg, "claude_native_images"),
             )
     # Unreachable — all enum members handled above.
     raise ValueError(f"unhandled frame kind: {kind.value!r}")  # pragma: no cover
@@ -699,6 +708,13 @@ def _optional_str(msg: _JsonObject, key: str, default: str) -> str:
     val = msg.get(key, default)
     if not isinstance(val, str):
         raise ValueError(f"frame field must be a string: {key!r}")
+    return val
+
+
+def _optional_nullable_bool(msg: _JsonObject, key: str) -> bool | None:
+    val = msg.get(key)
+    if val is not None and not isinstance(val, bool):
+        raise ValueError(f"frame field must be a boolean or null: {key!r}")
     return val
 
 

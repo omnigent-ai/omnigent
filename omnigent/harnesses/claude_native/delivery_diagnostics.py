@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, ParamSpec, TypedDict, TypeVar, cast
 
+from omnigent.native.image_content import NativeUserInput
+
 _logger = logging.getLogger(__name__)
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
@@ -202,7 +204,7 @@ def trace_delivery(
         """Collect metadata in memory; emit one summary after the injection lock is released."""
 
         @functools.wraps(function)
-        def wrapped(bridge_dir: Path, *, content: str, **kwargs: Any) -> Any:
+        def wrapped(bridge_dir: Path, *, content: str | NativeUserInput, **kwargs: Any) -> Any:
             try:
                 # Hooks import this module on every invocation; keep the sink lazy.
                 from omnigent.debug_logging import current_session_id, debug_event
@@ -237,18 +239,19 @@ def trace_delivery(
                     )
                     level = logging.WARNING if outcome != "returned" or uncertain else logging.INFO
                     if _logger.isEnabledFor(level):
-                        normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+                        text = content.text if isinstance(content, NativeUserInput) else content
+                        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
                         fields = {
                             **trace.input_attributes,
                             "delivery_id": trace.delivery_id,
                             "stage": trace.stage,
                             "attempt": len(trace.attempts),
                             "elapsed_ms": round((time.monotonic() - trace.started) * 1000),
-                            "content_bytes": len(content.encode("utf-8")),
+                            "content_bytes": len(text.encode("utf-8")),
                             "newline_count": normalized.count("\n"),
                             "leading_blank_line": bool(normalized)
                             and not normalized.split("\n", 1)[0].strip(),
-                            **_content_shape(content),
+                            **_content_shape(text),
                             **_claude_code_version(bridge_dir),
                             "outcome": outcome,
                             "verification": verification,

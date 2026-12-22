@@ -98,10 +98,20 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.inner import terminal_paste
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
+from omnigent.native.image_content import (
+    IMAGE_LABEL_PREFIX,
+    NativeUserInput,
+    input_image_from_base64,
+    native_images_delivery_token,
+    record_native_images_delivered,
+    restore_native_images_delivered,
+    strip_leading_image_labels,
+)
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
@@ -128,6 +138,8 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 # The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
 CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
+# How many images were pasted with that prompt; no file means none.
+CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE = "pending_framework_context.images"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
 CLAUDE_INSTRUCTIONS_UPDATE_FILE = "instructions_update.txt"
@@ -1085,6 +1097,11 @@ class ClaudeTranscriptItem:
         must correlate it by text without draining unrelated pending input.
     :param failure_context: Explicit API-error evidence for diagnostic logging;
         kept outside model-visible conversation content.
+    :param native_image_count: Images Claude Code attached to a user message, counted
+        before the mirror stored or left them out; the server matches the echo to its
+        queued message by it.
+    :param native_images_only: A message of images alone mirrored as their labels; a
+        server with ``claude_native_images`` off acknowledges it without recording it.
     """
 
     source_id: str
@@ -1096,6 +1113,8 @@ class ClaudeTranscriptItem:
     subagent_return_id: str | None = None
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
+    native_image_count: int = 0
+    native_images_only: bool = False
 
     transcript_path: str | None = field(default=None, compare=False)
     transcript_offset: int | None = field(default=None, compare=False)
@@ -5702,7 +5721,7 @@ def write_tmux_target(
 def inject_user_message(
     bridge_dir: Path,
     *,
-    content: str,
+    content: str | NativeUserInput,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
 ) -> None:
     r"""
@@ -5720,7 +5739,10 @@ def inject_user_message(
     :func:`_restore_occupied_input`), so the message reclaims the input box
     instead of being typed into that surface.
 
-    Delivered as one bracketed paste via ``tmux load-buffer`` (from a
+    Image paths are pasted before the text. Their attachment markers must
+    appear before text or Enter is sent.
+
+    Text is delivered as one bracketed paste via ``tmux load-buffer`` (from a
     temp file) + ``paste-buffer -p`` so interior newlines ride as raw CR
     inside the paste markers and Claude Code's TUI keeps multi-line
     input as data rather than submitting on each newline
@@ -5755,7 +5777,7 @@ def inject_user_message(
     the placeholder take the command with them as plain text.
 
     :param bridge_dir: Bridge directory path.
-    :param content: User text from the Omnigent web UI. Must be non-empty.
+    :param content: User text with optional image paths. Image-only input is valid.
     :param timeout_s: Seconds to wait for each readiness gate
         (``tmux.json`` advertised, then prompt rendered), e.g. ``30.0``.
         The prompt-rendered gate extends past this budget while the
@@ -5770,6 +5792,8 @@ def inject_user_message(
     :raises ClaudeInputBoxOccupied: If the input box stays in shell mode or the
         prompt-history search after the reclaim; nothing was typed.
     """
+    message = content if isinstance(content, NativeUserInput) else NativeUserInput(text=content)
+    content = message.text
     delivery_diagnostics.set_stage("waiting_for_tmux")
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     delivery_diagnostics.set_stage("restoring_input")
@@ -5802,7 +5826,7 @@ def inject_user_message(
     # that Omnigent cannot drive. Allowed commands (``/clear``,
     # ``/model``, ``/fork``, skills, etc.) pass through unchanged.
     injected_text = _escape_unsupported_slash_command(content)
-    needle = _submit_needle(content)
+    needle = _submit_needle(content) or (IMAGE_LABEL_PREFIX if message.image_paths else "")
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
     # A leading ``/name`` that is neither allowed nor known-dropped passes
@@ -5837,6 +5861,7 @@ def inject_user_message(
         text=injected_text,
         needle=submit_needle,
         command_lead=command_lead,
+        image_paths=message.image_paths,
     )
     if rejection_needle is None:
         return
@@ -5862,6 +5887,7 @@ def inject_user_message(
         tmux_target,
         text=_escape_slash_command_text(content),
         needle=needle,
+        image_paths=message.image_paths,
     )
 
 
@@ -5872,16 +5898,18 @@ def _paste_and_submit(
     *,
     text: str,
     needle: str,
+    image_paths: Sequence[str] = (),
     command_lead: str = "",
 ) -> None:
     r"""
     Deliver *text* into Claude's input box as one paste plus a verified Enter.
 
     The delivery core of :func:`inject_user_message` (see its docstring for
-    the full hazard notes): clear any leftover draft, bracketed-paste the
-    payload via ``load-buffer`` + ``paste-buffer -p``, wait for the draft to
-    visibly commit, submit, and verify the draft left the box — re-sending
-    Enter while it verifiably hasn't.
+    the full hazard notes): clear any leftover draft, paste the image paths
+    and wait for their labels, bracketed-paste the payload via
+    ``load-buffer`` + ``paste-buffer -p``, wait for the draft to visibly
+    commit, submit, and verify the draft left the box — re-sending Enter
+    while it verifiably hasn't.
 
     :param bridge_dir: Bridge directory path (hosts the paste temp file).
     :param socket_path: Absolute path to the tmux socket.
@@ -5889,6 +5917,8 @@ def _paste_and_submit(
     :param text: Exact text to paste (already escaped as needed).
     :param needle: Draft marker from :func:`_submit_needle`; empty skips
         draft-visibility verification (blind submit).
+    :param image_paths: Host image paths pasted before *text*, e.g.
+        ``("/cache/image.png",)``.
     :param command_lead: Leading ``/name `` of *text* to paste on its own
         first (see :func:`_skill_command_paste_parts`), e.g.
         ``"/setup-project "``; *needle* must then include the start of the
@@ -5913,7 +5943,7 @@ def _paste_and_submit(
     # Trailing line breaks add nothing before the submit Enter, and a third CR
     # collapses the paste into a placeholder.
     payload = _paste_payload_bytes(text).rstrip(b"\r")
-    if not payload:
+    if not payload and not image_paths:
         raise RuntimeError(
             "The message has no text to paste into Claude Code (only line breaks or "
             "control characters). The message was not delivered."
@@ -5927,15 +5957,33 @@ def _paste_and_submit(
     # Enter submits both together.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
-    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
-        bridge_dir,
-        socket_path,
-        tmux_target,
-        payload=payload,
-        command_lead=command_lead,
-        needle=needle,
-        tail_needle=tail_needle,
-    )
+
+    def paste_images() -> str:
+        try:
+            _check_injection_cancelled()
+            terminal_paste.paste_image_paths(socket_path, tmux_target, image_paths)
+        except ValueError as exc:
+            raise ClaudeMessageNotAccepted(str(exc)) from exc
+        return _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
+
+    def paste_and_wait() -> tuple[bool, str, int, int, float]:
+        if image_paths:
+            image_pane = paste_images()
+            if not payload:
+                return True, image_pane, 1, 0, time.monotonic()
+        return _paste_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            payload=payload,
+            command_lead=command_lead,
+            needle=needle,
+            tail_needle=tail_needle,
+            # A split that didn't show is cleared with its images, which go back first.
+            after_clear=paste_images if image_paths else None,
+        )
+
+    draft_seen, pane, polls, empty_captures, paste_wait_started = paste_and_wait()
     box = _composer_box(pane)
     # A TUI that submits the paste itself leaves an empty box and a new transcript line.
     submitted_by_paste = bool(needle) and (
@@ -5957,15 +6005,7 @@ def _paste_and_submit(
             extend_for_slow_boot=False,
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            payload=payload,
-            command_lead=command_lead,
-            needle=needle,
-            tail_needle=tail_needle,
-        )
+        draft_seen, pane, polls, empty_captures, paste_wait_started = paste_and_wait()
     delivery_diagnostics.record_draft(
         pane=pane,
         needle=needle,
@@ -5990,7 +6030,17 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    replaced_token = native_images_delivery_token(bridge_dir) if image_paths else None
+    if image_paths:
+        # Noted just before the submit Enter: after every check that can stop delivery, and
+        # before Claude Code can write the echo the forwarder reads it for.
+        record_native_images_delivered(bridge_dir)
+    try:
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    except BaseException:
+        if replaced_token is not None:
+            restore_native_images_delivered(bridge_dir, replaced_token)
+        raise
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
@@ -6014,6 +6064,7 @@ def _paste_and_submit(
             bridge_dir=bridge_dir,
             submit_boundary=submit_boundary,
             submitted_text=text,
+            submitted_image_count=len(image_paths),
         )
     except ClaudeUserPromptPending as exc:
         # The Enter already went out, so the prompt may belong to this message's own turn.
@@ -6029,6 +6080,31 @@ def _paste_and_submit(
     )
 
 
+_COMPARABLE_IMAGE_LABEL_RE = re.compile(rf"{re.escape(IMAGE_LABEL_PREFIX.replace(' ', ''))}\d+\]")
+
+
+def _attached_image_count(pane: str) -> int:
+    """Count the image labels in the composer; a long draft wraps them across rows."""
+    box = _composer_box(pane)
+    if box is None:
+        return 0
+    return len(_COMPARABLE_IMAGE_LABEL_RE.findall(_comparable_draft_text("\n".join(box.rows))))
+
+
+def _wait_for_image_draft(socket_path: str, tmux_target: str, count: int) -> str:
+    """Wait until the composer shows a label for each pasted image, then return the pane."""
+    deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
+    while time.monotonic() < deadline:
+        pane = _capture_pane(socket_path, tmux_target)
+        if _attached_image_count(pane) >= count:
+            return pane
+        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+    raise ClaudeMessageNotAccepted(
+        "Claude Code did not attach the images. The message was not submitted; "
+        "inspect the terminal before retrying."
+    )
+
+
 def _paste_draft(
     bridge_dir: Path,
     socket_path: str,
@@ -6038,6 +6114,7 @@ def _paste_draft(
     command_lead: str,
     needle: str,
     tail_needle: str,
+    after_clear: Callable[[], object] | None = None,
 ) -> tuple[bool, str, int, int, float]:
     """
     Paste the draft, sending a skill command's ``/name `` and its arguments separately.
@@ -6058,6 +6135,8 @@ def _paste_draft(
     :param needle: Marker for the whole draft, e.g. ``"/setup-project Triage"``.
     :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
         arguments' wait skips it when the command alone contains it.
+    :param after_clear: Run after clearing a split that didn't show, before the whole
+        draft is pasted, e.g. to paste the message's images again.
     :returns: The last paste's :func:`_paste_and_await_draft` result.
     :raises ClaudeComposerNotCleared: If a split draft that didn't show could
         not be cleared; nothing more was pasted.
@@ -6090,6 +6169,8 @@ def _paste_draft(
             if arguments[0]:
                 return arguments
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+        if after_clear is not None:
+            after_clear()
     return _paste_and_await_draft(
         bridge_dir,
         socket_path,
@@ -6179,6 +6260,7 @@ def _verify_submit_accepted(
     bridge_dir: Path | None = None,
     submit_boundary: SubmitBoundary | None = None,
     submitted_text: str | None = None,
+    submitted_image_count: int = 0,
 ) -> bool:
     """
     Wait for a submitted draft to leave the input box, re-sending Enter.
@@ -6201,6 +6283,7 @@ def _verify_submit_accepted(
     :param bridge_dir: Bridge whose pending questions protect submit retries.
     :param submit_boundary: Native transcript boundary captured before Enter.
     :param submitted_text: Full submitted text; a marker alone cannot identify a refusal.
+    :param submitted_image_count: Images pasted before *submitted_text*.
     :returns: ``True`` when the draft left the input box (accepted),
         ``False`` when it is still there after the full window.
     :raises ClaudeSubmitBlockedUnconfirmed: A fresh matching refusal appeared;
@@ -6224,7 +6307,9 @@ def _verify_submit_accepted(
             bridge_dir is not None
             and submit_boundary is not None
             and submitted_text is not None
-            and _fresh_matching_hook_block(bridge_dir, submit_boundary, submitted_text)
+            and _fresh_matching_hook_block(
+                bridge_dir, submit_boundary, submitted_text, image_count=submitted_image_count
+            )
         ):
             delivery_diagnostics.record_verification(
                 draft_still_present=_draft_in_input_box(pane, needle, tail_needle=tail_needle),
@@ -6297,7 +6382,7 @@ def _verify_submit_accepted(
 
 
 def _fresh_matching_hook_block(
-    bridge_dir: Path, boundary: SubmitBoundary, submitted_text: str
+    bridge_dir: Path, boundary: SubmitBoundary, submitted_text: str, *, image_count: int = 0
 ) -> bool:
     """A matching refusal prevents retries; it never establishes input ownership."""
     if read_claude_session_id(bridge_dir) != boundary.native_session_id:
@@ -6308,9 +6393,11 @@ def _fresh_matching_hook_block(
             return False
     except (OSError, ValueError, RuntimeError):
         return False
-    return has_matching_hook_refusal(
-        boundary, submitted_text, normalize_prompt=_unwrap_pasted_content_markers
-    )
+
+    def normalize_prompt(prompt: str) -> str:
+        return strip_leading_image_labels(_unwrap_pasted_content_markers(prompt), image_count)
+
+    return has_matching_hook_refusal(boundary, submitted_text, normalize_prompt=normalize_prompt)
 
 
 def _count_unknown_command_rejections(pane: str, needle: str) -> int:
@@ -11746,8 +11833,8 @@ def _attachment_transcript_items_from_entry(
         return current_response_id, []
     if attachment.get("type") != "queued_command":
         return current_response_id, []
-    prompt = attachment.get("prompt")
-    if not isinstance(prompt, str) or not prompt:
+    prompt, images = _queued_prompt_text_and_images(attachment.get("prompt"))
+    if not prompt and not images:
         return current_response_id, []
     return_id = _subagent_handback_id(attachment.get("origin"))
     if return_id is not None or _is_task_completion_text(prompt):
@@ -11775,19 +11862,49 @@ def _attachment_transcript_items_from_entry(
     ):
         return current_response_id, []
     source_key = _transcript_source_key(entry, line_number, record_offset)
+    text = _unwrap_pasted_content_markers(prompt)
     item = ClaudeTranscriptItem(
         source_id=_source_id(source_key, 0, "message"),
         item_type="message",
         data={
             "role": "user",
-            "content": [{"type": "input_text", "text": _unwrap_pasted_content_markers(prompt)}],
+            "content": [*([{"type": "input_text", "text": text}] if prompt else []), *images],
         },
         response_id=_response_id_from_source(source_key),
-        agent_message_candidate=_is_agent_notification_text(
-            _unwrap_pasted_content_markers(prompt)
-        ),
+        agent_message_candidate=_is_agent_notification_text(text),
     )
     return None, [item]
+
+
+def _queued_prompt_text_and_images(prompt: object) -> tuple[str, list[_JsonObject]]:
+    """Split a queued prompt into its text and images; pasted images make it a block list."""
+    if isinstance(prompt, str):
+        return prompt, []
+    if not isinstance(prompt, list):
+        return "", []
+    texts = [
+        block["text"]
+        for block in prompt
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+    images = [
+        image
+        for block in prompt
+        if isinstance(block, dict)
+        and block.get("type") == "image"
+        and (image := _transcript_image(block)) is not None
+    ]
+    return "\n".join(texts), images
+
+
+def _transcript_image(block: _JsonObject) -> _JsonObject | None:
+    """The ``input_image`` for a transcript image block with a base64 source, or ``None``."""
+    source = block.get("source")
+    if isinstance(source, dict) and source.get("type") == "base64":
+        return input_image_from_base64(source.get("media_type"), source.get("data"))
+    return None
 
 
 # Claude Code writes this frame line at column zero and indents the report.
@@ -12861,8 +12978,12 @@ def _user_transcript_items_from_entry(
         return current_response_id, []
 
     user_blocks: list[_JsonObject] = []
-    saw_user_text = False
+    saw_user_content = False
     item_index = 0
+    # Images beside a tool result are a rejected tool's pasted feedback, not a new prompt.
+    answers_a_tool = any(
+        isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+    )
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -12888,7 +13009,9 @@ def _user_transcript_items_from_entry(
                     )
                 )
                 item_index += 1
-                saw_user_text = saw_user_text or text.lstrip().startswith("<task-notification>")
+                saw_user_content = saw_user_content or text.lstrip().startswith(
+                    "<task-notification>"
+                )
                 continue
             # Claude may emit CLI scaffolding as text blocks; never render it
             # as user input when the transcript shape changes.
@@ -12902,7 +13025,13 @@ def _user_transcript_items_from_entry(
             user_blocks.append(
                 {"type": "input_text", "text": _unwrap_pasted_content_markers(text)}
             )
-            saw_user_text = True
+            saw_user_content = True
+            continue
+        if block_type == "image":
+            image = None if answers_a_tool else _transcript_image(block)
+            if image is not None:
+                user_blocks.append(image)
+                saw_user_content = True
             continue
         if block_type != "tool_result":
             continue
@@ -12944,7 +13073,7 @@ def _user_transcript_items_from_entry(
                 ),
             ),
         )
-    return (None if saw_user_text else current_response_id), items
+    return (None if saw_user_content else current_response_id), items
 
 
 def _assistant_transcript_items_from_entry(

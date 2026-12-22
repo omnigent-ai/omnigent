@@ -101,6 +101,7 @@ from omnigent.native.failure_telemetry import (
     normalize_failure_context,
     provider_error_context_from_text,
 )
+from omnigent.native.image_content import strip_image_labels
 from omnigent.native.input_diagnostics import (
     input_attributes,
     log_input_event,
@@ -4205,14 +4206,6 @@ async def _persist_external_conversation_item_unlocked(
             saved.id: saved
             for saved in await restore_pending_inputs(conversation_store, session_id)
         }
-    # A native user message round-tripping back from the transcript:
-    # drain its optimistic pending-input entry and fold the entry's file
-    # blocks (image / file) into the item BEFORE persisting. The transcript
-    # is text-only, so without this the image is dropped from durable
-    # history and disappears on every reload / navigation.
-    # The vendor CLI's own interrupt record is exempt: it is synthesized by
-    # Claude (not a queued web message) and has no pending entry, so
-    # draining for it would hand the queued message's uploads to the marker.
     cleared_pending_id: str | None = None
     drained: pending_inputs.DrainedInput | None = None
     match_method: str | None = None
@@ -4230,15 +4223,36 @@ async def _persist_external_conversation_item_unlocked(
         # recorded leaves a stale head entry, and draining by position would
         # hand it to THIS message (see ``omnigent.runtime.pending_inputs``).
         # Skipped older entries are persisted as undelivered. A miss falls back
-        # to the oldest entry, except for Kiro, whose prompt text is exact.
+        # to the oldest entry, except for Kiro, whose prompt text is exact, and
+        # for an echo of images alone, which can be a terminal paste.
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        is_claude = native_agent is not None and native_agent.harness == "claude-native"
+        echo = pending_inputs.InputEcho(text)
+        unlabelled_content: list[dict[str, Any]] | None = None
+        if is_claude:
+            attached = sum(
+                block.get("type") == "input_image"
+                for block in item.data.content
+                if isinstance(block, dict)
+            )
+            reported = body.data.get("native_image_count")
+            native_images = (
+                max(attached, reported)
+                if isinstance(reported, int) and not isinstance(reported, bool)
+                else attached
+            )
+            if native_images and not attached:
+                # The host left these images out of the mirror and kept their labels.
+                unlabelled_content = strip_image_labels(item.data.content, native_images)
+                echo = pending_inputs.InputEcho(_message_text(unlabelled_content) or "")
+            echo = echo.with_native_images(native_images)
         matched = pending_inputs.resolve_matching_text(
             session_id,
-            text,
+            echo,
             hold=True,
-            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            claude_commands=is_claude,
             **({"report_ambiguity": True} if on_input_receipt is not None else {}),
         )
         drained = matched.matched
@@ -4267,7 +4281,13 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        images_alone = bool(echo.native_image_count) and not echo.text.strip()
+        if (
+            drained is None
+            and not agent_message_candidate
+            and not images_alone
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
@@ -4276,21 +4296,25 @@ async def _persist_external_conversation_item_unlocked(
                 pending_inputs.mark_uncertain(session_id)
         if drained is not None:
             cleared_pending_id = drained.pending_id
-            item = _merge_pending_file_blocks(item, drained.content)
+            text_matched = match_method != "fifo_fallback"
+            if text_matched and unlabelled_content is not None:
+                # The matched entry brings the images back, so their labels go.
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"content": unlabelled_content})}
+                )
+            item = _merge_pending_file_blocks(
+                item, drained.content, text_matched=text_matched, claude_echo=is_claude
+            )
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
-            if (
-                drained.created_by is not None
-                and item.created_by is None
-                and match_method != "fifo_fallback"
-            ):
+            if drained.created_by is not None and item.created_by is None and text_matched:
                 item = item.model_copy(update={"created_by": drained.created_by})
             # A text match also keeps what sent the message, e.g. a /loop run's origin.
             if (
                 drained.origin is not None
                 and isinstance(item.data, MessageData)
                 and item.data.origin is None
-                and match_method != "fifo_fallback"
+                and text_matched
             ):
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"origin": drained.origin})}
@@ -15054,6 +15078,8 @@ async def _create_session_from_existing_agent(
         )
 
     await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
+    # The first message's image uploads resolve the session's harness from this row.
+    request.state.session_agent = agent
 
     # Resolve once for routing, permissions and terminal setup.
     root_spec = None
