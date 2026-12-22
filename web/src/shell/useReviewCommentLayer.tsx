@@ -1,10 +1,12 @@
 // The comment layer of the whole-file diff review: comment highlights, the
-// Add comment and Attach to agent actions on a selection, and click-to-focus,
-// with the same rules as the Monaco code surfaces.
+// Add comment and Attach to agent actions on a text or line-number selection,
+// and click-to-focus, with the same rules as the Monaco code surfaces.
 
+import type { SelectedLineRange } from "@pierre/diffs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DiffReviewSelectionPhase } from "@/components/diff-review/DiffReview";
 import type { ReviewRevealTarget } from "@/components/diff-review/reviewNavigation";
-import { positionAt } from "@/components/diff-review/textAnchors";
+import { offsetAt, positionAt } from "@/components/diff-review/textAnchors";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import { useComments, type Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
@@ -73,6 +75,11 @@ interface PendingSelection {
   position: SelectionActionsPosition;
 }
 
+interface LineSelection {
+  path: string;
+  range: SelectedLineRange;
+}
+
 export function useReviewCommentLayer({
   conversationId,
   currentPath,
@@ -116,11 +123,22 @@ export function useReviewCommentLayer({
   // The commentable selection, kept for ⌘K while its floating actions are hidden.
   const [pending, setPending] = useState<PendingSelection | null>(null);
   const [actionsShown, setActionsShown] = useState(false);
+  // The current version's lines dragged across in the line numbers, which the diff shows selected.
+  const [lineSelection, setLineSelection] = useState<LineSelection | null>(null);
   const latest = useRef({ context, commentsByPath, currentPath, activeSelection, currentLines });
   latest.current = { context, commentsByPath, currentPath, activeSelection, currentLines };
   const clearPending = useCallback(() => {
     setPending(null);
     setActionsShown(false);
+    setLineSelection(null);
+  }, []);
+  const commentable = useCallback((path: string, text: string, start: number, end: number) => {
+    const state = latest.current;
+    return (
+      !!text.slice(start, end).trim() &&
+      canEditRef.current &&
+      (state.context?.canCommentOn(path) ?? false)
+    );
   }, []);
 
   const onTextEvent = useCallback(
@@ -137,15 +155,8 @@ export function useReviewCommentLayer({
       }
       if (event.kind === "select") {
         const text = state.currentLines.get(event.path)?.join("") ?? "";
-        if (
-          !event.position ||
-          !text.slice(event.start, event.end).trim() ||
-          !canEditRef.current ||
-          !state.context.canCommentOn(event.path)
-        ) {
-          clearPending();
-          return;
-        }
+        clearPending();
+        if (!event.position || !commentable(event.path, text, event.start, event.end)) return;
         setPending({
           path: event.path,
           start: event.start,
@@ -173,7 +184,32 @@ export function useReviewCommentLayer({
       if (state.context.pendingBodyRef?.current?.trim()) return;
       state.context.onSetActiveSelection(state.currentPath, null);
     },
-    [clearPending],
+    [clearPending, commentable],
+  );
+
+  const onLineSelection = useCallback(
+    (
+      path: string,
+      range: SelectedLineRange | null,
+      phase: DiffReviewSelectionPhase,
+      position?: SelectionActionsPosition,
+    ) => {
+      clearPending();
+      const lines = latest.current.currentLines.get(path);
+      // Deleted lines aren't in the current text, which comments and attachments refer to.
+      const current = (side: SelectedLineRange["side"]) =>
+        side === undefined || side === "additions";
+      if (!range || !lines || !current(range.side) || !current(range.endSide ?? range.side)) return;
+      setLineSelection({ path, range });
+      if (phase !== "commit" || !position) return;
+      const text = lines.join("");
+      const start = offsetAt(lines, { line: Math.min(range.start, range.end), column: 0 });
+      const end = offsetAt(lines, { line: Math.max(range.start, range.end), column: Infinity });
+      if (start === undefined || end === undefined || !commentable(path, text, start, end)) return;
+      setPending({ path, start, end, text, position });
+      setActionsShown(true);
+    },
+    [clearPending, commentable],
   );
 
   // A refresh that changes the selected file's text makes the selection's offsets stale.
@@ -220,7 +256,7 @@ export function useReviewCommentLayer({
     if (lineRange) attachLinesToAgent(sessionPath?.(pending.path) ?? pending.path, lineRange);
   }, [pending, pendingAllowed, currentLines]);
 
-  const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath);
+  const canAttachToAgent = useCanAttachToAgent(conversationId, pending?.path ?? currentPath);
   useSelectionActionCommands({
     available: pendingAllowed,
     canAttachToAgent,
@@ -253,5 +289,13 @@ export function useReviewCommentLayer({
       />
     ) : null;
 
-  return { highlights, onTextEvent, actions, revealTarget };
+  return {
+    highlights,
+    onTextEvent,
+    actions,
+    revealTarget,
+    // Line numbers take a selection only where it can offer an action.
+    onLineSelection: context && canEdit ? onLineSelection : undefined,
+    selectedLines: (context && canEdit && lineSelection) || undefined,
+  };
 }

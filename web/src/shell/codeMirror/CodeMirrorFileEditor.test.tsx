@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import { fetchFileContent, type FileContentResponse } from "@/hooks/useFileConte
 import * as permissions from "@/hooks/usePermissions";
 import * as writeHook from "@/hooks/useWriteFileContent";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import { renderWithQueryClient } from "@/test/renderWithQueryClient";
 import {
   CodeMirrorFileEditor,
   type CodeMirrorFileEditorProps,
@@ -76,7 +77,7 @@ function editorProps(
 
 function renderEditor(overrides: Partial<CodeMirrorFileEditorProps> = {}) {
   const props = editorProps(overrides);
-  const result = render(
+  const result = renderWithQueryClient(
     <TooltipProvider>
       <CodeMirrorFileEditor {...props} />
     </TooltipProvider>,

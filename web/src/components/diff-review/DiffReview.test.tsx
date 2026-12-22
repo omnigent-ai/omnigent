@@ -963,7 +963,8 @@ describe("DiffReview source layer", () => {
   it("adds nothing to the diff without one", () => {
     render(<DiffReview {...props(ready)} />);
     const { options, renderAnnotation, renderGutterUtility } = recorded();
-    expect(options).toMatchObject({ enableGutterUtility: false, enableLineSelection: true });
+    // Line numbers that can't be selected don't look clickable.
+    expect(options).toMatchObject({ enableGutterUtility: false, enableLineSelection: false });
     expect(options).not.toHaveProperty("loadDiffFiles");
     expect(options).not.toHaveProperty("onLineSelectionEnd");
     expect(renderAnnotation).toBeUndefined();
@@ -1029,20 +1030,42 @@ describe("DiffReview source layer", () => {
   it("reports pointer selections by path, previewing until the pointer lets go", () => {
     const onLineSelection = vi.fn();
     render(<DiffReview {...props(ready, { source: { onLineSelection } })} />);
+    expect(recorded().options).toMatchObject({ enableLineSelection: true });
     const range: SelectedLineRange = { start: 3, end: 5, side: "deletions" };
+    const rendered: SelectedLineRange = { start: 150, end: 150, side: "additions" };
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      left: 40,
+      top: 300,
+    } as DOMRect);
     const context = { item: { id: diffItem().id } };
     const callback = (name: string) =>
       recorded().options[name] as (range: SelectedLineRange | null, context: unknown) => void;
     callback("onLineSelectionStart")(range, context);
     callback("onLineSelectionChange")(range, context);
     callback("onLineSelectionEnd")(range, context);
+    callback("onLineSelectionEnd")(rendered, context);
     callback("onLineSelectionEnd")(null, context);
+    // A commit carries where its first rendered line is, for actions beside it.
     expect(onLineSelection.mock.calls).toEqual([
       [PATH, range, "preview"],
       [PATH, range, "preview"],
-      [PATH, range, "commit"],
-      [PATH, null, "commit"],
+      [PATH, range, "commit", undefined],
+      [PATH, rendered, "commit", { left: 40, top: 300 }],
+      [PATH, null, "commit", undefined],
     ]);
+  });
+
+  it("makes only the current version's line numbers look clickable when the source asks", () => {
+    const onLineSelection = vi.fn();
+    const view = render(<DiffReview {...props(ready, { source: { onLineSelection } })} />);
+    const oldVersionNumbers = "[data-deletions] [data-column-number]";
+    expect(recorded().options.unsafeCSS).not.toContain(oldVersionNumbers);
+    view.rerender(
+      <DiffReview
+        {...props(ready, { source: { onLineSelection, currentVersionLineSelection: true } })}
+      />,
+    );
+    expect(recorded().options.unsafeCSS).toContain(oldVersionNumbers);
   });
 
   it("selects the source's lines on either side in place of marked lines", () => {

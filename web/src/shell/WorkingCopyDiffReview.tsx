@@ -486,16 +486,14 @@ export function WorkingCopyDiffReviewBody({
   // A diff from the host's patch holds only its hunks; expanding them, or the rich Markdown
   // view, reads the file's two blobs whole.
   const comparisonId = scope?.base === "branch-point" ? scope.comparisonId : null;
-  const source = useMemo(
+  const expandContext = useMemo(
     () =>
       comparisonId === null
         ? undefined
         : {
-            expandContext: {
-              load: (fileDiff: FileDiffMetadata) =>
-                fullTextOfComparisonFile(conversationId, comparisonId, fileDiff),
-              lineCount: 10,
-            },
+            load: (fileDiff: FileDiffMetadata) =>
+              fullTextOfComparisonFile(conversationId, comparisonId, fileDiff),
+            lineCount: 10,
           },
     [conversationId, comparisonId],
   );
@@ -537,6 +535,18 @@ export function WorkingCopyDiffReviewBody({
     context: comments,
     currentLines,
   });
+  const { onLineSelection, selectedLines } = commentLayer;
+  const source = useMemo(
+    () => ({
+      ...(expandContext && { expandContext }),
+      ...(onLineSelection && {
+        onLineSelection,
+        selectedLines,
+        currentVersionLineSelection: true,
+      }),
+    }),
+    [expandContext, onLineSelection, selectedLines],
+  );
 
   // The latest request wins: a citation, or a comment made active elsewhere.
   // A request belongs to the opened file and, for a citation, to that position.

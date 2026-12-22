@@ -1,8 +1,12 @@
+import type { SelectedLineRange } from "@pierre/diffs";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, renderHook } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import type * as CommentsModule from "@/hooks/useComments";
 import type { Comment } from "@/hooks/useComments";
+import type { HarnessCatalog } from "@/lib/agentLabels";
 import { useChatStore } from "@/store/chatStore";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -45,6 +49,11 @@ const lines: ReadonlyMap<string, readonly string[]> = new Map([
 ]);
 const otherComment = comment("other", "b.ts", 13, 17);
 
+let queryClient = new QueryClient();
+function withQueryClient({ children }: { children: ReactNode }) {
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+}
+
 interface HookProps {
   activeSelection: ActiveSelection | null;
   currentLines?: ReadonlyMap<string, readonly string[]>;
@@ -69,7 +78,7 @@ function setup(overrides: Partial<ReviewCommentContext> = {}) {
         context: context(activeSelection),
         currentLines,
       }),
-    { initialProps: { activeSelection: null } as HookProps },
+    { initialProps: { activeSelection: null } as HookProps, wrapper: withQueryClient },
   );
   const send = (event: ReviewTextEvent) => act(() => hook.result.current.onTextEvent(event));
   return { ...hook, onSetActiveSelection, pendingBodyRef, send };
@@ -90,6 +99,7 @@ const selection: ReviewTextEvent = {
 };
 
 beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   sessionComments.list = [otherComment];
   sessionComments.read = [];
   permission.canEdit = true;
@@ -181,6 +191,23 @@ describe("useReviewCommentLayer", () => {
     });
   });
 
+  it("offers Attach to agent where the session's harness declares file mentions", () => {
+    useChatStore.setState({ sessionHarness: "claude-sdk" });
+    queryClient.setQueryData<HarnessCatalog>(["harness-labels"], {
+      labels: {},
+      setupSteps: {},
+      acpHarnesses: new Set(),
+      effortFamilies: {},
+      fileMentionHarnesses: new Set(["claude-sdk"]),
+      workspaceTrustPreAnsweredHarnesses: new Set(),
+      factoryRoleModes: {},
+    });
+    const { send, result } = setup();
+    send(selection);
+    const { getByRole } = render(result.current.actions as React.ReactElement);
+    expect(getByRole("button", { name: "Attach to agent" })).toBeTruthy();
+  });
+
   it("hides the actions on scroll but keeps the selection for the command palette", () => {
     const { send, result } = setup();
     send(selection);
@@ -206,6 +233,90 @@ describe("useReviewCommentLayer", () => {
     expect(paletteLabels()).toEqual([]);
     expect(onSetActiveSelection).not.toHaveBeenCalled();
     expect(addComposerAttachment).not.toHaveBeenCalled();
+  });
+
+  it("offers both actions on the current lines dragged across in the line numbers", () => {
+    useChatStore.setState({ sessionHarness: "claude-native" });
+    const addComposerAttachment = vi
+      .spyOn(useChatStore.getState(), "addComposerAttachment")
+      .mockClear();
+    const { result, onSetActiveSelection } = setup();
+    const range: SelectedLineRange = { start: 2, end: 1, side: "additions" };
+    act(() => result.current.onLineSelection!("a.ts", range, "preview"));
+    expect(result.current.selectedLines).toEqual({ path: "a.ts", range });
+    expect(result.current.actions).toBeNull();
+    act(() => result.current.onLineSelection!("a.ts", range, "commit", { left: 10, top: 20 }));
+    expect(result.current.selectedLines).toEqual({ path: "a.ts", range });
+    const attach = render(result.current.actions as React.ReactElement);
+    act(() => {
+      attach
+        .getByRole("button", { name: "Attach to agent" })
+        .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(addComposerAttachment).toHaveBeenCalledWith({
+      path: "a.ts",
+      isDir: false,
+      lineRange: { start: 1, end: 2 },
+    });
+    attach.unmount();
+    act(() => result.current.onLineSelection!("a.ts", range, "commit", { left: 10, top: 20 }));
+    const { getByRole } = render(result.current.actions as React.ReactElement);
+    act(() => {
+      getByRole("button", { name: "Add comment" }).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    expect(onSetActiveSelection).toHaveBeenCalledWith("a.ts", {
+      start_index: 0,
+      end_index: 25,
+      anchor_content: "const a = 1;\nconst b = 2;",
+    });
+    expect(result.current.selectedLines).toBeUndefined();
+  });
+
+  it("takes no line-number selection of the old version's lines", () => {
+    const { result } = setup();
+    const position = { left: 10, top: 20 };
+    act(() =>
+      result.current.onLineSelection!(
+        "a.ts",
+        { start: 1, end: 1, side: "deletions" },
+        "commit",
+        position,
+      ),
+    );
+    expect(result.current.selectedLines).toBeUndefined();
+    expect(result.current.actions).toBeNull();
+    act(() =>
+      result.current.onLineSelection!(
+        "a.ts",
+        { start: 1, side: "additions", end: 2, endSide: "deletions" },
+        "commit",
+        position,
+      ),
+    );
+    expect(result.current.selectedLines).toBeUndefined();
+    expect(result.current.actions).toBeNull();
+  });
+
+  it("clears a line-number selection on a click in the code", () => {
+    const { result, send } = setup();
+    act(() =>
+      result.current.onLineSelection!("a.ts", { start: 1, end: 1 }, "commit", {
+        left: 10,
+        top: 20,
+      }),
+    );
+    expect(result.current.actions).not.toBeNull();
+    send({ kind: "click", path: "a.ts", offset: 3 });
+    expect(result.current.selectedLines).toBeUndefined();
+    expect(result.current.actions).toBeNull();
+  });
+
+  it("leaves line numbers unselectable without edit permission", () => {
+    permission.canEdit = false;
+    const { result } = setup();
+    expect(result.current.onLineSelection).toBeUndefined();
   });
 
   it("brings a comment made active elsewhere into view", () => {
@@ -317,7 +428,7 @@ describe("useReviewCommentLayer with actions only", () => {
           context: commenting ? context : undefined,
           currentLines: lines,
         }),
-      { initialProps: { commenting: true } },
+      { initialProps: { commenting: true }, wrapper: withQueryClient },
     );
     act(() => result.current.onTextEvent(selection));
     expect(result.current.actions).not.toBeNull();
