@@ -276,6 +276,7 @@ describe("Factory Home Space", () => {
     const unlinked = stubServer({ homeSpaceId: null });
     const { unmount } = renderWithProviders(
       <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      { initialEntry: "/projects/Payments?tab=home" },
     );
 
     const navUnlinked = await screen.findByRole("navigation", { name: "Project views" });
@@ -284,6 +285,11 @@ describe("Factory Home Space", () => {
         .getAllByRole("link")
         .map((el) => el.textContent),
     ).toEqual(["Board", "Config"]);
+    expect(within(navUnlinked).getByRole("link", { name: "Board" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.queryByTestId("factory-home-space")).not.toBeInTheDocument();
     expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
     unmount();
 
@@ -488,7 +494,54 @@ describe("Factory Home Space", () => {
     expect(await screen.findByText(/This Home space is no longer available/i)).toBeInTheDocument();
   });
 
-  it("lets the owner pick a non-template space or remove the Home space in the dialog", async () => {
+  it.each([false, true])("confirms removal from Home (missing space: %s)", async (missing) => {
+    const server = stubServer({
+      homeSpaceId: "overview_1",
+      missingSpaceIds: new Set(missing ? ["overview_1"] : []),
+    });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      { initialEntry: "/projects/Payments?tab=home" },
+    );
+
+    const openRemoval = async () => {
+      if (missing) {
+        fireEvent.click(await screen.findByRole("button", { name: "Remove Home space" }));
+      } else {
+        fireEvent.pointerDown(await screen.findByRole("button", { name: "Home space options" }), {
+          button: 0,
+        });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Remove Home space" }));
+      }
+      return within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    };
+    const patchRequests = () => server.requests.filter((request) => request.method === "PATCH");
+
+    let confirmation = await openRemoval();
+    expect(confirmation.getByText(/The space itself won’t be deleted/)).toBeInTheDocument();
+    expect(patchRequests()).toEqual([]);
+    fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(patchRequests()).toEqual([]);
+
+    confirmation = await openRemoval();
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    await waitFor(() => {
+      expect(patchRequests()).toEqual([
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: null },
+        },
+      ]);
+      const nav = within(screen.getByRole("navigation", { name: "Project views" }));
+      expect(nav.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
+      expect(nav.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  it("lets the owner pick a non-template space or confirm removal of the Home space in the dialog", async () => {
     const server = stubServer({ homeSpaceId: "overview_1" });
     const onClose = vi.fn();
     const onSaved = vi.fn();
@@ -543,6 +596,9 @@ describe("Factory Home Space", () => {
     );
     const removeButton = await screen.findByRole("button", { name: "Remove Home space" });
     fireEvent.click(removeButton);
+    const confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    expect(server.requests.filter((request) => request.method === "PATCH")).toHaveLength(1);
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
     await waitFor(() => {
       expect(onSaved).toHaveBeenCalledWith(null);
     });

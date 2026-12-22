@@ -18,6 +18,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { useSpaces } from "@/spaces/ui/spaceQueries";
 import { readFactorySettings } from "./useFactoryProject";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 
 export function FactoryHomeSpaceDialog({
   projectId,
@@ -41,6 +42,7 @@ export function FactoryHomeSpaceDialog({
   const supported = settings.data !== undefined && "home_space_id" in settings.data;
   const currentId = settings.data?.home_space_id ?? null;
   const [chosenId, setChosenId] = useState<string | null | undefined>(undefined);
+  const [removing, setRemoving] = useState(false);
   const selectedId = chosenId === undefined ? currentId : chosenId;
 
   const activeProject = useRef<string | null>(projectId);
@@ -71,6 +73,20 @@ export function FactoryHomeSpaceDialog({
     selectedId !== null &&
     selectedId !== currentId &&
     !settings.isPending;
+
+  if (removing) {
+    return (
+      <FactoryRemoveHomeSpaceDialog
+        projectName={projectName}
+        pending={save.isPending}
+        error={
+          save.isError ? `Couldn’t remove Home space: ${writeErrorMessage(save.error)}` : undefined
+        }
+        onClose={() => setRemoving(false)}
+        onConfirm={() => save.mutate(null)}
+      />
+    );
+  }
 
   return (
     <Dialog
@@ -174,7 +190,7 @@ export function FactoryHomeSpaceDialog({
               variant="ghost"
               className="text-destructive hover:text-destructive"
               disabled={save.isPending}
-              onClick={() => save.mutate(null)}
+              onClick={() => setRemoving(true)}
             >
               Remove Home space
             </Button>

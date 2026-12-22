@@ -105,6 +105,7 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
@@ -447,6 +448,8 @@ function FactoryProjectHome({
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  const [removeHomeSpaceOpen, setRemoveHomeSpaceOpen] = useState(false);
+  if (removeHomeSpaceOpen && homeSpaceId === null) setRemoveHomeSpaceOpen(false);
   if (
     homeSpaceDialogOpen &&
     (!owner || !spacesEnabled || settings.data?.beta_available === false)
@@ -463,6 +466,7 @@ function FactoryProjectHome({
   const unlinkHomeSpace = useMutation({
     mutationFn: () => setHomeSpace(projectId, null),
     onSuccess: (updated) => {
+      setRemoveHomeSpaceOpen(false);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       if (activeHomeProject.current !== projectId) return;
@@ -955,7 +959,7 @@ function FactoryProjectHome({
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
-                    onUnlink={() => unlinkHomeSpace.mutate()}
+                    onUnlink={() => setRemoveHomeSpaceOpen(true)}
                   />
                 ) : null
               }
@@ -1142,6 +1146,14 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {removeHomeSpaceOpen && homeSpaceId !== null && (
+        <FactoryRemoveHomeSpaceDialog
+          projectName={projectName}
+          pending={unlinkHomeSpace.isPending}
+          onClose={() => setRemoveHomeSpaceOpen(false)}
+          onConfirm={() => unlinkHomeSpace.mutate()}
+        />
+      )}
       {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
         <FactoryHomeSpaceDialog
           projectId={projectId}
