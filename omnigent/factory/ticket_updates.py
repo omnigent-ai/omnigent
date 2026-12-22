@@ -1159,6 +1159,12 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 error = task.exception()
                 if isinstance(error, ProjectSubscriptionEnded):
                     close_code = error.code
+                    if error.code == status.WS_1011_INTERNAL_ERROR:
+                        # The client reconnects with backoff; log the failed read behind it.
+                        _logger.warning(
+                            "Factory settings subscription read failed; closing for a reconnect",
+                            exc_info=error.__cause__ or error,
+                        )
                 elif isinstance(error, OwnerUnresolvedError):
                     # The client reconnects with backoff and resends its watch.
                     close_code = status.WS_1011_INTERNAL_ERROR

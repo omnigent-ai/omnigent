@@ -299,13 +299,23 @@ def test_a_failed_send_closes_and_a_later_write_is_delivered_after_reconnect(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_an_operational_admission_failure_closes_with_1011(board: Any, db_uri: str) -> None:
+def test_an_operational_admission_failure_closes_with_1011(
+    board: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
     _app, client, project, _ticket = board
     with _database_faults(db_uri) as faults:
         faults.fail = True
         with client.websocket_connect(_path(project), headers=AS_ALICE) as owner:
             owner.send_json({"type": "watch", "session_ids": [], "changes": ["settings"]})
             assert _closed_code(owner) == status.WS_1011_INTERNAL_ERROR
+    # The close is logged with the failed read, not the subscription end that carried it.
+    [record] = [
+        record
+        for record in caplog.records
+        if record.name == ticket_updates.__name__ and "settings subscription" in record.message
+    ]
+    assert record.exc_info is not None
+    assert not isinstance(record.exc_info[1], ticket_updates.ProjectSubscriptionEnded)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
