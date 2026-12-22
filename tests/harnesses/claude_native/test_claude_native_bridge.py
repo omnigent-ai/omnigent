@@ -6478,6 +6478,39 @@ def test_image_input_uses_shared_paste_after_clear_before_text_and_enter(
     )
 
 
+@pytest.mark.parametrize("image_paths", [(), ("/cache/one.png",)], ids=["text", "images"])
+def test_a_skill_command_with_images_is_pasted_whole_after_them(
+    image_paths: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Text alone splits a skill command's paste. With images it goes in whole after them:
+    the text no longer opens the box, and clearing a split that didn't show would also
+    remove the images, leaving a message submitted without them.
+    """
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.native.image_content import NativeUserInput
+
+    content = "/setup-project Triage support escalations."
+    deliveries: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        bridge, "_wait_for_tmux_info", lambda *a, **k: {"socket_path": "s", "tmux_target": "t"}
+    )
+    monkeypatch.setattr(bridge, "_restore_occupied_input", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_wait_for_claude_prompt_ready", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: "")
+    monkeypatch.setattr(bridge, "_unknown_command_rejection_appeared", lambda *a, **k: False)
+    monkeypatch.setattr(bridge, "_paste_and_submit", lambda *a, **k: deliveries.append(k))
+
+    bridge.inject_user_message(
+        tmp_path, content=NativeUserInput(text=content, image_paths=image_paths)
+    )
+
+    assert len(deliveries) == 1
+    assert deliveries[0]["image_paths"] == image_paths
+    assert deliveries[0]["text"] == content
+    assert deliveries[0]["command_lead"] == ("" if image_paths else "/setup-project ")
+
+
 @pytest.mark.parametrize("draft", ["[Image #1] [Image\n  #2]", "[Image #1] [Ima\n  ge #2]"])
 def test_image_labels_count_when_the_draft_wraps(draft: str) -> None:
     from omnigent.harnesses.claude_native import bridge

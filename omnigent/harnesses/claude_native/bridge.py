@@ -5770,10 +5770,15 @@ def inject_user_message(
         )
     # A skill's long or multi-line arguments would collapse the whole draft into
     # plain text, so its ``/name `` is pasted first. The needle includes the start
-    # of the arguments, so the command alone in the box doesn't match it.
+    # of the arguments, so the command alone in the box doesn't match it. Images
+    # go in first, so the text doesn't open the box, and clearing a split paste
+    # that didn't show would also remove them; such a draft is pasted whole.
     command_lead = ""
     submit_needle = needle
-    if (parts := _skill_command_paste_parts(injected_text)) is not None:
+    if (
+        not message.image_paths
+        and (parts := _skill_command_paste_parts(injected_text)) is not None
+    ):
         command_lead, command_args = parts
         injected_text = command_lead + command_args
         submit_needle = command_lead + _submit_needle(command_args)
