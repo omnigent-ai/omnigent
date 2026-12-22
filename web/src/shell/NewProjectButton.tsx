@@ -1,4 +1,3 @@
-import { useQueryClient } from "@tanstack/react-query";
 import { type CSSProperties, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronRightIcon,
@@ -31,7 +30,14 @@ import {
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
-import { useCreateProject, useProjects } from "@/hooks/useConversations";
+import { useProjects } from "@/hooks/useConversations";
+import {
+  type FactoryProjectPlacement,
+  FactoryProjectSettingsError,
+  FactoryRuntimeConfigError,
+  FactorySetupError,
+  useCreateFactoryProject,
+} from "@/hooks/useCreateFactoryProject";
 import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
 import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
@@ -42,11 +48,19 @@ import {
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { setFactoryEnabled } from "@/lib/factoryApi";
+import {
+  factoryRuntimeConfigErrorMessage,
+  type FactoryRuntimeConfigIssue,
+} from "@/lib/factoryRuntimeConfig";
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
-import type { Project, ProjectConfig } from "@/lib/projectsApi";
+import type { Project } from "@/lib/projectsApi";
+import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
-import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
+import {
+  deriveRepoName,
+  isSandboxRepoInCatalog,
+  sandboxRepoProblem,
+} from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
@@ -97,7 +111,11 @@ function isSinglePathComponent(name: string): boolean {
   );
 }
 
-function friendlyDirectoryError(error: unknown): string {
+/** *otherFolder* says how to pick another folder where this one can't be made. */
+export function friendlyDirectoryError(
+  error: unknown,
+  otherFolder = "Uncheck the box to choose another location.",
+): string {
   const message = error instanceof Error ? error.message.toLowerCase() : "";
   if (message.includes("already exists")) {
     return "That folder already exists. Choose a different folder.";
@@ -121,13 +139,18 @@ function friendlyDirectoryError(error: unknown): string {
     message.includes("parent is a file") ||
     message.includes("path must")
   ) {
-    return "That folder can’t be created. Uncheck the box to choose another location.";
+    return `That folder can’t be created. ${otherFolder}`;
   }
   return "The folder couldn’t be created. Check the host and try again.";
 }
 
-function friendlyProjectError(error: unknown): string {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
+/** *fallback* is the copy for a failure with no specific advice. */
+export function friendlyProjectError(
+  error: unknown,
+  fallback = "The project couldn’t be created. Try again.",
+): string {
+  const originalMessage = error instanceof Error ? error.message : "";
+  const message = originalMessage.toLowerCase();
   if (message.includes("already exists")) {
     return "A project with this name already exists. Use a different name.";
   }
@@ -144,7 +167,9 @@ function friendlyProjectError(error: unknown): string {
   ) {
     return "The project couldn’t be created. Check your connection and try again.";
   }
-  return "The project couldn’t be created. Try again.";
+  const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
+  if (runtimeGuidance) return runtimeGuidance;
+  return fallback;
 }
 
 function friendlyCloneError(error: unknown): string {
@@ -182,6 +207,12 @@ function friendlyCloneError(error: unknown): string {
 
 const NO_COMMANDS: PaletteCommand[] = [];
 
+export interface CreatedProject {
+  id: string;
+  factory: boolean;
+  leadSessionId?: string;
+}
+
 /**
  * "New project" control in the Projects group header. Opens a dialog that
  * creates an EMPTY first-class project (`POST /v1/projects`) — the capability
@@ -203,7 +234,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   hostsLoading,
   inPalette = false,
 }: {
-  onCreated: (name: string) => void;
+  /** Called with the project's name, and its id and whether Factory runs it. */
+  onCreated: (name: string, created: CreatedProject) => void;
   hostId: string | null;
   hosts: Host[];
   hostsLoading: boolean;
@@ -220,14 +252,17 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runOnPicked = useRef(false);
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
+  const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
         projectName: string;
+        defaultFolder: boolean;
       })
     | null
   >(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  const [createWorkspaceFolder, setCreateWorkspaceFolder] = useState(false);
+  // null until the user ticks or clears the box; a Factory project then starts with it ticked.
+  const [createWorkspaceFolderChoice, setCreateWorkspaceFolder] = useState<boolean | null>(null);
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
   const [pendingRepoUrl, setPendingRepoUrl] = useState("");
   const [pendingRepoBranch, setPendingRepoBranch] = useState("");
@@ -239,11 +274,9 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [checkout, setCheckout] = useState<{ key: string; path: string } | null>(null);
   const [repositorySubmitting, setRepositorySubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
   const [factoryProject, setFactoryProject] = useState<Project | null>(null);
-  const [factorySubmitting, setFactorySubmitting] = useState(false);
-  const factoryInFlight = useRef(false);
-  const queryClient = useQueryClient();
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
@@ -258,18 +291,18 @@ export const NewProjectButton = memo(function NewProjectButton({
       ? sandboxProviderOptions(serverInfo)
       : [];
   const { data: projects = [] } = useProjects();
-  const createProject = useCreateProject();
+  const createFactoryProject = useCreateFactoryProject();
   const createDirectory = useCreateHostDirectory();
   const cloneRepository = useCloneHostRepository();
   const isPending =
-    createProject.isPending ||
+    createFactoryProject.createPending ||
     createDirectory.isPending ||
     cloneRepository.isPending ||
-    factorySubmitting;
+    createFactoryProject.factoryPending;
   const configurationDisabled =
     repositorySubmitting ||
     factoryProject !== null ||
-    (factoryAvailable && factoryEnabled && createProject.isPending);
+    (factoryAvailable && factoryEnabled && createFactoryProject.createPending);
 
   const onlineHosts = hosts.filter((host) => host.status === "online" && !host.sandbox_provider);
   const sandboxProvider = runOn === null ? undefined : sandboxHostChoiceProvider(runOn);
@@ -278,16 +311,48 @@ export const NewProjectButton = memo(function NewProjectButton({
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
   // Folder UI applies to host targets (and the legacy folder-only dialog).
   const folderMode = !runsOnSandbox && (!repositoryCreation || sourceMode === "folder");
+  const workingDirectoryRequired =
+    factoryAvailable && factoryEnabled && folderMode && hostTarget !== null;
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
+  const effectiveProvider =
+    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
+  const repositoryCatalog =
+    serverInfo !== "loading" && effectiveProvider
+      ? (serverInfo.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
+      : [];
+  const catalogMode =
+    factoryAvailable && factoryEnabled && runsOnSandbox && repositoryCatalog.length > 0;
   const selectedRepository = repositories[0];
-  const repoUrl = repositoryMode ? (selectedRepository?.url ?? pendingRepoUrl).trim() : "";
-  const repoBranch = repositoryMode
-    ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
+  const draftRepositoryUrl = (selectedRepository?.url ?? pendingRepoUrl).trim();
+  const catalogRepository = repositoryCatalog.find((repo) =>
+    isSandboxRepoInCatalog(draftRepositoryUrl, [repo]),
+  );
+  const unsupportedRepository = catalogMode && draftRepositoryUrl !== "" && !catalogRepository;
+  const repoUrl = repositoryMode
+    ? (catalogMode
+        ? (catalogRepository?.url ?? "")
+        : (selectedRepository?.url ?? pendingRepoUrl)
+      ).trim()
     : "";
+  const repoBranch =
+    repositoryMode && !catalogMode
+      ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
+      : "";
   const repoName = repoUrl === "" ? null : deriveRepoName(repoUrl);
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
+  // A folder the user already picked wins over the Factory default.
+  const createWorkspaceFolder =
+    createWorkspaceFolderChoice ?? (workingDirectoryRequired && workspace === null);
+  // A Factory project's folder goes under one parent, with -2, -3, … added when the name is taken.
+  const nameFolderPath = workingDirectoryRequired
+    ? `${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`
+    : joinPath("~", name.trim() || "Project name");
+
+  useEffect(() => {
+    if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
+  }, [open, workingDirectoryRequired]);
 
   useEffect(() => {
     if (open && runOn === null && hostId !== null) {
@@ -295,7 +360,13 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
-  const finishCreation = (project: Project) => {
+  useEffect(
+    () => () => {
+      submissionGeneration.current += 1;
+    },
+    [],
+  );
+  const finishCreation = (project: Project, factory = false, leadSessionId?: string) => {
     submissionGeneration.current += 1;
     setOpen(false);
     setName("");
@@ -304,9 +375,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
-    setCreateWorkspaceFolder(false);
+    setCreateWorkspaceFolder(null);
     setRepositories([]);
     setPendingRepoUrl("");
     setPendingRepoBranch("");
@@ -315,41 +387,39 @@ export const NewProjectButton = memo(function NewProjectButton({
     setCheckout(null);
     setRepositorySubmitting(false);
     setSubmitError(null);
-    onCreated(project.name);
+    setRuntimeIssue(null);
+    onCreated(project.name, { id: project.id, factory, leadSessionId });
     setFactoryProject(null);
     setFactoryEnabledChoice(null);
   };
 
-  const enableCreatedFactory = async (project: Project, submission: number) => {
-    if (factoryInFlight.current) return;
-    factoryInFlight.current = true;
-    setFactorySubmitting(true);
+  // The project exists, so the dialog stays open to retry its Factory setup.
+  const showFactorySetupError = (error: FactorySetupError) => {
+    const runtimeGuidance = factoryRuntimeConfigErrorMessage(error.cause);
+    const detail = runtimeGuidance ? ` ${runtimeGuidance}` : "";
+    setSubmitError(
+      `${error.message}${detail} Retry, or close this dialog and edit the created project's settings.`,
+    );
+    setRepositorySubmitting(false);
+  };
+
+  const retryFactorySetup = async (project: Project) => {
+    const submission = submissionGeneration.current;
     setSubmitError(null);
     try {
-      const confirmed = await setFactoryEnabled(project.id, true);
-      if (!confirmed.enabled) throw new Error("Factory is still off.");
-      if (submission !== submissionGeneration.current) return;
-      queryClient.setQueryData(["factory", project.id, "opt-in"], confirmed);
-      void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      finishCreation(project);
-    } catch {
-      if (submission !== submissionGeneration.current) return;
-      setSubmitError(
-        "The project was created, but Factory setup could not be confirmed. Try again to turn Factory on for this project.",
-      );
-      setRepositorySubmitting(false);
-    } finally {
-      factoryInFlight.current = false;
-      setFactorySubmitting(false);
+      const created = await createFactoryProject.enableFactory(project, {
+        isCurrent: () => submission === submissionGeneration.current,
+      });
+      if (created) finishCreation(created.project, created.factory, created.leadSessionId);
+    } catch (error) {
+      if (error instanceof FactorySetupError) showFactorySetupError(error);
     }
   };
 
   const submit = async () => {
-    if (factoryInFlight.current || isPending || repositorySubmitting) return;
+    if (createFactoryProject.factoryInFlight() || isPending || repositorySubmitting) return;
     if (factoryProject) {
-      if (factoryAvailable) {
-        await enableCreatedFactory(factoryProject, submissionGeneration.current);
-      }
+      if (factoryAvailable) await retryFactorySetup(factoryProject);
       return;
     }
     const trimmed = name.trim();
@@ -357,8 +427,8 @@ export const NewProjectButton = memo(function NewProjectButton({
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
-    // Label-only legacy projects (no id) can be promoted to a project of the same name.
-    if (projects.some((project) => project.id !== null && project.name === trimmed)) {
+    // Existing project names must be unique before repository setup starts.
+    if (projects.some((project) => project.name === trimmed)) {
       setSubmitError("A project with this name already exists. Use a different name.");
       return;
     }
@@ -367,6 +437,19 @@ export const NewProjectButton = memo(function NewProjectButton({
     const destination = (destinationOverride ?? destinationDefault).trim();
     const locking = repositoryMode && url !== "";
     if (repositoryMode) {
+      if (unsupportedRepository) {
+        setSubmitError(
+          `${sandboxOptionLabel(effectiveProvider)} can't open this repository. Pick one above, or choose your own laptop or devbox.`,
+        );
+        return;
+      }
+      if (!catalogMode && selectedRepository && pendingRepoUrl.trim() !== "") {
+        setSubmitError(
+          sandboxRepoProblem(pendingRepoUrl, "")?.message ??
+            "Add or clear the repository URL before creating the project.",
+        );
+        return;
+      }
       // Also catches a branch typed without a URL.
       const problem = sandboxRepoProblem(url, branch);
       if (problem) {
@@ -393,7 +476,7 @@ export const NewProjectButton = memo(function NewProjectButton({
 
     let selectedWorkspace = folderMode ? workspace : null;
     if (folderMode && createWorkspaceFolder) {
-      if (!isSinglePathComponent(trimmed)) {
+      if (!workingDirectoryRequired && !isSinglePathComponent(trimmed)) {
         setSubmitError("Use a project name without slashes or dot segments to create a folder.");
         return;
       }
@@ -401,17 +484,29 @@ export const NewProjectButton = memo(function NewProjectButton({
         setSubmitError("Connect a host before creating a working directory.");
         return;
       }
-      if (createdWorkspace?.hostId === hostTarget && createdWorkspace.projectName === trimmed) {
+      if (
+        createdWorkspace?.hostId === hostTarget &&
+        createdWorkspace.projectName === trimmed &&
+        createdWorkspace.defaultFolder === workingDirectoryRequired
+      ) {
         selectedWorkspace = createdWorkspace;
       } else {
         try {
-          const path = await createDirectory.mutateAsync({
-            hostId: hostTarget,
-            path: joinPath("~", trimmed),
-          });
+          // A retry after a taken name must not reach a host the user has since left.
+          const create = (folder: string) =>
+            submission === submissionGeneration.current
+              ? createDirectory.mutateAsync({ hostId: hostTarget, path: folder })
+              : Promise.reject(new Error("The project submission was replaced."));
+          const path = workingDirectoryRequired
+            ? await createProjectFolder(trimmed, create)
+            : await create(joinPath("~", trimmed));
           if (submission !== submissionGeneration.current) return;
           selectedWorkspace = { hostId: hostTarget, path };
-          setCreatedWorkspace({ ...selectedWorkspace, projectName: trimmed });
+          setCreatedWorkspace({
+            ...selectedWorkspace,
+            projectName: trimmed,
+            defaultFolder: workingDirectoryRequired,
+          });
         } catch (error) {
           if (submission !== submissionGeneration.current) return;
           setSubmitError(friendlyDirectoryError(error));
@@ -446,7 +541,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       }
     }
 
-    const config: ProjectConfig = {};
+    const config: FactoryProjectPlacement = {};
     if (icon) config.icon = icon;
     if (runsOnSandbox) {
       config.host_id = SANDBOX_HOST_CHOICE;
@@ -458,35 +553,41 @@ export const NewProjectButton = memo(function NewProjectButton({
       } else if (selectedWorkspace) {
         config.host_id = selectedWorkspace.hostId;
         config.workspace = selectedWorkspace.path;
-      } else if (runOnPicked.current || repositoryMode) {
+      } else if (runOnPicked.current || repositoryMode || (factoryAvailable && factoryEnabled)) {
         config.host_id = hostTarget;
       }
     }
     if (locking) config.repository = branch ? { url, branch } : { url };
-
-    createProject.mutate(
-      { name: trimmed, config: Object.keys(config).length > 0 ? config : undefined },
-      {
-        onSuccess: (project) => {
-          if (submission !== submissionGeneration.current) return;
-          if (factoryAvailable && factoryEnabled) {
-            setFactoryProject(project);
-            void enableCreatedFactory(project, submission);
-          } else {
-            finishCreation(project);
-          }
+    setRuntimeIssue(null);
+    const isCurrent = () => submission === submissionGeneration.current;
+    try {
+      const created = await createFactoryProject.create(
+        { name: trimmed, config, factory: factoryEnabled },
+        {
+          isCurrent,
+          onCreated: (project, factory) => {
+            if (factory) setFactoryProject(project);
+          },
         },
-        onError: (error) => {
-          if (submission !== submissionGeneration.current) return;
-          setRepositorySubmitting(false);
-          if (checkoutPath !== null) {
-            setSubmitError(
-              `${friendlyProjectError(error)} The repository is already checked out at ${checkoutPath}.`,
-            );
-          }
-        },
-      },
-    );
+      );
+      if (created) finishCreation(created.project, created.factory, created.leadSessionId);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof FactorySetupError) {
+        showFactorySetupError(error);
+        return;
+      }
+      setRepositorySubmitting(false);
+      if (error instanceof FactoryRuntimeConfigError) {
+        setRuntimeIssue(error.issue);
+      } else if (error instanceof FactoryProjectSettingsError) {
+        setSubmitError(error.message);
+      } else if (checkoutPath !== null) {
+        setSubmitError(
+          `${friendlyProjectError(error)} The repository is already checked out at ${checkoutPath}.`,
+        );
+      }
+    }
   };
 
   // Start fresh unless the open dialog still needs to finish its Factory setup.
@@ -494,7 +595,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     if (
       open &&
       (factoryProject !== null ||
-        factoryInFlight.current ||
+        createFactoryProject.factoryInFlight() ||
         (factoryAvailable && factoryEnabled && isPending))
     )
       return;
@@ -507,9 +608,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
-    setCreateWorkspaceFolder(false);
+    setCreateWorkspaceFolder(null);
     setRepositories([]);
     setPendingRepoUrl("");
     setPendingRepoBranch("");
@@ -519,6 +621,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     setCheckout(null);
     setRepositorySubmitting(false);
     setSubmitError(null);
+    setRuntimeIssue(null);
     setOpen(true);
   };
   const openDialogRef = useRef(openDialog);
@@ -552,7 +655,7 @@ export const NewProjectButton = memo(function NewProjectButton({
         if (
           !next &&
           (repositorySubmitting ||
-            factoryInFlight.current ||
+            createFactoryProject.factoryInFlight() ||
             (factoryAvailable && factoryEnabled && isPending))
         )
           return;
@@ -677,12 +780,13 @@ export const NewProjectButton = memo(function NewProjectButton({
                     submissionGeneration.current += 1;
                     setWorkspace(null);
                     setCreatedWorkspace(null);
-                    setCreateWorkspaceFolder(false);
+                    setCreateWorkspaceFolder(null);
                     setCloneParent("~");
                     setDestinationOverride(null);
                   }
                   setRunOn(next);
                   setSubmitError(null);
+                  setRuntimeIssue(null);
                 }}
               >
                 <SelectTrigger id="new-project-run-on" className="w-full data-[size=default]:h-10">
@@ -741,34 +845,67 @@ export const NewProjectButton = memo(function NewProjectButton({
           )}
           {repositoryMode && (
             <div className="flex flex-col gap-2" data-testid="new-project-repository">
-              <SandboxRepositoryPicker
-                selections={repositories}
-                onChange={(next) => {
-                  // The picker adds a URL with a blank branch; keep the branch typed for it.
-                  const typedBranch = pendingRepoBranch.trim();
-                  if (repositories.length === 0) {
-                    setRepositories(
-                      next.map((repo) =>
-                        repo.branch === "" && typedBranch !== ""
-                          ? { ...repo, branch: typedBranch }
-                          : repo,
-                      ),
-                    );
+              {catalogMode ? (
+                <Select
+                  value={repoUrl || draftRepositoryUrl || NO_RUN_ON_TARGET}
+                  disabled={configurationDisabled}
+                  onValueChange={(value) => {
+                    setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
+                    setPendingRepoUrl("");
                     setPendingRepoBranch("");
-                  } else {
-                    setRepositories(next);
-                  }
-                  setSubmitError(null);
-                }}
-                maxRepos={1}
-                pendingUrl={pendingRepoUrl}
-                onPendingUrlChange={(url) => {
-                  setPendingRepoUrl(url);
-                  setSubmitError(null);
-                }}
-                testIdPrefix="new-project-repo"
-              />
-              {repositories.length === 0 && (
+                    setSubmitError(null);
+                  }}
+                >
+                  <SelectTrigger
+                    aria-label="Repository"
+                    className="w-full data-[size=default]:h-10"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NO_RUN_ON_TARGET}>Provider default</SelectItem>
+                    {unsupportedRepository && (
+                      <SelectItem value={draftRepositoryUrl} disabled>
+                        {draftRepositoryUrl}
+                      </SelectItem>
+                    )}
+                    {repositoryCatalog.map((repo) => (
+                      <SelectItem key={repo.url} value={repo.url}>
+                        {repo.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <SandboxRepositoryPicker
+                  selections={repositories}
+                  onChange={(next) => {
+                    // The picker adds a URL with a blank branch; keep the branch typed for it.
+                    const typedBranch = pendingRepoBranch.trim();
+                    if (repositories.length === 0) {
+                      setRepositories(
+                        next.map((repo) =>
+                          repo.branch === "" && typedBranch !== ""
+                            ? { ...repo, branch: typedBranch }
+                            : repo,
+                        ),
+                      );
+                      setPendingRepoBranch("");
+                    } else {
+                      setRepositories(next);
+                    }
+                    setSubmitError(null);
+                  }}
+                  maxRepos={1}
+                  pendingUrl={pendingRepoUrl}
+                  onPendingUrlChange={(url) => {
+                    setPendingRepoUrl(url);
+                    setSubmitError(null);
+                  }}
+                  testIdPrefix="new-project-repo"
+                />
+              )}
+              {!catalogMode && repositories.length === 0 && (
                 <input
                   aria-label="Branch"
                   placeholder="Default branch"
@@ -829,11 +966,13 @@ export const NewProjectButton = memo(function NewProjectButton({
             </div>
           )}
           {folderMode && (
-            <Collapsible>
+            <Collapsible open={workingDirectoryOpen} onOpenChange={setWorkingDirectoryOpen}>
               <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-1 rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                 <span className="font-medium text-ui">
                   Working directory{" "}
-                  <span className="font-normal text-muted-foreground">(optional)</span>
+                  <span className="font-normal text-muted-foreground">
+                    ({workingDirectoryRequired ? "required" : "optional"})
+                  </span>
                 </span>
                 <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
               </CollapsibleTrigger>
@@ -850,6 +989,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     onCheckedChange={(checked) => {
                       setCreateWorkspaceFolder(checked === true);
                       setSubmitError(null);
+                      setRuntimeIssue(null);
                     }}
                     disabled={folderCreationDisabled}
                   />
@@ -860,9 +1000,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   type="button"
                   data-testid="new-project-workspace"
                   aria-label={`Working directory: ${
-                    createWorkspaceFolder
-                      ? joinPath("~", name.trim() || "Project name")
-                      : workspace?.path || "Not selected"
+                    createWorkspaceFolder ? nameFolderPath : workspace?.path || "Not selected"
                   }`}
                   onClick={() => setWorkspacePickerOpen(true)}
                   disabled={createWorkspaceFolder || hostTarget === null || isPending}
@@ -872,7 +1010,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
                     <span className="truncate">
                       {createWorkspaceFolder
-                        ? joinPath("~", name.trim() || "Project name")
+                        ? nameFolderPath
                         : workspace?.path || (hostsLoading ? "Loading hosts…" : "Choose a folder…")}
                     </span>
                   </span>
@@ -886,6 +1024,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   onConfirm={(path) => {
                     if (hostTarget !== null) {
                       setWorkspace({ hostId: hostTarget, path });
+                      setRuntimeIssue(null);
                     }
                   }}
                   description="Choose a default working directory for sessions in this project."
@@ -898,13 +1037,21 @@ export const NewProjectButton = memo(function NewProjectButton({
               owner
               checked={factoryEnabled}
               disabled={isPending || configurationDisabled}
-              onCheckedChange={setFactoryEnabledChoice}
+              onCheckedChange={(enabled) => {
+                setFactoryEnabledChoice(enabled);
+                setRuntimeIssue(null);
+              }}
               saveImmediately={false}
             />
           )}
-          {(submitError || createProject.isError) && (
+          {runtimeIssue && (
             <p className="text-ui text-destructive" role="alert">
-              {submitError ?? friendlyProjectError(createProject.error)}
+              {runtimeIssue.message}
+            </p>
+          )}
+          {(submitError || createFactoryProject.createError !== null) && (
+            <p className="text-ui text-destructive" role="alert">
+              {submitError ?? friendlyProjectError(createFactoryProject.createError)}
             </p>
           )}
         </fieldset>

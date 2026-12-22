@@ -10,7 +10,8 @@ branch's PR, and any others the session links, read by URL or number. The list's
 stats read answers each PR's diff size and update time from ``config["stats"]``.
 Its one write, ``gh pr ready``, changes whether the PR is a draft in ``pending.json``, which
 every read answers from. A test pushes to the PR with :func:`push`, which moves its head in
-``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``.
+``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``,
+and :func:`slow_changes` holds them back.
 
 It's built on ``_gh_shim.py``'s prelude, installer and call log, so every call lands in
 ``gh-calls.log`` with its exit code and a call it doesn't know fails. It's a separate script
@@ -30,6 +31,7 @@ FAKE_GH = (
     GH_STAND_IN_PRELUDE
     + r"""
 import subprocess
+import time
 
 repo = config["repo"]
 owner = repo.split("/")[0]
@@ -43,6 +45,13 @@ revision = config.get("revisions", {}).get(head, {"files": [], "patch": ""})
 
 def answer(value):
     finish(0, json.dumps(value))
+
+
+# The repository's labels; a PR's are the ones added through the issue labels API.
+repo_labels = [
+    {"name": "automerge", "color": "c2e0c6", "description": "Merge once checks pass"},
+    {"name": "bug", "color": "d73a4a", "description": None},
+]
 
 
 def is_draft():
@@ -121,10 +130,15 @@ if repo_lookup and not subprocess.run(["git", "remote"], capture_output=True, te
     finish(1, err="no git remotes found")
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
+# A failing `gh pr view`, with the exit code and stderr a test chose.
+if args[:2] == ["pr", "view"] and state.get("pr_view_failure"):
+    finish(state["pr_view_failure"]["rc"], err=state["pr_view_failure"]["err"])
 if args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
     named = [pr for pr in config.get("others", []) if {pr["url"], str(pr["number"])} & set(args)]
     pr = named[0] if named else {**config["pr"], "isDraft": is_draft(), "headRefOid": head}
+    if not named and state.get("labels"):
+        pr["labels"] = [label for label in repo_labels if label["name"] in state["labels"]]
     answer({name: pr[name] for name in fields if name in pr})
 # With no PR on the branch, the host looks for one by the checkout's commit, and checks it
 # can reach the repository at all.
@@ -134,7 +148,16 @@ if args[:1] == ["api"] and commit_lookup and not on_branch():
     answer([])
 if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
+# The merge methods the classic page's Merge offers, read once a PR's overview shows.
+merge_fields = "viewerDefaultMergeMethod,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"
+if args[:2] == ["repo", "view"] and args[-2:] == ["--json", merge_fields]:
+    answer({"viewerDefaultMergeMethod": "MERGE", "mergeCommitAllowed": True,
+            "squashMergeAllowed": True, "rebaseMergeAllowed": True})
+# A slow GitHub keeps the PR's files and patch back, though its overview answers at once.
+slow_changes = state.get("slow_changes", False)
 if args[:2] == ["pr", "diff"] and number in args:
+    if slow_changes:
+        time.sleep(20)
     finish(0, text=revision["patch"])
 if args[:2] == ["pr", "ready"]:
     state["draft"] = "--undo" in args
@@ -169,6 +192,8 @@ if args[:1] == ["api"] and f"repos/{repo}/pulls" in args and any(
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}" in args:
     answer({**pull(), "changed_files": len(revision["files"])})
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/files?per_page=100" in args:
+    if slow_changes:
+        time.sleep(20)
     # ``--slurp`` answers a list of pages.
     answer([revision["files"]] if "--slurp" in args else revision["files"])
 if args[:1] == ["api"] and f"repos/{repo}/pulls/{number}/commits?per_page=100" in args:
@@ -184,13 +209,14 @@ if args[:1] == ["api"] and "graphql" in args:
     # No review conversations, and no pending review of the viewer's.
     if "reviewThreads(" in query:
         answer({"data": {"repository": {"pullRequest": {**heads, "reviewThreads": {
-            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
+            "nodes": config.get("threads", []),
+            "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}})
     if "states: [PENDING]" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", **heads, "reviews": {"nodes": []}}}}})
     if "timelineItems(" in query:
         answer({"data": {"repository": {"pullRequest": {
-            "comments": {"nodes": []},
+            "comments": {"nodes": config["pr"]["comments"]},
             "timelineItems": {"pageInfo": {"hasPreviousPage": False}, "nodes": []}}}}})
     # One PR's title and state by URL, as a chat link's hover card reads it; it names isDraft
     # too, so it's matched before the draft read.
@@ -202,6 +228,18 @@ if args[:1] == ["api"] and "graphql" in args:
     if "isDraft" in query and "pullRequest(number" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", "headRefOid": head, "state": "OPEN", "isDraft": is_draft()}}}})
+# The repository's labels, and adding them to the PR through the issue labels API. A slow list
+# answers after a wait, as a large repository's can.
+if args[:2] == ["label", "list"]:
+    if state.get("slow_labels"):
+        import time
+        time.sleep(20)
+    answer(repo_labels)
+if args[:1] == ["api"] and "POST" in args and f"repos/{repo}/issues/{number}/labels" in args:
+    added = {arg.split("=", 1)[1] for arg in args if arg.startswith("labels[]=")}
+    now = [label for label in repo_labels if label["name"] in added | set(state.get("labels", []))]
+    state_file.write_text(json.dumps({**state, "labels": [label["name"] for label in now]}))
+    answer(now)
 finish(1, err="gh fake: unexpected command " + json.dumps(args))
 """
 )
@@ -224,10 +262,81 @@ def fake_state(binary: Path) -> dict[str, Any]:
     return json.loads(state.read_text()) if state.exists() else {}
 
 
+def slow_changes(binary: Path) -> None:
+    """From now on, the PR's files and patch take 20 s to answer; its overview doesn't wait."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "slow_changes": True}))
+
+
 def take_pull_request_off_branch(binary: Path) -> None:
     """From now on, the checkout's branch has no PR; it can still be read by number."""
     state = fake_state(binary)
     (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
+
+
+def fail_pull_request_reads(binary: Path, rc: int, err: str) -> None:
+    """From now on, every ``gh pr view`` exits ``rc`` with ``err`` on stderr."""
+    state = fake_state(binary)
+    failure = {"rc": rc, "err": err}
+    (binary / "pending.json").write_text(json.dumps({**state, "pr_view_failure": failure}))
+
+
+def answer_pull_request_reads(binary: Path) -> None:
+    """From now on, ``gh pr view`` answers again."""
+    state = fake_state(binary)
+    state.pop("pr_view_failure", None)
+    (binary / "pending.json").write_text(json.dumps(state))
+
+
+def rate_limit_pull_request_reads(binary: Path) -> None:
+    """From now on, every ``gh pr view`` fails as GitHub's rate limit makes it fail."""
+    # GitHub's own rate limit, as `gh pr view` reports it once the account's budget is spent.
+    fail_pull_request_reads(binary, 1, "GraphQL: API rate limit exceeded for user ID 1.")
+
+
+def slow_label_list(binary: Path) -> None:
+    """From now on, the repository's label list answers only after a long wait."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "slow_labels": True}))
+
+
+def review_thread(thread_id: str, path: str, line: int, body: str) -> dict[str, Any]:
+    """One open review conversation on ``path``'s new ``line``, as GraphQL names it."""
+    comment = {
+        "id": f"{thread_id}-comment",
+        "fullDatabaseId": "1",
+        "author": {"login": "reviewer"},
+        "body": body,
+        "createdAt": "2026-12-01T00:00:00Z",
+        "url": f"https://github.com/acme/app/pull/7#discussion_r{thread_id}",
+        "isMinimized": False,
+        "state": "SUBMITTED",
+        "diffHunk": "",
+        "originalLine": line,
+        "originalStartLine": None,
+        "viewerCanReact": True,
+        "viewerCanUpdate": False,
+        "viewerCanDelete": False,
+        "viewerDidAuthor": False,
+        "reactionGroups": [],
+    }
+    return {
+        "id": thread_id,
+        "path": path,
+        "diffSide": "RIGHT",
+        "line": line,
+        "startLine": None,
+        "startDiffSide": None,
+        "originalLine": line,
+        "originalStartLine": None,
+        "subjectType": "LINE",
+        "isResolved": False,
+        "isOutdated": False,
+        "viewerCanReply": True,
+        "viewerCanResolve": True,
+        "viewerCanUnresolve": False,
+        "comments": {"nodes": [comment], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+    }
 
 
 HEAD = "a" * 40
@@ -247,6 +356,10 @@ def pull_request_config(
     other_logins: list[str] | None = None,
     head_owner: str | None = None,
     head_ref: str | None = None,
+    body: str | None = None,
+    comments: list[dict[str, Any]] | None = None,
+    threads: list[dict[str, Any]] | None = None,
+    size: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -258,11 +371,22 @@ def pull_request_config(
     :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
     :param head_owner: The owner of the fork the PR's head branch is in; ``repo``'s own by default.
     :param head_ref: The head branch's name as GitHub reports it; ``feature`` by default.
+    :param body: The PR's description, in place of the stand-in's own.
+    :param comments: The PR's conversation comments, as ``gh pr view`` and GraphQL read them.
+    :param threads: The PR's review conversations, as GraphQL's ``reviewThreads`` nodes.
+    :param size: The ``additions``, ``deletions``, ``changedFiles`` and ``updatedAt`` the PR's
+        overview reports, as newer hosts read them; absent, the overview has none.
     """
     pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
+    pr.update(size or {})
     if head_owner is not None:
         pr["headRepositoryOwner"] = {"login": head_owner}
+    if body is not None:
+        pr["body"] = body
+    if comments is not None:
+        pr["comments"] = comments
     return {
+        "threads": list(threads or []),
         "repo": repo,
         "login": login,
         "other_logins": list(other_logins or []),

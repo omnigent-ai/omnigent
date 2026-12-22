@@ -529,7 +529,7 @@ const PAGE_SCRIPT = `
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.queue_id === c.id);
   // A waiting task's session asks the person; Answer shows that session's own question there.
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
-  const waiting = (task) => NEEDS.includes(task.value.status) && taskIssueActive(task, store());
+  const waiting = (task) => pendingInput.taskWaits(task, NEEDS.includes(task.value.status)) && taskIssueActive(task, store());
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), waiting, rel, openSessionBtn, detailsBox, pending: pendingInput });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
@@ -667,7 +667,7 @@ const PAGE_SCRIPT = `
       const v = c.value, pre = ["new", "evaluating", "planned", "not_feasible"].includes(v.stage), pending = protectedBusy();
       out.push(h("div", { class: "row" }, stageBadge(v.stage, STAGE), h("span", { class: "muted small-text" }, v.source === "suggested" ? "Suggested from your sessions" : "Your queue"), v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null), h("h2", { style: "margin-top:6px" }, v.title));
       if (v.description) out.push(h("p", { class: "sub" }, v.description));
-      out.push(stepper(v.stage));
+      if (pre) out.push(stepper(v.stage));
       if (pre && v.status_note) out.push(h("p", { class: "sub" }, v.status_note));
       if (v.owner_space_id && v.owner_space_id !== client.context.app.id) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the queue here."));
       const needs = mine("tasks", c).filter(waiting);

@@ -1,6 +1,7 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
+import { refreshApprovalDecisions } from "./useTicketActivityPush";
 import { type FormEvent, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   replaceEqualDeep,
@@ -44,7 +45,7 @@ import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 
-const LEVEL_LABELS: Record<FactoryShareLevel, string> = {
+export const FACTORY_SHARE_LEVEL_LABELS: Record<FactoryShareLevel, string> = {
   viewer: "Viewer",
   editor: "Editor",
   manager: "Manager",
@@ -142,8 +143,10 @@ export function FactoryShareDialog({
     if (viewerId === null) return current === undefined || current === "manager";
     return fromForm ? userId.toLowerCase() === viewerId.toLowerCase() : userId === viewerId;
   };
-  const refreshShares = () =>
+  const refreshShares = () => {
     void queryClient.invalidateQueries({ queryKey: factorySharesKey(projectId) });
+    refreshApprovalDecisions(queryClient, projectId);
+  };
   // Writes share one project-wide key, so a write that outlives a closed dialog still
   // holds back the next one, and its refreshes still run.
   const writeKey = [...factorySharesKey(projectId), "write"];
@@ -467,7 +470,7 @@ function LevelOptions() {
     <SelectContent>
       {FACTORY_SHARE_LEVELS.map((level) => (
         <SelectItem key={level} value={level}>
-          {LEVEL_LABELS[level]}
+          {FACTORY_SHARE_LEVEL_LABELS[level]}
         </SelectItem>
       ))}
     </SelectContent>

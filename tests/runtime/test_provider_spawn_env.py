@@ -55,6 +55,7 @@ from omnigent.runtime.workflow import (
     _bind_codex_gateway_credential,
     _build_claude_sdk_spawn_env,
     _build_codex_spawn_env,
+    _build_genie_spawn_env,
     _build_goose_spawn_env,
     _build_hermes_spawn_env,
     _build_kimi_spawn_env,
@@ -2942,3 +2943,30 @@ def test_stale_login_cache_cannot_shadow_claude_sdk_fallback(
     assert env["HARNESS_CLAUDE_SDK_GATEWAY"] == "true"
     assert env["HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"] == "https://anthropic.example.com/v1"
     assert env["HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"] == "printf %s sk-ant-secret"
+
+
+def test_genie_spawn_env_carries_no_model_or_provider(config_home: Path, tmp_path: Path) -> None:
+    """
+    Genie runs on the workspace and model its own onboarding configured.
+
+    Even with a Databricks default provider and a spec model, the spawn env names
+    neither, so genie's usage stays on its own provider and billing.
+    """
+    _write_config(
+        config_home,
+        {"providers": {"dbx": {"kind": "databricks", "default": True, "profile": "my-dbx"}}},
+    )
+    spec = _make_spec(harness="genie", model="databricks-gpt-5-4-mini")
+
+    env = _build_genie_spawn_env(spec, cwd=tmp_path / "ws", workdir=tmp_path / "bundle")
+
+    assert env["HARNESS_GENIE_CWD"] == str(tmp_path / "ws")
+    assert env["HARNESS_GENIE_BUNDLE_DIR"] == str(tmp_path / "bundle")
+    assert "HARNESS_GENIE_SKILLS_FILTER" in env
+    leaked = [
+        key
+        for key in env
+        if any(part in key for part in ("MODEL", "GATEWAY", "PROFILE", "SIGNER", "EGRESS"))
+    ]
+    assert leaked == []
+    assert not any(key.startswith("HARNESS_CODEX_") for key in env)

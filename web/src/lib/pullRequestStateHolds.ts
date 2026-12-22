@@ -3,7 +3,7 @@
 
 import { useSyncExternalStore } from "react";
 
-import type { CodeHostPullRequest } from "@/lib/codeHosts";
+import { type CodeHostPullRequest, pullRequestLinkParts } from "@/lib/codeHosts";
 import { PullRequestWriteError } from "@/lib/pullRequestWriteAnswers";
 import { draftOwner, useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 
@@ -361,23 +361,10 @@ export function unconfirmedStateChangesChanged(): void {
   holdsChanged();
 }
 
-const PULL_REQUEST_PATH = /^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/;
-
 /** A PR's identity from its link alone, whichever route reads it now, or null. */
 export function pullRequestUrlKey(url: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
-  const match = PULL_REQUEST_PATH.exec(parsed.pathname);
-  if (parsed.protocol !== "https:" || !match) return null;
-  return pullRequestWriteKey({
-    host: parsed.host,
-    repository: `${match[1]}/${match[2]}`,
-    number: Number(match[3]),
-  });
+  const parts = pullRequestLinkParts(url);
+  return parts && pullRequestWriteKey(parts);
 }
 
 /** One key per pull request, whatever case or trailing part its link was opened with. */

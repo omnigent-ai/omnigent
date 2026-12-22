@@ -39,6 +39,7 @@ from omnigent.db.account_authority import (
     current_account_user,
 )
 from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
+from omnigent.debug_logging import current_user_id
 from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
@@ -57,6 +58,11 @@ from omnigent.host.frames import (
 )
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
+from omnigent.runner.transports.ws_tunnel.registry import (
+    caller_workspace_id,
+    runner_workspace_scope_enforced,
+    warn_workspace_mismatch,
+)
 from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
 
 _logger = logging.getLogger(__name__)
@@ -118,15 +124,9 @@ def _fail_pending_imports(conn: HostConnection) -> None:
     """
     while conn.pending_import_local:
         _request_id, queue = conn.pending_import_local.popitem()
-        queue.put_nowait(
-            (
-                "done",
-                {
-                    "status": "failed",
-                    "error": f"host '{conn.host_id}' disconnected mid-import",
-                },
-            )
-        )
+        # A terminal marker, not a failed "done": the import handler reports it
+        # as the machine disconnecting (retryable), with how far the batch got.
+        queue.put_nowait(("disconnected", {}))
 
 
 def deliver_workspace_reply(conn: HostConnection, frame: HostWorkspaceReplyFrame) -> None:
@@ -244,6 +244,20 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         _fail_pending_inventory(pending, conn.host_id)
 
 
+def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
+    """Wake Chrome browser setup and reset route waiters when their tunnel disappears."""
+    for pending in (
+        conn.pending_chrome_profile_setup_starts,
+        conn.pending_chrome_profile_setup_cancels,
+        conn.pending_chrome_profile_setup_statuses,
+        conn.pending_chrome_profile_resets,
+        conn.pending_chrome_profile_setup_configs,
+        conn.pending_chrome_copy_sign_ins,
+        conn.pending_chrome_browser_configs,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+
+
 def update_harness_accounts(conn: HostConnection, accounts: HarnessAccounts) -> None:
     """Apply a successful account probe and record its per-connection age."""
     conn.hello.harness_accounts = dict(accounts)
@@ -272,11 +286,15 @@ class RunnerExitReport:
         tail can contain agent output).
     :param had_connected: Host evidence that the runner connected at least once,
         or ``None`` when unavailable.
+    :param workspace_id: Tenant partition of the host tunnel the report arrived
+        on, or ``None`` outside a tenant scope. The owner is a bare e-mail, so
+        visibility also compares the workspace.
     """
 
     error: str
     owner: str | None
     had_connected: bool | None = None
+    workspace_id: int | None = None
 
 
 HarnessLoginStatus = Literal["pending", "succeeded", "failed", "expired", "cancelled"]
@@ -317,20 +335,47 @@ class RunnerExitReports:
         )
 
     def record(
-        self, runner_id: str, error: str, owner: str | None, *, had_connected: bool | None = None
+        self,
+        runner_id: str,
+        error: str,
+        owner: str | None,
+        *,
+        had_connected: bool | None = None,
+        workspace_id: int | None = None,
     ) -> None:
         """Store a runner exit report.
+
+        Under ``OMNIGENT_RUNNER_WORKSPACE_SCOPE=1`` a report from another workspace
+        does not replace the stored one: the runner id is not a secret, so a host in
+        one tenant could otherwise evict another tenant's report.
 
         :param runner_id: The dead runner, e.g. ``"runner_abc123"``.
         :param error: Human-readable cause from the host daemon.
         :param owner: Owner of the reporting host tunnel, or ``None``
             when auth is disabled.
         :param had_connected: First-connect evidence supplied by the host.
+        :param workspace_id: Tenant scope of the reporting host tunnel, or
+            ``None`` outside a tenant scope.
         """
+        report = RunnerExitReport(
+            error=error, owner=owner, had_connected=had_connected, workspace_id=workspace_id
+        )
         with self._lock:
-            self._reports[runner_id] = RunnerExitReport(
-                error=error, owner=owner, had_connected=had_connected
-            )
+            stored = self._reports.get(runner_id)
+            if (
+                stored is not None
+                and stored.workspace_id != workspace_id
+                and runner_workspace_scope_enforced()
+            ):
+                warn_workspace_mismatch(
+                    "Exit report for runner %s from workspace %s is not replaced by one from "
+                    "workspace %s; OMNIGENT_RUNNER_WORKSPACE_SCOPE is enforced",
+                    runner_id,
+                    stored.workspace_id,
+                    workspace_id,
+                )
+                return
+            self._reports[runner_id] = report
 
     def was_connected(self, runner_id: str) -> bool:
         """Return whether the host's exit report proves this runner had connected.
@@ -360,14 +405,17 @@ class RunnerExitReports:
         return report.error if report is not None else None
 
     def get_visible(self, runner_id: str, user_id: str | None) -> str | None:
-        """Look up a report, scoped to its owner.
+        """Look up a report, scoped to its owner and, under the workspace switch, its workspace.
 
         :param runner_id: Runner id, e.g. ``"runner_abc123"``.
         :param user_id: The requesting user, or ``None`` when auth is
             disabled.
         :returns: The error message, or ``None`` when no report exists
             or the caller doesn't own it (W6-2 posture: other users'
-            runners reveal nothing).
+            runners reveal nothing). A report from another workspace is
+            also hidden when ``OMNIGENT_RUNNER_WORKSPACE_SCOPE=1``; a
+            caller or report outside a tenant scope is not compared by
+            workspace.
         """
         with self._lock:
             report: RunnerExitReport | None = self._reports.get(runner_id)
@@ -375,6 +423,33 @@ class RunnerExitReports:
             return None
         if user_id is not None and report.owner is not None and report.owner != user_id:
             return None
+        # A same-named owner in another workspace is someone else: compare the
+        # workspace too, as the runner registry does.
+        caller_workspace = caller_workspace_id()
+        if (
+            report.workspace_id is not None
+            and caller_workspace is not None
+            and caller_workspace != report.workspace_id
+        ):
+            if runner_workspace_scope_enforced():
+                warn_workspace_mismatch(
+                    "Exit report for runner %s from workspace %s is hidden from workspace %s; "
+                    "OMNIGENT_RUNNER_WORKSPACE_SCOPE is enforced",
+                    runner_id,
+                    report.workspace_id,
+                    caller_workspace,
+                )
+                return None
+            # Log only the owner's read, the one enforcement would newly refuse; another
+            # user's report is refused by the owner check either way.
+            if report.owner is not None and (user_id or current_user_id()) == report.owner:
+                warn_workspace_mismatch(
+                    "Exit report for runner %s from workspace %s is visible to workspace %s; "
+                    "OMNIGENT_RUNNER_WORKSPACE_SCOPE is not enforced",
+                    runner_id,
+                    report.workspace_id,
+                    caller_workspace,
+                )
         return report.error
 
 
@@ -595,6 +670,27 @@ class HostConnection:
     )
     harness_logins: dict[str, HarnessLoginState] = field(default_factory=dict)
     active_harness_logins: dict[str, str] = field(default_factory=dict)
+    pending_chrome_profile_setup_starts: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_cancels: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_statuses: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_resets: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_configs: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_copy_sign_ins: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_browser_configs: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     inflight_installs: dict[str, asyncio.Task[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -637,10 +733,14 @@ class HostConnection:
     )
     # Import streams one session per frame, so the tunnel pushes each onto a
     # per-request queue the /imports/local handler drains (vs a single future).
-    # Each item is a ("session", dict) or ("done", dict) tuple.
-    pending_import_local: dict[str, asyncio.Queue[tuple[str, dict[str, Any]]]] = field(
+    # Each item is a ("session" | "progress" | "done", dict) tuple, or a terminal
+    # ("disconnected", {}) the registry pushes when this connection goes away.
+    pending_import_local: dict[str, asyncio.Queue[tuple[str, Mapping[str, Any]]]] = field(
         default_factory=dict,
     )
+    # Imports on this host that asked for progress frames. The receive path stops them
+    # when import_progress turns off, so a live turn-off reaches imports already running.
+    pending_import_progress: set[str] = field(default_factory=set)
 
     def enqueue(self, data: str, *, app_ping_ts: int | None = None) -> None:
         """Queue a frame on the socket loop, retaining local timing metadata."""
@@ -814,6 +914,7 @@ class HostRegistry:
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
+                _fail_pending_chrome_profile_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -900,6 +1001,7 @@ class HostRegistry:
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
+        _fail_pending_chrome_profile_rpcs(removed)
         return True
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:
