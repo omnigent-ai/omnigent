@@ -4998,11 +4998,13 @@ function ComposerImpl(
     onSend(answer);
     return true;
   };
-  // A pre-fill isn't the owner's text, so it isn't saved as a draft until they edit it.
+  // A pre-fill isn't the owner's text, so it isn't saved as a draft until they edit it. Taking it
+  // back from a draft saved since (with an attachment, say) saves that draft without it.
   const fillSuggestion = useCallback(
     (suggestion: string) => {
+      const savedSinceFill = dirtyRef.current;
       replaceText(suggestion);
-      dirtyRef.current = false;
+      dirtyRef.current = suggestion === "" && savedSinceFill;
     },
     [replaceText],
   );

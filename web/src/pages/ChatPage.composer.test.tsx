@@ -10695,16 +10695,35 @@ describe("Composer Factory question tray", () => {
     expect(suggestionNote()).toBeNull();
   });
 
-  it("takes back an unedited suggestion once the question is answered", () => {
+  it("takes back an unedited suggestion once the question is answered", async () => {
+    const answer = () =>
+      act(() =>
+        useChatStore.setState({
+          queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+        }),
+      );
     renderLead();
-    act(() =>
-      useChatStore.setState({
-        queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
-      }),
-    );
+    answer();
     expect(tray()).toBeNull();
     expect(textarea()).toHaveValue("");
     expect(getSessionDraft("conv_test")).toBeUndefined();
+
+    // An attachment saves the draft, suggestion included; taking it back saves the draft without it.
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("Billing");
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe("Billing"));
+    answer();
+    expect(textarea()).toHaveValue("");
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("");
+    expect(screen.getByText("notes.txt")).toBeVisible();
+    expect(getSessionDraft("conv_test")?.text).toBe("");
+    expect(getSessionDraft("conv_test")?.files).toHaveLength(1);
   });
 
   it("sends exactly the suggestion from Use this on the open question's card, leaving the draft alone", () => {
