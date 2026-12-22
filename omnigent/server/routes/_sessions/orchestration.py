@@ -2203,6 +2203,25 @@ def _accumulate_session_usage(
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a terminal
+    response event's usage data; see :func:`_accumulate_session_usage_and_row`.
+
+    :returns: The session's cumulative priced cost in USD after this update, or
+        ``None`` when the session is unpriced or carries no usage to accumulate.
+    """
+    return _accumulate_session_usage_and_row(
+        resp_obj, session_id, conversation_store, conversation=conversation
+    )[0]
+
+
+def _accumulate_session_usage_and_row(
+    resp_obj: dict[str, Any],
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    conversation: Conversation | None = None,
+) -> tuple[float | None, Conversation | None]:
+    """
+    Increment the session's cumulative token counters from a terminal
     response event's usage data (completed, failed, cancelled or incomplete).
 
     Called from the relay loop in a worker thread. Builds a usage delta from
@@ -2234,11 +2253,13 @@ def _accumulate_session_usage(
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or carries no
-        usage to accumulate.
+        usage to accumulate; and the session's row as read for pricing
+        (``conversation`` when given, read before the increment), or
+        ``conversation`` when nothing was accumulated.
     """
     usage_obj = resp_obj.get("usage")
     if not isinstance(usage_obj, dict):
-        return None
+        return None, conversation
     # Sanitize every runner-reported count: a forged negative / non-finite
     # value here would otherwise flow into both the additive token counters
     # and (via the catalog-pricing branch below) the additive cost delta.
@@ -2246,7 +2267,7 @@ def _accumulate_session_usage(
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
     if not any((input_tokens, output_tokens, total_tokens)):
-        return None
+        return None, conversation
 
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
     cache_creation_input_tokens = _sane_relay_token_count(
@@ -2360,7 +2381,7 @@ def _accumulate_session_usage(
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
-    return _priced_cost_for_display(new_current)
+    return _priced_cost_for_display(new_current), conv
 
 
 async def _persist_relay_reported_model(
@@ -11884,7 +11905,8 @@ async def _relay_runner_stream_once(
     # Request activity turn timing. Armed once by the first response.in_progress
     # after a terminal, and only while the turn-completed record is on; reset at
     # the terminal emit, so a multi-response turn is measured across all its
-    # responses. Unarmed, nothing below is collected. Native turns never arm them.
+    # responses. Unarmed, nothing below is collected. A native turn arms them too: its
+    # terminal marks the prompt's acceptance, so they measure up to that.
     _activity_turn_started_s: float | None = None
     _activity_first_token_s: float | None = None
     _activity_tool_call_count = 0
@@ -12497,6 +12519,8 @@ async def _relay_runner_stream_once(
                     # response so policy callables can read
                     # event["context"]["usage"]["total_cost_usd"].
                     terminal_snapshot: Conversation | None = None
+                    # The row the turn-completed record reuses: this hop's, else the usage read's.
+                    _activity_row: Conversation | None = None
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _terminal_response = event.get("response")
                         if isinstance(_terminal_response, dict):
@@ -12515,14 +12539,16 @@ async def _relay_runner_stream_once(
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made
                         # model calls) for policy callables and the subtree roll-up below, in a
-                        # worker so a slow database doesn't stall the server.
-                        await to_thread_joined(
-                            _accumulate_session_usage,
+                        # worker so a slow database doesn't stall the server. The row it read
+                        # for pricing, if any, is kept for the turn-completed record only.
+                        _, _usage_row = await to_thread_joined(
+                            _accumulate_session_usage_and_row,
                             event.get("response", {}),
                             session_id,
                             conversation_store,
                             conversation=terminal_snapshot,
                         )
+                        _activity_row = terminal_snapshot or _usage_row
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
                         from omnigent.runtime import get_runner_router
@@ -12714,7 +12740,9 @@ async def _relay_runner_stream_once(
                                 turn_response_id if isinstance(turn_response_id, str) else None
                             ),
                             # The row this hop already read, if it did.
-                            conversation=terminal_snapshot,
+                            conversation=_activity_row,
+                            # The native check _report_runner_turn_completed makes.
+                            pane_harness=_native_pane_harness,
                         )
                         _activity_turn_started_s = None
                         _activity_first_token_s = None

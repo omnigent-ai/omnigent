@@ -13,7 +13,9 @@ from opentelemetry._logs import _internal as otel_logs_internal
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
-from omnigent.server import request_activity
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent.server import feature_flags, request_activity
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.request_activity import (
     COMMENT_CREATED,
     SESSION_CREATED,
@@ -28,13 +30,25 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
-from tests.server._request_activity_capture import CapturedRecords
+from tests.server._request_activity_capture import (
+    REQUEST_ACTIVITY_FEATURE,
+    TELEMETRY_KNOB,
+    CapturedRecords,
+    ServedFeature,
+)
 from tests.server._request_activity_capture import (
     request_activity_records as request_activity_records,
 )
 
-_KNOB = "OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS"
-_TELEMETRY = "OMNIGENT_TELEMETRY_ENABLED"
+
+@pytest.fixture()
+def records_on(monkeypatch: pytest.MonkeyPatch) -> ServedFeature:
+    """The master opt-in and a serving provider with the feature on; the logger is
+    left to each test."""
+    monkeypatch.setenv(TELEMETRY_KNOB, "true")
+    served = ServedFeature()
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", served)
+    return served
 
 
 @pytest.fixture()
@@ -50,14 +64,16 @@ def fresh_logger() -> Iterator[None]:
 @pytest.fixture()
 def provider_records(monkeypatch: pytest.MonkeyPatch) -> Iterator[CapturedRecords]:
     """An in-memory logger provider behind the request activity logger, with the
-    knob left to the environment (unlike ``request_activity_records``)."""
+    gates left to the environment (unlike ``request_activity_records``): the
+    serving provider resolves ``OMNIGENT_FEATURES`` as a server does at startup."""
     exporter = InMemoryLogRecordExporter()
     provider = LoggerProvider()
     provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
     logger = provider.get_logger(request_activity.REQUEST_ACTIVITY_LOGGER_NAME)
     monkeypatch.setattr(request_activity, "_request_activity_logger", lambda: logger)
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", resolve_feature_flags)
     try:
-        yield CapturedRecords(exporter)
+        yield CapturedRecords(exporter, ServedFeature())
     finally:
         provider.shutdown()
 
@@ -70,16 +86,21 @@ def _create_session_record() -> None:
 
 @pytest.mark.parametrize(
     "env",
-    [{}, {_TELEMETRY: "true"}, {_KNOB: "true"}, {_TELEMETRY: "true", _KNOB: "false"}],
-    ids=["neither", "telemetry-only", "knob-only", "knob-false"],
+    [
+        {},
+        {TELEMETRY_KNOB: "true"},
+        {FEATURES_ENV_VAR: REQUEST_ACTIVITY_FEATURE},
+        {TELEMETRY_KNOB: "true", FEATURES_ENV_VAR: f"-{REQUEST_ACTIVITY_FEATURE}"},
+    ],
+    ids=["neither", "telemetry-only", "feature-only", "feature-disabled"],
 )
-def test_knob_off_emits_nothing(
+def test_records_off_emit_nothing(
     env: dict[str, str], monkeypatch: pytest.MonkeyPatch, provider_records: CapturedRecords
 ) -> None:
-    """A provider that would record is not enough: the knob and the master opt-in
-    must both be on."""
-    monkeypatch.delenv(_TELEMETRY, raising=False)
-    monkeypatch.delenv(_KNOB, raising=False)
+    """A provider that would record is not enough: the feature and the master
+    opt-in must both be on."""
+    monkeypatch.delenv(TELEMETRY_KNOB, raising=False)
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
@@ -89,11 +110,11 @@ def test_knob_off_emits_nothing(
     assert provider_records.names() == []
 
 
-def test_knob_and_telemetry_on_emit_to_the_provider(
+def test_feature_and_telemetry_on_emit_to_the_provider(
     monkeypatch: pytest.MonkeyPatch, provider_records: CapturedRecords
 ) -> None:
-    monkeypatch.setenv(_TELEMETRY, "true")
-    monkeypatch.setenv(_KNOB, "true")
+    monkeypatch.setenv(TELEMETRY_KNOB, "true")
+    monkeypatch.setenv(FEATURES_ENV_VAR, REQUEST_ACTIVITY_FEATURE)
 
     assert request_activity_enabled(SESSION_CREATED) is True
     _create_session_record()
@@ -107,13 +128,62 @@ def test_knob_and_telemetry_on_emit_to_the_provider(
     assert "omnigent.session.harness" not in attributes
 
 
-def test_knob_on_without_a_provider_emits_nothing(
-    monkeypatch: pytest.MonkeyPatch, fresh_logger: None
+def test_records_are_off_outside_a_server(
+    monkeypatch: pytest.MonkeyPatch, provider_records: CapturedRecords
+) -> None:
+    """With no serving provider, as in a process that isn't a server, the feature is
+    off whatever the environment says."""
+    monkeypatch.setenv(TELEMETRY_KNOB, "true")
+    monkeypatch.setenv(FEATURES_ENV_VAR, REQUEST_ACTIVITY_FEATURE)
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+
+    assert request_activity_enabled(SESSION_CREATED) is False
+    _create_session_record()
+
+    assert provider_records.names() == []
+
+
+def test_turning_the_feature_off_stops_the_next_record(
+    request_activity_records: CapturedRecords,
+) -> None:
+    """The feature is read live: turning it off stops records from the next request
+    on, and turning it on again resumes them, without a restart."""
+    _create_session_record()
+    request_activity_records.served.on = False
+    assert request_activity_enabled(SESSION_CREATED) is False
+    _create_session_record()
+    request_activity_records.served.on = True
+    _create_session_record()
+
+    assert request_activity_records.names() == [SESSION_CREATED, SESSION_CREATED]
+
+
+async def test_a_record_in_flight_when_the_feature_turns_off_is_dropped(
+    db_uri: str, request_activity_records: CapturedRecords
+) -> None:
+    """A turn whose record was being prepared when the feature was turned off writes
+    nothing: emitting checks the feature again."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    read = store.get_conversation
+
+    def read_then_turn_off(*args: Any, **kwargs: Any) -> Any:
+        request_activity_records.served.on = False
+        return read(*args, **kwargs)
+
+    store.get_conversation = read_then_turn_off  # type: ignore[method-assign]
+
+    await _emit_turn_completion(session.id, "response.completed", {}, store)
+
+    assert request_activity_records.served.on is False
+    assert request_activity_records.names() == []
+
+
+def test_feature_on_without_a_provider_emits_nothing(
+    records_on: ServedFeature, monkeypatch: pytest.MonkeyPatch, fresh_logger: None
 ) -> None:
     """With no logger provider installed, the API's logger is disabled, so nothing
     is prepared or emitted."""
-    monkeypatch.setenv(_TELEMETRY, "true")
-    monkeypatch.setenv(_KNOB, "true")
     monkeypatch.setattr(otel_logs_internal, "_LOGGER_PROVIDER", None)
 
     class _UnreadConversation:
@@ -131,12 +201,10 @@ def test_knob_on_without_a_provider_emits_nothing(
     emit_request_activity(COMMENT_CREATED, {"session.id": "conv_1"})
 
 
-async def test_knob_on_without_a_provider_skips_the_turn_session_read(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, fresh_logger: None
+async def test_feature_on_without_a_provider_skips_the_turn_session_read(
+    db_uri: str, records_on: ServedFeature, monkeypatch: pytest.MonkeyPatch, fresh_logger: None
 ) -> None:
     """With no logger provider, a turn's end runs no query for its record."""
-    monkeypatch.setenv(_TELEMETRY, "true")
-    monkeypatch.setenv(_KNOB, "true")
     monkeypatch.setattr(otel_logs_internal, "_LOGGER_PROVIDER", None)
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
@@ -148,11 +216,12 @@ async def test_knob_on_without_a_provider_skips_the_turn_session_read(
 
 
 def test_api_without_logger_enabled_turns_records_off(
-    monkeypatch: pytest.MonkeyPatch, fresh_logger: None, caplog: pytest.LogCaptureFixture
+    records_on: ServedFeature,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_logger: None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """An opentelemetry-api older than 1.45 has no ``Logger.enabled()``: records stay off."""
-    monkeypatch.setenv(_TELEMETRY, "true")
-    monkeypatch.setenv(_KNOB, "true")
 
     class _OldLogger:
         def emit(self, *args: Any, **kwargs: Any) -> None:
@@ -167,9 +236,9 @@ def test_api_without_logger_enabled_turns_records_off(
     assert "opentelemetry-api 1.45" in caplog.text
 
 
-def test_emit_and_enabled_never_raise(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(_TELEMETRY, "true")
-    monkeypatch.setenv(_KNOB, "true")
+def test_emit_and_enabled_never_raise(
+    records_on: ServedFeature, monkeypatch: pytest.MonkeyPatch
+) -> None:
 
     class _BrokenLogger:
         def enabled(self, **kwargs: Any) -> bool:
@@ -292,13 +361,64 @@ async def test_turn_completion_survives_a_failed_session_read(
     }
 
 
+@pytest.mark.parametrize(
+    ("evt_type", "harness", "acceptance_only"),
+    [
+        ("response.completed", "claude-native", True),
+        ("response.completed", "claude-sdk", None),
+        ("response.completed", None, None),
+        # Only a native harness's completion stands for the prompt's acceptance.
+        ("response.failed", "claude-native", None),
+    ],
+    ids=["native", "sdk", "unresolved", "native-failed"],
+)
+async def test_native_turn_completion_is_marked_acceptance_only(
+    evt_type: str,
+    harness: str | None,
+    acceptance_only: bool | None,
+    db_uri: str,
+    request_activity_records: CapturedRecords,
+) -> None:
+    """A native harness's completed record marks the prompt accepted, and is still
+    recorded with every other attribute; no other turn carries the mark."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+
+    await _emit_turn_completion(
+        session.id, evt_type, {}, store, duration_ms=40, pane_harness=lambda conv: harness
+    )
+
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert attributes.get("omnigent.turn.acceptance_only") == acceptance_only
+    assert attributes["omnigent.turn.final_status"] == evt_type.split(".", 1)[1]
+    assert attributes["omnigent.turn.duration_ms"] == 40
+
+
+async def test_turn_completion_survives_a_failed_harness_lookup(
+    db_uri: str, request_activity_records: CapturedRecords
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+
+    def fail(conv: object) -> str:
+        raise RuntimeError("agent store is down")
+
+    await _emit_turn_completion(session.id, "response.completed", {}, store, pane_harness=fail)
+
+    (attributes,) = request_activity_records.named(TURN_COMPLETED)
+    assert "omnigent.turn.acceptance_only" not in attributes
+    assert attributes["omnigent.session.root_id"] == session.id
+
+
 async def test_activity_session_reads_skip_labels(
     db_uri: str, request_activity_records: CapturedRecords
 ) -> None:
     """The session reads a record needs never load the session's labels, which no
-    record uses and which have no bound."""
+    record uses and which have no bound; the native check loads the wrapper label
+    alone."""
     store = SqlAlchemyConversationStore(db_uri)
-    session = store.create_conversation(labels={"team": "core"})
+    session = store.create_conversation(labels={"team": "core", WRAPPER_LABEL_KEY: "claude"})
+    seen_labels: list[dict[str, str]] = []
 
     with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:
         conv, _harness = _read_session_for_activity(store, session.id)
@@ -307,8 +427,17 @@ async def test_activity_session_reads_skip_labels(
     assert conv is not None and conv.id == session.id
     assert statements
     assert [sql for sql in statements if "conversation_labels" in sql] == []
-    (attributes,) = request_activity_records.named(TURN_COMPLETED)
-    assert attributes["omnigent.session.root_id"] == session.id
+
+    def pane_harness(conv: Any) -> None:
+        seen_labels.append(dict(conv.labels))
+
+    await _emit_turn_completion(
+        session.id, "response.completed", {}, store, pane_harness=pane_harness
+    )
+
+    assert seen_labels == [{WRAPPER_LABEL_KEY: "claude"}]
+    for attributes in request_activity_records.named(TURN_COMPLETED):
+        assert attributes["omnigent.session.root_id"] == session.id
 
 
 async def test_turn_completion_reuses_the_callers_row(

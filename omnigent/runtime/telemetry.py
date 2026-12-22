@@ -120,20 +120,6 @@ def telemetry_enabled() -> bool:
     return _env_bool("OMNIGENT_TELEMETRY_ENABLED")
 
 
-def request_activity_logs_enabled() -> bool:
-    """
-    Return whether the server should emit request activity records.
-
-    Controlled by ``OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS`` (off by default),
-    under the ``OMNIGENT_TELEMETRY_ENABLED`` master opt-in. See
-    :mod:`omnigent.server.request_activity`. Read from the environment on
-    each call, like :func:`telemetry_enabled`.
-
-    :returns: ``True`` when both variables are truthy.
-    """
-    return telemetry_enabled() and _env_bool("OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS")
-
-
 def telemetry_guarded(func: Callable[..., Any]) -> Callable[..., Any]:
     """
     Make a best-effort ``record_*`` a no-op when telemetry is off, and never raise.

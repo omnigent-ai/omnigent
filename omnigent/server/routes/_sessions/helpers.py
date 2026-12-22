@@ -2876,9 +2876,11 @@ def _turn_completion_attributes(
     time_to_first_token_ms: int | None,
     tool_call_count: int | None,
     response_id: str | None = None,
+    acceptance_only: bool = False,
 ) -> dict[str, AttributeValue | None]:
     """Attributes of a turn-completed record, from the terminal event and the
-    session row (``None`` when it could not be read)."""
+    session row (``None`` when it could not be read). ``acceptance_only`` marks a
+    native harness's terminal, which reports the prompt accepted, not the turn's end."""
     response = event.get("response") if isinstance(event, dict) else None
     response = response if isinstance(response, dict) else {}
     error = response.get("error")
@@ -2895,10 +2897,13 @@ def _turn_completion_attributes(
         # elsewhere can count the turn once.
         "gen_ai.response.id": response_id or None,
         "error.type": error_code if isinstance(error_code, str) else None,
-        # Absent when the turn did not arm the relay's timers, as a native turn doesn't.
+        # Absent when the turn did not arm the relay's timers (no response.in_progress).
         "omnigent.turn.duration_ms": duration_ms,
         "omnigent.turn.time_to_first_token_ms": time_to_first_token_ms,
         "omnigent.turn.tool_call_count": tool_call_count,
+        # A native harness's terminal comes when its terminal accepts the prompt, so
+        # the timing above runs to acceptance and its text and tools aren't counted.
+        "omnigent.turn.acceptance_only": True if acceptance_only else None,
     }
     usage = response.get("usage")
     if isinstance(usage, dict):
@@ -2955,6 +2960,7 @@ async def _emit_turn_completion(
     tool_call_count: int | None = None,
     response_id: str | None = None,
     conversation: Conversation | None = None,
+    pane_harness: Callable[[Conversation], str | None] | None = None,
 ) -> None:
     """Request activity record for a turn that reached a terminal state. Never raises.
 
@@ -2962,7 +2968,10 @@ async def _emit_turn_completion(
     relay's response-stream timers; ``None`` means the turn did not arm them, so
     the value is unknown rather than 0. ``response_id`` is the terminal
     response's id. ``conversation`` is the session's row when the caller already
-    read it; otherwise it is read here, off the event loop and without its labels.
+    read it; otherwise it is read here, off the event loop, with only the
+    wrapper label when ``pane_harness`` needs it and no labels otherwise.
+    ``pane_harness`` resolves the harness a session's pane runs; when it names a
+    native harness, a ``response.completed`` record is marked acceptance-only.
     A failed session read still emits the record, without the session's attributes.
     """
     if not request_activity_enabled(TURN_COMPLETED):
@@ -2971,11 +2980,23 @@ async def _emit_turn_completion(
     try:
         if conv is None:
             conv = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id, label_keys=()
+                conversation_store.get_conversation,
+                session_id,
+                label_keys=(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY,) if pane_harness else (),
             )
     except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
         _logger.warning("activity: turn completion session read failed: %s", type(exc).__name__)
         conv = None
+    acceptance_only = False
+    if conv is not None and pane_harness is not None and evt_type == "response.completed":
+        from omnigent.harness_aliases import is_native_harness
+
+        try:
+            acceptance_only = is_native_harness(await asyncio.to_thread(pane_harness, conv))
+        except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
+            _logger.warning(
+                "activity: turn completion harness lookup failed: %s", type(exc).__name__
+            )
     try:
         attributes = _turn_completion_attributes(
             session_id,
@@ -2986,6 +3007,7 @@ async def _emit_turn_completion(
             time_to_first_token_ms=time_to_first_token_ms,
             tool_call_count=tool_call_count,
             response_id=response_id,
+            acceptance_only=acceptance_only,
         )
     except Exception:  # noqa: BLE001 - activity logging must never break the relay
         _logger.warning("activity: turn completion record failed", exc_info=True)

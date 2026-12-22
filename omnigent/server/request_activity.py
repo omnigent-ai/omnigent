@@ -8,11 +8,13 @@ attributes, and goes wherever the process's OpenTelemetry logger provider sends
 it, such as the OTLP exporter that :func:`omnigent.runtime.telemetry.init` sets up.
 
 Off by default. A record is emitted only when :func:`request_activity_enabled`
-says so: ``OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS`` and the
-``OMNIGENT_TELEMETRY_ENABLED`` master opt-in are both on, and the logger
-provider would record it (``Logger.enabled()``). Call sites check it before they
-prepare a record's attributes, so a server with the knob off, or with no logger
-provider, does no extra work beyond that check.
+says so: the ``OMNIGENT_TELEMETRY_ENABLED`` master opt-in is on, the server's
+``request_activity_records`` feature is on, and the logger provider would record
+it (``Logger.enabled()``). The feature is read live from the server's flags, so
+turning it off takes effect without a restart. Call sites check it before they
+prepare a record's attributes, so a server with the feature off, or with no
+logger provider, does no extra work beyond that check. Emitting checks the
+feature again, so a record prepared before it was turned off is dropped.
 
 Emitting never raises: telemetry must not perturb request handling.
 
@@ -27,7 +29,8 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from omnigent.runtime.telemetry import request_activity_logs_enabled
+from omnigent.runtime.telemetry import telemetry_enabled
+from omnigent.server.feature_flags import request_activity_records_enabled
 
 if TYPE_CHECKING:
     from opentelemetry._logs import Logger
@@ -64,22 +67,27 @@ def _request_activity_logger() -> Logger | None:
     if not callable(getattr(logger, "enabled", None)):
         _logger.warning(
             "request activity records need opentelemetry-api 1.45 or newer; "
-            "OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS has no effect"
+            "the request_activity_records feature has no effect"
         )
         return None
     return logger
 
 
+def _records_on() -> bool:
+    """Whether telemetry is opted in and the ``request_activity_records`` feature is on now."""
+    return telemetry_enabled() and request_activity_records_enabled()
+
+
 def request_activity_enabled(event_name: str) -> bool:
     """Return whether a record named *event_name* would be emitted.
 
-    ``False`` unless ``OMNIGENT_OTEL_REQUEST_ACTIVITY_LOGS`` and
-    ``OMNIGENT_TELEMETRY_ENABLED`` are both on and the logger provider would
+    ``False`` unless ``OMNIGENT_TELEMETRY_ENABLED`` and the live
+    ``request_activity_records`` feature are both on and the logger provider would
     record it. Call sites check this before preparing attributes. Never raises.
     """
-    if not request_activity_logs_enabled():
-        return False
     try:
+        if not _records_on():
+            return False
         logger = _request_activity_logger()
         return logger is not None and bool(logger.enabled(event_name=event_name))
     except Exception:  # telemetry must never break the request
@@ -93,9 +101,12 @@ def emit_request_activity(
     """Emit one request activity record. ``None`` attributes are left off.
 
     Call only after :func:`request_activity_enabled` returned ``True`` for
-    *event_name*. Never raises.
+    *event_name*. The feature is checked again here, so a record whose request
+    was in flight when it was turned off is not written. Never raises.
     """
     try:
+        if not _records_on():
+            return
         logger = _request_activity_logger()
         if logger is None:
             return
