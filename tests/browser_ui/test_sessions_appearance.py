@@ -748,7 +748,7 @@ def test_new_chat_follows_workspace_panel_default(
     page.goto(f"{base_url}/c/{session_b}")
     _wait_session_ready(page)
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
-    expect(page.get_by_role("button", name="Collapse right panel")).to_be_visible()
+    expect(page.get_by_role("button", name="Close right panel", exact=True)).to_be_visible()
 
 
 def test_collapsing_the_rail_sticks_across_reload_and_new_sessions(
@@ -770,7 +770,7 @@ def test_collapsing_the_rail_sticks_across_reload_and_new_sessions(
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
     assert _stored_default(page) == "open", "expanding did not record the rail state"
 
-    page.get_by_role("button", name="Collapse right panel").click()
+    page.get_by_role("button", name="Close right panel", exact=True).click()
     expect(page.get_by_role("complementary", name="Workspace")).to_have_count(0)
     assert _stored_default(page) is None, "collapsing should restore the product default"
 

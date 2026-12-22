@@ -501,9 +501,7 @@ def test_full_screen_chord_opens_the_sidebar_full_screen_and_leaves_it(
     _set_flag(page, True)
     _open_session(page, base_url, session_id, "desktop")
     sidebar = page.get_by_role("complementary", name="Workspace")
-    collapse = page.locator("header.chat-header").get_by_role(
-        "button", name="Collapse right panel", exact=True
-    )
+    collapse = sidebar.get_by_role("button", name="Close right panel", exact=True)
     expect(collapse).to_be_visible(timeout=60_000)
     collapse.click()
     expect(sidebar).to_have_count(0)

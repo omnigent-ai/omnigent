@@ -502,7 +502,7 @@ def test_closing_workspace_releases_recording(
             arg={"el": media, "start": start},
         )
         assert len(reads) == 1, "Resizing must not download a second copy of the recording"
-    page.get_by_role("button", name="Collapse right panel", exact=True).click()
+    page.get_by_role("button", name="Close right panel", exact=True).click()
     expect(page.locator('[data-testid="file-viewer"] video')).to_have_count(0)
     page.wait_for_function("el => !el.isConnected && el.paused", arg=media)
     page.wait_for_function(

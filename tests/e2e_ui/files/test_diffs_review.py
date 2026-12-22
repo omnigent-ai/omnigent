@@ -596,9 +596,7 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
 
     # The review's commands go from ⌘K while the rail is hidden, and come back with it.
     assert _palette_offers(page, "Search changed files")
-    page.locator("header.chat-header").get_by_role(
-        "button", name="Collapse right panel", exact=True
-    ).click()
+    sidebar.get_by_role("button", name="Close right panel", exact=True).click()
     expect(review).to_be_hidden()
     assert not _palette_offers(page, "Search changed files")
     open_session_tool(page, "Diffs")

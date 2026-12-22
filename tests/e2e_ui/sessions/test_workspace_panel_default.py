@@ -58,7 +58,7 @@ def test_saved_session_open_state_wins_over_appearance_default(
     page.goto(f"{base_url}/c/{session_a}")
     _wait_session_ready(page)
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
-    expect(page.get_by_role("button", name="Collapse right panel")).to_be_visible()
+    expect(page.get_by_role("button", name="Close right panel", exact=True)).to_be_visible()
 
     # A never-visited session still follows Collapsed.
     page.goto(f"{base_url}/c/{session_b}")

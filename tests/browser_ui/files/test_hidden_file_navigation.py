@@ -55,7 +55,7 @@ def test_hidden_workspace_guards_unsaved_markdown_navigation(
     rail = page.locator('aside[aria-label="Workspace"]')
     dialog = page.get_by_role("dialog", name="Unsaved changes")
     for decision in ("Keep editing", "Discard changes"):
-        page.get_by_role("button", name="Collapse right panel", exact=True).click()
+        page.get_by_role("button", name="Close right panel", exact=True).click()
         expect(rail).to_have_attribute("data-state", "closed")
         page.wait_for_function(
             "el => el.getBoundingClientRect().width < 2", arg=rail.element_handle()

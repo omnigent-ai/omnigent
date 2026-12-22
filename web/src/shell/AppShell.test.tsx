@@ -4481,7 +4481,7 @@ describe("Right workspace card visibility", () => {
     );
     expect(header.queryByRole("button", { name: "Open new" })).toBeNull();
     expect(header.queryByRole("button", { name: "Select panel" })).toBeNull();
-    expect(header.getByRole("button", { name: "Collapse right panel" })).toBeEnabled();
+    expect(header.getByRole("button", { name: "Close right panel" })).toBeEnabled();
     fireEvent.click(header.getByRole("button", { name: "Full screen" }));
     expect(workspaceRail()).toHaveAttribute("data-maximized");
     fireEvent.click(changes);
@@ -4758,7 +4758,7 @@ describe("Right workspace card visibility", () => {
         fireEvent.click(screen.getByRole("button", { name: "Files" }));
         // The shell gets the remembered width, not the width clamped to this narrow window.
         expect(rightSidebarWindow.opened).toHaveBeenCalledExactlyOnceWith(450);
-        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
         expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
         fireEvent.click(screen.getByRole("button", { name: "Files" }));
         expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(2);
@@ -4776,7 +4776,7 @@ describe("Right workspace card visibility", () => {
           expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(3);
           expect(rightSidebarWindow.opened).toHaveBeenLastCalledWith(520);
         }
-        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
         expect(rightSidebarWindow.closed).toHaveBeenCalledTimes(2);
       } finally {
         cleanup();
