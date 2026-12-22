@@ -1262,3 +1262,29 @@ def test_remember_default_server_reports_success_when_writable(
     captured = capsys.readouterr()
     assert "as your default server" in captured.out
     assert (tmp_path / "config.yaml").read_text().count("example.invalid") == 1
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+def test_remember_default_server_never_overwrites_a_config_it_cannot_read(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """A config the process can write but not read is left as it is, not replaced.
+
+    Rewriting it from an empty read would keep only the new server and drop
+    every other setting the user had.
+    """
+    from omnigent.cli import _remember_default_server
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    config.write_text("server: https://kept.example.invalid/api\ntheme: dark\n")
+    os.chmod(config, 0o200)
+    try:
+        _remember_default_server("https://example.invalid/api")
+    finally:
+        os.chmod(config, 0o600)
+
+    captured = capsys.readouterr()
+    assert "could not save" in captured.err
+    assert "as your default server" not in captured.out
+    assert config.read_text() == "server: https://kept.example.invalid/api\ntheme: dark\n"

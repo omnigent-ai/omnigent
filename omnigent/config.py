@@ -45,7 +45,7 @@ def global_config_path(default_path: Path | None = None) -> Path:
     return default_path or _GLOBAL_CONFIG_PATH
 
 
-def _read_config_file(resolved_path: Path) -> _Config:
+def _read_config_file(resolved_path: Path, *, strict: bool = False) -> _Config:
     """
     Read one config file, treating an unreadable path as an absent one.
 
@@ -58,7 +58,10 @@ def _read_config_file(resolved_path: Path) -> _Config:
 
     :param resolved_path: Config file to read, e.g.
         ``~/.omnigent/config.yaml``.
+    :param strict: Raise instead when the path can't be read, for a caller that
+        rewrites the file and must not replace a config it never saw.
     :returns: The parsed mapping, or an empty one when absent or unreadable.
+    :raises OSError: When *strict* and the path can't be read.
     """
     try:
         if not resolved_path.exists():
@@ -66,6 +69,8 @@ def _read_config_file(resolved_path: Path) -> _Config:
         with resolved_path.open() as config_file:
             raw: _Config = yaml.safe_load(config_file) or {}
     except OSError as exc:
+        if strict:
+            raise
         if resolved_path not in _unreadable_warned:
             _unreadable_warned.add(resolved_path)
             _log.warning(
@@ -77,9 +82,15 @@ def _read_config_file(resolved_path: Path) -> _Config:
     return raw
 
 
-def load_global_config(path: Path | None = None) -> _Config:
-    """Load the user-level config, returning an empty mapping when absent."""
-    return _read_config_file(path or global_config_path())
+def load_global_config(path: Path | None = None, *, strict: bool = False) -> _Config:
+    """
+    Load the user-level config, returning an empty mapping when absent.
+
+    :param path: Config file to read; defaults to :func:`global_config_path`.
+    :param strict: Raise when the file exists but can't be read, rather than
+        reading it as absent; a caller about to rewrite it passes ``True``.
+    """
+    return _read_config_file(path or global_config_path(), strict=strict)
 
 
 def load_local_config(path: Path | None = None) -> _Config:

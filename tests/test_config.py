@@ -545,3 +545,17 @@ def test_github_pull_request_metadata_limits_keep_only_positive_integers(tmp_pat
     )
 
     assert github_pull_request_metadata_limits(cfg) == {"rest_requests_per_minute": 120}
+
+
+@pytest.mark.skipif(hasattr(_os, "geteuid") and _os.geteuid() == 0, reason="root reads anything")
+def test_strict_load_raises_for_an_unreadable_config(tmp_path: Path) -> None:
+    """A caller about to rewrite the config learns it couldn't read it."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("theme: dark\n")
+    _os.chmod(cfg, 0o200)
+    try:
+        assert load_global_config(cfg) == {}
+        with pytest.raises(PermissionError):
+            load_global_config(cfg, strict=True)
+    finally:
+        _os.chmod(cfg, 0o600)

@@ -1265,7 +1265,9 @@ def _save_global_config(  # type: ignore[explicit-any]
         it, e.g. ``("providers",)`` to add one provider entry without
         dropping the rest.
     """
-    cfg = _load_global_config()
+    # Strict: rewriting a config that couldn't be read would replace it with
+    # only *settings*, so an unreadable one raises instead of reading as empty.
+    cfg = load_global_config(_effective_global_config_path(), strict=True)
     for key, value in settings.items():
         if key in deep_merge_keys and isinstance(value, Mapping):
             existing = cfg.get(key)
