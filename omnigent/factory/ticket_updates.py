@@ -103,7 +103,6 @@ class SocketTickets:
         self.sweep_mode = False
         # The watch generation whose unknown owners this socket last asked a read for.
         self._owner_read_generation = -1
-        self._unsubscribe = runtime.on_ticket_activity(self._hinted)
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -215,6 +214,10 @@ class SocketTickets:
         self._owners = {
             project: owner for project, owner in self._owners.items() if project in kept
         }
+        # Only hints for the projects this socket watches reach it.
+        self._runtime.watch_ticket_activity(
+            self._hinted, {(self._workspace, project_id) for project_id in kept}
+        )
         if self._sweep is not None:
             self._sweep.rewatched(self)
         return True
@@ -356,7 +359,7 @@ class SocketTickets:
 
     def close(self) -> None:
         self._closed = True
-        self._unsubscribe()
+        self._runtime.watch_ticket_activity(self._hinted, ())
 
     def attach(self, sweep: TicketSweep | None) -> None:
         self._sweep = sweep
