@@ -19,7 +19,7 @@ _ATTACH_BODY = "composer attachment e2e sample\n"
 
 # An unsupported type: ``addFiles`` rejects it (no chip) and shows an inline
 # error. Office documents and archives are accepted.
-_MEDIA_NAME = "clip.webm"
+_MEDIA_NAME = "clip.avi"
 
 # JSON is its own MIME (``application/json``), which is NOT covered by the
 # ``text/*`` wildcard, so it has to be listed in the ``accept`` attr explicitly
@@ -36,9 +36,9 @@ _ZIP_NAME = "photos.zip"
 # The server's real 415 body for an unsupported upload, from
 # ``routes_resources.upload_session_file``. Used to drive the failed-send path.
 _SERVER_415_DETAIL = (
-    "Unsupported attachment type 'video/webm'. Attach images, PDF, or text/code files, "
+    "Unsupported attachment type 'video/x-msvideo'. Attach images, PDF, or text/code files, "
     "or use a supported native coding agent for archives, Office documents, "
-    "databases, and MP4 videos."
+    "databases, and MP4, MOV, and WebM videos."
 )
 
 
@@ -109,7 +109,7 @@ def test_attach_supported_files_and_remove(
 def test_reject_unsupported_type(
     page: Page, chat_session_contract: ChatSessionContract, tmp_path: Path
 ) -> None:
-    """An unsupported type (WebM) is rejected client-side: no chip, inline error.
+    """An unsupported type (AVI) is rejected client-side: no chip, inline error.
 
     Covers the validation ``addFiles`` gained (``validateAttachments`` in
     lib/attachments.ts). Office documents and archives are no longer rejected

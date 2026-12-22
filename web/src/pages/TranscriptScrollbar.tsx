@@ -10,7 +10,7 @@
 // range exists onto the whole track, so a 30px range sent it flying end to end
 // on a single wheel tick.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 
 /** The scroll container plus the bottom-lock release, as lifted by ChatPage. */
@@ -85,16 +85,22 @@ export function splitThumbMove(
   return { overshootPx: overshootPx + repaid, scrollPx: movedPx - repaid };
 }
 
-export function TranscriptScrollbar({
+export const TranscriptScrollbar = memo(function TranscriptScrollbar({
   scroller,
   // Top inset of the track. Defaults to clearing the floating ChatHeader; when
   // the Plan accordion is pinned above, the scroll container already starts
   // below the header, so the caller passes a small inset instead — otherwise
   // the thumb can't reach the top of the (already-cleared) viewport.
   topInset = TRACK_TOP_PX,
+  // Another pane's bar names itself apart: the chat's history loader counts a
+  // press inside `data-transcript-scrollbar` as a press in the transcript.
+  marker = "data-transcript-scrollbar",
+  testId = "transcript-scrollbar",
 }: {
   scroller: Scroller | null;
   topInset?: number;
+  marker?: `data-${string}`;
+  testId?: string;
 }) {
   const [offset, setOffset] = useState(0);
   const [thumbPx, setThumbPx] = useState(MIN_THUMB_PX);
@@ -225,14 +231,14 @@ export function TranscriptScrollbar({
     // is grabbable, which is all a drag needs.
     <div
       aria-hidden
-      data-testid="transcript-scrollbar"
-      data-transcript-scrollbar=""
+      data-testid={testId}
+      {...{ [marker]: "" }}
       className="pointer-events-none absolute right-1 z-10 w-3"
       style={{ top: topInset, bottom: TRACK_BOTTOM_PX }}
     >
       <div
-        data-testid="transcript-scrollbar-thumb"
-        data-transcript-scrollbar=""
+        data-testid={`${testId}-thumb`}
+        {...{ [marker]: "" }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
@@ -250,4 +256,4 @@ export function TranscriptScrollbar({
       />
     </div>
   );
-}
+});

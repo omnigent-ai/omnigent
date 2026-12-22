@@ -17,7 +17,7 @@ import {
   isPaneMoveDestination,
   type PaneDragOutside,
   type PaneMoveDestination,
-  placedPaneArea,
+  paneDropPreviewArea,
   paneDropSpot,
 } from "@/shell/paneMove";
 
@@ -48,7 +48,7 @@ export interface PaneMoveDragOptions {
   panesRef: RefObject<HTMLElement | null>;
   /** The split as shown, or null while its panes can't move: one pane, or one maximized. */
   layout: TerminalLayout | null;
-  /** Where `key`'s pane may go now, as ⌘K's Move Pane… offers it. */
+  /** Where `key`'s pane may go now, as ⌘K's Move pane… offers it. */
   destinations: (key: string) => readonly PaneMoveDestination[];
   onMove: (move: { key: string; targetKey: string; side: TerminalPaneSide }) => void;
   /** Gives `key`'s pane the keyboard back after a drag that moved nothing. */
@@ -65,7 +65,7 @@ const DOUBLE_CLICK_SLOP_PX = 8;
 /** A row's controls: a press or click on one is the control's, never the row's. */
 export const PANE_STRIP_CONTROL = "button, input, textarea, [data-pane-strip-view-toggle-host]";
 
-/** Whether two drops show the same preview: the same spot, and the same area it would take. */
+/** Whether two drops show the same preview: the same spot, and the same area it covers. */
 function sameDrop(a: PaneDrop | null, b: PaneDrop | null): boolean {
   if (a === null || b === null) return a === b;
   return (
@@ -145,7 +145,7 @@ export function usePaneMoveDrag({
     const spot = paneDropSpot(shown, point, current.shown);
     if (!spot || spot.targetKey === current.key) return null;
     if (!isPaneMoveDestination(current.offered, spot.targetKey, spot.side)) return null;
-    const area = placedPaneArea(shown, {
+    const area = paneDropPreviewArea(shown, {
       kind: "move",
       key: current.key,
       targetKey: spot.targetKey,

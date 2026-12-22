@@ -19,6 +19,7 @@ from omnigent.entities import (
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import (
@@ -26,6 +27,7 @@ from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_VALUE,
     CLOSED_TITLE_INFIX,
     is_session_closed,
+    title_without_closed_marker,
 )
 
 # Maximum number of recent conversation items to include in
@@ -542,8 +544,9 @@ class SysSessionListTool(Tool):
             "parent/siblings) — use their conversation_id to read "
             "history, get info, or close. 'sessions': a global list of "
             "the sessions you own (visibility 'mine', the default), each "
-            "with status, runner connectivity and "
-            "created_by_session_id (creation origin for independent workers). "
+            "with status, runner connectivity, created_at and last_activity_at "
+            "(Unix seconds), and created_by_session_id (creation origin for "
+            "independent workers). "
             "Match that field to your session ID to find workers you created, or "
             "pass created_by_this_session true to list only those. "
             "Pass visibility 'shared' for sessions other users shared with you, "
@@ -681,7 +684,7 @@ class SysSessionListTool(Tool):
             # never re-surface to the LLM.
             if child.title is None or ":" not in child.title:
                 continue
-            if is_session_closed(child.labels, child.title):
+            if is_session_closed(child.labels, child.title, conversation_id=child.id):
                 continue
             sa_agent, _, sa_title = child.title.partition(":")
             result.append(
@@ -744,7 +747,13 @@ class SysSessionGetInfoTool(Tool):
             "harness has no permission modes or the mode is unknown), "
             "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. Pass include_usage: true to add a usage object with "
+            "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
+            f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
+            "*_ids_truncated flags. "
+            "Match a send's pending_id to check whether it is "
+            "awaiting a receipt or failed. Absence alone does not prove consumption or "
+            "work started; use ticket-specific history or acknowledgement. "
+            "Pass include_usage: true to add a usage object with "
             "cost so far (total_cost_usd) and token totals, overall and per "
             "model. Usage counts the session and the sub-agents it started; "
             "total_cost_usd is null when the session is unpriced or the "
@@ -1332,7 +1341,11 @@ def _find_open_child_by_title(
         limit=1,
     )
     return next(
-        (c for c in children.data if not is_session_closed(c.labels, c.title)),
+        (
+            c
+            for c in children.data
+            if not is_session_closed(c.labels, c.title, conversation_id=c.id)
+        ),
         None,
     )
 
@@ -1422,8 +1435,8 @@ def _agent_title_from_conversation(child: Conversation) -> _AgentTitle:
             f"sub-agent conversation {child.id!r} has malformed title "
             f"{child.title!r} — expected '<agent>:<title>' format"
         )
-    sa_agent, _, remainder = child.title.partition(":")
-    sa_title, _, _closed_marker = remainder.partition(_CLOSED_TITLE_INFIX)
+    visible = title_without_closed_marker(child.title, conversation_id=child.id) or ""
+    sa_agent, _, sa_title = visible.partition(":")
     return _AgentTitle(agent=sa_agent, title=sa_title)
 
 

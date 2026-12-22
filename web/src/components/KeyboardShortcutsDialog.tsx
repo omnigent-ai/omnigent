@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useIsMainSession } from "@/hooks/useMainSession";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
@@ -30,6 +31,8 @@ import {
   shortcutPageGroups,
 } from "@/lib/shortcuts/shortcutPage";
 import { ShortcutSettingsRow } from "@/pages/settings/search/ShortcutSettingsRow";
+import { usePanesViewShown } from "@/shell/panesViewGate";
+import { useChatStore } from "@/store/chatStore";
 
 // Custom event the dialog listens for, so non-adjacent surfaces (e.g. the
 // account menu) can open it without threading state through the tree.
@@ -47,7 +50,12 @@ export function useShortcutPageContext(): ShortcutPageContext {
   const isMobileViewport = useIsMobileViewport();
   const preventsKeyboardSubmit = isMobileViewport;
   const serverInfo = useServerInfo();
-  const alwaysSteer = useAlwaysSteer();
+  const conversationId = useChatStore((state) => state.conversationId);
+  // The Main session sends a mid-turn message at once whatever the preference, as its composer does.
+  const steersInMain = useIsMainSession(conversationId);
+  const alwaysSteer = useAlwaysSteer() || steersInMain;
+  // The open session's main area, which may show the classic Terminal view in the panes view's place.
+  const panesView = usePanesViewShown(conversationId);
   return {
     native: isNativeShell(),
     electron: isElectronShell(),
@@ -58,8 +66,10 @@ export function useShortcutPageContext(): ShortcutPageContext {
     contentSearch: !isMobileViewport && isFeatureEnabled(serverInfo, "workspace_content_search"),
     grids: !isMobileViewport && isFeatureEnabled(serverInfo, "grid_sessions_display_ui"),
     splitTerminal: !isMobileViewport && isFeatureEnabled(serverInfo, "splittable_terminal_view_ui"),
+    panesView,
     desktopCommands: supportsDesktopCommands(),
     siblingSessions: serverInfo !== "loading" && serverInfo.sibling_sessions === true,
+    quickPick: isFeatureEnabled(serverInfo, "quick_pick_palette"),
   };
 }
 
