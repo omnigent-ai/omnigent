@@ -1688,8 +1688,15 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
 }
 
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
-export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
-  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
+export function setHomeSpace(
+  projectId: string,
+  spaceId: string | null,
+  expectedHomeSpaceId?: string,
+): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    home_space_id: spaceId,
+    ...(expectedHomeSpaceId === undefined ? {} : { expected_home_space_id: expectedHomeSpaceId }),
+  });
 }
 
 /** Files and ticket attachments share the project's authorized content endpoint. */
