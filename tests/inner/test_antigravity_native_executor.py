@@ -662,17 +662,32 @@ def test_run_turn_fails_when_agy_cannot_be_observed(
     assert expected in events[0].message
 
 
-def test_run_turn_keeps_an_observed_idle_when_agy_exits(
+@pytest.mark.parametrize(
+    "reader_closed_cleanly",
+    [True, False],
+    ids=["reader-recorded-clean-close", "no-clean-close-record"],
+)
+def test_run_turn_needs_a_clean_close_record_when_agy_exits(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
+    reader_closed_cleanly: bool,
 ) -> None:
-    """A terminal teardown after agy reports idle does not turn completion into failure."""
+    """
+    A terminal that exits after one idle read completes the turn only on a clean close.
+
+    The reader records no clean close for a turn that ended in ERROR, so without its
+    record the outcome is unknown and the turn fails, keeping the session.
+    """
     _seed_state(tmp_path)
+    if reader_closed_cleanly:
+        record_completed_agy_turn(
+            tmp_path, cascade_id=_CONVERSATION_ID, last_user_input_time=_FRESH_INPUT_AT
+        )
     agy_status.entries = [
         _summary("RUNNING"),
-        _summary("IDLE", _FRESH_INPUT_AT),
+        _summary("IDLE"),
         httpx.ConnectError("connection refused"),
     ]
     agy_status.alive = False
@@ -683,7 +698,12 @@ def test_run_turn_keeps_an_observed_idle_when_agy_exits(
     assert agy_status.reads == 3
     assert len(_injected(injected)) == 1
     assert len(events) == 1
-    assert isinstance(events[0], TurnComplete)
+    if reader_closed_cleanly:
+        assert isinstance(events[0], TurnComplete)
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert "terminal exited before" in events[0].message
+        assert events[0].preserve_session is True
 
 
 @pytest.mark.parametrize(
@@ -1272,6 +1292,67 @@ def test_run_turn_ignores_the_pre_steer_completion_while_status_is_unreadable(
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
     assert "terminal exited before" in events[0].message
+
+
+@pytest.mark.parametrize(
+    "steer_delivered", [False, True], ids=["refused-steer", "delivered-steer"]
+)
+def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    steer_delivered: bool,
+) -> None:
+    """
+    While agy's status cannot be read, the turn completes on the reader's record of it.
+
+    A steer agy refused before any submit key cannot have been recorded, so the
+    original input still identifies the turn; a delivered steer's input does.
+    """
+    _seed_state(tmp_path)
+    clock = [_TYPED_AT]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return clock[0]
+
+    monkeypatch.setattr(executor_mod, "datetime", _Clock)
+    monkeypatch.setattr(executor_mod, "_TURN_UNREADABLE_TIMEOUT_S", 2.0)
+    steer_input_at = (_TYPED_AT + timedelta(seconds=1, milliseconds=1)).isoformat()
+    agy_status.entries = [_summary("RUNNING"), httpx.ConnectError("connection refused")]
+    steer_done = threading.Event()
+
+    def _before_read(index: int) -> None:
+        if index == 1:
+            assert steer_done.wait(timeout=10)
+            record_completed_agy_turn(
+                tmp_path,
+                cascade_id=_CONVERSATION_ID,
+                last_user_input_time=steer_input_at if steer_delivered else _FRESH_INPUT_AT,
+            )
+
+    def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        if content == "also update the docs" and not steer_delivered:
+            raise AgyMessageNotSentError("agy's input box was not empty")
+
+    agy_status.before_read = _before_read
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "edit the file"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        assert not turn.done(), "the turn completed before agy reported its status"
+        clock[0] = _TYPED_AT + timedelta(seconds=1)
+        steered = await executor.enqueue_session_message("main", "also update the docs")
+        steer_done.set()
+        return await turn, steered
+
+    events, steered = asyncio.run(_drive())
+    assert steered is steer_delivered
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
 
 
 @pytest.mark.parametrize(

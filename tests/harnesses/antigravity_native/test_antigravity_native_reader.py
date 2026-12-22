@@ -1397,9 +1397,10 @@ async def test_status_failed_on_error_planner_close(
     error_planner["plannerResponse"] = {}
     script = _StepScript([[user], [user, error_planner], [user, error_planner]])
     sink = _PostSink()
+    bridge_dir = _bridge_dir(tmp_path)
 
     await _run(
-        bridge_dir=_bridge_dir(tmp_path),
+        bridge_dir=bridge_dir,
         sink=sink,
         steps=script,
         monkeypatch=monkeypatch,
@@ -1410,6 +1411,8 @@ async def test_status_failed_on_error_planner_close(
     assert sink.statuses() == ["running", "failed"]
     # The user message + a visible error item are committed (no silent empty reply).
     assert sink.message_roles() == ["user", "assistant"]
+    # The executor's fallback must not read the failed turn as a clean completion.
+    assert bridge.read_completed_agy_turn(bridge_dir) is None
 
 
 # ---------------------------------------------------------------------------

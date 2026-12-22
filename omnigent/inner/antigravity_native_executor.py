@@ -409,9 +409,8 @@ class AntigravityNativeExecutor(Executor):
         start timeout counts only from when agy is no longer busy with it. The turn
         has finished once agy then reports the cascade idle on consecutive reads,
         like the reader's idle backstop, and the turn's last planner step did not
-        end in ERROR; one that did fails the turn. If the terminal exits after an
-        idle reading, that observed completion is retained; an exit while the
-        cascade is still running fails.
+        end in ERROR; one that did fails the turn. If the terminal exits first,
+        only the reader's clean-completion record for the input confirms the turn.
         A turn still running when the wait budget ends is unconfirmed and fails,
         including while a read of agy is still outstanding.
         A permission prompt keeps the cascade running, and a steer being typed holds
@@ -487,9 +486,8 @@ class AntigravityNativeExecutor(Executor):
                             matches_expected_input = completed_input_at >= typed_at
                         if matches_expected_input:
                             return None
+                    # Without the reader's clean-completion record, an exit is not a success.
                     if not await _read_within(deadline, agy_terminal_alive, self._bridge_dir):
-                        if started and idle_reads:
-                            return None
                         return unfinished("the agy terminal exited before agy finished the turn")
                     if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
                         unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
@@ -647,40 +645,57 @@ class AntigravityNativeExecutor(Executor):
             when nothing was submitted, so the server settles the message now.
         """
         async with self._send_lock:
+            previous = (self._deliveries, self._last_delivery_typed_at, self._last_delivery_began)
             self._deliveries += 1
             self._last_delivery_typed_at = datetime.now(UTC)
             self._last_delivery_began = time.monotonic()
-            # The runner seeds bridge state before launching the terminal, so a
-            # missing file means broken wiring (not a first turn) and is surfaced
-            # as such.
-            state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
-            if state is None:
-                return ExecutorError(
-                    message="Antigravity native bridge state is missing", undelivered=True
+            failure = await self._type_into_agy(text)
+            if failure is not None and failure.undelivered:
+                # agy cannot have recorded it, so the input agy may have still identifies the turn.
+                self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
+                    previous
                 )
-            if not _session_is_active(state.session_id, self._request_session_id):
-                return ExecutorError(
-                    message="Antigravity native session is no longer active", undelivered=True
-                )
-            try:
-                await asyncio.to_thread(
-                    inject_user_message_via_tui,
-                    self._bridge_dir,
-                    content=text,
-                )
-            except RuntimeError as exc:
-                # The TUI pane is gone / never advertised / the submit never
-                # started a turn. Surface it so the UI can prompt a restart
-                # rather than reporting a fake success the mirror never fills.
-                return ExecutorError(
-                    message=f"Could not deliver the turn to the agy TUI: {exc}",
-                    undelivered=isinstance(exc, AgyMessageNotSentError),
-                )
-            _logger.info(
-                "antigravity native delivered turn via TUI injection (session=%s)",
-                state.session_id,
+            return failure
+
+    async def _type_into_agy(self, text: str) -> ExecutorError | None:
+        """
+        Type one message into agy's TUI while :meth:`_deliver` holds the send lock.
+
+        :param text: User message text to deliver.
+        :returns: ``None`` on success, or the delivery error; it is ``undelivered``
+            when nothing was submitted.
+        """
+        # The runner seeds bridge state before launching the terminal, so a
+        # missing file means broken wiring (not a first turn) and is surfaced
+        # as such.
+        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+        if state is None:
+            return ExecutorError(
+                message="Antigravity native bridge state is missing", undelivered=True
             )
-            return None
+        if not _session_is_active(state.session_id, self._request_session_id):
+            return ExecutorError(
+                message="Antigravity native session is no longer active", undelivered=True
+            )
+        try:
+            await asyncio.to_thread(
+                inject_user_message_via_tui,
+                self._bridge_dir,
+                content=text,
+            )
+        except RuntimeError as exc:
+            # The TUI pane is gone / never advertised / the submit never
+            # started a turn. Surface it so the UI can prompt a restart
+            # rather than reporting a fake success the mirror never fills.
+            return ExecutorError(
+                message=f"Could not deliver the turn to the agy TUI: {exc}",
+                undelivered=isinstance(exc, AgyMessageNotSentError),
+            )
+        _logger.info(
+            "antigravity native delivered turn via TUI injection (session=%s)",
+            state.session_id,
+        )
+        return None
 
 
 def _bridge_dir_from_env() -> Path:
