@@ -260,7 +260,7 @@ class BoardScan:
         self._holder = uuid.uuid4().hex
         self._next_at = 0.0
         self._project_after: tuple[int, str] | None = None
-        self._cycles: dict[tuple[int, str], tuple[str | None, str]] = {}
+        self._cycles: dict[tuple[int, str], tuple[str | None, str, set[str]]] = {}
         self._finished_after: dict[tuple[int, str], str | None] = {}
         self._github_transport = github_transport
         self._github_credential = github_credential or _public_credential
@@ -401,7 +401,15 @@ class BoardScan:
             scan_stages = {stage.id: stage.name for stage in board if not stage.is_complete}
             finished_stages = [stage.id for stage in board if stage.is_complete]
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
-            after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
+            after, ceiling, unseen_stalls = self._cycles.get(
+                (workspace, project_id), (None, "", None)
+            )
+            if unseen_stalls is None:
+                unseen_stalls = {
+                    key[2]
+                    for key in self._runtime.backlog.stalls
+                    if key[:2] == (workspace, project_id)
+                }
             sessions = _ScanSessions(self._runtime, project, roles, self._router, self._delivery)
             deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
@@ -494,6 +502,17 @@ class BoardScan:
                         and wait[1] <= self._clock()
                     )
                 ]
+                eligible = {
+                    ticket.id
+                    for ticket in candidates
+                    if not finished and parse_wait(ticket.labels) is None
+                }
+                for ticket in page.items:
+                    unseen_stalls.discard(ticket.id)
+                    if ticket.id not in eligible:
+                        self._runtime.backlog.observe(
+                            project_id, ticket.id, None, "", False, self._clock()
+                        )
                 activity = (
                     await asyncio.to_thread(
                         self._runtime.tickets.scan_ticket_activity,
@@ -743,12 +762,18 @@ class BoardScan:
                     continue
                 after = page.next_cursor
                 if after is None:
+                    # A complete active-ticket traversal also proves cached deletions absent.
+                    for ticket_id in unseen_stalls:
+                        self._runtime.backlog.observe(
+                            project_id, ticket_id, None, "", False, self._clock()
+                        )
+                    unseen_stalls.clear()
                     self._cycles.pop((workspace, project_id), None)
                     break
-                self._cycles[(workspace, project_id)] = (after, ceiling)
+                self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
             if not budget.remaining and active_attempted:
                 after = resume_after
-                self._cycles[(workspace, project_id)] = (after, ceiling)
+                self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
             if budget.remaining and scan_stages:
                 # Merge reminders share the tick's ten-write budget with stall reminders.
                 await self._merge_wakes(

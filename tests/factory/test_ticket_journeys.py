@@ -1859,6 +1859,7 @@ async def test_role_backlog_preserves_codex_control_commands(
         "sdk-blocked",
         "native-turn-failed",
         "healthy-session",
+        "completed-before-forward",
         "factory-off",
         "native-injected",
         "native-dropped",
@@ -1924,7 +1925,17 @@ async def test_role_backlog_note_and_router_grace(
         stage_id="in_progress",
         labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
     )
-    for index in range(5 if scenario != "healthy-session" else 1):
+    deleted_ticket = None
+    if scenario == "completed-before-forward":
+        deleted_ticket = await board.request(
+            "POST",
+            title="Removed work",
+            stage_id="in_progress",
+            labels=[{"key": "assignee", "value": identity_assignee(role.id)}],
+        )
+    for index in range(
+        0 if scenario == "completed-before-forward" else 5 if scenario != "healthy-session" else 1
+    ):
         await inputs.enqueue(
             session,
             SessionEventInput(
@@ -1956,6 +1967,33 @@ async def test_role_backlog_note_and_router_grace(
     if scenario == "factory-off":
         assert scan_sql == []
     clock[0] += 1200  # The note lands well after the scanner's first role reminder.
+    if scenario == "completed-before-forward":
+        assert deleted_ticket is not None
+        assert (current_workspace_id(), board.project, ticket["id"]) in factory.backlog.stalls
+        assert (
+            current_workspace_id(),
+            board.project,
+            deleted_ticket["id"],
+        ) in factory.backlog.stalls
+        await board.request(
+            "PATCH", f"/{ticket['id']}", stage_id="done", comment=FINAL, final=True
+        )
+        assert await asyncio.to_thread(factory.delete_ticket, board.project, deleted_ticket["id"])
+        clock[0] += 61
+        await scanner.maybe_scan(leased=False)
+        await inputs.enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Fresh message"}],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
     store.set_runner_id(session, "backlog-runner")
     # The delayed receipt row drives acceptance explicitly, with no live runner.
     if scenario != "delayed-receipt":
@@ -1970,7 +2008,7 @@ async def test_role_backlog_note_and_router_grace(
     conversation = store.get_conversation(session)
     waiting = store.list_pending_inputs(session)
     original = [{"type": "input_text", "text": "Read the waiting ticket"}]
-    if scenario not in ("healthy-session", "factory-off"):
+    if scenario not in ("healthy-session", "factory-off", "completed-before-forward"):
         preview = await factory.backlog.content(conversation, original, waiting, "openai-agents")
         assert framework_notices(preview)
         clock[0] += 60
@@ -2172,7 +2210,11 @@ async def test_role_backlog_note_and_router_grace(
                 return
             assert await inputs.deliver_pending(app, session)
             await poll_until_async(
-                lambda: len(received) == (5 if scenario != "healthy-session" else 1), timeout_s=15
+                lambda: (
+                    len(received)
+                    == (1 if scenario in ("healthy-session", "completed-before-forward") else 5)
+                ),
+                timeout_s=15,
             )
             if scenario in ("behind-session", "sdk-blocked"):
                 report_turn.set()
@@ -2190,6 +2232,9 @@ async def test_role_backlog_note_and_router_grace(
                 if note.startswith("Factory catch-up:")
             ]
             assert len(notes) == (1 if scenario in ("behind-session", "sdk-blocked") else 0)
+            if scenario == "completed-before-forward":
+                assert not factory.backlog.notes
+                assert not factory.backlog.reservations
             if notes:
                 assert "5 waiting messages" in notes[0] and ticket["id"] in notes[0]
                 assert all(
