@@ -91,7 +91,9 @@ def test_native_image_echo_keeps_other_uploaded_files(has_native_image: bool) ->
     )
     image = {"type": "input_image", "file_id": "uploaded_image", "filename": "image.png"}
     document = {"type": "input_file", "file_id": "uploaded_document", "filename": "document.pdf"}
-    merged = _merge_pending_file_blocks(item, [image, document, text], text_matched=True)
+    merged = _merge_pending_file_blocks(
+        item, [image, document, text], text_matched=True, claude_echo=True
+    )
 
     assert isinstance(merged.data, MessageData)
     assert [block for block in merged.data.content if block["type"] == "input_image"] == [image]
@@ -128,7 +130,9 @@ def test_native_image_echo_restores_the_complete_mixed_image_batch(
             },
         )
     )
-    merged = _merge_pending_file_blocks(item, [png, svg, text], text_matched=text_matched)
+    merged = _merge_pending_file_blocks(
+        item, [png, svg, text], text_matched=text_matched, claude_echo=True
+    )
     assert isinstance(merged.data, MessageData)
     assert merged.data.content == (
         [png, svg, text] if expected_source == "pending" else [*native, text]
