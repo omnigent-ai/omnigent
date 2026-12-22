@@ -1,3 +1,4 @@
+import { renderWithQueryClient as render } from "@/test/renderWithQueryClient";
 import type { Comment } from "@/hooks/useComments";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -9,6 +10,7 @@ import {
 } from "@/lib/localReviewContext";
 import { create } from "zustand";
 import {
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   SHELL_MENTION_REFUSAL,
   SHELL_OWNER_REFUSAL,
   SHELL_QUOTE_REFUSAL,
@@ -33,12 +35,15 @@ import type { ChildSessionInfo } from "@/hooks/useChildSessions";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import * as CodeMirrorModule from "@/components/composer/engine/CodeMirrorComposerInput";
 import { resetCodeMirrorComposerLoadForTests } from "@/components/composer/engine/codeMirrorComposerLoader";
-import { composerTargetOf } from "@/components/composer/engine/composerInput";
+import {
+  composerTargetOf,
+  type ComposerTextTarget,
+} from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
 import type * as ComposerMicButtonModule from "@/components/ComposerMicButton";
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   createElement,
@@ -56,7 +61,12 @@ import { setSessionHost } from "@/lib/sessionHost";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { handleSessionEvent, useChatStore, type ChatState } from "@/store/chatStore";
+import {
+  bindConversationForTest,
+  handleSessionEvent,
+  useChatStore,
+  type ChatState,
+} from "@/store/chatStore";
 import { usePlanStops } from "@/store/planStops";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import {
@@ -72,8 +82,14 @@ import {
   setSessionDraft,
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { BlockRenderer } from "@/components/blocks/BlockRenderer";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { resetFactoryQuestionAnswers } from "@/lib/factoryQuestionAnswer";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import * as host from "@/lib/host";
@@ -104,7 +120,7 @@ import {
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
 // mentions). These slash-command tests don't exercise that, so stub the hook
-// to avoid needing a QueryClientProvider around every bare render.
+// so workspace discovery stays outside these composer scenarios.
 // Counts renders of the composer's ⌘K settings, which render nothing themselves.
 const composerPaletteSettings = vi.hoisted(() => ({ renders: 0 }));
 // The dictation handlers the composer gives its mic button, which renders as usual.
@@ -154,7 +170,7 @@ vi.mock("@/lib/mcpRegistry", () => ({
 }));
 
 // ComposerStatusLine's PR link reads GitHub info via a TanStack query; stub it
-// (default: no PR) so bare Composer renders don't need a QueryClientProvider.
+// (default: no PR) to keep the composer scenarios focused.
 vi.mock("@/hooks/usePullRequests", () => ({
   usePullRequestInfo: () => ({ data: undefined }),
 }));
@@ -163,7 +179,7 @@ vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: [], refresh: () => {} }),
 }));
 // The workspace bar's git-status hook uses TanStack Query; stub it so the
-// composer renders in isolation (no QueryClient) with a neutral empty status.
+// composer renders in isolation with a neutral empty status.
 // The hoisted spy records the args so a test can assert the page passes the
 // real session id / host / workspace / creation branch (not fixtures).
 const { composerGitStatusArgsSpy, composerGitStatusSnapshot } = vi.hoisted(() => ({
@@ -237,7 +253,7 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 }));
 // HostBadge now renders in the composer's status-line tray and reads the
 // session's host binding via TanStack Query. Stub the hooks so it self-hides
-// (no host bound) without needing a QueryClient provider around these renders.
+// (no host bound) in the isolated composer scenarios.
 const { composerSessionSnapshot } = vi.hoisted(() => ({
   composerSessionSnapshot: {
     hostId: null as string | null,
@@ -270,7 +286,7 @@ vi.mock("@/hooks/useHarnessInventory", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHarnessInventoryModule>()),
   useHostMcpServers: hostMcpQueryMock,
 }));
-const { liveMcpQueryMock, liveMcpReconnectMock } = vi.hoisted(() => ({
+const { liveMcpQueryMock, liveMcpReconnectMock, liveMcpToggleMock } = vi.hoisted(() => ({
   liveMcpQueryMock: vi.fn(() => ({
     data: undefined as UseSessionLiveMcpServersModule.SessionLiveMcpServers | undefined,
     isError: false,
@@ -281,11 +297,18 @@ const { liveMcpQueryMock, liveMcpReconnectMock } = vi.hoisted(() => ({
     error: null as UseSessionLiveMcpServersModule.LiveMcpReconnectError | null,
     clearError: vi.fn(),
   })),
+  liveMcpToggleMock: vi.fn(() => ({
+    setEnabled: vi.fn(),
+    pending: null as { name: string; enabled: boolean } | null,
+    error: null as UseSessionLiveMcpServersModule.LiveMcpToggleError | null,
+    clearError: vi.fn(),
+  })),
 }));
 vi.mock("@/hooks/useSessionLiveMcpServers", async (importOriginal) => ({
   ...(await importOriginal<typeof UseSessionLiveMcpServersModule>()),
   useSessionLiveMcpServers: liveMcpQueryMock,
   useReconnectLiveMcpServer: liveMcpReconnectMock,
+  useSetLiveMcpServerEnabled: liveMcpToggleMock,
 }));
 const { sessionAgentQueryMock } = vi.hoisted(() => ({
   sessionAgentQueryMock: vi.fn(() => ({ data: undefined as Agent | undefined, isError: false })),
@@ -300,6 +323,8 @@ vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({
     "claude-sdk": "Claude SDK",
     codex: "Codex",
@@ -315,7 +340,7 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
   ...(await importOriginal<typeof GoalApiModule>()),
   getGoal: vi.fn(),
 }));
-import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, ErrorBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
@@ -460,19 +485,36 @@ function tooltipKeys(tooltip: HTMLElement): string[] {
 }
 
 describe("Composer focus handle", () => {
-  it("takes focus for typing, unless disabled or read-only", () => {
+  it("takes focus for typing while the agent resolves, unless read-only", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
-    const { rerender } = render(<Composer {...composerProps()} ref={ref} />);
+    const { rerender } = render(<Composer {...composerProps({ disabled: true })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).toHaveFocus();
 
     textarea().blur();
-    rerender(<Composer {...composerProps({ disabled: true })} ref={ref} />);
-    act(() => ref.current?.focus());
-    expect(textarea()).not.toHaveFocus();
     rerender(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).not.toHaveFocus();
+  });
+
+  it("takes focus once the session's agent resolves, unless something else was focused", () => {
+    const panelButton = document.createElement("button");
+    document.body.append(panelButton);
+    try {
+      panelButton.focus();
+      const opened = render(<Composer {...composerProps({ disabled: true })} />);
+      opened.rerender(<Composer {...composerProps()} />);
+      expect(panelButton).toHaveFocus();
+      opened.unmount();
+
+      panelButton.blur();
+      const { rerender } = render(<Composer {...composerProps({ disabled: true })} />);
+      expect(textarea()).not.toHaveFocus();
+      rerender(<Composer {...composerProps()} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      panelButton.remove();
+    }
   });
 });
 
@@ -741,6 +783,94 @@ describe("Composer over a full screen space, with its Open session menu closed",
   });
 });
 
+describe("Composer Ctrl+B run in background", () => {
+  const advertised = { ...FALLBACK_SERVER_INFO, session_event_types: ["run_in_background"] };
+  let renders = 0;
+
+  function renderRunInBackgroundComposer({
+    harness = "claude-native",
+    info = advertised,
+    ...overrides
+  }: Partial<Parameters<typeof Composer>[0]> & {
+    harness?: string;
+    info?: typeof FALLBACK_SERVER_INFO;
+  } = {}) {
+    const previous = useChatStore.getState();
+    onTestFinished(() => {
+      useChatStore.setState(previous, true);
+      usePaletteCommandsStore.setState({ groups: {} });
+    });
+    // A fresh id per test, so no other conversation's saved state is restored over it.
+    const conversationId = `conv_background_${++renders}`;
+    useChatStore.setState({ conversationId, sessionHarness: harness });
+    const runInBackground = vi
+      .spyOn(sessionsApi, "runInBackground")
+      .mockResolvedValue({ queued: false });
+    onTestFinished(() => runInBackground.mockRestore());
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(
+      <CapabilitiesProvider info={{ ...info, features: { quick_pick_palette: true } }}>
+        <Composer {...props} />
+      </CapabilitiesProvider>,
+    );
+    const paletteCommand = () =>
+      registeredPaletteCommands().find((command) => command.label === "Run in background");
+    return { conversationId, runInBackground, paletteCommand };
+  }
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+  });
+
+  it("backgrounds a running Claude Code task from the keyboard and ⌘K, keeping the draft", async () => {
+    const { conversationId, runInBackground, paletteCommand } = renderRunInBackgroundComposer();
+    fireEvent.change(textarea(), { target: { value: "next idea" } });
+    expect(textarea().closest("form")).toHaveAttribute("data-run-in-background");
+
+    const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(pressed).toBe(false);
+    expect(runInBackground).toHaveBeenCalledExactlyOnceWith(conversationId);
+    fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true, repeat: true });
+    expect(runInBackground).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("next idea");
+
+    expect(paletteCommand()?.availability?.available ?? true).toBe(true);
+    await act(async () => paletteCommand()!.run());
+    expect(runInBackground).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["another harness", { harness: "codex-native" }],
+    ["an idle session", { status: "idle" as const, isWorking: false }],
+    ["a read-only viewer", { permissionLevel: 1 }],
+    ["an older server", { info: FALLBACK_SERVER_INFO }],
+  ])("leaves Ctrl+B and ⌘K alone for %s", (_case, overrides) => {
+    const { runInBackground, paletteCommand } = renderRunInBackgroundComposer(overrides);
+    const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(pressed).toBe(true);
+    expect(runInBackground).not.toHaveBeenCalled();
+    expect(textarea().closest("form")).not.toHaveAttribute("data-run-in-background");
+    expect(paletteCommand()?.availability?.available).toBe(false);
+  });
+
+  it("toasts the server's reason when the task can't be backgrounded", async () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const { runInBackground } = renderRunInBackgroundComposer();
+    runInBackground.mockRejectedValueOnce(
+      new ApiError("Couldn't reach this session's runner.", 503, "runner_unavailable"),
+    );
+    fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
+    expect(runInBackground).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn't run in background", {
+        description: "Couldn't reach this session's runner.",
+      }),
+    );
+  });
+});
+
 describe("Composer Escape interrupt", () => {
   beforeEach(() => {
     clearSessionDrafts();
@@ -913,6 +1043,89 @@ describe("Composer session drafts", () => {
     // ...and switching back re-arms the saved attachment as a chip.
     act(() => useChatStore.setState({ conversationId: "conv_draft" }));
     await waitFor(() => expect(screen.getByText("notes.txt")).toBeTruthy());
+  });
+});
+
+/** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
+function PrewarmWakeListener({ sessionId }: { sessionId: string }) {
+  useSandboxAutoWake(sessionId, true, () => void wakeSandboxSession(sessionId));
+  return null;
+}
+
+describe("Composer sandbox prewarm", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    useChatStore.setState({ conversationId: "conv_prewarm" });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    vi.restoreAllMocks();
+  });
+
+  it("wakes the sandbox only once a new prompt is typed past five characters", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    setSessionDraft("conv_prewarm", { text: "A saved draft from yesterday", files: [] });
+    localStorage.setItem(
+      "omnigent:prompt-history:conv_prewarm",
+      JSON.stringify(["An older prompt in this session"]),
+    );
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    // Viewing a restored draft or a recalled prompt leaves the sandbox asleep.
+    await waitFor(() => expect(textarea()).toHaveValue("A saved draft from yesterday"));
+    fireEvent.change(textarea(), { target: { value: "" } });
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue("An older prompt in this session");
+    fireEvent.change(textarea(), { target: { value: "Hello" } });
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "Hello!" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    // Once that request settles, further typing in the same draft doesn't ask again.
+    await act(async () => {});
+    fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(textarea()).toHaveValue("Hello! Pick up the");
+  });
+
+  it("wakes for a typed command the runner handles, not one the browser answers", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    for (const value of ["/conte", "/context", "/context "]) {
+      fireEvent.change(textarea(), { target: { value } });
+    }
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "/compact the transcript" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+  });
+
+  it("wakes for a browser-only command typed beside an attachment, which sends as a message", () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    fireEvent.change(textarea(), { target: { value: "/context" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
   });
 });
 
@@ -1248,6 +1461,86 @@ describe("Composer send shortcut", () => {
       }
     },
   );
+
+  it.each([
+    [false, "metaKey"],
+    [true, "ctrlKey"],
+  ] as const)(
+    "asks to interrupt and send with Mod+Alt+Enter (alternate send: %s, modifier: %s)",
+    (alternate, modifier) => {
+      localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, String(alternate));
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer {...composerProps({ isWorking: true, onSend, status: "streaming" })} />,
+      );
+      fireEvent.change(textarea(), { target: { value: "stop, do this instead" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", [modifier]: true, altKey: true });
+
+      expect(onSend).toHaveBeenCalledExactlyOnceWith(
+        "stop, do this instead",
+        undefined,
+        undefined,
+        {
+          queue: false,
+          interrupt: true,
+        },
+      );
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
+  it("leaves the queue alone with Mod+Enter while the session's agent resolves", () => {
+    writeAlwaysSteer(false);
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const sendQueued = vi.fn().mockResolvedValue(undefined);
+    const queuedMessages = [
+      {
+        queueId: "q_1",
+        text: "queued for its own agent",
+        conversationId: "conv_shortcut",
+        agentId: "agent_queued",
+      },
+    ];
+    const originalState = useChatStore.getState();
+    setComposerState({
+      boundAgentId: null,
+      queuedMessages,
+      sessionStatus: "running",
+      send: sendQueued,
+      status: "streaming",
+    });
+    const onSend = vi.fn();
+
+    try {
+      renderWithTooltips(
+        <Composer
+          {...composerProps({ disabled: true, isWorking: true, onSend, status: "streaming" })}
+        />,
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+      fireEvent.change(textarea(), { target: { value: "draft" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+
+      expect(onSend).not.toHaveBeenCalled();
+      expect(sendQueued).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(queuedMessages);
+      expect(textarea()).toHaveValue("draft");
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+    } finally {
+      act(() =>
+        useChatStore.setState({
+          boundAgentId: originalState.boundAgentId,
+          queuedMessages: [],
+          send: originalState.send,
+          sessionStatus: originalState.sessionStatus,
+          status: originalState.status,
+        }),
+      );
+    }
+  });
 
   it.each([
     [false, "metaKey"],
@@ -2170,6 +2463,35 @@ describe("Composer slash-command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it("clears only a quoted /loop's text when it is sent from an earlier field", async () => {
+    const { sessionHarness } = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState({ sessionHarness }));
+    // The quoted draft is saved per session; later tests reuse this session.
+    onTestFinished(clearSessionDrafts);
+    useChatStore.setState({ sessionHarness: "claude-sdk" });
+    const stopLoop = vi.spyOn(sessionTimersApi, "stopSessionLoop").mockResolvedValue("st_old");
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps({ isNativeWrapper: false });
+    render(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...savesTimers }}>
+        <Composer {...props} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.change(textarea(), { target: { value: "My context" } });
+    act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+    fireEvent.change(textarea(), { target: { value: "/loop stop" } });
+    const earlier = screen.getByLabelText("Reply text before quote 1");
+    act(() => earlier.focus());
+    fireEvent.keyDown(earlier, { key: "Enter" });
+
+    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(earlier).toHaveValue("My context");
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Use the filler pattern");
+    expect(textarea()).toHaveValue("");
+  });
+
   it.each(["delivered", "refused"] as const)(
     "/loop stop waits for the save, not the first prompt (%s)",
     async (outcome) => {
@@ -2900,6 +3222,33 @@ describe("Composer slash-command submit routing", () => {
     }
   });
 
+  it("keeps /clear in the composer while the session's agent resolves", () => {
+    const realClearContext = useChatStore.getState().clearContext;
+    const clearContext = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ sessionHarness: "claude-native", clearContext });
+    const error = vi.spyOn(toast, "error");
+    try {
+      const onShowReconnectHelp = vi.fn();
+      const info = { ...FALLBACK_SERVER_INFO, session_event_types: ["clear"] };
+      render(
+        <CapabilitiesProvider info={info}>
+          <Composer {...composerProps({ onShowReconnectHelp, disabled: true })} />
+        </CapabilitiesProvider>,
+      );
+      fireEvent.change(textarea(), { target: { value: "/clear" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(clearContext).not.toHaveBeenCalled();
+      expect(onShowReconnectHelp).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+      expect(textarea().value.trim()).toBe("/clear");
+    } finally {
+      useChatStore.setState({ clearContext: realClearContext });
+    }
+  });
+
   it("routes a skill whose name contains spaces, with and without args", () => {
     // SKILL.md frontmatter names may carry spaces and parentheses; the
     // catalog's full name must match, not just the first token.
@@ -3087,7 +3436,7 @@ describe("Composer slash-command submit routing", () => {
     // confirmation is the server-appended `[System: model changed…]`
     // transcript note, not inline composer text — so nothing to assert here
     // beyond the routing.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(<Composer {...composerProps({ onSend })} />);
@@ -3117,7 +3466,7 @@ describe("Composer slash-command submit routing", () => {
     { kind: "codex", reset: true, configured: true },
     { kind: "claude", reset: true, configured: true },
   ] as const)("gates model reset consistently for $kind ($reset, $configured)", async (row) => {
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     const onSend = vi.fn();
     useChatStore.setState({ setModel, sessionHarness: "harness" in row ? row.harness : null });
     renderWithTooltips(
@@ -3184,7 +3533,7 @@ describe("Composer slash-command submit routing", () => {
     // must NOT fire setModel — it falls through to a plaintext message.
     // Terminal-first SDK sessions (embedded Omnigent REPL terminal) keep the
     // in-process routing.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(
@@ -3437,7 +3786,7 @@ describe("Composer slash-command submit routing", () => {
   });
 
   it("opens the primary model picker for bare /model on opencode-native", async () => {
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({
       setModel,
       llmModel: "opencode-go/glm-5.2",
@@ -3470,7 +3819,7 @@ describe("Composer slash-command submit routing", () => {
     // Even with an empty picker list, "/model <name>" must persist the override
     // via setModel — the opencode executor reads model_override on the next
     // web-injected turn. It must NOT leak to the agent as plaintext "/model …".
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel });
     const onSend = vi.fn();
     render(
@@ -3500,7 +3849,7 @@ describe("Composer slash-command submit routing", () => {
     // the session just blocks. The command must take the picker's path
     // instead: setModel persists the override and the runner injects
     // "/model <name>" into the pane with auto-confirm.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, sessionHarness: "claude-native" });
     const onSend = vi.fn();
     render(
@@ -3531,7 +3880,7 @@ describe("Composer slash-command submit routing", () => {
     // Codex-native propagates the persisted override via Codex app-server
     // `thread/settings/update`, so it follows the same picker-backed route
     // as claude-native instead of sending plaintext into the terminal.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, sessionHarness: "codex-native" });
     const onSend = vi.fn();
     render(
@@ -4464,6 +4813,103 @@ describe("Composer shared visible controls", () => {
     ).toHaveAttribute("href", "/c/conv_child?debug=1");
   });
 
+  it("docks the context tray above the card and trades places with the slash menu", async () => {
+    useChatStore.setState({
+      conversationId: "conv_ctx",
+      contextWindow: 200_000,
+      tokensUsed: 50_000,
+    });
+    const breakdown = vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
+      measured: { totalTokens: 50_000, contextWindow: 200_000 },
+      categories: [],
+      estimatesExceedMeasured: false,
+      attachments: [],
+      bytesPerToken: 4,
+    });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <Composer {...composerProps()} />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    const ring = screen.getByTestId("composer-context-ring");
+    const trayRegion = () => screen.queryByRole("region", { name: "Context usage" });
+
+    await user.click(ring);
+    const tray = await screen.findByRole("region", { name: "Context usage" });
+    // Same slot and surface as the slash menu: floating above the card, full width.
+    expect(tray.parentElement).toHaveAttribute("data-composer-card");
+    expect(tray).toHaveClass("absolute", "bottom-full", "w-full", "rounded-[16px]");
+    expect(breakdown).toHaveBeenCalledWith("conv_ctx", expect.anything());
+
+    // Typing a slash command takes the slot back, even without a click outside the tray.
+    act(() => textarea().focus());
+    expect(trayRegion()).toBeInTheDocument();
+    await user.keyboard("/");
+    expect(screen.getByTestId("slash-command-menu")).toBeInTheDocument();
+    expect(trayRegion()).not.toBeInTheDocument();
+
+    // And the ring takes it from the slash menu.
+    await user.click(ring);
+    expect(await screen.findByRole("region", { name: "Context usage" })).toBeInTheDocument();
+    expect(screen.queryByTestId("slash-command-menu")).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(trayRegion()).not.toBeInTheDocument();
+    expect(ring).toHaveFocus();
+  });
+
+  it.each(["space dock", "active turn"])(
+    "closes the context tray on Escape from the editor before the %s handler",
+    async (mode) => {
+      clearSessionDrafts();
+      useChatStore.setState({
+        conversationId: "conv_ctx",
+        contextWindow: 200_000,
+        tokensUsed: 50_000,
+      });
+      vi.spyOn(sessionsApi, "getSessionContextBreakdown").mockResolvedValue({
+        measured: { totalTokens: 50_000, contextWindow: 200_000 },
+        categories: [],
+        estimatesExceedMeasured: false,
+        attachments: [],
+        bytesPerToken: 4,
+      });
+      const props = composerProps({
+        status: "streaming",
+        isWorking: true,
+        onEscape: mode === "space dock" ? vi.fn() : undefined,
+      });
+      const user = userEvent.setup();
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TooltipProvider>
+            <Composer {...props} />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+
+      await user.click(screen.getByTestId("composer-context-ring"));
+      await screen.findByRole("region", { name: "Context usage" });
+      act(() => textarea().focus());
+      expect(textarea()).toHaveFocus();
+      expect(screen.getByRole("region", { name: "Context usage" })).toBeInTheDocument();
+      fireEvent.compositionStart(textarea());
+      await user.keyboard("{Escape}");
+      expect(screen.getByRole("region", { name: "Context usage" })).toBeInTheDocument();
+      fireEvent.compositionEnd(textarea());
+      await user.keyboard("{Escape}");
+
+      expect(screen.queryByRole("region", { name: "Context usage" })).not.toBeInTheDocument();
+      expect(props.onStop).not.toHaveBeenCalled();
+      if (props.onEscape) expect(props.onEscape).not.toHaveBeenCalled();
+      act(() => textarea().focus());
+      await user.keyboard("{Escape}");
+      expect(props.onEscape ?? props.onStop).toHaveBeenCalledOnce();
+    },
+  );
+
   it("passes the real session id/host/workspace/creation-branch to useComposerGitStatus", () => {
     // The workspace bar is fed by the page adapter, not fixtures: assert the
     // page threads the actual session identity through useComposerGitStatus.
@@ -4666,18 +5112,18 @@ describe("Composer permission-mode shortcut", () => {
   };
 
   it.each([
-    ["enabled", false, [SHIFT_KEY, "Tab"]],
-    ["disabled", true, []],
+    ["enabled", null, [SHIFT_KEY, "Tab"]],
+    ["read-only", "Read-only session", []],
   ])(
     "lists Shift+Tab on the chip only while the composer is %s",
-    async (_state, disabled, keys) => {
+    async (state, readOnlyReason, keys) => {
       useChatStore.setState({
-        conversationId: `chip-${String(disabled)}`,
+        conversationId: `chip-${state}`,
         sessionHarness: "claude-native",
         claudePermissionMode: "default",
       });
       renderWithTooltips(
-        <Composer {...composerProps({ showClaudePermissionMode: true, disabled })} />,
+        <Composer {...composerProps({ showClaudePermissionMode: true, readOnlyReason })} />,
       );
       fireEvent.pointerMove(chip(), { pointerType: "mouse" });
       expect(tooltipKeys(await screen.findByRole("tooltip"))).toEqual(keys);
@@ -5272,6 +5718,13 @@ describe("Composer MCP status command", () => {
     liveMcpReconnectMock.mockReturnValue({
       reconnect: vi.fn(),
       reconnectingName: null,
+      error: null,
+      clearError: vi.fn(),
+    });
+    liveMcpToggleMock.mockReset();
+    liveMcpToggleMock.mockReturnValue({
+      setEnabled: vi.fn(),
+      pending: null,
       error: null,
       clearError: vi.fn(),
     });
@@ -5982,9 +6435,9 @@ describe("Composer MCP status command", () => {
     );
   });
 
-  it("does not ask a native harness for live MCP connections", () => {
+  it("does not ask a harness that can't report live MCP connections", () => {
     composerSessionSnapshot.hostId = "host_native";
-    setComposerState({ boundAgentId: "agent_native", sessionHarness: "claude-native" });
+    setComposerState({ boundAgentId: "agent_native", sessionHarness: "codex-native" });
     render(
       <MemoryRouter>
         <Composer {...composerProps({ agents: [] })} />
@@ -5992,6 +6445,110 @@ describe("Composer MCP status command", () => {
     );
     fireEvent.change(textarea(), { target: { value: "/mcp" } });
     expect(liveMcpQueryMock).toHaveBeenLastCalledWith("conv_mcp", false);
+  });
+
+  it("lets a claude-native session enable, disable, and reconnect its servers", () => {
+    composerSessionSnapshot.hostId = "host_native";
+    setComposerState({ boundAgentId: "agent_native", sessionHarness: "claude-native" });
+    hostMcpQueryMock.mockReturnValue({
+      data: [
+        { name: "docs", harness: "claude", transport: "stdio", scope: "user" },
+        { name: "search", harness: "claude", plugin: "tools", transport: "http", scope: "user" },
+        // Turned off in Omnigent's Settings, so Claude Code never loaded it.
+        { name: "mail", harness: "claude", transport: "http", scope: "user", enabled: false },
+      ] satisfies UseHarnessInventoryModule.HostMcpServer[],
+      isLoading: false,
+      isError: false,
+    });
+    // claude-native reports only the servers Claude Code has disabled.
+    liveMcpQueryMock.mockReturnValue({
+      data: {
+        live: true,
+        partial: true,
+        can_toggle: true,
+        servers: [
+          { name: "plugin:tools:search", status: "disabled" },
+          { name: "project-db", status: "disabled" },
+        ],
+      },
+      isError: false,
+    });
+    const setEnabled = vi.fn();
+    const reconnect = vi.fn();
+    liveMcpToggleMock.mockReturnValue({
+      setEnabled,
+      pending: null,
+      error: null,
+      clearError: vi.fn(),
+    });
+    liveMcpReconnectMock.mockReturnValue({
+      reconnect,
+      reconnectingName: null,
+      error: null,
+      clearError: vi.fn(),
+    });
+    const { rerender } = render(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    fireEvent.change(textarea(), { target: { value: "/mcp" } });
+
+    expect(liveMcpQueryMock).toHaveBeenLastCalledWith("conv_mcp", true);
+    expect(screen.getByTestId("mcp-live-status-docs")).toHaveTextContent(
+      "In this session: Enabled",
+    );
+    expect(screen.getByTestId("mcp-live-status-search")).toHaveTextContent("Disabled");
+    expect(screen.getByTestId("mcp-live-status-project-db")).toHaveTextContent("Disabled");
+    expect(screen.getByTestId("mcp-live-status-mail")).toHaveTextContent("Not loaded");
+    expect(screen.queryByTestId("mcp-toggle-mail")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Enable and Disable run Claude Code’s /mcp in this session and are saved for this project folder.",
+    );
+
+    fireEvent.click(screen.getByTestId("mcp-toggle-docs"));
+    expect(setEnabled).toHaveBeenCalledWith("docs", false);
+    fireEvent.click(screen.getByTestId("mcp-toggle-search"));
+    expect(setEnabled).toHaveBeenCalledWith("plugin:tools:search", true);
+    fireEvent.click(screen.getByTestId("mcp-reconnect-docs"));
+    expect(reconnect).toHaveBeenCalledWith("docs");
+
+    // The host inventory omits project servers, so the enabled answer keeps project-db's row.
+    fireEvent.click(screen.getByTestId("mcp-toggle-project-db"));
+    expect(setEnabled).toHaveBeenCalledWith("project-db", true);
+    liveMcpQueryMock.mockReturnValue({
+      data: {
+        live: true,
+        partial: true,
+        can_toggle: true,
+        servers: [
+          { name: "plugin:tools:search", status: "disabled" },
+          { name: "project-db", status: "enabled" },
+        ],
+      },
+      isError: false,
+    });
+    rerender(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("mcp-live-status-project-db")).toHaveTextContent("Enabled");
+    expect(screen.getByTestId("mcp-toggle-project-db")).toHaveTextContent("Disable");
+    expect(screen.getByTestId("mcp-reconnect-project-db")).toBeInTheDocument();
+
+    // Without the harness's toggle support the rows show state but offer no switch.
+    liveMcpQueryMock.mockReturnValue({
+      data: { ...liveMcpQueryMock().data!, can_toggle: false },
+      isError: false,
+    });
+    rerender(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("mcp-live-status-docs")).toHaveTextContent("Enabled");
+    expect(screen.queryByTestId("mcp-toggle-docs")).toBeNull();
   });
 
   it("shows only the agent's servers in a claude-sdk session with no host", () => {
@@ -7100,6 +7657,21 @@ describe("Composer placeholder", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
+  it("asks for a reload, not a moment's wait, when the agent list failed to load", () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend, disabled: true, agentsFailed: true })} />);
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("draft");
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      "Agents failed to load. Reload the page to send.",
+    );
+  });
+
   it("keeps an offline draft through every submit path, then sends it once reachable", () => {
     const onSend = vi.fn();
     const onSendSlashCommand = vi.fn();
@@ -7141,7 +7713,7 @@ describe("Composer placeholder", () => {
       render(
         <Composer {...composerProps({ unreachable: true, sendReconnectsArca: true, disabled })} />,
       );
-      expect(textarea().disabled).toBe(disabled);
+      expect(textarea()).toBeEnabled();
       expect(textarea().placeholder).toBe(placeholder);
     },
   );
@@ -7150,30 +7722,30 @@ describe("Composer placeholder", () => {
 // A pending elicitation parks the agent's turn server-side on the verdict
 // Future — a message posted then just sits queued and unread until the card
 // is answered. These tests pin the composer lock that surfaces that state.
-describe("Composer pending elicitation", () => {
-  /**
-   * A real ElicitationBlock (no mocks) matching the shape the BlockStream
-   * reducer emits for `response.elicitation_request` — the same blocks the
-   * composer's pending-elicitation selector scans.
-   */
-  function elicitationBlock(overrides: Partial<ElicitationBlock> = {}): ElicitationBlock {
-    return {
-      type: "elicitation",
-      ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
-      elicitationId: "elic_1",
-      targetSessionId: null,
-      message: "Allow shell command?",
-      phase: "tool_call",
-      policyName: "ask-before-shell",
-      contentPreview: "{}",
-      requestedSchema: {},
-      url: null,
-      status: "pending",
-      response: null,
-      ...overrides,
-    };
-  }
+/**
+ * A real ElicitationBlock (no mocks) matching the shape the BlockStream reducer
+ * emits for `response.elicitation_request` — the same blocks the composer's
+ * pending-elicitation selector scans.
+ */
+function elicitationBlock(overrides: Partial<ElicitationBlock> = {}): ElicitationBlock {
+  return {
+    type: "elicitation",
+    ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_1", itemId: null },
+    elicitationId: "elic_1",
+    targetSessionId: null,
+    message: "Allow shell command?",
+    phase: "tool_call",
+    policyName: "ask-before-shell",
+    contentPreview: "{}",
+    requestedSchema: {},
+    url: null,
+    status: "pending",
+    response: null,
+    ...overrides,
+  };
+}
 
+describe("Composer pending elicitation", () => {
   beforeEach(() => {
     setComposerState({ conversationId: "conv_test", skills: [] });
   });
@@ -7387,8 +7959,8 @@ describe("Composer reply quotes", () => {
     expect(document.activeElement).not.toBe(ta);
   });
 
-  it.each([{ disabled: true }, { permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
-    "does not insert into a disabled composer: %j",
+  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
+    "does not insert into a read-only composer: %j",
     (overrides) => {
       const ref = createRef<ComponentRef<typeof Composer>>();
       render(<Composer {...composerProps(overrides)} ref={ref} />);
@@ -7425,6 +7997,41 @@ describe("Composer reply quotes", () => {
     act(() => ref.current?.appendReplyQuote("Quoted while offline"));
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
     expect(hasSessionDraft("conv_test")).toBe(true);
+  });
+
+  it("keeps a quoted draft editable while the session's agent resolves, then sends it", () => {
+    const error = vi.spyOn(toast, "error");
+    const onSend = vi.fn();
+    const props = composerProps({ onSend });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const view = render(<Composer {...props} ref={ref} />);
+    fireEvent.change(textarea(), { target: { value: "My introduction" } });
+    act(() => ref.current?.appendReplyQuote("First point"));
+
+    view.rerender(<Composer {...props} disabled ref={ref} />);
+    act(() => ref.current?.appendReplyQuote("Second point"));
+    expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+    for (const input of screen.getAllByRole("textbox")) expect(input).toBeEnabled();
+    for (const remove of screen.getAllByRole("button", { name: "Remove quote" })) {
+      expect(remove).toBeEnabled();
+    }
+    fireEvent.change(screen.getByLabelText("Reply text before quote 1"), {
+      target: { value: "My edited introduction" },
+    });
+    fireEvent.change(textarea(), { target: { value: "My answer" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      "Waiting for the session's agent. Try sending again in a moment.",
+    );
+
+    view.rerender(<Composer {...props} ref={ref} />);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledOnce();
+    expect(onSend.mock.calls[0]?.[0]).toBe(
+      "My edited introduction\n\n> First point\n\n> Second point\n\nMy answer",
+    );
   });
 
   it("inserts a quote into the draft while the session is offline", () => {
@@ -7670,10 +8277,10 @@ describe("Composer reply quotes", () => {
     expect(props.onStop).not.toHaveBeenCalled();
   });
 
-  it("drops Esc from the Interrupt tooltip while the composer is disabled", async () => {
-    renderWithTooltips(
-      <Composer {...composerProps({ status: "streaming", isWorking: true, disabled: true })} />,
-    );
+  it("drops Esc from the Interrupt tooltip while the side chat locks the composer", async () => {
+    useChatStore.setState({ btwSidechat: { question: "q", answer: "a", truncated: false } });
+    onTestFinished(() => useChatStore.setState({ btwSidechat: null }));
+    renderWithTooltips(<Composer {...composerProps({ status: "streaming", isWorking: true })} />);
     expect(textarea()).toBeDisabled();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Interrupt" }), {
       pointerType: "mouse",
@@ -7719,7 +8326,7 @@ describe("Composer reply quotes", () => {
       queuedMessages: [{ queueId: "q_1", conversationId: "conv_test", text: "queued" }],
     });
     renderWithTooltips(
-      <Composer {...composerProps({ status: "streaming", isWorking: true, disabled: true })} />,
+      <Composer {...composerProps({ status: "streaming", isWorking: true, permissionLevel: 1 })} />,
     );
     expect(textarea()).toBeDisabled();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Edit queued message" }), {
@@ -8257,19 +8864,288 @@ describe("Composer reply quotes", () => {
     expect(vi.mocked(props.onSend).mock.calls[1]?.[0]).toBe(text);
   });
 
-  it("sends slash-command-looking replies as part of the quoted message", () => {
+  it("opens the slash menu when / is typed with a reply quote attached", () => {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(<Composer {...composerProps()} ref={ref} />);
+    act(() => textarea().focus());
+    fireEvent.change(textarea(), { target: { value: "/" } });
+    expect(screen.getByTestId("slash-menu-item-help")).toBeInTheDocument();
+    fireEvent.change(textarea(), { target: { value: "" } });
+
+    act(() => ref.current?.appendReplyQuote("Use AttributeBackFiller as the pattern"));
+    expect(screen.getByTestId("composer-reply-quote")).toBeInTheDocument();
+    fireEvent.change(textarea(), { target: { value: "/" } });
+    expect(textarea()).toHaveFocus();
+    expect(screen.getByTestId("slash-menu-item-help")).toBeInTheDocument();
+  });
+
+  it("keeps the slash menu closed in reply text before a quote", () => {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(<Composer {...composerProps()} ref={ref} />);
+    act(() => textarea().focus());
+    act(() => ref.current?.appendReplyQuote("First quote"));
+    act(() => ref.current?.appendReplyQuote("Second quote"));
+    const earlier = screen.getByLabelText("Reply text before quote 2");
+    act(() => earlier.focus());
+    fireEvent.change(earlier, { target: { value: "/" } });
+    expect(earlier).toHaveValue("/");
+    expect(screen.queryByTestId("slash-menu-item-help")).toBeNull();
+  });
+
+  it.each(["/frobnicate", "constructor is wrong"])(
+    "sends a reply that is not a known command after its quote: %s",
+    (typed) => {
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      const props = composerProps();
+      render(<Composer {...props} ref={ref} />);
+      act(() => ref.current?.appendReplyQuote("Explain it"));
+      fireEvent.change(textarea(), { target: { value: typed } });
+      expect(activeRow()).toBeNull();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(props.onSend).toHaveBeenCalledWith(`> Explain it\n\n${typed}`, undefined, {
+        version: 1,
+        quotes: [{ before: "", text: "Explain it" }],
+        text: typed,
+      });
+    },
+  );
+
+  it("runs a built-in chosen after a reply quote and keeps the quote", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
     const props = composerProps();
     render(<Composer {...props} ref={ref} />);
     act(() => ref.current?.appendReplyQuote("Explain /help"));
     fireEvent.change(textarea(), { target: { value: "/help" } });
-    expect(activeRow()).toBeNull();
+    expect(activeRow()?.textContent).toContain("/help");
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(props.onSend).toHaveBeenCalledWith("> Explain /help\n\n/help", undefined, {
-      version: 1,
-      quotes: [{ before: "", text: "Explain /help" }],
-      text: "/help",
+
+    expect(screen.getByText(/\/help — Show available slash commands/)).toBeInTheDocument();
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Explain /help");
+    expect(textarea()).toHaveValue("");
+  });
+
+  it.each(["/new", "/help", "/context"])(
+    "clears only a quoted %s's text when it is sent from an earlier field",
+    (command) => {
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      const props = composerProps();
+      render(<Composer {...props} ref={ref} />);
+      fireEvent.change(textarea(), { target: { value: "My context" } });
+      act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+      fireEvent.change(textarea(), { target: { value: command } });
+      const earlier = screen.getByLabelText("Reply text before quote 1");
+      act(() => earlier.focus());
+      fireEvent.keyDown(earlier, { key: "Enter" });
+
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(props.onNewSession).toHaveBeenCalledTimes(command === "/new" ? 1 : 0);
+      expect(earlier).toHaveValue("My context");
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent(
+        "Use the filler pattern",
+      );
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
+  it("invokes a skill chosen after a reply quote with the quote as context", () => {
+    setComposerState({
+      sessionHarness: "openai-agents",
+      skills: [{ name: "deslop", description: "Remove AI slop" }],
     });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const onSend = vi.fn();
+    const onSendSlashCommand = vi.fn();
+    render(<Composer {...composerProps({ onSend, onSendSlashCommand })} ref={ref} />);
+    fireEvent.change(textarea(), { target: { value: "Context first" } });
+    act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+    fireEvent.change(textarea(), { target: { value: "/des" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.change(textarea(), { target: { value: `${textarea().value}tighten it` } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/deslop tighten it",
+    };
+    expect(onSendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+      "deslop",
+      "tighten it\n\nContext first\n\n> Use the filler pattern",
+      replyDraft,
+    );
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+    expect(textarea()).toHaveValue("");
+
+    const text = serializeReplyDraft(replyDraft);
+    act(() =>
+      useChatStore.setState({
+        failedSendDraft: { conversationId: "conv_test", text, files: [], replyDraft },
+      }),
+    );
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Use the filler pattern");
+    expect(screen.getByLabelText("Reply text before quote 1")).toHaveValue("Context first");
+    expect(textarea()).toHaveValue("/deslop tighten it");
+    onSendSlashCommand.mockReturnValueOnce(false);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSendSlashCommand).toHaveBeenLastCalledWith(...onSendSlashCommand.mock.calls[0]!);
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Use the filler pattern");
+    expect(textarea()).toHaveValue("/deslop tighten it");
+  });
+
+  it.each([false, true])(
+    "carries reply quotes into a side chat opened with /side (quote added while pending: %s)",
+    async (addQuoteWhilePending) => {
+      setComposerState({
+        sessionHarness: "openai-agents",
+        sideChatToOpen: null,
+        sideChatDrafts: {},
+      });
+      composerSessionSnapshot.sideChatAllowed = true;
+      let finishCreate = () => {};
+      vi.spyOn(sessionsApi, "createSideChat").mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishCreate = () => resolve({ childSessionId: "conv_side" });
+          }),
+      );
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      try {
+        renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} ref={ref} />);
+        act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+        fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+        fireEvent.keyDown(textarea(), { key: "Enter" });
+        if (addQuoteWhilePending) act(() => ref.current?.appendReplyQuote("A later quote"));
+        await act(async () => finishCreate());
+
+        expect(useChatStore.getState().sideChatDrafts).toEqual({
+          conv_side: "why this one?\n\n> Use the filler pattern",
+        });
+        const remaining = screen.queryAllByTestId("composer-reply-quote");
+        if (addQuoteWhilePending) {
+          expect(remaining).toHaveLength(2);
+          expect(remaining[1]).toHaveTextContent("A later quote");
+        } else {
+          expect(remaining).toHaveLength(0);
+          expect(textarea()).toHaveValue("");
+        }
+      } finally {
+        composerSessionSnapshot.sideChatAllowed = null;
+      }
+    },
+  );
+
+  it("forks a bare /side typed after a reply quote with the quote as its question", async () => {
+    setComposerState({ sessionHarness: "openai-agents", sideChatToOpen: null, sideChatDrafts: {} });
+    composerSessionSnapshot.sideChatAllowed = true;
+    vi.spyOn(sessionsApi, "createSideChat").mockResolvedValue({ childSessionId: "conv_side" });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    try {
+      renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} ref={ref} />);
+      act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+      fireEvent.change(textarea(), { target: { value: "/si" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(textarea()).toHaveValue("/side ");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await act(async () => {});
+
+      expect(sessionsApi.createSideChat).toHaveBeenCalledOnce();
+      expect(useChatStore.getState().sideChatDrafts).toEqual({
+        conv_side: "> Use the filler pattern",
+      });
+      expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+    } finally {
+      composerSessionSnapshot.sideChatAllowed = null;
+    }
+  });
+
+  it("keeps text typed while an unquoted /side is still opening", async () => {
+    setComposerState({ sessionHarness: "openai-agents", sideChatToOpen: null, sideChatDrafts: {} });
+    composerSessionSnapshot.sideChatAllowed = true;
+    let finishCreate = () => {};
+    vi.spyOn(sessionsApi, "createSideChat").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishCreate = () => resolve({ childSessionId: "conv_side" });
+        }),
+    );
+    try {
+      renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+      fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      fireEvent.change(textarea(), { target: { value: "A new thought" } });
+      await act(async () => finishCreate());
+
+      expect(useChatStore.getState().sideChatDrafts).toEqual({ conv_side: "why this one?" });
+      expect(textarea()).toHaveValue("A new thought");
+    } finally {
+      composerSessionSnapshot.sideChatAllowed = null;
+    }
+  });
+
+  it("keeps a quoted /side draft when the side chat can't be created", async () => {
+    setComposerState({ sessionHarness: "openai-agents", sideChatToOpen: null, sideChatDrafts: {} });
+    composerSessionSnapshot.sideChatAllowed = true;
+    vi.spyOn(sessionsApi, "createSideChat").mockRejectedValue(new Error("fork failed"));
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    try {
+      renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} ref={ref} />);
+      act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+      fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await act(async () => {});
+
+      expect(sessionsApi.createSideChat).toHaveBeenCalledOnce();
+      expect(useChatStore.getState().sideChatDrafts).toEqual({});
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent(
+        "Use the filler pattern",
+      );
+      expect(textarea()).toHaveValue("/side why this one?");
+    } finally {
+      composerSessionSnapshot.sideChatAllowed = null;
+    }
+  });
+
+  it.each([
+    ["a skill", "/deslop tighten it", "/deslop tighten it"],
+    ["a goal", "/GOAL\nship it", "/goal ship it"],
+  ])("leads a native session's quoted message with %s", (_kind, typed, command) => {
+    setComposerState({
+      sessionHarness: "claude-native",
+      skills: [{ name: "deslop", description: "Remove AI slop" }],
+    });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps({ isNativeWrapper: true, showGoalControl: true });
+    render(<Composer {...props} ref={ref} />);
+    act(() => ref.current?.appendReplyQuote("Use the filler pattern"));
+    fireEvent.change(textarea(), { target: { value: typed } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith(
+      `${command}\n\n> Use the filler pattern`,
+      undefined,
+      { version: 1, quotes: [{ before: command, text: "Use the filler pattern" }], text: "" },
+    );
+  });
+
+  it("keeps a quoted command after the quote when the reply tags a file", () => {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps({ showGoalControl: true });
+    useChatStore.setState({ sessionHarness: "codex-native" });
+    render(<Composer {...props} ref={ref} />);
+    act(() =>
+      useChatStore.setState({
+        pendingComposerAttachments: [{ path: "src/example.ts", isDir: false }],
+      }),
+    );
+    act(() => ref.current?.appendReplyQuote("Actual card"));
+    fireEvent.change(textarea(), { target: { value: "/goal Fix CI" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(vi.mocked(props.onSend).mock.calls[0]?.[0]).toBe(
+      "[Attached file: src/example.ts] \n\n> Actual card\n\n/goal Fix CI",
+    );
   });
 });
 
@@ -8868,6 +9744,10 @@ describe("Composer workflow entry point", () => {
             headers: { "Content-Type": "application/json" },
           }),
       );
+      const stopRequests = () =>
+        fetchMessage.mock.calls.filter(
+          ([url, options]) => url === "/v1/sessions/conv_test/events" && options?.method === "POST",
+        );
       onTestFinished(() => {
         fetchMessage.mockRestore();
         localStorage.clear();
@@ -8897,7 +9777,7 @@ describe("Composer workflow entry point", () => {
       await waitFor(() =>
         expect(usePlanStops.getState().requests.conv_test).toMatchObject({ sent: true }),
       );
-      expect(JSON.parse(fetchMessage.mock.calls[0]![1]!.body as string)).toMatchObject({
+      expect(JSON.parse(stopRequests()[0]![1]!.body as string)).toMatchObject({
         type: "message",
         data: { role: "user", content: [{ type: "input_text", text: stopPlanMessage(null) }] },
       });
@@ -8915,7 +9795,7 @@ describe("Composer workflow entry point", () => {
       expect(error).toHaveBeenCalledWith(
         "The session is offline. Reconnect it to stop the workflow.",
       );
-      expect(fetchMessage).toHaveBeenCalledOnce();
+      expect(stopRequests()).toHaveLength(1);
       expect(onStop).not.toHaveBeenCalled();
       error.mockRestore();
     },
@@ -9627,6 +10507,292 @@ describe("Composer sub-agent tray", () => {
   });
 });
 
+// The Lead's open question peeks above the session page's composer, as in the board's panel.
+describe("Composer Factory question tray", () => {
+  const asks = (question: string) =>
+    `Next, scope.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: Billing\n\`\`\``;
+  const message = (id: string, role: "user" | "assistant", text: string) => ({
+    id,
+    response_id: id,
+    type: "message" as const,
+    role,
+    status: "completed" as const,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  });
+  const blocks = (...items: ReturnType<typeof message>[]) =>
+    itemsToBlocks(items as Parameters<typeof itemsToBlocks>[0]);
+  const tray = () => screen.queryByTestId("composer-factory-question-tray");
+  const composerCard = () => document.querySelector("[data-composer-card]");
+  const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
+  const QUESTION = "What should agents leave alone?";
+
+  afterEach(() => {
+    cleanup();
+    composerSessionSnapshot.labels = {};
+    useChatStore.setState({ blocks: [], pendingUserMessages: [], queuedMessages: [] });
+    clearSessionDrafts();
+    resetFactoryQuestionAnswers();
+  });
+
+  function renderLead({
+    factory = true,
+    roleId = "orchestrator",
+    subAgentLabel = null as string | null,
+    question = QUESTION,
+    withCard = false,
+  } = {}) {
+    composerSessionSnapshot.labels = roleId ? { "omnigent.project_identity_id": roleId } : {};
+    setComposerState({
+      conversationId: "conv_test",
+      skills: [],
+      blocks: blocks(message("r1", "assistant", asks(question))),
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
+    const props = composerProps({ subAgentLabel });
+    renderWithTooltips(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+        {/* The reply's question card, as the transcript above the composer draws it. */}
+        {withCard && (
+          <MemoryRouter>
+            <ConversationScopeContext.Provider value="conv_test">
+              <BlockRenderer
+                items={[{ kind: "text", itemId: "r1", text: asks(question), final: true }]}
+                sessionStatus="idle"
+              />
+            </ConversationScopeContext.Provider>
+          </MemoryRouter>
+        )}
+        <Composer {...props} />
+      </CapabilitiesProvider>,
+    );
+    return props;
+  }
+
+  it("shows the question above the workspace bar and outlines the composer until an answer is pending", () => {
+    renderLead();
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(tray()?.nextElementSibling).toBe(screen.getByTestId("composer-workspace-controls"));
+    expect(composerCard()).toHaveClass("ring-brand-accent");
+
+    // A sent answer is pending until the server takes it; SideChatPane's test sends one for real.
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "Billing" }] },
+        ],
+      }),
+    );
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it("shows the whole question, wrapping, while the sub-agent tray stays on one line", () => {
+    // Long, but under the block's 300-character question limit.
+    const long = `${"Which of the billing, payments and invoicing services ".repeat(4)}should agents leave alone?`;
+    renderLead({ question: long });
+    expect(tray()).toHaveTextContent(long);
+    const text = tray()!.querySelector("strong")!.parentElement!;
+    expect(text).toHaveClass("break-words");
+    expect(text).not.toHaveClass("truncate");
+    cleanup();
+    renderLead({ subAgentLabel: "check-account-eligibility" });
+    expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
+  });
+
+  it("pre-fills the suggested answer, marked, without saving it as a draft", () => {
+    const props = renderLead();
+    expect(textarea()).toHaveValue("Billing");
+    expect(suggestionNote()).toBeVisible();
+    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+
+    // Enter sends it as it is.
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("Billing", undefined);
+  });
+
+  it("drops the mark on an edit, saves the edit as a draft, and doesn't fill a cleared one again", () => {
+    renderLead();
+    fireEvent.change(textarea(), { target: { value: "Billing and payments" } });
+    expect(suggestionNote()).toBeNull();
+    expect(composerCard()).not.toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(getSessionDraft("conv_test")?.text).toBe("Billing and payments");
+
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(textarea()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+    expect(tray()).toBeVisible();
+  });
+
+  it.each([
+    ["its own text", "My own notes"],
+    ["the suggestion's text", "Billing"],
+  ])("doesn't fill or take back a saved draft of %s", (_case, saved) => {
+    setSessionDraft("conv_test", { text: saved, files: [] });
+    renderLead();
+    expect(textarea()).toHaveValue(saved);
+    expect(suggestionNote()).toBeNull();
+    expect(tray()).toBeVisible();
+
+    // The question closes, and the composer remounts: the draft stays the owner's.
+    act(() =>
+      useChatStore.setState({
+        queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+      }),
+    );
+    expect(textarea()).toHaveValue(saved);
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue(saved);
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft("conv_test")?.text).toBe(saved);
+  });
+
+  it("gives a failed custom answer back, not the suggestion, when the question reopens", () => {
+    setSessionDraft("conv_test", { text: "Only the billing jobs", files: [] });
+    const props = renderLead();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("Only the billing jobs", undefined);
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "Only the billing jobs" }] },
+        ],
+      }),
+    );
+    expect(textarea()).toHaveValue("");
+
+    // As the store fails a send: its notice reopens the question, and the text waits to go back.
+    const asked = blocks(message("r1", "assistant", asks(QUESTION)));
+    const notice: ErrorBlock = {
+      type: "error",
+      ctx: asked[0]!.ctx,
+      message: "Network down",
+      source: "client",
+      code: "",
+      unansweredSend: { stableId: "s1" },
+    };
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [],
+        blocks: [...asked, notice],
+        failedSendDraft: {
+          conversationId: "conv_test",
+          text: "Only the billing jobs",
+          files: [],
+          stableId: "s1",
+        },
+      }),
+    );
+    expect(tray()).toBeVisible();
+    expect(textarea()).toHaveValue("Only the billing jobs");
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft("conv_test")?.text).toBe("Only the billing jobs");
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("Only the billing jobs");
+    expect(suggestionNote()).toBeNull();
+  });
+
+  it("takes back an unedited suggestion once the question is answered", async () => {
+    const answer = () =>
+      act(() =>
+        useChatStore.setState({
+          queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+        }),
+      );
+    renderLead();
+    answer();
+    expect(tray()).toBeNull();
+    expect(textarea()).toHaveValue("");
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+
+    // An attachment saves the draft, suggestion included; taking it back saves the draft without it.
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("Billing");
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe("Billing"));
+    answer();
+    expect(textarea()).toHaveValue("");
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("");
+    expect(screen.getByText("notes.txt")).toBeVisible();
+    expect(getSessionDraft("conv_test")?.text).toBe("");
+    expect(getSessionDraft("conv_test")?.files).toHaveLength(1);
+  });
+
+  it("sends exactly the suggestion from Use this on the open question's card, leaving the draft alone", () => {
+    setSessionDraft("conv_test", { text: "My own notes", files: [] });
+    const props = renderLead({ withCard: true });
+    fireEvent.click(screen.getByTestId("factory-question-use-suggestion"));
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("Billing");
+    expect(textarea()).toHaveValue("My own notes");
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
+  it("shows no Use this in a read-only Lead session", () => {
+    composerSessionSnapshot.labels = { "omnigent.project_identity_id": "orchestrator" };
+    setComposerState({
+      conversationId: "conv_test",
+      skills: [],
+      blocks: blocks(message("r1", "assistant", asks(QUESTION))),
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
+    renderWithTooltips(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <MemoryRouter>
+          <ConversationScopeContext.Provider value="conv_test">
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "r1", text: asks(QUESTION), final: true }]}
+              sessionStatus="idle"
+            />
+          </ConversationScopeContext.Provider>
+        </MemoryRouter>
+        <Composer {...composerProps({ readOnlyReason: "Shared with you to view" })} />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
+  it("clears for a newer reply without a question", () => {
+    renderLead();
+    act(() =>
+      useChatStore.setState({
+        blocks: blocks(
+          message("r1", "assistant", asks("What should agents leave alone?")),
+          message("u1", "user", "Billing"),
+          message("r2", "assistant", "Drafting the mandate."),
+        ),
+      }),
+    );
+    expect(tray()).toBeNull();
+  });
+
+  it("shows only the sub-agent tray, without the outline, in a sub-agent's chat", () => {
+    renderLead({ subAgentLabel: "check-account-eligibility" });
+    expect(screen.getByTestId("composer-subagent-tray")).toBeInTheDocument();
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it.each([
+    ["Factory is off", { factory: false }],
+    ["the session isn't a Factory role", { roleId: "" }],
+    ["the session is another role's", { roleId: "a".repeat(32) }],
+  ])("shows no tray when %s", (_case, options) => {
+    renderLead(options);
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+});
+
 // The trays peeking above the composer (queued strip, sub-agent tray) dock
 // onto the inset workspace bar: a tray's negative-margin tuck only hides its
 // bottom corners behind a surface at least as wide, so the trays must share
@@ -10116,7 +11282,7 @@ describe("Composer — editing a sent message", () => {
 
     rerender(
       <TooltipProvider>
-        <Composer {...composerProps({ disabled: true })} ref={ref} />
+        <Composer {...composerProps({ readOnlyReason: "Read-only session" })} ref={ref} />
       </TooltipProvider>,
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Replace draft" }));
@@ -10126,9 +11292,11 @@ describe("Composer — editing a sent message", () => {
     expect(toasts).toEqual(["The composer can't take a message right now."]);
   });
 
-  it("ignores Edit while the composer is disabled", () => {
+  it("ignores Edit while the composer is read-only", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
-    renderWithTooltips(<Composer {...composerProps({ disabled: true })} ref={ref} />);
+    renderWithTooltips(
+      <Composer {...composerProps({ readOnlyReason: "Read-only session" })} ref={ref} />,
+    );
 
     act(() => ref.current?.editSentMessage(sentMessage));
 
@@ -10287,9 +11455,11 @@ describe("Composer config gear", () => {
         let settleModel: () => void = () => {};
         const setModel = vi.fn(
           () =>
-            new Promise<void>((resolve, reject) => {
+            new Promise<boolean>((resolve, reject) => {
               settleModel =
-                outcome === "refused" ? () => reject(new Error("Model refused")) : resolve;
+                outcome === "refused"
+                  ? () => reject(new Error("Model refused"))
+                  : () => resolve(true);
             }),
         );
         const setEffort = vi.fn().mockResolvedValue(undefined);
@@ -10694,7 +11864,7 @@ describe("Composer config gear", () => {
       { id: "primary", displayName: "Primary", isDefault: true },
       { id: "alternate", displayName: "Alternate" },
     ];
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     useChatStore.setState({ setModel, codexModelOptions: options });
     renderWithTooltips(
       <Composer
@@ -10739,7 +11909,7 @@ describe("Composer config gear", () => {
         { id: "primary", displayName: "Primary", isDefault: false },
         { id: "alternate", displayName: "Alternate", isDefault: false },
       ];
-      const setModel = vi.fn().mockResolvedValue(undefined);
+      const setModel = vi.fn().mockResolvedValue(true);
       useChatStore.setState({
         setModel,
         codexModelOptions: options,
@@ -11127,7 +12297,7 @@ describe("Composer config gear", () => {
       },
     ] as never;
     useChatStore.setState({
-      setModel: vi.fn().mockResolvedValue(undefined),
+      setModel: vi.fn().mockResolvedValue(true),
       setEffort: vi.fn().mockResolvedValue(undefined),
       sessionReasoningEffort: "ultra",
       llmModel: "gpt-5.6-sol",
@@ -11177,7 +12347,7 @@ describe("Composer config gear", () => {
     // routing off by re-picking that same model must still PATCH setModel —
     // otherwise the pin is silently dropped and the session falls back to
     // default. Regression for the resolvedModelId short-circuit false-negative.
-    const setModel = vi.fn().mockResolvedValue(undefined);
+    const setModel = vi.fn().mockResolvedValue(true);
     const setCostControlMode = vi.fn().mockResolvedValue(undefined);
     const options = [
       { id: "opus", model: "opus", displayName: "Opus" },
@@ -11489,6 +12659,31 @@ describe("Composer with the CodeMirror release flag on", () => {
     expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
   });
 
+  it("counts only the typed text, not a quote card, toward the sandbox prewarm", async () => {
+    setComposerState({ conversationId: "conv_prewarm" });
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    onTestFinished(() => {
+      retry.mockRestore();
+      cleanup();
+      clearSessionDrafts();
+    });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} ref={ref} />
+      </CapabilitiesProvider>,
+    );
+    act(() => ref.current?.appendReplyQuote("Signups climbed every week this quarter"));
+    let editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Why?"));
+    expect(retry).not.toHaveBeenCalled();
+
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, " Make it bars"));
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+  });
+
   it("renders the main composer on CodeMirror and sends a typed message", async () => {
     const props = composerProps();
     render(
@@ -11605,6 +12800,386 @@ describe("Composer model and effort in ⌘K", () => {
   });
 });
 
+describe("Composer /model list in the CodeMirror editor", () => {
+  const codeMirrorInfo = codeMirrorServerInfo;
+  const modelConv = "conv_model_list";
+  let previous: ChatState;
+
+  beforeEach(() => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    clearSessionDrafts();
+    previous = useChatStore.getState();
+  });
+  afterEach(() => {
+    cleanup();
+    resetCodeMirrorComposerLoadForTests();
+    // Unbind before the restore, so the conversation's entry can't re-mirror over it.
+    bindConversationForTest(null);
+    useChatStore.setState(previous, true);
+  });
+
+  /** A CodeMirror composer on a claude-native session whose catalog is loaded. */
+  async function renderModelComposer(
+    overrides: Partial<Parameters<typeof Composer>[0]> = {},
+    store: Parameters<typeof setComposerState>[0] = {},
+  ) {
+    const setModel = vi.fn().mockResolvedValue(undefined);
+    // The conversation entry outlives each test; binding re-mirrors its state onto
+    // the root projection, which a plain setState of the same values would not. The
+    // entry also keeps a previous test's blocks, so the pending-elicitation lock clears.
+    bindConversationForTest(modelConv, {
+      sessionHarness: "claude-native",
+      sessionModelOverride: null,
+      llmModel: "sonnet",
+      costControlModeOverride: null,
+      blocks: [],
+    });
+    setComposerState({ setModel, ...store });
+    renderComposerWith(
+      composerProps({
+        showModels: true,
+        showEffort: false,
+        modelPickerKind: "claude",
+        codexModelOptions: CLAUDE_MODEL_OPTIONS,
+        isNativeWrapper: true,
+        ...overrides,
+      }),
+      codeMirrorInfo,
+    );
+    const editor = await editorReady();
+    act(() => composerTargetOf(editor)?.focus());
+    return { editor, setModel };
+  }
+
+  const type = (editor: HTMLElement, text: string) => {
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    act(() => insertComposerText(target, text));
+  };
+
+  const activeModelRow = () =>
+    document.querySelector('[data-testid^="slash-model-option-"][aria-selected="true"]');
+
+  it("lists the session's models with the current one checked, input as a combobox", async () => {
+    const { editor } = await renderModelComposer();
+    type(editor, "/model ");
+    const menu = await screen.findByTestId("slash-model-menu");
+    expect(within(menu).getAllByRole("option")).toHaveLength(CLAUDE_MODEL_OPTIONS.length);
+    expect(within(menu).getByTestId("slash-model-option-sonnet").querySelector("svg")).toBeTruthy();
+    expect(within(menu).getByTestId("slash-model-option-opus").querySelector("svg")).toBeNull();
+    expect(editor).toHaveAttribute("role", "combobox");
+    expect(editor).toHaveAttribute("aria-expanded", "true");
+    expect(editor.getAttribute("aria-controls")).toBe(within(menu).getByRole("listbox").id);
+    // The desktop shell yields Ctrl-N to a marked pick list while the list is open,
+    // and the approve hotkey leaves Esc to an open suggestions menu.
+    const card = document.querySelector("[data-composer-card]");
+    expect(card).toHaveAttribute("data-pick-list-input");
+    expect(card).toHaveAttribute("data-suggestions-open", "true");
+    expect(within(menu).getByRole("status")).toHaveTextContent("5 models match");
+    type(editor, "s");
+    expect(
+      within(await screen.findByTestId("slash-model-menu")).getByRole("status"),
+    ).toHaveTextContent("3 models match");
+  });
+
+  it("keeps the list closed and sends a draft with an attachment as a message", async () => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({ onSend });
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    expect(screen.getByText("notes.txt")).toBeTruthy();
+    type(editor, "/model ");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    // With an attachment, the text sends as a plain message.
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("/model", [expect.any(File)]);
+    expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
+  });
+
+  it.each([
+    ["a pending approval", true],
+    ["a send-disabled session", false],
+  ] as const)("%s keeps the /model list closed", async (_name, pendingApproval) => {
+    const onSend = vi.fn();
+    const submitApproval = vi.fn().mockResolvedValue(undefined);
+    const store: Parameters<typeof setComposerState>[0] = pendingApproval
+      ? { blocks: [elicitationBlock()], submitApproval }
+      : {};
+    const { editor, setModel } = await renderModelComposer(
+      pendingApproval ? { onSend } : { onSend, sendDisabledReason: "Waiting for the runner" },
+      store,
+    );
+    // The expanded draft would open the list in an eligible session.
+    type(editor, "/model ");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    act(() => insertComposerText(target, "/model", 0, target.value.length));
+    const form = editor.closest("form");
+    if (form === null) throw new Error("composer form missing");
+    fireEvent.submit(form);
+    // Submit stays blocked: nothing runs, and the draft is not rewritten.
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(setModel).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(submitApproval).not.toHaveBeenCalled();
+    expect(composerTargetOf(editor)?.value).not.toBe("/model ");
+  });
+
+  it("Esc closes the list until the draft changes", async () => {
+    const { editor } = await renderModelComposer();
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    type(editor, "s");
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
+  });
+
+  it("a Default-only catalog keeps the list and the bare-command intercept off", async () => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({
+      onSend,
+      inferenceConfigured: true,
+      codexModelOptions: [],
+    });
+    type(editor, "/model ");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    // The empty catalog falls through to the builtin usage hint, as on the textarea.
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Usage: \/model/)).toBeTruthy();
+  });
+
+  it.each([
+    {
+      name: "auto-highlights an exact id and Enter submits /model <id> as typed",
+      draft: "/model sonnet",
+      picks: [],
+      highlighted: "sonnet",
+      applied: "sonnet",
+    },
+    {
+      name: "a prefix filter highlights the first row and Enter picks it",
+      draft: "/model son",
+      picks: [],
+      highlighted: "sonnet",
+      applied: "sonnet",
+    },
+    {
+      name: "ArrowDown then Enter picks the next row",
+      draft: "/model son",
+      picks: ["ArrowDown"],
+      highlighted: "sonnet_5",
+      applied: "sonnet_5",
+    },
+    {
+      name: "Esc then Enter submits an unlisted prefix as typed",
+      draft: "/model son",
+      picks: ["Escape"],
+      highlighted: null,
+      applied: "son",
+    },
+  ])("$name", async ({ draft, picks, highlighted, applied }) => {
+    const onSend = vi.fn();
+    const { editor, setModel } = await renderModelComposer({ onSend });
+    type(editor, draft);
+    await screen.findByTestId("slash-model-menu");
+    for (const key of picks) fireEvent.keyDown(editor, { key });
+    if (highlighted === null) {
+      expect(activeModelRow()).toBeNull();
+    } else {
+      const row = screen.getByTestId(`slash-model-option-${highlighted}`);
+      expect(activeModelRow()).toBe(row);
+      expect(editor.getAttribute("aria-activedescendant")).toBe(row.id);
+    }
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(setModel).toHaveBeenCalledExactlyOnceWith(applied, { expectConfirmation: true });
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("Tab fills the draft with the row's id without submitting", async () => {
+    const { editor, setModel } = await renderModelComposer();
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    type(editor, "/model son");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "Tab" });
+    expect(target.value).toBe("/model sonnet");
+    expect(target.selectionStart).toBe("/model sonnet".length);
+    expect(setModel).not.toHaveBeenCalled();
+    expect(screen.getByTestId("slash-model-menu")).toBeTruthy();
+  });
+
+  it("bare /model and Enter open the list instead of the settings dialog", async () => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({ onSend });
+    type(editor, "/model");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
+    expect(composerTargetOf(editor)?.value).toBe("/model ");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("composer-agent-config-menu")).toBeNull();
+  });
+
+  it.each([
+    ["a selected range", (target: ComposerTextTarget) => target.setSelectionRange(0, 8)],
+    ["a mid-draft caret", (target: ComposerTextTarget) => target.setSelectionRange(3, 3)],
+  ])("submitting a %s over /model opens the settings dialog", async (_kind, place) => {
+    const onSend = vi.fn();
+    const { editor } = await renderModelComposer({ onSend });
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    const target = composerTargetOf(editor);
+    if (target === null) throw new Error("composer input missing");
+    act(() => place(target));
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+
+    const form = editor.closest("form");
+    if (form === null) throw new Error("composer form missing");
+    fireEvent.submit(form);
+    expect(await screen.findByTestId("composer-agent-config-menu")).toBeTruthy();
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("a Send click on bare /model refocuses the editor and emits no send telemetry", async () => {
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const { editor } = await renderModelComposer();
+    type(editor, "/model");
+    act(() => composerTargetOf(editor)?.blur());
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByTestId("slash-model-menu")).toBeTruthy();
+    expect(editor).toHaveFocus();
+    expect(
+      analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
+    ).toHaveLength(0);
+  });
+
+  it("Shift+arrows never browse history while the recalled draft holds the list open", async () => {
+    localStorage.setItem(
+      `omnigent:prompt-history:${modelConv}`,
+      JSON.stringify(["An older prompt", "/model sonnet"]),
+    );
+    onTestFinished(() => localStorage.removeItem(`omnigent:prompt-history:${modelConv}`));
+    const { editor } = await renderModelComposer();
+    // Recalling a prompt whose text is the command itself opens the list over the recall.
+    fireEvent.keyDown(editor, { key: "ArrowUp" });
+    await screen.findByTestId("slash-model-menu");
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+    // With the list open, the Shift-chorded arrows browse nothing: the recall stays put.
+    fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true });
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+    fireEvent.keyDown(editor, { key: "ArrowUp", shiftKey: true });
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+  });
+
+  it("an offline-blocked choice keeps the chosen command in the draft for resending", async () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const onSend = vi.fn();
+    const { editor, setModel } = await renderModelComposer({ onSend, unreachable: true });
+    type(editor, "/model son");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.keyDown(editor, { key: "Enter" });
+
+    // The send is blocked, not run: the draft keeps the chosen text ready to resend.
+    expect(error).toHaveBeenCalledWith("The session is offline. Reconnect it to send.");
+    expect(composerTargetOf(editor)?.value).toBe("/model sonnet");
+    expect(setModel).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("clicking the Default row submits /model default and clears the draft", async () => {
+    const onSend = vi.fn();
+    const { editor, setModel } = await renderModelComposer({ onSend, inferenceConfigured: true });
+    type(editor, "/model ");
+    await screen.findByTestId("slash-model-menu");
+    fireEvent.click(screen.getByTestId("slash-model-option-default"));
+
+    expect(setModel).toHaveBeenCalledExactlyOnceWith(null, { expectConfirmation: true });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(composerTargetOf(editor)?.value).toBe("");
+  });
+
+  it.each([
+    ["Enter", "/model", true],
+    ["Send", "/model", true],
+    ["Enter", "/MODEL ", false],
+    ["Send", "/MODEL ", false],
+  ] as const)(
+    "%s on an Esc-dismissed %s draft runs today's bare-command behaviour",
+    async (way, typed, expandFirst) => {
+      const onSend = vi.fn();
+      const { editor } = await renderModelComposer({ onSend });
+      type(editor, typed);
+      if (expandFirst) fireEvent.keyDown(editor, { key: "Enter" });
+      await screen.findByTestId("slash-model-menu");
+      fireEvent.keyDown(editor, { key: "Escape" });
+      expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+
+      if (way === "Enter") {
+        fireEvent.keyDown(editor, { key: "Enter" });
+      } else {
+        const form = editor.closest("form");
+        if (form === null) throw new Error("composer form missing");
+        fireEvent.submit(form);
+      }
+      // After Esc, bare /model opens the settings dialog rather than reopening the list.
+      expect(await screen.findByTestId("composer-agent-config-menu")).toBeTruthy();
+      expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("omits the row whose choice would invoke a longer skill", async () => {
+    const { editor } = await renderModelComposer(
+      { onSendSlashCommand: vi.fn() },
+      {
+        skills: [{ name: "model sonnet", description: "Run the sonnet flow" }],
+      },
+    );
+    type(editor, "/model ");
+    const menu = await screen.findByTestId("slash-model-menu");
+    const rows = within(menu)
+      .getAllByRole("option")
+      .map((row) => row.getAttribute("data-testid"));
+    expect(rows).not.toContain("slash-model-option-sonnet");
+    expect(rows).toContain("slash-model-option-sonnet_5");
+  });
+
+  it("leaves a command token after /model to command completion", async () => {
+    const onSendSlashCommand = vi.fn();
+    const { editor } = await renderModelComposer(
+      {
+        onSendSlashCommand,
+        codexModelOptions: [{ id: "provider/sonnet", displayName: "Sonnet" }],
+      },
+      { skills: [{ name: "team", description: "Run a team" }] },
+    );
+    type(editor, "/model /");
+    await screen.findByTestId("slash-command-menu");
+    // The model list stays closed; the input is not the model combobox.
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+    expect(editor).not.toHaveAttribute("role", "combobox");
+  });
+
+  it("a skill matching the draft keeps the list closed", async () => {
+    const { editor } = await renderModelComposer(
+      { onSendSlashCommand: vi.fn() },
+      {
+        skills: [{ name: "model son", description: "Run the son flow" }],
+      },
+    );
+    // "son" also prefixes a catalog row, so only the skill keeps the list closed.
+    type(editor, "/model son");
+    expect(screen.queryByTestId("slash-model-menu")).toBeNull();
+  });
+});
+
 describe("Composer reply quotes in the CodeMirror editor", () => {
   const codeMirrorInfo = codeMirrorServerInfo;
   const plainInfo: ServerInfo = { ...FALLBACK_SERVER_INFO, features: {} };
@@ -11674,6 +13249,28 @@ describe("Composer reply quotes in the CodeMirror editor", () => {
     ]);
     expect(editor().selectionStart).toBe(editor().value.length);
     expect(screen.getByLabelText("Message the agent")).toHaveFocus();
+  });
+
+  it("keeps the slash menu closed after a card but runs a typed skill with the quote", async () => {
+    setComposerState({ skills: [{ name: "deslop", description: "Remove AI slop" }] });
+    const onSendSlashCommand = vi.fn(() => true);
+    const { reply } = await renderEditor(composerProps({ onSendSlashCommand }));
+    reply("Use the filler pattern");
+    type("/des");
+    expect(screen.queryByTestId("slash-command-menu")).toBeNull();
+    type("lop tighten it");
+    fireEvent.keyDown(screen.getByLabelText("Message the agent"), { key: "Enter" });
+
+    expect(onSendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+      "deslop",
+      "tighten it\n\n> Use the filler pattern",
+      {
+        version: 1,
+        quotes: [{ before: "", text: "Use the filler pattern" }],
+        text: "/deslop tighten it",
+      },
+    );
+    expect(cards()).toHaveLength(0);
   });
 
   it("sends a reply exactly as the textarea engine does", async () => {

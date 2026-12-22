@@ -3,6 +3,11 @@
 // tabs (desktopDesignPlatform.ts).
 import type { CssRect, Shape } from "./designToolsStore";
 
+/** An element the tools hold: Annotate's, by its hit's `key`. */
+export interface ReactTarget {
+  key: string;
+}
+
 /**
  * A Browser tab's page, as the tools use it. Each operation is one fixed thing done in the
  * page, never a script from the tools; every answer is the page's own data (untrusted).
@@ -18,6 +23,15 @@ export interface DesignPage {
     dy: number,
     modifiers?: readonly string[],
   ) => Promise<string>;
+  /**
+   * What the page's React says about `target` (JSON ReactDetails, or JSON null) on a React dev
+   * build; `brief` (hovering) asks for the names alone. Absent where the platform can't ask.
+   */
+  react?: (target: ReactTarget, options?: { brief?: boolean }) => Promise<string>;
+  /** Annotate: the React component around element `key`: JSON `{ element, rect, key, react }`, or null. */
+  reactParent?: (key: string) => Promise<string>;
+  /** Where element `key` is now: JSON `{ x, y, width, height }`, or JSON null. */
+  elementRect?: (key: string) => Promise<string>;
 }
 
 /** Something done in the page, when its turn comes. */

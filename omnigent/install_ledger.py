@@ -517,6 +517,9 @@ def observed_launch_agents(*, deep: bool) -> list[LaunchAgentEntry]:
 
 
 def new_ledger(*, source: str, strategy: str, deep: bool) -> InstallLedger:
+    # The generator is this process, so read its version in-process: no subprocess.
+    from omnigent.update_check import format_version
+
     now = utc_now()
     profiles: list[ProfileEntry] = []
     for path in profile_candidates():
@@ -555,7 +558,7 @@ def new_ledger(*, source: str, strategy: str, deep: bool) -> InstallLedger:
         ledger_source=source,
         generator={
             "name": "omnigent",
-            "version": _version_for(shutil.which("omnigent")) or "unknown",
+            "version": format_version(),
             "strategy": strategy,
             "os": platform_name(),
             "wrote_at": now,

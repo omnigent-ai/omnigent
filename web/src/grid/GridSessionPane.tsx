@@ -163,6 +163,7 @@ export function GridSessionPane({
   const {
     canBrowseWorkspace: canBrowse,
     environmentQuery: environment,
+    pendingWorkspaceRoot,
     showFilesPanel: showFiles,
     changedCount,
     changedFiles,
@@ -174,6 +175,7 @@ export function GridSessionPane({
     sessionId,
     permissionLevel,
     shareWorkspaceFiles: session?.shareWorkspaceFiles,
+    workspace: session?.workspace,
     terminalPending: state.terminalPending,
     terminalFirst,
   });
@@ -456,6 +458,8 @@ export function GridSessionPane({
       conversationId: sessionId,
       workspaceRoot: environment.data?.root ?? null,
       workspaceHome: environment.data?.home ?? null,
+      pendingWorkspaceRoot,
+      sandboxResumable: session?.hostResumable ?? false,
       sessionHostId: session?.hostId,
       isChangedPath,
     }),
@@ -471,6 +475,8 @@ export function GridSessionPane({
       showFiles,
       sessionId,
       environment.data,
+      pendingWorkspaceRoot,
+      session?.hostResumable,
       session?.hostId,
       isChangedPath,
     ],
@@ -703,6 +709,8 @@ export function GridSessionPane({
                     (state.todos?.length ?? 0) > 0
                   }
                   showBrowserTab={supportsBrowser()}
+                  showChromeBrowser={isFeatureEnabled(serverInfo, "chrome_browser")}
+                  chromeBrowserPending={serverInfo === "loading"}
                   onReveal={onOpenWorkspace}
                   changedCount={changedCount}
                   subagentsWorking={childSessions.filter((child) => child.busy).length}
