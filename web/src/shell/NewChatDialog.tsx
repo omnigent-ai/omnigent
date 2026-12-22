@@ -5148,8 +5148,8 @@ function NewChatLandingContent({
               : undefined;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
-  // Only project mode reads role modes, so the plain composer doesn't fetch them.
-  const factoryRoleModes = useFactoryRoleModes(homeProjectDraft !== null);
+  // Read while the starter cards show, so a card's project rarely waits on them.
+  const factoryRoleModes = useFactoryRoleModes(showFactoryIdeas || homeProjectDraft !== null);
   // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
   const projectFallbackMode =
     homeProjectDraft !== null &&
@@ -6522,6 +6522,10 @@ function NewChatLandingContent({
         };
       }
       if (projectLeadIssue !== null) return { field: "other", message: projectLeadIssue };
+      // Whether the Lead can start waits on the server's declared role modes.
+      if (factoryRoleModes === undefined) {
+        return { field: "other", message: "Loading session configuration…" };
+      }
       // A saved project whose setup can't run now, such as while Factory is off.
       if (homeProjectSaved && homeProject.error?.retryable === false) {
         return { field: "other", message: homeProject.error.message };

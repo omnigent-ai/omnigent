@@ -936,11 +936,14 @@ export function ProjectSettingsDialog({
             </Field>
           )}
 
-          {supportsProjectModes && permissionModes.length === 0 && permissionMode !== NONE && (
-            <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
-              Clear saved permission mode
-            </Button>
-          )}
+          {supportsProjectModes &&
+            roleModes !== undefined &&
+            permissionModes.length === 0 &&
+            permissionMode !== NONE && (
+              <Button type="button" variant="outline" onClick={() => setPermissionMode(NONE)}>
+                Clear saved permission mode
+              </Button>
+            )}
 
           {supportsModelDefault && (
             <Field
