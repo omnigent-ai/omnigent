@@ -387,11 +387,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     const edit = workspaceEdit.current;
     void checked.then((path) => {
       if (!current || path === null || edit !== workspaceEdit.current) return;
-      setWorkspace((selected) => {
-        if (selected) return selected;
-        preselectedWorkspace.current = { hostId: hostTarget, path };
-        return preselectedWorkspace.current;
-      });
+      // Built outside the updater: StrictMode may run an updater twice.
+      const preselected = { hostId: hostTarget, path };
+      preselectedWorkspace.current = preselected;
+      setWorkspace((selected) => selected ?? preselected);
       setWorkingDirectoryOpen(true);
     });
     return () => {

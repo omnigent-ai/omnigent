@@ -1,5 +1,6 @@
 // Guards per-host folder defaults and successful-create memory through the HTTP boundary.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { StrictMode } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -21,24 +22,27 @@ const folderCheckbox = () =>
 
 function openProject(factory = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // StrictMode, as main.tsx renders, runs state updaters twice in development.
   render(
-    <QueryClientProvider client={client}>
-      <CapabilitiesProvider
-        info={{
-          ...FALLBACK_SERVER_INFO,
-          features: { factory, project_repository_creation: true },
-        }}
-      >
-        <TooltipProvider>
-          <NewProjectButton
-            onCreated={() => {}}
-            hostId="host_1"
-            hosts={hosts}
-            hostsLoading={false}
-          />
-        </TooltipProvider>
-      </CapabilitiesProvider>
-    </QueryClientProvider>,
+    <StrictMode>
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            features: { factory, project_repository_creation: true },
+          }}
+        >
+          <TooltipProvider>
+            <NewProjectButton
+              onCreated={() => {}}
+              hostId="host_1"
+              hosts={hosts}
+              hostsLoading={false}
+            />
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    </StrictMode>,
   );
   fireEvent.click(screen.getByRole("button", { name: "New project" }));
   fireEvent.change(screen.getByPlaceholderText("Project name…"), {
