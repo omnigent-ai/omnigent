@@ -3,10 +3,10 @@
 
 import { useState } from "react";
 
-/** An open lane's narrowest width (min-w-52), a strip (w-12) and the gap between lanes (gap-3), in px. */
+/** An open lane's narrowest width (min-w-52), a strip (w-12) and the gap between lanes (gap-4), in px. */
 export const LANE_MIN_PX = 208;
 export const LANE_STRIP_PX = 48;
-export const LANE_GAP_PX = 12;
+export const LANE_GAP_PX = 16;
 /** The lane row's padding on each side (px-4). */
 export const BOARD_PADDING_PX = 16;
 /** Below this the board doesn't fit lanes to its width; two open lanes need at least this. */
@@ -50,7 +50,7 @@ function storageKey(kind: string, projectId: string): string {
   return `omnigent.factoryBoard.${kind}.${projectId}`;
 }
 
-function readJson<T>(key: string, fallback: T): T {
+export function readJson<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
     return raw === null ? fallback : (JSON.parse(raw) as T);
@@ -60,7 +60,7 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown) {
+export function writeJson(key: string, value: unknown) {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {

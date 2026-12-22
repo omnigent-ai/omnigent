@@ -20,13 +20,13 @@ export interface CanvasPosition {
 
 export type CanvasPositions = Record<string, CanvasPosition>;
 
-/** Stable canvas id for a project: its row id, or its name for a legacy label-only folder. */
+/** Stable canvas id for a project. */
 export function projectCanvasId(project: ProjectSummary): string {
-  return project.id ?? `name:${project.name}`;
+  return project.id;
 }
 
 // Same membership rule as the sidebar's folders (`sessionBelongsToProject`):
-// first-class id or legacy label, and owner-only filing. A shared session the
+// project id and owner-only filing. A shared session the
 // viewer does not own stays on Main, as it does in the sidebar.
 export function canvasIdFor(
   conversation: Conversation,

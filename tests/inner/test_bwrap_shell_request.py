@@ -19,18 +19,33 @@ from unittest.mock import MagicMock, call
 
 import pytest
 
+from omnigent.inner import _bwrap_request_init as request_init
 from omnigent.inner import _bwrap_shell_request as shell_request
 from omnigent.inner import os_env as os_env_module
 from omnigent.inner._bounded_output import CapturedOutput, _TextPrefix
 from omnigent.inner._bwrap_request_control import BwrapRequestResult, RequestCancelled
 from omnigent.inner._bwrap_shell_request import request_launcher
-from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import (
+    CredentialProxySpec,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+    TcpEgressLoopbackBinding,
+)
 from omnigent.inner.os_env import CallerProcessOSEnvironment, _HelperProcessClient, _PreparedHelper
 from omnigent.inner.sandbox import SandboxPolicy
 from tests._helpers.polling import poll_until_async
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="Linux anonymous descriptor wiring"
+)
+# Reusable shell requests need these APIs; request_launcher declines without them.
+_requires_pidfd_and_memfd = pytest.mark.skipif(
+    not (
+        hasattr(os, "pidfd_open")
+        and hasattr(os, "memfd_create")
+        and hasattr(signal, "pidfd_send_signal")
+    ),
+    reason="CPython lacks pidfd_open, memfd_create or pidfd_send_signal",
 )
 
 
@@ -66,6 +81,7 @@ def _policy(cwd: Path) -> SandboxPolicy:
         "memfd",
     ],
 )
+@_requires_pidfd_and_memfd
 def test_unsupported_launchers_are_rejected_before_any_shell_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unsupported: str
 ) -> None:
@@ -122,6 +138,7 @@ def test_unsupported_launchers_are_rejected_before_any_shell_spawn(
             os.fstat(descriptor)
 
 
+@_requires_pidfd_and_memfd
 def test_launcher_probe_uses_the_selected_executable_and_rechecks_replacements(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launch_case: _LaunchCase
 ) -> None:
@@ -285,6 +302,7 @@ def _launch(case: _LaunchCase, cwd: Path) -> BwrapRequestResult:
 
 
 @pytest.mark.parametrize("symlinked_import", [False, True])
+@_requires_pidfd_and_memfd
 def test_launch_delivers_private_config_and_preserves_the_relay_until_owner_completion(
     launch_case: _LaunchCase,
     tmp_path: Path,
@@ -317,6 +335,55 @@ def test_launch_delivers_private_config_and_preserves_the_relay_until_owner_comp
             os.fstat(descriptor)
 
 
+def test_launch_delivers_tcp_relays_config(
+    launch_case: _LaunchCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings = [
+        TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.1", 5432),
+        TcpEgressLoopbackBinding("db_b", "db-b.example.test", "127.254.0.2", 5432),
+    ]
+    hosts_file = tmp_path / "hosts"
+    hosts_file.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+    policy = replace(
+        _policy(tmp_path),
+        tcp_egress_socket_path="/private/.tcp-egress.sock",
+        tcp_egress_hosts_path=str(hosts_file),
+        tcp_egress_loopback_bindings=bindings,
+    )
+    wire_source = str(Path(shell_request.__file__).resolve().with_name("tcp_egress_wire.py"))
+    launch_case.request.run(
+        argv=["/bin/sh", "-c", "printf done"],
+        cwd=tmp_path,
+        policy=policy,
+        command_env={"OMNIGENT_TCP_EGRESS_TOKEN": "broker-token"},
+        timeout=7,
+        max_output=17,
+        output_encoding="utf-8",
+        spawn=launch_case.spawn,
+    )
+    assert launch_case.config["tcp_relays"] == {
+        "source": wire_source,
+        "socket_path": "/private/.tcp-egress.sock",
+        "bindings": [
+            {"name": "db_a", "loopback_ip": "127.254.0.1", "port": 5432},
+            {"name": "db_b", "loopback_ip": "127.254.0.2", "port": 5432},
+        ],
+    }
+    # Verify the emitted JSON contract parses cleanly in the isolated init.
+    monkeypatch.setattr(
+        request_init.os, "fdopen", lambda *_a, **_k: io.StringIO(json.dumps(launch_case.config))
+    )
+    parsed = request_init._read_request_config(41)
+    assert parsed.tcp_relays == request_init._TcpRelaysConfig(
+        wire_source,
+        "/private/.tcp-egress.sock",
+        (
+            request_init._TcpRelayBinding("db_a", "127.254.0.1", 5432),
+            request_init._TcpRelayBinding("db_b", "127.254.0.2", 5432),
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -333,6 +400,7 @@ def test_launch_delivers_private_config_and_preserves_the_relay_until_owner_comp
         "launcher-pidfd",
     ],
 )
+@_requires_pidfd_and_memfd
 def test_launch_failures_preserve_admission_and_retire_resources_without_retry(
     launch_case: _LaunchCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -434,6 +502,7 @@ def test_launch_failures_preserve_admission_and_retire_resources_without_retry(
 
 
 @pytest.mark.parametrize("phase", ["before-launch", "after-spawn", "during-receive"])
+@_requires_pidfd_and_memfd
 def test_cancelled_request_never_reaches_spawn(
     launch_case: _LaunchCase, tmp_path: Path, phase: str
 ) -> None:
@@ -481,6 +550,7 @@ def test_cancelled_request_never_reaches_spawn(
                 os.fstat(descriptor)
 
 
+@_requires_pidfd_and_memfd
 def test_startup_cancellation_retires_the_unadmitted_launcher_promptly(
     launch_case: _LaunchCase, tmp_path: Path
 ) -> None:

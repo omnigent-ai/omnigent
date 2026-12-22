@@ -1231,10 +1231,13 @@ describe("ToolCard shell terminal theme", () => {
     expect(terminal.style.getPropertyValue("--background")).toBe("#0a0a0a");
     // Selected text keeps the terminal's light text, not the light app's dark one.
     expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#e4e4e7");
+    // Setting the selection tokens makes the block a highlight root, so its selections use them.
+    expect(terminal).toHaveAttribute("data-highlight-root");
 
     act(() => writeTerminalThemeMode("light"));
     expect(terminal).toHaveAttribute("data-terminal-theme", "light");
     expect(terminal.style.getPropertyValue("--background")).toBe("");
+    expect(terminal).not.toHaveAttribute("data-highlight-root");
   });
 
   it("repaints a pinned block in the theme's own colors with terminal_theme_colors on", () => {
@@ -1312,5 +1315,35 @@ describe("ToolGroupSummary", () => {
       ),
     );
     expect(screen.getByText("Ran 1 shell command, read 2 files")).toBeInTheDocument();
+  });
+});
+
+describe("Antigravity ToolCard rendering", () => {
+  it("shows run_command output and Cwd without inferring a status from stdout", () => {
+    const { container } = renderCard({
+      name: "run_command",
+      arguments: { CommandLine: "pytest -q", Cwd: "/home/u/ws" },
+      output: "1 failed\n[exit code: 2]",
+      state: "output-available",
+    });
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    expect(trigger.textContent).toContain("pytest -q");
+    fireEvent.click(trigger);
+
+    const terminal = screen.getByTestId("shell-tool-terminal");
+    expect(terminal).toHaveTextContent("/home/u/ws");
+    expect(terminal).toHaveTextContent("1 failed");
+    expect(terminal).toHaveTextContent("[exit code: 2]");
+    expect(screen.queryByText("exit 2")).not.toBeInTheDocument();
+  });
+
+  it("links Antigravity file:// URIs to FileViewer as workspace-relative paths", () => {
+    const openFile = vi.fn();
+    renderFileToolCard(
+      { openFile, workspaceRoot: "/home/u/ws", workspaceHome: "/home/u" },
+      { name: "view_file", arguments: { absolutePathUri: "file:///home/u/ws/src/app.ts" } },
+    );
+    fireEvent.click(screen.getByRole("link", { name: "src/app.ts" }));
+    expect(openFile).toHaveBeenCalledWith("src/app.ts");
   });
 });

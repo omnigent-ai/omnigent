@@ -14,6 +14,7 @@ from omnigent.debug_logging import record_to_row
 from omnigent.harnesses.claude_native import bridge, forwarder
 from omnigent.harnesses.claude_native.failure_telemetry import claude_failure_context
 from omnigent.native.failure_telemetry import FailureContext
+from tests.harnesses.claude_native.forwarder._support import _ForwarderClock
 
 
 @pytest.mark.parametrize(
@@ -1255,3 +1256,56 @@ def test_hook_inference_fields_are_parsed_before_display_truncation(tmp_path: Pa
     assert record.failure_context["provider_error_type"] == "invalid_request_error"
     assert record.failure_context["provider_error_param"] == "user"
     assert len(record.failure_context["native_error_message"]) == 1024
+
+
+@pytest.mark.asyncio
+async def test_a_hook_status_that_keeps_failing_is_retried_past_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn-end status that keeps failing while other posts get through is retried until it
+    lands, not consumed: unlike a transcript item, it has no dead letter to keep it in."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    bridge_dir = tmp_path / "bridge"
+    bridge.record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "native-session",
+            "error": "server_error",
+            "error_details": "API Error: 500 Overloaded",
+            "last_assistant_message": "I am waiting for a background task.",
+        },
+    )
+    posts: list[object] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        posts.append(json.loads(request.content))
+        return httpx.Response(500, json={"detail": "Internal Server Error"})
+
+    tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, transient_budget_s=0.5
+    )
+    state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        for _ in range(4):
+            state = await _poll_hooks(
+                client,
+                bridge_dir,
+                state,
+                forwarder._ForwardDedupeState(),
+                "resp_synthetic",
+                retry_tracker=tracker,
+            )
+            # Other posts get through for the next second, so the budget runs.
+            tracker.clear("other")
+            clock.now += 1.0
+            tracker.clear("other")
+            clock.now += 1.0
+    forwarder._reset_forward_health()
+
+    assert state.event_cursor == 0, "the failing status was consumed without being delivered"
+    assert len(posts) == 4, "the failing status wasn't retried on every poll"

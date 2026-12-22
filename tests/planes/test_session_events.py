@@ -135,12 +135,27 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
     conversation = board.conversations.get_conversation(session_id)
     assert conversation is not None
     direct: list[Any] = []
-    runtime.on_turn_end(direct.append, enabled=lambda: True)
+    runtime.on_turn_end(direct.append, enabled=lambda: True, eligible=lambda: not remote)
     runtime.on_cost_delta(direct.append, enabled=lambda: True)
     if remote:
+        runtime._background_enabled = lambda: False
+        runtime.start_beta_hooks()
         runtime.start_session_events(transport)
     try:
-        runtime.turn_end(conversation, None, "completed")
+        if remote:
+            # The sender still captures with usage closed and no eligible local consumer.
+            captured = runtime.capture_turn_end(
+                session_id,
+                None,
+                board.conversations,
+                before_position=None,
+                last_item_id=None,
+                capture_current=True,
+            )
+            assert captured == conversation
+            runtime.stored_turn_end(captured, None, "completed", board.conversations)
+        else:
+            runtime.turn_end(conversation, None, "completed")
         runtime.cost_delta(conversation, None, 0.00152)
         if remote:
             sender = runtime._session_event_sender
@@ -520,7 +535,7 @@ async def test_private_event_auth_gate_and_validation_grid(
                         headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                     )
                 assert response.status_code == expected
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
                 if expected != 200:
                     assert not statements
             response = await client.post(
