@@ -168,8 +168,9 @@ def test_a_narrow_desktop_window_keeps_the_selected_tool_reachable(
 ) -> None:
     """The desktop app keeps both sidebars open in a narrow window, which squeezes the workspace
     sidebar. At every width the tool strip's selected tool, which collapses the sidebar, shows
-    whole and takes clicks, and the sidebar's own X stays shown, even below the 240px at which a
-    sidebar without the strip hides it."""
+    whole and takes clicks. While the sidebar has any width its own X isn't hidden, even below the
+    240px at which a sidebar without the strip hides it. A sidebar squeezed past its controls
+    clips the X, and then the strip's selected tool is what closes the panel."""
     base_url, session_id = seeded_session
     page.add_init_script(MAC_SHELL_INIT_SCRIPT)
     _open(page, base_url, session_id, scheme="light")
@@ -184,6 +185,7 @@ def test_a_narrow_desktop_window_keeps_the_selected_tool_reachable(
         _settle(page)
         # The X's container query measures the sidebar's content box, inside its border.
         sidebar_widths[width] = page.locator(_WORKSPACE).evaluate("(el) => el.clientWidth")
-        assert close.is_visible(), (width, sidebar_widths)
-    # The sweep squeezes the sidebar below 240px, where a sidebar without the strip hides its X.
-    assert min(sidebar_widths.values()) < 240, sidebar_widths
+        if sidebar_widths[width] > 0:
+            assert close.is_visible(), (width, sidebar_widths)
+    # A sidebar with width but under 240px is where one without the strip would hide its X.
+    assert any(0 < each < 240 for each in sidebar_widths.values()), sidebar_widths
