@@ -1202,21 +1202,12 @@ def test_machine_factory_route_census_matches_only_intended_routes(
         project_store=SqlAlchemyProjectStore(db_uri),
     )
 
-    def walk(routes: list[object], prefix: str = "") -> list[tuple[set[str], str]]:
-        found: list[tuple[set[str], str]] = []
-        for route in routes:
-            if hasattr(route, "original_router"):
-                ctx = getattr(route, "include_context", None)
-                sub = prefix + getattr(ctx, "prefix", "")
-                found.extend(walk(route.original_router.routes, sub))
-            else:
-                path = prefix + (getattr(route, "path", None) or "")
-                methods = set(getattr(route, "methods", None) or ())
-                found.append((methods, path))
-        return found
+    from omnigent.planes.routes import iter_effective_routes
 
     matched: set[tuple[str, str]] = set()
-    for methods, path in walk(list(app.routes)):
+    for route in iter_effective_routes(app.routes):
+        path = getattr(route, "path", None) or ""
+        methods = set(getattr(route, "methods", None) or ())
         sample = re.sub(r"\{[^}]+\}", "abc123", path)
         for method in methods:
             if machine_factory_route_allowed(method, sample):

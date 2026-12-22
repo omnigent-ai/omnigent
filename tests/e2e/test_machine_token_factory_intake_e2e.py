@@ -26,7 +26,6 @@ from omnigent.server.device_grant_store import hash_secret
 from tests._helpers.live_server import isolated_local_server
 
 pytestmark = [
-    pytest.mark.min_server_version("0.27.0"),
     pytest.mark.skipif(sys.platform == "win32", reason="POSIX server process"),
 ]
 

@@ -126,15 +126,8 @@ def delegated_path_allowed(path: str) -> bool:
     return False
 
 
-# Exact Factory intake routes a machine client-credential token may reach,
-# on top of the delegated prefixes above. Deliberately NOT a "/v1/projects"
-# prefix: that would also open project settings, membership, deletion and
-# every other board route to the machine principal. Each entry pins the
-# method and the whole path shape; ids are one bounded segment each, so
-# extra segments, trailing slashes, dot segments and encoded separators
-# (already decoded into "/" or "." by the time the path reaches here)
-# fail closed. Project-level authorization still applies in the routes
-# themselves — this only lets the machine principal reach the door.
+# Exact method/path matching prevents the machine-token exception from opening
+# other project routes; route handlers still enforce project-level access.
 _ID_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,63}"
 _RESERVED_PROJECT_SEGMENTS = frozenset({"order"})
 _MACHINE_FACTORY_ROUTES = (
@@ -803,11 +796,8 @@ class UnifiedAuthProvider(AuthProvider):
             # user's own CLI/host and the token renews the session JWT it
             # replaced, so it keeps that authority (revocable via ``grant_id``).
             if scope is not None and not delegated_path_allowed(request.url.path):
-                # Machine client-credential tokens (scope, no grant_id) may
-                # additionally reach the exact Factory intake routes, so an
-                # external relay can file tickets and post red-CI comments.
-                # Device-grant tokens (scope AND grant_id) may not: they act
-                # for a human who never consented to Factory access.
+                # Only machine tokens gain Factory intake access; device grants
+                # retain their existing allowlist.
                 request_scope = request.scope if isinstance(request.scope, dict) else {}
                 if grant_id is not None or not machine_factory_route_allowed(
                     request_scope.get("method"), request.url.path
