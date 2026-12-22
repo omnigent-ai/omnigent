@@ -13,6 +13,7 @@ import {
   TerminalSession,
   WHEEL_REPORTS_MAX_PER_EVENT,
   applyTerminalCopy,
+  ctrlChord,
   decodeTerminalClipboardBase64,
   hadRecentTerminalInput,
   isUnexpectedTerminalClose,
@@ -24,6 +25,7 @@ import {
   terminalFitReserveWidth,
   terminalTheme,
   terminalKeyEventPayload,
+  terminalTouchKeyBytes,
   touchScrollPayload,
   type ConnectionState,
   wheelReportPayload,
@@ -478,6 +480,28 @@ describe("terminalKeyEventPayload", () => {
   });
 });
 
+describe("touch key bytes", () => {
+  it("sends what a keyboard sends for each key bar key", () => {
+    expect(terminalTouchKeyBytes("escape", false)).toBe("\x1b");
+    expect(terminalTouchKeyBytes("tab", false)).toBe("\t");
+    expect(
+      ["up", "down", "right", "left"].map((key) => terminalTouchKeyBytes(key as "up", false)),
+    ).toEqual(["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"]);
+    expect(terminalTouchKeyBytes("up", true)).toBe("\x1bOA");
+  });
+
+  it("turns a character into its Ctrl chord, or null when it has none", () => {
+    expect(ctrlChord("b")).toBe("\x02");
+    expect(ctrlChord("B")).toBe("\x02");
+    expect(ctrlChord("c")).toBe("\x03");
+    expect(ctrlChord("[")).toBe("\x1b");
+    expect(ctrlChord(" ")).toBe("\x00");
+    expect(ctrlChord("?")).toBe("\x7f");
+    expect(ctrlChord("1")).toBeNull();
+    expect(ctrlChord("é")).toBeNull();
+  });
+});
+
 describe("isUnexpectedTerminalClose", () => {
   it("treats transport-shaped close codes as reconnectable", () => {
     // WHY: 1001/1006/1012/1013 happen TO the connection (proxy restart, dead
@@ -928,6 +952,58 @@ describe("TerminalSession", () => {
     term.input("x");
     expect(session.lastActivity().inputAt).toBeGreaterThanOrEqual(outputAt);
     session.dispose();
+  });
+
+  describe("touch keys", () => {
+    function sentInput(socket: FakeWebSocket) {
+      return socket.sent.flatMap((frame) =>
+        typeof frame === "string" ? [] : [new TextDecoder().decode(frame)],
+      );
+    }
+
+    it("applies an armed Ctrl to the next typed character only", () => {
+      const onInput = vi.fn();
+      const { socket, session } = makeSession(undefined, onInput);
+      const term = (session as unknown as { term: Terminal }).term;
+      socket.open();
+      const onUsed = vi.fn();
+      session.armCtrl(onUsed);
+      // A paste or an escape sequence is not the chord's letter.
+      term.input("ls", true);
+      expect(onUsed).not.toHaveBeenCalled();
+      term.input("b", true);
+      term.input("b", true);
+      expect(sentInput(socket)).toEqual(["ls", "\x02", "b"]);
+      expect(onUsed).toHaveBeenCalledOnce();
+      expect(onInput).toHaveBeenCalledTimes(3);
+      session.armCtrl(vi.fn());
+      session.armCtrl(null);
+      term.input("c", true);
+      expect(sentInput(socket).at(-1)).toBe("c");
+      session.dispose();
+    });
+
+    it("sends key bar keys as input, in the program's cursor key mode, disarming Ctrl", async () => {
+      const onInput = vi.fn();
+      const { socket, session } = makeSession(undefined, onInput);
+      const term = (session as unknown as { term: Terminal }).term;
+      socket.open();
+      const onUsed = vi.fn();
+      session.armCtrl(onUsed);
+      session.sendTouchKey("escape");
+      session.sendTouchKey("up");
+      term.input("b", true);
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?1h", resolve);
+      });
+      session.sendTouchKey("up");
+      expect(sentInput(socket)).toEqual(["\x1b", "\x1b[A", "b", "\x1bOA"]);
+      expect(onUsed).not.toHaveBeenCalled();
+      expect(onInput).toHaveBeenCalledTimes(4);
+      session.dispose();
+      session.sendTouchKey("tab");
+      expect(sentInput(socket)).toHaveLength(4);
+    });
   });
 
   describe("pasteCommand", () => {

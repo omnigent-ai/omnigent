@@ -102,6 +102,8 @@ const terminalSessionMock = vi.hoisted(() => ({
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
+    sendTouchKey: ReturnType<typeof vi.fn>;
+    armCtrl: ReturnType<typeof vi.fn>;
     find: ReturnType<typeof vi.fn>;
     clearFind: ReturnType<typeof vi.fn>;
     findResults: ((results: { index: number; count: number }) => void) | null;
@@ -121,6 +123,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
       onResult(null);
       return vi.fn();
     });
+    sendTouchKey = vi.fn();
+    armCtrl = vi.fn();
     find = vi.fn();
     clearFind = vi.fn();
     onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
@@ -160,6 +164,8 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
         pasteCommand: this.pasteCommand,
+        sendTouchKey: this.sendTouchKey,
+        armCtrl: this.armCtrl,
         find: this.find,
         clearFind: this.clearFind,
         findResults: null,
@@ -2860,5 +2866,74 @@ describe("items dropped on a terminal on this machine", () => {
       ),
     ).toBeInTheDocument();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("terminal key bar", () => {
+  function withPointer(pointer: "fine" | "coarse") {
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === `(pointer: ${pointer})`,
+          media: query,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }) as unknown as MediaQueryList,
+    );
+  }
+  const keyBar = () => screen.getByRole("toolbar", { name: "Terminal keys" });
+
+  it("sends keys and arms Ctrl through the session on a touch client", async () => {
+    withPointer("coarse");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const session = terminalSessionMock.instances[0];
+    expect(within(keyBar()).getByRole("button", { name: "Esc" })).toBeDisabled();
+    act(() => session.onState({ kind: "connected" }));
+
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Esc" }));
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Up" }));
+    expect(session.sendTouchKey.mock.calls).toEqual([["escape"], ["up"]]);
+
+    const ctrl = within(keyBar()).getByRole("button", { name: "Ctrl" });
+    const focusCalls = session.focus.mock.calls.length;
+    fireEvent.click(ctrl);
+    expect(ctrl).toHaveAttribute("aria-pressed", "true");
+    // The keyboard comes up for the chord's letter.
+    expect(session.focus.mock.calls.length).toBeGreaterThan(focusCalls);
+    const onUsed = session.armCtrl.mock.lastCall?.[0] as () => void;
+    act(() => onUsed());
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(ctrl);
+    fireEvent.click(ctrl);
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(session.armCtrl).toHaveBeenLastCalledWith(null);
+    fireEvent.click(ctrl);
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Tab" }));
+    expect(ctrl).toHaveAttribute("aria-pressed", "false");
+    expect(session.sendTouchKey).toHaveBeenLastCalledWith("tab");
+
+    // A dropped connection resets the bar, and the session must not keep Ctrl armed.
+    fireEvent.click(within(keyBar()).getByRole("button", { name: "Ctrl" }));
+    expect(session.armCtrl.mock.lastCall?.[0]).toEqual(expect.any(Function));
+    act(() => session.onState({ kind: "connecting" }));
+    expect(session.armCtrl).toHaveBeenLastCalledWith(null);
+    expect(within(keyBar()).getByRole("button", { name: "Ctrl" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("is not shown with a mouse or on a read-only terminal", async () => {
+    withPointer("fine");
+    const { unmount } = render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    expect(screen.queryByRole("toolbar", { name: "Terminal keys" })).toBeNull();
+    unmount();
+    withPointer("coarse");
+    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" readOnly />);
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
+    expect(screen.queryByRole("toolbar", { name: "Terminal keys" })).toBeNull();
   });
 });

@@ -17,6 +17,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { Button } from "@/components/ui/button";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FindBar } from "@/components/FindBar";
@@ -71,6 +72,7 @@ import {
   type TerminalClipboardDecision,
   type TerminalClipboardPromptReason,
 } from "./TerminalClipboardPrompt";
+import { TerminalKeyBar } from "./TerminalKeyBar";
 import {
   type ConnectionState,
   type TerminalActivityListener,
@@ -79,6 +81,7 @@ import {
   isUnexpectedTerminalClose,
   resolveTerminalWorkspaceFileLink,
   TerminalSession,
+  type TerminalTouchKey,
   WS_CLOSE_WRONG_REPLICA,
 } from "./TerminalSession";
 
@@ -794,6 +797,17 @@ export function TerminalView({
 
   const stateRef = useRef(state);
   stateRef.current = state;
+
+  const touchClient = useTouchClient();
+  const sendTouchKey = useCallback((key: TerminalTouchKey) => {
+    sessionRef.current?.sendTouchKey(key);
+  }, []);
+  const armTouchCtrl = useCallback((onUsed: (() => void) | null) => {
+    const session = sessionRef.current;
+    session?.armCtrl(onUsed);
+    // The chord's letter comes from the on-screen keyboard, so bring it up.
+    if (onUsed !== null) session?.focus();
+  }, []);
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
 
@@ -1067,6 +1081,16 @@ export function TerminalView({
           <FileDropOverlay container={filePane} label={dropLabel} />
         )}
       </div>
+      {touchClient && !readOnly && (
+        <TerminalKeyBar
+          // A new attach starts with Ctrl disarmed, so the bar does too.
+          key={`${connectAttempt}:${state.kind}`}
+          backgroundColor={terminalBackground}
+          enabled={state.kind === "connected"}
+          onKey={sendTouchKey}
+          onArmCtrl={armTouchCtrl}
+        />
+      )}
     </div>
   );
 }
