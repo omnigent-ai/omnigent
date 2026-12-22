@@ -30,7 +30,11 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.planes.api import TurnDeliveryRequest
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
@@ -288,6 +292,23 @@ async def test_pis_ask_only_path_files_on_another_board_only_after_one_card(
         refused = (await _rpc(client, session_id, method, params, path=path)).json()
         assert refused["error"]["code"] in (-32601, -32602), refused
     filing = {"name": "project_ticket_file", "arguments": {"project_id": "p2", "title": "Fix"}}
+    # Like the plain path, it refuses another runner, and a peer calling as this session.
+    conversations = SqlAlchemyConversationStore(db_uri)
+    pi_session = conversations.get_conversation(session_id)
+    assert pi_session is not None and pi_session.project_id is not None
+    peer = (await create_test_session(client))["id"]
+    conversations.set_conversation_project(peer, pi_session.project_id)
+    conversations.set_runner_id(peer, token_bound_runner_id(TOKEN))
+    for headers, status in (
+        ({RUNNER_TUNNEL_TOKEN_HEADER: "another-runner"}, 404),
+        ({ORCHESTRATION_SOURCE_HEADER: peer}, 403),
+    ):
+        for endpoint in ("/v1/factory/mcp", path):
+            response = await _rpc(
+                client, session_id, "tools/call", filing, path=endpoint, **headers
+            )
+            assert response.status_code == status, (endpoint, response.text)
+    assert tools.calls == []
     first = (await _rpc(client, session_id, "tools/call", filing, path=path)).json()
     if not ask_mode:
         assert "isn't in Pi's ask mode" in first["error"]["message"], first

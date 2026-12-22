@@ -465,7 +465,7 @@ def owned_project_continuation(
     ):
         return False
     harness = canonicalize_harness(_resolve_harness(target))
-    # Only the server makes Pi ask, so a server without that guard would run the task unasked.
+    # The exemption trusts the target to ask on its own; Pi asks only through this server.
     if (
         harness is None
         or harness in _HARNESSES_WITHOUT_APPROVAL

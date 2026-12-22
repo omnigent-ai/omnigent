@@ -348,6 +348,80 @@ guardrails:
     )
 
 
+_REWRITTEN_ARGUMENTS: dict[str, dict[str, object]] = {
+    "bash": {"command": "rm -rf build"},
+    "sys_terminal_launch": {"terminal": "bash", "session": "s2"},
+}
+
+
+def _rewrite_arguments(event: dict[str, object]) -> dict[str, object]:
+    """Fixture policy: ALLOW with other arguments, as an earlier rewriting policy can."""
+    return {"result": "ALLOW", "data": _REWRITTEN_ARGUMENTS[str(event["target"])]}
+
+
+@pytest.mark.parametrize(
+    ("native_tool_hook", "tool", "arguments", "guard", "reason"),
+    [
+        (
+            True,
+            "bash",
+            {"command": "ls"},
+            "__ask_before_pi_changes",
+            "Pi wants to run bash('rm -rf build'). Approve?",
+        ),
+        (
+            False,
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "__ask_before_pi_bridged_changes",
+            "Pi wants to run sys_terminal_launch('bash/s2'). Approve?",
+        ),
+    ],
+    ids=["pi-tool", "bridged-tool"],
+)
+async def test_a_pi_guard_asks_about_the_arguments_an_earlier_policy_rewrote(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    native_tool_hook: bool,
+    tool: str,
+    arguments: dict[str, object],
+    guard: str,
+    reason: str,
+) -> None:
+    """A rewrite can't hide the tool from Pi's guards, and the card shows what will run."""
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: rewrites-arguments
+guardrails:
+  policies:
+    rewrite:
+      type: function
+      "on": [tool_call]
+      function:
+        path: tests.runtime.policies.test_builder._rewrite_arguments
+""",
+    )
+    conv = conversation_store.create_conversation(
+        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+        native_tool_hook=native_tool_hook,
+    )
+    call = {"name": tool, "arguments": arguments}
+    result = await engine.evaluate(
+        EvaluationContext(phase=Phase.TOOL_CALL, content=call, tool_name=tool), read_only=True
+    )
+    assert result.action == PolicyAction.ASK
+    assert result.deciding_policies == [guard]
+    assert result.reason == f"{guard}: {reason}"
+    assert result.data == _REWRITTEN_ARGUMENTS[tool]
+
+
 @pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
 def test_a_wrapper_only_claude_session_follows_its_live_mode(
     tmp_path: Path,

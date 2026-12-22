@@ -505,6 +505,25 @@ PI_NATIVE_NO_ASK_TOOLS: frozenset[str] = frozenset(
 )
 
 
+def _pi_guarded_call(event: PolicyEvent) -> tuple[str | None, dict[str, object]]:
+    """The tool a Pi guard decides on, and the arguments that will run.
+
+    The tool is ``event["target"]``, which no policy can rewrite. An earlier policy that
+    rewrites the arguments passes them on as the event's ``data`` itself.
+
+    :param event: A ``tool_call`` policy event.
+    :returns: The tool name, e.g. ``"bash"``, and its arguments (``{}`` when absent).
+    """
+    tool = event.get("target")
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return tool, {}
+    if data.get("name") == tool and "arguments" in data:
+        args = data.get("arguments")
+        return tool, args if isinstance(args, dict) else {}
+    return tool, data
+
+
 def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
     """ASK before a Pi session in its ``ask`` mode runs a tool that can change things.
 
@@ -518,14 +537,10 @@ def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
     """
     if event.get("type") != "tool_call":
         return _ALLOW
-    data = event.get("data")
-    tool = data.get("name") if isinstance(data, dict) else None
+    tool, args = _pi_guarded_call(event)
     if tool in PI_NATIVE_NO_ASK_TOOLS:
         return _ALLOW
-    args = data.get("arguments") if isinstance(data, dict) else None
-    preview = ""
-    if isinstance(args, dict):
-        preview = args.get("command") or args.get("path") or ""
+    preview = args.get("command") or args.get("path") or ""
     return {
         "result": "ASK",
         "reason": f"Pi wants to run {tool}({preview!r}). Approve?",
@@ -554,15 +569,12 @@ def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
     """
     if event.get("type") != "tool_call":
         return _ALLOW
-    data = event.get("data")
-    tool = data.get("name") if isinstance(data, dict) else None
+    tool, args = _pi_guarded_call(event)
     if tool not in PI_NATIVE_ASK_BRIDGED_TOOLS:
         return _ALLOW
-    args = data.get("arguments") if isinstance(data, dict) else None
     if tool in _PI_TERMINAL_COMMAND_TOOLS:
         preview = _terminal_call_preview(tool, args)
         return {"result": "ASK", "reason": f"Pi wants to run {tool}({preview!r}). Approve?"}
-    args = args if isinstance(args, dict) else {}
     if tool == _PI_SESSION_CREATE_TOOL:
         agent = args.get("agent_id") or args.get("config_path")
         named = repr(agent) if agent else "the default agent"
