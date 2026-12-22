@@ -485,7 +485,9 @@ it("reserves roster watches across two folders within the shared 500-id cap", as
   sharing.identities = [role("shared-roster")];
   sharing.ownedIdentities = [role("owned-roster")];
   sharing.ownedFactory = true;
-  sharing.loadedOwnedSessions = Array.from({ length: 300 }, (_, index) =>
+  // Filed rows past the cap: a folder mounts only its first page, while Shared with me
+  // mounts every row under the test setup's pass-through virtualizer.
+  sharing.loadedOwnedSessions = Array.from({ length: 600 }, (_, index) =>
     wireListRow(`owned-${index}`, {
       owner: mine.owner,
       project_id: namesake.id,
@@ -494,9 +496,6 @@ it("reserves roster watches across two folders within the shared 500-id cap", as
     }),
   );
   sharing.ownedProjectSessions = sharing.loadedOwnedSessions;
-  sharing.loadedSharedSessions = Array.from({ length: 300 }, (_, index) =>
-    wireListRow(`shared-${index}`, { owner: other.owner_id, project_id: other.id }),
-  );
   await screen.findByTitle(`Shared project: ${other.name}`);
   await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
   fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
