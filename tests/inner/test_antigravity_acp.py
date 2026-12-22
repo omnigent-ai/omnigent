@@ -977,13 +977,44 @@ async def test_permission_mode_sets_agys_session_mode_and_answers_its_requests(
             ("sys_os_read", {"path": ".", "paths": ["."]}),
         ),
         (
+            {"name": "find_by_name", "kind": "search", "rawInput": {"SearchDirectory": "{cwd}"}},
+            ("sys_os_read", {"path": ".", "paths": ["."]}),
+        ),
+        (
             {"name": "mcp_omnigent_list_comments", "title": "rm -rf ~", "kind": "execute"},
             ("list_comments", {}),
         ),
         ({"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ToolName": "x"}}, None),
         ({"name": "view_file", "title": "view_file a.txt"}, None),
+        (
+            {
+                "name": "write_to_file",
+                "kind": "edit",
+                "rawInput": {"TargetFile": "{cwd}/.git/x", "AbsolutePath": "{cwd}/a.txt"},
+            },
+            None,
+        ),
+        (
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "rm -rf ~", "command": "ls"},
+            },
+            None,
+        ),
     ],
-    ids=["command", "read", "edit", "search-with-path", "omnigent-mcp", "generic-mcp", "no-kind"],
+    ids=[
+        "command",
+        "read",
+        "edit",
+        "search-with-path",
+        "find-in-directory",
+        "omnigent-mcp",
+        "generic-mcp",
+        "no-kind",
+        "two-edit-targets",
+        "two-commands",
+    ],
 )
 def test_agys_tool_calls_resolve_to_the_protocol_identity(
     tmp_path: Path, tool_call: dict[str, object], identity: tuple[str, dict[str, object]] | None
