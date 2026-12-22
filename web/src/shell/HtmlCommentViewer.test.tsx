@@ -378,6 +378,19 @@ describe("HtmlCommentViewer zoom", () => {
     async (portalTarget) => {
       const selectionActionContainer =
         portalTarget === "provided container" ? render(<div />).container : undefined;
+      if (selectionActionContainer) {
+        vi.spyOn(selectionActionContainer, "getBoundingClientRect").mockReturnValue(
+          new DOMRect(100, 50, 400, 300),
+        );
+        Object.defineProperties(selectionActionContainer, {
+          offsetWidth: { value: 800 },
+          offsetHeight: { value: 600 },
+          clientLeft: { value: 2 },
+          clientTop: { value: 3 },
+          scrollLeft: { value: 7 },
+          scrollTop: { value: 11 },
+        });
+      }
       renderViewer(
         "<body><p>Quarterly revenue</p></body>",
         false,
@@ -386,6 +399,7 @@ describe("HtmlCommentViewer zoom", () => {
         selectionActionContainer,
       );
       const { iframe, zoomBox } = previewParts();
+      vi.spyOn(iframe, "getBoundingClientRect").mockReturnValue(new DOMRect(130, 80, 200, 150));
       const { port, send } = await connectHtmlPreviewBridge(iframe);
       const selectRevenue = (reflow = false) =>
         send({
@@ -398,6 +412,10 @@ describe("HtmlCommentViewer zoom", () => {
       selectRevenue();
       const initialButton = await screen.findByRole("button", { name: "Add comment" });
       expect(initialButton.parentElement).toBe(selectionActionContainer ?? document.body);
+      expect(initialButton.style.left).toBe(selectionActionContainer ? "145px" : "170px");
+      expect(initialButton.style.top).toBe(selectionActionContainer ? "116px" : "104px");
+      expect(initialButton).toHaveClass(selectionActionContainer ? "absolute" : "fixed");
+      expect(initialButton).not.toHaveClass(selectionActionContainer ? "fixed" : "absolute");
 
       // A shortcut that leaves the level unchanged keeps the button in place.
       send({ type: BRIDGE_MSG.zoom, action: "reset" });
@@ -413,9 +431,8 @@ describe("HtmlCommentViewer zoom", () => {
 
       selectRevenue(true);
       const button = await screen.findByRole("button", { name: "Add comment" });
-      // jsdom puts the frame at the origin, so the button sits at the scaled rect.
-      expect(button.style.left).toBe("80px");
-      expect(button.style.top).toBe("54px");
+      expect(button.style.left).toBe(selectionActionContainer ? "225px" : "210px");
+      expect(button.style.top).toBe(selectionActionContainer ? "176px" : "134px");
 
       // Once dismissed, a later resize of the frame does not bring it back.
       fireEvent.mouseDown(document.body);
