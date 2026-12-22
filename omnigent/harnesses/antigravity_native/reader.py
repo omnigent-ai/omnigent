@@ -1325,9 +1325,7 @@ async def supervise_reader(
         if not state.turn_active or state.interrupt_resolution_in_progress:
             return
         completion_cascade_id = state.active_turn_cascade_id or cascade_id
-        user_input_at = state.active_turn_input_at or await asyncio.to_thread(
-            _cascade_last_user_input_time, port, completion_cascade_id
-        )
+        user_input_at = state.active_turn_input_at
         pending = await asyncio.to_thread(read_pending_agy_interrupt, bridge_dir)
         if pending is not None and pending[:2] == (completion_cascade_id, user_input_at):
             expires = _parse_activity_timestamp(pending[3])
