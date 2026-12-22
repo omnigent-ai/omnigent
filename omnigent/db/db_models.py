@@ -1304,10 +1304,10 @@ class SqlProjectTicketAskRecord(OmnigentBase):
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     project_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
     ticket_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
-    # Permission identities are at most 128 characters; compare opaque identities exactly.
+    # Match the ticket owner/requester width of 256 characters; compare identities exactly.
     responder_id: Mapped[str] = mapped_column(
-        String(128).with_variant(
-            MySQLVarchar(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+        String(256).with_variant(
+            MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
         ),
         nullable=False,
     )
@@ -1323,7 +1323,7 @@ class SqlProjectTicketAskRecord(OmnigentBase):
         CheckConstraint("state IN (1, 2)", name="ck_project_ticket_ask_records_state"),
         *sqlite_value_checks(
             "project_ticket_ask_records",
-            text_chars={"responder_id": 128},
+            text_chars={"responder_id": 256},
             uuids=("id", "project_id", "ticket_id", "ask_event_id"),
             integers=("workspace_id", "state", "created_at", "updated_at", "done_at"),
         ),

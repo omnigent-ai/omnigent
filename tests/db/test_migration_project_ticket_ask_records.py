@@ -42,7 +42,7 @@ def test_migration_ddl_matches_the_model(dialect: sa.Dialect) -> None:
     expected = "; ".join(statement.strip() for statement in model_ddl) + ";"
     assert " ".join(output.getvalue().split()) == " ".join(expected.split())
     if dialect.name == "mysql":
-        assert "responder_id VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin" in (
+        assert "responder_id VARCHAR(256) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin" in (
             output.getvalue()
         )
     output.seek(0)
@@ -163,6 +163,16 @@ def test_upgrade_enforces_ask_identity_and_downgrade_removes_only_its_table(
         with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
             connection.execute(
                 _TABLE.insert(), {**row, "id": "f" * 32, "ask_event_id": "f" * 32, "state": 3}
+            )
+
+        # Four-byte characters exercise the full utf8mb4 byte boundary.
+        with engine.begin() as connection:
+            connection.execute(
+                _TABLE.insert(), {**row, "id": "c" * 32, "responder_id": "\U0001f642" * 256}
+            )
+        with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
+            connection.execute(
+                _TABLE.insert(), {**row, "id": "d" * 32, "responder_id": "\U0001f642" * 257}
             )
 
         with migration_connection(engine) as connection:

@@ -37,7 +37,7 @@ def _sqlite_checks() -> list[sa.CheckConstraint]:
     if op.get_bind().dialect.name not in {"sqlite", "cloudflare_d1"}:
         return []
     bounds = [
-        ("responder_id", "length(CAST(responder_id AS BLOB)) <= 512", "bytes"),
+        ("responder_id", "length(CAST(responder_id AS BLOB)) <= 1024", "bytes"),
         *(
             (column, f"length(CAST({column} AS BLOB)) = 16", "uuid")
             for column in ("id", "project_id", "ticket_id", "ask_event_id")
@@ -65,11 +65,11 @@ def upgrade() -> None:
             sa.Column("id", Uuid16(), nullable=False),
             sa.Column("project_id", Uuid16(), nullable=False),
             sa.Column("ticket_id", Uuid16(), nullable=False),
-            # Match permission identity width, with exact comparison on MySQL.
+            # Match ticket owner/requester width, with exact comparison on MySQL.
             sa.Column(
                 "responder_id",
-                sa.String(128).with_variant(
-                    VARCHAR(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+                sa.String(256).with_variant(
+                    VARCHAR(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
                 ),
                 nullable=False,
             ),
