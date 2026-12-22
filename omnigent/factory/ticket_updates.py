@@ -50,6 +50,7 @@ from omnigent.factory.runtime import (
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 
 RESCAN_INTERVAL_S = 4.0
 HEARTBEAT_INTERVAL_S = 30.0
@@ -213,13 +214,13 @@ class SocketTickets:
         self._workspace = current_workspace_id()
         self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
-        self._watched: dict[tuple[str, str], int | None] = {}
+        self._watched: dict[tuple[str, str], tuple[int, str | None] | None] = {}
         self._closed = False
         # The request's context, so the sweep reads as this socket's own rescan would.
         self._context = contextvars.copy_context()
         # project -> (tickets the sweep read, their positions, the watch generation it
         # read for), until the socket sends them.
-        self._swept: dict[str, tuple[frozenset[str], dict[str, int], int]] = {}
+        self._swept: dict[str, tuple[frozenset[str], dict[str, int], int, str | None]] = {}
         self._read_needed = False
         # Bumped by every new watch and every full read, so an older sweep result is dropped.
         self._generation = 0
@@ -233,7 +234,6 @@ class SocketTickets:
         self.sweep_mode = False
         # The watch generation whose unknown owners this socket last asked a read for.
         self._owner_read_generation = -1
-        self._unsubscribe = runtime.on_ticket_activity(self._hinted)
         # The (workspace, project) this socket is registered under, while it is a subscription.
         self._settings_key: tuple[int, str] | None = None
         # Opted-in project changes, and those pending or last sent per kind.
@@ -352,6 +352,7 @@ class SocketTickets:
         ticket_ids: frozenset[str],
         positions: dict[str, int],
         generation: int,
+        membership: str | None = None,
     ) -> None:
         """Hand over a sweep's read of *ticket_ids* in *project_id*; the socket sends it.
 
@@ -360,7 +361,7 @@ class SocketTickets:
         """
         if self._closed or generation != self._generation:
             return
-        self._swept[project_id] = (ticket_ids, positions, generation)
+        self._swept[project_id] = (ticket_ids, positions, generation, membership)
         self._wake.set()
 
     @property
@@ -414,7 +415,7 @@ class SocketTickets:
         if "tickets" not in message:
             return False
         tickets = message.get("tickets", [])
-        watched: dict[tuple[str, str], int | None] = {}
+        watched: dict[tuple[str, str], tuple[int, str | None] | None] = {}
         if isinstance(tickets, list):
             # Drop the tail even if foreign or malformed entries leave room for more tickets.
             for ticket in islice(tickets, MAX_WATCH_ENTRIES):
@@ -437,6 +438,10 @@ class SocketTickets:
         self._owners = {
             project: owner for project, owner in self._owners.items() if project in kept
         }
+        # Only hints for the projects this socket watches reach it.
+        self._runtime.watch_ticket_activity(
+            self._hinted, {(self._workspace, project_id) for project_id in kept}
+        )
         if self._sweep is not None:
             self._sweep.rewatched(self)
         return True
@@ -462,7 +467,7 @@ class SocketTickets:
             for project_id, ticket_ids in self.watched_projects().items():
                 if read:
                     try:
-                        positions, owner = await asyncio.to_thread(
+                        positions, owner, membership = await asyncio.to_thread(
                             self._read_positions, project_id, ticket_ids
                         )
                     except Exception as error:
@@ -479,7 +484,7 @@ class SocketTickets:
                     self.saw_owner(project_id, owner)
                     covered = frozenset(ticket_ids)
                 elif project_id in swept and swept[project_id][2] == self._generation:
-                    covered, positions, _generation = swept[project_id]
+                    covered, positions, _generation, membership = swept[project_id]
                 else:
                     continue
                 for ticket_id in ticket_ids:
@@ -496,9 +501,16 @@ class SocketTickets:
                         # A project with nothing left to watch leaves the sweep's index.
                         if self._sweep is not None:
                             self._sweep.rewatched(self)
-                    elif snapshot or previous is None or position > previous:
+                    elif (
+                        snapshot
+                        or previous is None
+                        or position > previous[0]
+                        or membership != previous[1]
+                    ):
+                        if membership is not None or (previous and previous[1] is not None):
+                            frame["approval_membership"] = membership
                         yield {"type": "ticket_activity", **frame, "position": position}
-                        self._watched[key] = position
+                        self._watched[key] = (position, membership)
         finally:
             if read:
                 # A sweep pass that captured the generation while this read was in flight
@@ -509,7 +521,7 @@ class SocketTickets:
 
     def _read_positions(
         self, project_id: str, ticket_ids: list[str]
-    ) -> tuple[dict[str, int], str | _Unknown | None]:
+    ) -> tuple[dict[str, int], str | _Unknown | None, str | None]:
         """Positions of *ticket_ids*, and the owner the access check saw.
 
         Runs on a worker thread, so it reads none of this socket's loop-owned state. A
@@ -522,9 +534,9 @@ class SocketTickets:
         except OmnigentError as error:
             if error.code != ErrorCode.NOT_FOUND:
                 raise
-            return {}, UNKNOWN_OWNER
+            return {}, UNKNOWN_OWNER, None
         positions = self._runtime.tickets.newest_positions(project_id, ticket_ids)
-        return positions, caller.project.user_id
+        return positions, caller.project.user_id, caller.project.config.get(APPROVAL_MEMBERSHIP)
 
     def saw_owner(self, project_id: str, owner_id: str | _Unknown | None) -> None:
         """Record *project_id*'s observed owner if it's still watched; on the loop only."""
@@ -571,7 +583,7 @@ class SocketTickets:
 
     def close(self) -> None:
         self._closed = True
-        self._unsubscribe()
+        self._runtime.watch_ticket_activity(self._hinted, ())
         self.unregister_settings()
 
     def sync_settings_registration(self) -> None:
@@ -672,7 +684,11 @@ def _factory_off_projects(
 
 def _read_project(
     runtime: FactoryRuntime, project_id: str, entries: list[_SweepEntry]
-) -> tuple[str | _Unknown | None, list[tuple[SocketTickets, int, frozenset[str], dict[str, int]]]]:
+) -> tuple[
+    str | _Unknown | None,
+    str | None,
+    list[tuple[SocketTickets, int, frozenset[str], dict[str, int]]],
+]:
     """Read one project for its swept sockets: its gates once, each user's access once,
     and positions for the union of their tickets in ``EVENT_PAGE_MAX`` batches.
 
@@ -693,7 +709,7 @@ def _read_project(
     owner: str | _Unknown | None = UNKNOWN_OWNER if project is None else project.user_id
     if project is not None and not _owner_background_enabled(runtime, project.user_id):
         # Background work is off for this project's owner: nothing is read or sent.
-        return owner, []
+        return owner, None, []
     allowed: dict[str | None, bool | None] = {}
     for member, _generation, _ids in entries:
         if member.user_id in allowed:
@@ -738,7 +754,7 @@ def _read_project(
             results.append((member, generation, frozenset(ids) & read, positions))
         else:
             results.append((member, generation, frozenset(ids), {}))
-    return owner, results
+    return owner, project.config.get(APPROVAL_MEMBERSHIP) if project else None, results
 
 
 class TicketSweep:
@@ -881,7 +897,7 @@ class TicketSweep:
             if not await asyncio.to_thread(_owner_background_enabled, runtime, owner):
                 continue
             try:
-                owner, results = await asyncio.to_thread(
+                owner, membership, results = await asyncio.to_thread(
                     _read_project, runtime, project_id, entries
                 )
             except Exception:
@@ -893,7 +909,7 @@ class TicketSweep:
             for member, _generation, _ids in entries:
                 member.saw_owner(project_id, owner)
             for member, generation, ticket_ids, positions in results:
-                member.offer(project_id, ticket_ids, positions, generation)
+                member.offer(project_id, ticket_ids, positions, generation, membership)
 
 
 async def _sweep_eligible(tickets: SocketTickets) -> bool:

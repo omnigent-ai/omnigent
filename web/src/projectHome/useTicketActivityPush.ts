@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { factoryKeys } from "@/lib/factoryApi";
+import { useQueryClient, type QueryClient, type QueryFilters } from "@tanstack/react-query";
+import { factoryKeys, type TicketSignOffs } from "@/lib/factoryApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
@@ -8,6 +8,26 @@ import {
   watchProjectSettings,
   watchTicketActivity,
 } from "@/lib/ticketActivityUpdates";
+
+/** A membership change can invalidate a decision without advancing the ticket. */
+export function refreshApprovalDecisions(
+  client: QueryClient,
+  projectId: string,
+  membership?: string | null,
+) {
+  const filter: QueryFilters = {
+    queryKey: ["factory", projectId, "ticket"],
+    predicate: (query) => {
+      if (query.queryKey[4] !== "sign-offs") return false;
+      const current = (query.state.data as TicketSignOffs | undefined)?.membership;
+      return membership === undefined
+        ? current != null || !query.state.data
+        : membership !== current;
+    },
+  };
+  // An initial request with no cached data would otherwise be reused on invalidation.
+  void client.cancelQueries(filter).then(() => client.invalidateQueries(filter));
+}
 
 /** Set the board route before its ticket effects subscribe. */
 export function useFactoryUpdatesProject(projectId: string | null) {
@@ -57,6 +77,8 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
             client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
             setState((current) => ({ ...current, live: false, removed: true }));
           } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
+            if (frame.approval_membership !== undefined)
+              refreshApprovalDecisions(client, projectId, frame.approval_membership);
             setState((current) => ({
               ...current,
               position: Math.max(current.position ?? -1, frame.position),

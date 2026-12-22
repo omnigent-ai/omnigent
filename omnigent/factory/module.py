@@ -35,6 +35,7 @@ from omnigent.factory.project_settings import (
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.stage_edits import StageEdit, set_stages
 from omnigent.factory.stages import (
     project_stages,
@@ -162,13 +163,17 @@ def _settings_response(
 ) -> dict[str, Any]:
     """The settings response for *project*. Opening its seal may call the key service,
     so routes run this in a thread rather than on the event loop."""
-    return settings_view(
+    view = settings_view(
         factory.settings.snapshot(project),
         caller,
         factory.tickets.filter_groups,
         beta_available=factory.beta_ready(),
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
+    if caller.is_owner:
+        view["approval_delegation"] = factory.uses_sql_sharing()
+        view["approval_label_filters"] = True
+    return view
 
 
 def gate(
@@ -416,8 +421,16 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
         def listing() -> dict[str, Any]:
             page = factory.project_grants(caller.project, after=after, limit=limit)
+            provider = request.app.state.project_access_provider
+            # Unwrapped providers retain the existing three-level offering.
+            levels = (
+                provider.grantable_levels(caller.project, actor=caller.user_id)
+                if isinstance(provider, SharingPolicyProvider)
+                else SHARE_LEVEL_NAMES
+            )
             return {
                 "object": "list",
+                "grantable_levels": [SHARE_LEVEL_NAMES[level] for level in levels],
                 "data": [
                     {
                         "user_id": grant.user_id,

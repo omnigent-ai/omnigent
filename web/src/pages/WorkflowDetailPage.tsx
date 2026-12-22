@@ -4,6 +4,7 @@
  * workflow is shared with sees it read-only, with Run and Clone, and their own runs.
  */
 
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronDownIcon,
@@ -84,6 +85,7 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const automationsEnabled = useAutomationsEnabled();
   const now = useNow();
   const { data: workflow, isLoading, isError, error, refetch } = useWorkflow(workflowId);
+  useDocumentTitle(joinTitle(workflow?.name, "Workflows"));
   const isDraft = workflow?.is_draft ?? workflow?.steps.length === 0;
   // Load runs in parallel on a cold open, but stop polling when the page can't show them.
   const runs = useWorkflowRuns(isDraft || isError ? "" : workflowId);
