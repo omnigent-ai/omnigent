@@ -62,7 +62,11 @@ pytestmark = pytest.mark.asyncio
     ],
 )
 async def test_hanging_question_delivery_keeps_human_card_and_ingress_live(
-    db_uri: str, source: str, ending: str, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient,
+    db_uri: str,
+    source: str,
+    ending: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
@@ -77,46 +81,66 @@ async def test_hanging_question_delivery_keeps_human_card_and_ingress_live(
     monkeypatch.setattr(common, "_server_runner_router", prior_router)
     gate = asyncio.Event()
     stream_finish = asyncio.Event()
-    async with question_family(db_uri, source, delivery_gate=gate) as family:
+    bound_agent_id = None
+    if source == "claude-sdk" and ending == "human":
+        agent = await create_test_agent(
+            client,
+            "question-family",
+            executor={"type": "omnigent", "config": {"harness": source}},
+        )
+        bound_agent_id = agent["id"]
+    async with question_family(
+        db_uri, source, delivery_gate=gate, bound_agent_id=bound_agent_id
+    ) as family:
         ingress: asyncio.Task[httpx.Response] | asyncio.Task[None] | None = None
         runner: httpx.AsyncClient | None = None
         registration: list[asyncio.Task[None]] = []
         try:
-            if source == "claude-native":
-                ingress, event = await _park_permission_hook_on(
-                    family.client,
-                    family.child_id,
-                    family.parent_id,
-                    payload=_claude_ask_user_question_payload(),
-                )
-            else:
-                event = question_event(source, "Color?", ["Blue"])
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                if source == "claude-native":
+                    ingress, event = await _park_permission_hook_on(
+                        family.client,
+                        family.child_id,
+                        family.parent_id,
+                        payload=_claude_ask_user_question_payload(),
+                    )
+                else:
+                    event = question_event(source, "Color?", ["Blue"])
 
-                class QuestionStream(httpx.AsyncByteStream):
-                    async def __aiter__(self) -> AsyncIterator[bytes]:
-                        yield f"data: {json.dumps(event)}\n\n".encode()
-                        await stream_finish.wait()
-                        if ending == "runner_resolved":
-                            yield (
-                                b'data: {"type":"response.elicitation_resolved",'
-                                b'"elicitation_id":"question"}\n\n'
-                            )
-                            assert registration[0].cancelled()
-                        yield b"data: [DONE]\n\n"
+                    class QuestionStream(httpx.AsyncByteStream):
+                        async def __aiter__(self) -> AsyncIterator[bytes]:
+                            yield f"data: {json.dumps(event)}\n\n".encode()
+                            await stream_finish.wait()
+                            if ending == "runner_resolved":
+                                yield (
+                                    b'data: {"type":"response.elicitation_resolved",'
+                                    b'"elicitation_id":"question"}\n\n'
+                                )
+                                assert registration[0].cancelled()
+                            yield b"data: [DONE]\n\n"
 
-                runner = httpx.AsyncClient(
-                    transport=httpx.MockTransport(
-                        lambda request: httpx.Response(200, stream=QuestionStream())
-                    ),
-                    base_url="http://example.com",
-                )
-                ingress = asyncio.create_task(
-                    _relay_runner_stream_once(family.child_id, runner, family.store)
-                )
-            async with asyncio.timeout(5):
-                await family.delivered.wait()
+                    runner = httpx.AsyncClient(
+                        transport=httpx.MockTransport(
+                            lambda request: httpx.Response(200, stream=QuestionStream())
+                        ),
+                        base_url="http://example.com",
+                    )
+                    ingress = asyncio.create_task(
+                        _relay_runner_stream_once(family.child_id, runner, family.store)
+                    )
+                async with asyncio.timeout(5):
+                    await family.delivered.wait()
             registration = list(_registration_tasks[(family.child_id, event["elicitation_id"])])
             assert len(registration) == 1 and not registration[0].done()
+            if bound_agent_id is not None:
+                session_reads = [
+                    sql
+                    for sql in statements
+                    if "FROM conversations" in sql and "conversations.id =" in sql
+                ]
+                agent_reads = [sql for sql in statements if "FROM agents" in sql]
+                assert len(session_reads) == 2, statements
+                assert len(agent_reads) == 1, statements
             elicitation_id = event["elicitation_id"]
             assert pending_elicitations.lookup(elicitation_id, conversation_id=family.child_id)
             assert pending_elicitations.lookup(elicitation_id, conversation_id=family.parent_id)

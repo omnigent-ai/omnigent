@@ -11442,12 +11442,11 @@ async def _drain_inbox(
             from omnigent.runtime import child_questions_stamp
 
             deadline = payload.get("parent_deadline")
-            if (
-                child_questions_stamp()
-                and isinstance(deadline, (int, float))
-                and deadline > time.time()
-            ):
-                items.append(json.dumps(payload))
+            if isinstance(deadline, (int, float)) and deadline > time.time():
+                if child_questions_stamp():
+                    items.append(json.dumps(payload))
+                else:
+                    retry_payloads.append(payload)
             continue
         evaluation = await _evaluate_subagent_inbox_output(
             payload,

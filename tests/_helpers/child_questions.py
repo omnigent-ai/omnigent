@@ -96,19 +96,22 @@ async def question_family(
     answer_statuses: list[int] | None = None,
     answer_gate: asyncio.Event | None = None,
     parent_answerable_questions: bool = True,
+    bound_agent_id: str | None = None,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
-    agent_id = uuid.uuid4().hex
+    agent_id = bound_agent_id or uuid.uuid4().hex
     parent = store.create_conversation(
-        agent_id=agent_id, harness_override="claude-sdk", runner_id=uuid.uuid4().hex
+        agent_id=agent_id,
+        harness_override=None if bound_agent_id else "claude-sdk",
+        runner_id=uuid.uuid4().hex,
     )
     child = store.create_conversation(
         kind="sub_agent",
         title="worker:question",
         parent_conversation_id=parent.id,
         agent_id=agent_id,
-        harness_override=source,
+        harness_override=None if bound_agent_id else source,
     )
     app = FastAPI()
     app.state.runner_tunnel_tokens = None

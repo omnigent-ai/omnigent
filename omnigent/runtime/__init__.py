@@ -411,7 +411,9 @@ def child_questions_stamp() -> bool:
     from omnigent.server.feature_flags import child_questions_to_parent_stamp
 
     stamp = child_questions_to_parent_stamp()
-    return get_caps().remote_child_questions_available if stamp is None else stamp
+    if stamp is not None:
+        return stamp
+    return getattr(get_caps(), "remote_child_questions_available", False) is True
 
 
 def routing_stamp() -> bool:

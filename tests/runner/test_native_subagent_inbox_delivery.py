@@ -17,10 +17,13 @@ delivery still can't be confirmed on this runner.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -1317,9 +1320,12 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery_state", ["ready", "disabled_during_reload"])
+@pytest.mark.parametrize("delivery_state", ["ready", "disabled_during_reload", "side_chat"])
 async def test_child_question_queues_and_wakes_without_completing_child(
-    _clean_subagent_registry: None, delivery_state: str
+    _clean_subagent_registry: None,
+    delivery_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     import time
     import uuid
@@ -1389,6 +1395,88 @@ async def test_child_question_queues_and_wakes_without_completing_child(
         assert len(notices) == 1
         inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
         assert inbox.qsize() == 1
+        if delivery_state == "side_chat":
+            from omnigent.entities import Conversation
+            from omnigent.harnesses.codex_native import app_server, bridge
+            from omnigent.server import feature_flags
+            from omnigent.server.routes._sessions.common import (
+                _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+            )
+            from omnigent.server.routes._sessions.orchestration import (
+                _forward_codex_side_chat_turn,
+            )
+            from omnigent.server.schemas import SessionEventInput
+            from tests.runner.test_app_sessions_native_events_lifecycle import (
+                _RecordingCodexAppServerClient,
+            )
+
+            side_parent_id = "conv_side_parent"
+            monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+            bridge.write_bridge_state(
+                bridge.bridge_dir_for_bridge_id(side_parent_id),
+                bridge.CodexNativeBridgeState(
+                    session_id=side_parent_id,
+                    socket_path="ws://example.com/app-server",
+                    thread_id="thread_parent",
+                    codex_home=str(tmp_path / "codex-home"),
+                ),
+            )
+            peer = _RecordingCodexAppServerClient("ws://example.com/app-server", "runner")
+            monkeypatch.setattr(app_server, "client_for_transport", lambda *args, **kwargs: peer)
+            monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+            side_child = Conversation(
+                id="conv_side_child",
+                created_at=0,
+                updated_at=0,
+                root_conversation_id=side_parent_id,
+                parent_conversation_id=side_parent_id,
+                labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side"},
+            )
+            side_turn = SessionEventInput(
+                type="message", data={"content": [{"type": "input_text", "text": "Follow up"}]}
+            )
+
+            async def standalone_runner(request: httpx.Request) -> httpx.Response:
+                # The runner process receives only the wire stamp, not the server provider.
+                feature_flags.serve_feature_flags(None)
+                return await client.post(request.url.path, json=json.loads(request.content))
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(standalone_runner), base_url="http://example.com"
+            ) as server_to_runner:
+                for legacy in (False, True, False):
+                    if legacy:
+                        response = await client.post(
+                            f"/v1/sessions/{side_parent_id}/events",
+                            json={
+                                "type": "message",
+                                "content": side_turn.data["content"],
+                                "codex_side_thread_id": "thread_side",
+                            },
+                        )
+                        assert response.status_code == 202, response.text
+                        assert await _drain_inbox(inbox) == "Inbox is empty — no completed tasks."
+                        assert inbox.qsize() == 1
+                    else:
+                        feature_flags.serve_feature_flags(
+                            lambda: feature_flags.FeatureFlags(
+                                enabled_features=frozenset(
+                                    {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+                                )
+                            )
+                        )
+                        await _forward_codex_side_chat_turn(
+                            side_child, side_turn, server_to_runner
+                        )
+                        from omnigent.runner.tool_dispatch import _ungranted_tool_reason
+
+                        assert (
+                            _ungranted_tool_reason(
+                                "sys_session_answer_question", await resolver("parent")
+                            )
+                            is None
+                        )
+                assert [method for method, _ in peer.requests] == ["turn/start"] * 3
         assert "Blue" in await _drain_inbox(inbox)
         assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
         assert entry.status == "running" and not entry.delivered

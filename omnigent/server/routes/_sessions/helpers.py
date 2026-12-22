@@ -2226,6 +2226,7 @@ def _ancestor_session_ids(
     session_id: str,
     *,
     roots: dict[str, str] | None = None,
+    conversations: dict[str, Conversation] | None = None,
 ) -> list[str]:
     """
     Return ancestor session ids for a session, nearest parent first.
@@ -2235,12 +2236,15 @@ def _ancestor_session_ids(
         ``"conv_child123"``.
     :param roots: When given, receives the ``root_conversation_id`` of
         each session the walk reads, keyed by the id it was read under.
+    :param conversations: Receives loaded rows for reuse by the publication's caller.
     :returns: Ancestor ids in parent-to-root order. Empty when the
         session is top-level or missing.
     """
     ancestors: list[str] = []
     seen = {session_id}
     current = conv_store.get_conversation(session_id)
+    if conversations is not None and current is not None:
+        conversations[current.id] = current
     if roots is not None and current is not None:
         roots[session_id] = current.root_conversation_id
     while current is not None and current.parent_conversation_id is not None:
@@ -2250,6 +2254,8 @@ def _ancestor_session_ids(
         ancestors.append(parent_id)
         seen.add(parent_id)
         current = conv_store.get_conversation(parent_id)
+        if conversations is not None and current is not None:
+            conversations[current.id] = current
         if roots is not None and current is not None:
             roots[parent_id] = current.root_conversation_id
     return ancestors
@@ -2264,6 +2270,8 @@ def _publish_elicitation_request_to_ancestors(
     conv_store: ConversationStore,
     session_id: str,
     event: dict[str, Any],
+    *,
+    conversations: dict[str, Conversation] | None = None,
 ) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
@@ -2273,10 +2281,13 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
+    :param conversations: Receives the rows loaded while finding ancestors.
     :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
+    ancestor_ids = _ancestor_session_ids(
+        conv_store, session_id, roots=roots, conversations=conversations
+    )
     # A recorded root lets snapshots of other trees skip a pending session unread.
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
@@ -4326,13 +4337,14 @@ async def _forward_approval_to_runner(
     :param resolved_by: Authenticated user who resolved it, sent beside ``data``
         (which the client supplies) rather than inside it.
     """
+    conversation_arguments = {"conversation": conversation} if conversation is not None else {}
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(
-            session_id, runner_router, for_control=True, conversation=conversation
+            session_id, runner_router, for_control=True, **conversation_arguments
         )
     else:
         runner_client = await _get_runner_client(
-            session_id, runner_router, conversation=conversation
+            session_id, runner_router, **conversation_arguments
         )
     if runner_client is None:
         return

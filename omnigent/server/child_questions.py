@@ -13,7 +13,7 @@ import math
 import secrets
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakSet
@@ -23,7 +23,7 @@ from cachetools import LRUCache
 from pydantic import ValidationError
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import harness_capabilities
 from omnigent.inner.async_utils import track_background_task
@@ -389,6 +389,7 @@ def schedule_child_question(
     runner_router: RunnerRouter | None,
     *,
     ancestor_ids: list[str] | None = None,
+    family: Mapping[str, Conversation] | None = None,
 ) -> asyncio.Task[None] | None:
     """Offer a published question without holding up the human card or relay."""
     if source is None or not child_questions_enabled():
@@ -400,7 +401,13 @@ def schedule_child_question(
         return None
     task = asyncio.create_task(
         register_child_question(
-            session_id, event, source, store, runner_router, ancestor_ids=ancestor_ids
+            session_id,
+            event,
+            source,
+            store,
+            runner_router,
+            ancestor_ids=ancestor_ids,
+            family=family,
         ),
         name=f"child-question-{session_id}",
     )
@@ -432,6 +439,7 @@ async def register_child_question(
     runner_router: RunnerRouter | None,
     *,
     ancestor_ids: list[str] | None = None,
+    family: Mapping[str, Conversation] | None = None,
 ) -> None:
     """Offer an original question once, gating all added work before any I/O."""
     if source is None or not child_questions_enabled():
@@ -467,19 +475,40 @@ async def register_child_question(
     from omnigent.server.routes._sessions.orchestration import _get_runner_client
 
     def read_family() -> Any:
-        child = store.get_conversation(session_id, label_keys=())
+        child = (
+            family.get(session_id)
+            if family is not None
+            else store.get_conversation(session_id, label_keys=())
+        )
         if child is None or child.parent_conversation_id is None:
             return None
-        parent = store.get_conversation(child.parent_conversation_id, label_keys=())
+        parent = (
+            family.get(child.parent_conversation_id)
+            if family is not None
+            else store.get_conversation(child.parent_conversation_id, label_keys=())
+        )
         if (
             parent is None
             or parent.agent_id is None
             or child.root_conversation_id != parent.root_conversation_id
         ):
             return None
+        from omnigent.runtime._globals import _agent_store
+
+        agents_by_id: dict[str, Agent] = {}
+        agent_ids = {
+            conversation.agent_id
+            for conversation in (child, parent)
+            if not conversation.harness_override and conversation.agent_id is not None
+        }
+        if _agent_store is not None:
+            for agent_id in agent_ids:
+                agent = _agent_store.get(agent_id)
+                if agent is not None:
+                    agents_by_id[agent_id] = agent
         capabilities = harness_capabilities()
-        child_harness = _resolve_harness(child)
-        parent_harness = _resolve_harness(parent)
+        child_harness = _resolve_harness(child, agents_by_id=agents_by_id)
+        parent_harness = _resolve_harness(parent, agents_by_id=agents_by_id)
         if child_harness != source:
             return None
         for harness in (child_harness, parent_harness):

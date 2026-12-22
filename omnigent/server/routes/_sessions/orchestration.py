@@ -732,11 +732,13 @@ async def _publish_and_wait_for_harness_elicitation(
         session_stream.publish(session_id, event_payload)
         published_request = True
         if conversation_store is not None:
+            family: dict[str, Conversation] = {}
             ancestor_ids = await asyncio.to_thread(
                 _publish_elicitation_request_to_ancestors,
                 conversation_store,
                 session_id,
                 event_payload,
+                conversations=family,
             )
             from omnigent.server.child_questions import schedule_child_question
 
@@ -747,6 +749,7 @@ async def _publish_and_wait_for_harness_elicitation(
                 conversation_store,
                 get_server_runner_router(),
                 ancestor_ids=ancestor_ids,
+                family=family,
             )
         # A retry joined to this prompt keeps the wait open after this
         # request's own client leaves (see _join_parked_harness_elicitation).
@@ -10761,6 +10764,7 @@ async def _forward_codex_side_chat_turn(
         f"/v1/sessions/{url_component(parent_id)}/events",
         json={
             "type": "message",
+            **child_questions_turn_flag(),
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
@@ -13125,11 +13129,13 @@ async def _relay_runner_stream_once(
                         # Only the server's ancestor mirrors may name a resolve target.
                         event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
+                        family = {}
                         ancestor_ids = await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
                             conversation_store,
                             session_id,
                             event,
+                            conversations=family,
                         )
                         from omnigent.server.child_questions import schedule_child_question
 
@@ -13140,6 +13146,7 @@ async def _relay_runner_stream_once(
                             conversation_store,
                             get_server_runner_router(),
                             ancestor_ids=ancestor_ids,
+                            family=family,
                         )
                         if registration_task is not None:
                             registration_tasks.add(registration_task)
