@@ -473,7 +473,7 @@ describe("FilesPageViewer", () => {
     expect(screen.getByTestId("editor")).toBe(editor);
   });
 
-  it("keeps a comment being typed when a mark is clicked", async () => {
+  it("keeps a comment being typed from a mark or list click, until the comments hide", async () => {
     sessionComments.data = [
       {
         id: "open",
@@ -506,8 +506,52 @@ describe("FilesPageViewer", () => {
         anchor_content: "a",
       }),
     );
+    await userEvent.click(within(screen.getByTestId("comments-panel")).getByText("Rename"));
     expect(onOpenComment).not.toHaveBeenCalled();
     expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+    // Hiding the comments drops the draft, so a mark opens its thread again.
+    await userEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 6,
+        end_index: 7,
+        anchor_content: "a",
+      }),
+    );
+    expect(onOpenComment).toHaveBeenCalledWith("open");
+  });
+
+  it("moves a new comment's selection with saved edits, or drops it when its words go", () => {
+    vi.mocked(toast.error).mockClear();
+    const { rerender, onClose } = renderViewer("src/app.ts", {
+      data: file("src/app.ts", "const a = 1;\n"),
+    });
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "const",
+      }),
+    );
+    const saved = (text: string) => {
+      vi.mocked(useFileContent).mockReturnValue({
+        isFetching: false,
+        data: file("src/app.ts", text),
+      } as FileResult);
+      rerender(
+        <FilesPageViewer conversationId="conv_1" path="src/app.ts" active onClose={onClose} />,
+      );
+    };
+    saved("// x\nconst a = 1;\n");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual({
+      start_index: 5,
+      end_index: 10,
+      anchor_content: "const",
+    });
+    saved("let a = 1;\n");
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(toast.error).toHaveBeenCalledTimes(1);
   });
 
   it("toggles the file's comments beside the editor from the toolbar", async () => {

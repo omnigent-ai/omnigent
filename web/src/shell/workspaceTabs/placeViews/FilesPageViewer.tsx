@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 
 import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { Button } from "@/components/ui/button";
@@ -47,7 +48,9 @@ import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
 import {
+  COMMENT_SELECTION_MOVED,
   type CommentSelectionRequest,
+  resolveCommentSelection,
   useCommentSelectionRequest,
 } from "@/shell/commentSelectionHandoff";
 import { CommentsPanel } from "@/shell/CommentsPanel";
@@ -386,6 +389,28 @@ function TextFile({
     [onCommentsOpenChange],
   );
   useCommentSelectionRequest(commentSelection, path, settled ? content : null, startComment);
+  // Saved edits can move the words a new comment is on: it follows them, or is dropped.
+  const selectionText = useRef(content);
+  useEffect(() => {
+    const previous = selectionText.current;
+    selectionText.current = content;
+    if (previous === content || !selection) return;
+    const outcome = resolveCommentSelection(
+      { id: "", path, ...selection, text: previous },
+      content,
+    );
+    if (outcome.kind === "apply") setSelection(outcome.selection);
+    else {
+      toast.error(COMMENT_SELECTION_MOVED);
+      setSelection(null);
+    }
+  }, [content, path, selection]);
+  // Hiding the comments drops the one being written, and the selection it was on.
+  useEffect(() => {
+    if (commentsOpen) return;
+    pendingBodyRef.current = "";
+    setSelection(null);
+  }, [commentsOpen]);
   const commentOptions = useMemo(
     () => ({
       comments,
@@ -446,8 +471,11 @@ function TextFile({
             commentsLoaded={fileComments.loaded}
             selection={selection}
             onCommentAdded={() => setSelection(null)}
+            onOpenComment={(id) => {
+              // As with a mark, leaving for a thread would drop a comment being typed.
+              if (!pendingBodyRef.current.trim()) onOpenComment?.(id);
+            }}
             pendingBodyRef={pendingBodyRef}
-            onOpenComment={onOpenComment}
             canEdit={canEdit}
           />
         )}
