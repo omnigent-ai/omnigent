@@ -228,6 +228,31 @@ def _inode_identity(path: Path) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
+def _scan_root_spellings(resolved: Path, root: Path) -> list[Path]:
+    """The ancestors of *resolved* that name *root*, by spelling or by inode.
+
+    A case variant of *root* on a case-insensitive volume names the same
+    directory without matching it lexically, so a parent with the root's
+    ``(st_dev, st_ino)`` counts too.
+
+    :param resolved: The download's resolved absolute path.
+    :param root: A root the backend walks, as granted or resolved.
+    """
+    spellings = [
+        base
+        for base in dict.fromkeys((root, root.resolve(strict=False)))
+        if resolved.is_relative_to(base)
+    ]
+    root_identity = _inode_identity(root)
+    if root_identity is not None:
+        spellings += [
+            parent
+            for parent in resolved.parents
+            if parent not in spellings and _inode_identity(parent) == root_identity
+        ]
+    return spellings
+
+
 def _hidden_under_scan_root(
     resolved: Path, root: Path, allow_hidden: set[str], *, recursive: bool
 ) -> bool:
@@ -245,11 +270,8 @@ def _hidden_under_scan_root(
     :param recursive: Whether the scan walks below the first level.
     :returns: ``True`` when the scan of *root* masks the path.
     """
-    for base in dict.fromkeys((root, root.resolve(strict=False))):
-        try:
-            parts = resolved.relative_to(base).parts
-        except ValueError:
-            continue
+    for base in _scan_root_spellings(resolved, root):
+        parts = resolved.relative_to(base).parts
         scanned = parts if recursive else parts[:1]
         for index, part in enumerate(scanned):
             if not part.startswith("."):
