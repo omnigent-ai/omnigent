@@ -2651,6 +2651,17 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().claudePermissionMode).toBe("auto");
     });
 
+    it("hides the picker when the live mode is reported unknown", () => {
+      // The unreadable-footer debounce maps to the state a reload shows.
+      useChatStore.setState({ conversationId: "conv_abc", claudePermissionMode: "auto" });
+      handleSessionEvent({
+        type: "session_permission_mode",
+        conversationId: "conv_abc",
+        permissionMode: "unknown",
+      });
+      expect(useChatStore.getState().claudePermissionMode).toBe("");
+    });
+
     it("ignores a permission-mode event from a different session", () => {
       // A late frame from an aborted stream must not retarget the open chat.
       useChatStore.setState({ conversationId: "conv_open", claudePermissionMode: "default" });

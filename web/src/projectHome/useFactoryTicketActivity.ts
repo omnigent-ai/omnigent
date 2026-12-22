@@ -111,16 +111,23 @@ function cachedWindowKey(
 /** The events the ticket's timeline has loaded, oldest first, read from its cache with no request. */
 export function useLoadedTicketEvents(projectId: string, ticketId: string): readonly TicketEvent[] {
   const client = useQueryClient();
+  const eventsPrefix = useMemo(
+    () => [...factoryKeys.ticket(projectId, ticketId), "events"],
+    [projectId, ticketId],
+  );
   const subscribe = useCallback(
-    (onChange: () => void) => client.getQueryCache().subscribe(onChange),
-    [client],
+    (onChange: () => void) =>
+      client.getQueryCache().subscribe((event) => {
+        if (eventsPrefix.every((part, index) => event.query.queryKey[index] === part)) onChange();
+      }),
+    [client, eventsPrefix],
   );
   const readCachedPages = useMemo(() => {
     let previous: (ActivityData | WindowData)[] = [];
     return () => {
       const next = client
         .getQueryCache()
-        .findAll({ queryKey: [...factoryKeys.ticket(projectId, ticketId), "events"] })
+        .findAll({ queryKey: eventsPrefix })
         .flatMap((query) => {
           const data = query.state.data as ActivityData | WindowData | undefined;
           return data ? [data] : [];
@@ -130,7 +137,7 @@ export function useLoadedTicketEvents(projectId: string, ticketId: string): read
         previous = next;
       return previous;
     };
-  }, [client, projectId, ticketId]);
+  }, [client, eventsPrefix]);
   const cachedPages = useSyncExternalStore(subscribe, readCachedPages);
   return useMemo(() => {
     const merged = new Map<number, TicketEvent>();
@@ -221,23 +228,29 @@ export function useFactoryTicketActivity(
           (!incremental && !cachedWindow.pages.some((page) => page.sinceSupported))
         )
           return recoverLegacy();
-        const fresh = await listTicketEvents(projectId, ticketId, null, false, boundary);
-        if (
-          fresh.data.some((event) => event.position <= boundary) ||
-          (fresh.data.length === 0 && fresh.next_cursor !== null)
-        )
-          return recoverLegacy();
         const merged = new Map(cachedPage.data.map((event) => [event.position, event]));
-        for (const event of fresh.data)
-          if (event.position > boundary) merged.set(event.position, event);
-        return {
-          ...cachedPage,
-          data: [...merged.values()].sort((left, right) => left.position - right.position),
-          ...(cachedPage.newestFirst
-            ? { newerCursor: fresh.next_cursor }
-            : { next_cursor: fresh.next_cursor }),
-          atNewest: fresh.next_cursor === null,
+        const readNewer = async (after: string | null, remaining: number): Promise<WindowPage> => {
+          const fresh = await listTicketEvents(projectId, ticketId, after, false, boundary);
+          if (
+            fresh.data.some((event) => event.position <= boundary) ||
+            (fresh.data.length === 0 && fresh.next_cursor !== null) ||
+            (fresh.next_cursor !== null && fresh.next_cursor === after)
+          )
+            return recoverLegacy();
+          for (const event of fresh.data)
+            if (event.position > boundary) merged.set(event.position, event);
+          if (fresh.next_cursor !== null && remaining > 1)
+            return readNewer(fresh.next_cursor, remaining - 1);
+          return {
+            ...cachedPage,
+            data: [...merged.values()].sort((left, right) => left.position - right.position),
+            ...(cachedPage.newestFirst
+              ? { newerCursor: fresh.next_cursor }
+              : { next_cursor: fresh.next_cursor }),
+            atNewest: fresh.next_cursor === null,
+          };
         };
+        return readNewer(null, 4);
       }
       const page = await listTicketEvents(
         projectId,

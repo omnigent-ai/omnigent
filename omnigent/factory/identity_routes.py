@@ -196,7 +196,7 @@ def _include_active_sessions(
         row["active_session"] = (
             {
                 "id": session.id,
-                "title": title_without_closed_marker(session.title),
+                "title": title_without_closed_marker(session.title, conversation_id=session.id),
                 "state": _agent_state(session, now),
                 "pending_elicitations_count": session.pending_elicitation_count or 0,
                 "blocked_on": session.blocked_on,
@@ -272,7 +272,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     and session.project_id == caller.project.id
                     and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
                 ):
-                    stopped = session.archived or is_session_closed(session.labels, session.title)
+                    stopped = session.archived or is_session_closed(
+                        session.labels, session.title, conversation_id=session.id
+                    )
                     if stopped:
                         item["active_session_id"] = None
                     if caller.level >= LEVEL_MANAGE:

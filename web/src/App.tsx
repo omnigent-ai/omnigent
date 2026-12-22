@@ -10,6 +10,7 @@ import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useFallbackDocumentTitle } from "@/lib/documentTitle";
 import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
@@ -472,6 +473,7 @@ function AppRoutes({ basename }: AppProps) {
 
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
+  useFallbackDocumentTitle();
   return (
     <ChunkLoadErrorBoundary>
       <RenderErrorBoundary name="this page" resetKey={pathname}>

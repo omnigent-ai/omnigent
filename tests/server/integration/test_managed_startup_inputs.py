@@ -1956,7 +1956,7 @@ async def test_input_saved_while_startup_finishes_is_still_delivered(
     assert conv is not None and conv.labels[STARTUP_LABEL] == "ready"
     delivered: list[str] = []
 
-    async def deliver(_app: Any, _session_id: str, item: Any) -> None:
+    async def deliver(_app: Any, _session_id: str, item: Any, **_: Any) -> None:
         delivered.append(item.id)
 
     monkeypatch.setattr(startup, "_deliver", deliver)
