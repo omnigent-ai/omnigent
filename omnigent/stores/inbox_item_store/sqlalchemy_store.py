@@ -457,13 +457,9 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 if row.status in open_codes and (agent_id is None or row.agent_id == agent_id)
             ]
             if ids:
-                # One UPDATE for the whole batch: each item keeps the feedback
-                # it already carried (the dismissal envelope preserves the
-                # stored text) via a CASE on the bounded page's ids.
+                # One UPDATE per batch; CASE preserves feedback using the
+                # column's envelope type.
                 resolved_at = now if now is not None else now_epoch()
-                # The dismissal envelopes bind through the resolution
-                # column's envelope type, so the CASE values pass through the
-                # same encoding as a single-item write.
                 resolution_type = SqlInboxItem.__table__.c.resolution.type
                 whens = [
                     (
@@ -494,10 +490,8 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     )
                     .execution_options(synchronize_session=False)
                 )
-            # The cursor advances over every scanned row, closed rows
-            # included, so a sparse page just costs more batches. When the
-            # walk starts at the newest, the page's top row is the pass's
-            # first position: the caller bounds its top-up walk with it.
+            # Advance over closed rows too; first_cursor records the top of
+            # a fresh walk.
             next_cursor = (batch[-1].created_at, batch[-1].id) if len(scanned) > limit else None
             first_cursor = (
                 (scanned[0].created_at, scanned[0].id) if after is None and scanned else None

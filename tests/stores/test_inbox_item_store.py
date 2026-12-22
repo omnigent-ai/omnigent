@@ -531,6 +531,23 @@ def test_dismiss_batch_newer_than_bounds_and_first_cursor(
     got = store.get(items[1].id, "alice")
     assert got is not None and got.status == "unread"
 
+    # A continuation page carries both bounds: only the rows strictly older
+    # than `after` and strictly newer than `newer_than` are covered, and a
+    # resumed walk reports no first_cursor.
+    for item in items:
+        store.update(item.id, "alice", status="unread", resolution="none", now=400)
+    combined = store.mark_read_batch(
+        "alice",
+        agent_id=agent,
+        after=(items[2].created_at, items[2].id),
+        limit=10,
+        dismiss=True,
+        newer_than=(items[0].created_at, items[0].id),
+    )
+    assert combined.ids == [items[1].id]
+    assert combined.next_cursor is None
+    assert combined.first_cursor is None
+
 
 def test_update_records_the_answer_and_when_it_was_given(
     store: SqlAlchemyInboxItemStore,
@@ -663,53 +680,43 @@ def test_mysql_deep_pages_seek_to_the_cursor(
 
 
 @_ITEMS_PER_SECOND
-def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
-    store: SqlAlchemyInboxItemStore, per_second: int
+@pytest.mark.parametrize(
+    ("dismiss", "newer_than_index"),
+    [(False, None), (True, None), (True, 4995)],
+    ids=["mark-read", "dismiss", "dismiss-bounded"],
+)
+def test_mysql_sparse_agent_batch_reads_one_bounded_page(
+    store: SqlAlchemyInboxItemStore,
+    per_second: int,
+    dismiss: bool,
+    newer_than_index: int | None,
 ) -> None:
     if store._engine.dialect.name != "mysql":
         pytest.skip("MySQL execution-plan regression")
     _seed_mysql_plan_rows(store, per_second=per_second)
+    if dismiss:
+        # Close a slice of the cursor's neighbourhood, so the dismiss walk
+        # must skip closed rows between open ones.
+        from omnigent.db.db_models import SqlInboxItem
+        from omnigent.db.enum_codecs import encode_inbox_item_status
 
-    # No seeded row belongs to agent b, so the batch matches nothing and
-    # must still stop after one batch of the owner's unread range.
-    batch, plans = _explained_reads(
-        store,
-        partial(
-            store.mark_read_batch,
-            "plan-owner",
-            agent_id="b" * 32,
-            after=(5005 // per_second, f"{5005:032x}"),
-            limit=50,
-        ),
-    )
-    assert batch.ids == [] and batch.next_cursor is not None
-    _assert_one_bounded_read(plans)
-
-
-@_ITEMS_PER_SECOND
-def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
-    store: SqlAlchemyInboxItemStore, per_second: int
-) -> None:
-    if store._engine.dialect.name != "mysql":
-        pytest.skip("MySQL execution-plan regression")
-    _seed_mysql_plan_rows(store, per_second=per_second)
-
-    # Close a slice of the cursor's neighbourhood, so the dismiss walk must
-    # skip closed rows between open ones.
-    from omnigent.db.db_models import SqlInboxItem
-    from omnigent.db.enum_codecs import encode_inbox_item_status
-
-    closed_ids = [f"{index:032x}" for index in range(5000, 5004)]
-    with store._engine.begin() as connection:
-        for item_id in closed_ids:
-            connection.execute(
-                SqlInboxItem.__table__.update()
-                .where(SqlInboxItem.id == item_id)
-                .values(status=encode_inbox_item_status("dismissed"), resolution=None)
-            )
+        closed_ids = [f"{index:032x}" for index in range(5000, 5004)]
+        with store._engine.begin() as connection:
+            for item_id in closed_ids:
+                connection.execute(
+                    SqlInboxItem.__table__.update()
+                    .where(SqlInboxItem.id == item_id)
+                    .values(status=encode_inbox_item_status("dismissed"), resolution=None)
+                )
 
     # No seeded row belongs to agent b, so the batch matches nothing and must
-    # still stop after one bounded read of the owner's creation range.
+    # still stop after one bounded read of the owner's range; the bounded
+    # case covers the combined after + newer_than slice in one read.
+    newer_than = (
+        (newer_than_index // per_second, f"{newer_than_index:032x}")
+        if newer_than_index is not None
+        else None
+    )
     batch, plans = _explained_reads(
         store,
         partial(
@@ -718,10 +725,13 @@ def test_mysql_dismiss_batch_reads_one_bounded_page_per_status(
             agent_id="b" * 32,
             after=(5005 // per_second, f"{5005:032x}"),
             limit=50,
-            dismiss=True,
+            dismiss=dismiss,
+            newer_than=newer_than,
         ),
     )
-    assert batch.ids == [] and batch.next_cursor is not None
+    assert batch.ids == []
+    if newer_than_index is None:
+        assert batch.next_cursor is not None
     # One bounded read over the immutable owner/creation index: a sparse page
     # costs more batches, never a longer scan.
     assert len(plans) == 1, plans

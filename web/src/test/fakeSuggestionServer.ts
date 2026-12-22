@@ -88,7 +88,7 @@ export function fakeSuggestionServer(
       data: data.map(wireItem),
       next_cursor: nextCursor,
       unread_count: Math.min(unreadTotal(), 100),
-      unread_count_capped: false,
+      unread_count_capped: unreadTotal() >= 100,
     });
   };
 
@@ -114,7 +114,7 @@ export function fakeSuggestionServer(
     return respond({
       ...wireItem(record),
       unread_count: Math.min(unreadTotal(), 100),
-      unread_count_capped: false,
+      unread_count_capped: unreadTotal() >= 100,
     });
   };
 
@@ -131,42 +131,34 @@ export function fakeSuggestionServer(
     const all = ordered();
     const after = typeof body.after === "string" ? body.after : null;
     const newerThan = typeof body.newer_than === "string" ? body.newer_than : null;
+    // Dismiss scans the bounded history range; mark-read scans unread rows.
     // Both bounds are positions in the immutable newest-first ordering: the
     // walk covers rows strictly older than the `after` cursor and strictly
-    // newer than the `newer_than` bound, then limits. The status predicate
-    // matches production: mark-read's SQL filters unread rows in, and the
-    // dismiss walk filters open rows in Python after the read.
+    // newer than the `newer_than` bound, then limits. The dismiss walk
+    // advances over closed rows too, so a sparse page costs more batches.
     const begin = cursorStart(after, all);
     const endExclusive = newerThan !== null ? cursorStart(newerThan, all) - 1 : all.length;
-    // Mark-read's SQL filters unread rows in; the dismiss walk scans every
-    // row in the keyset range (closed included — the cursor advances over
-    // closed rows too, so a sparse page costs more batches) and filters
-    // open rows in Python after the read.
-    const candidates =
-      dismiss || after === null
-        ? all.slice(begin, endExclusive)
-        : all.slice(begin, endExclusive).filter((record) => record.status === "unread");
+    const candidates = dismiss
+      ? all.slice(begin, endExclusive)
+      : all.slice(begin, endExclusive).filter((record) => record.status === "unread");
     const rows = candidates.slice(0, markReadLimit + 1);
     const read = rows.slice(0, markReadLimit);
     const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
-    const ids = read
-      .filter(
-        (record) =>
-          ["unread", "read"].includes(record.status) &&
-          (agentId === null || record.agentId === agentId),
-      )
-      .map((record) => record.id);
-    for (const id of ids) {
-      const record = state.get(id);
+    const ids: string[] = [];
+    for (const record of read) {
       // The write re-checks each item's status: an item resolved meanwhile
-      // keeps its resolution.
-      if (record === undefined || !["unread", "read"].includes(record.status)) continue;
+      // keeps its resolution, and only changed ids are reported.
+      if (!["unread", "read"].includes(record.status)) continue;
+      if (agentId !== null && record.agentId !== agentId) continue;
       if (dismiss) {
         record.status = "dismissed";
         record.resolution = "not_now";
       } else if (record.status === "unread") {
         record.status = "read";
+      } else {
+        continue;
       }
+      ids.push(record.id);
     }
     const nextCursor = rows.length > markReadLimit ? cursorKey(read[read.length - 1]) : null;
     // Production sets first_cursor only on a dismiss walk that starts at

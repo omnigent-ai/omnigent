@@ -137,6 +137,19 @@ describe("reconcileSuggestion", () => {
     expect(next[0].unreadCount).toBe(0);
   });
 
+  it("leaves a capped count as the server sent it", () => {
+    // The server stops counting at its cap; an optimistic read must not turn
+    // "100+" into a smaller exact number.
+    const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
+    const next = reconcileSuggestion(capped, {
+      item: item({ id: "a", status: "dismissed" }),
+      unreadCount: 100,
+      unreadCountCapped: true,
+    });
+    expect(next[0]).toMatchObject({ unreadCount: 100, unreadCountCapped: true });
+    expect(next[0].data).toEqual([]);
+  });
+
   it("drops a resolved item, and sets the total even where the cache lacks the item", () => {
     const pages = [page([item({ id: "a" })])];
     expect(

@@ -373,10 +373,7 @@ export function InboxPage() {
   // Tabs stay switchable while a click is still marking, but Awaiting response
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
-  /** Report the stopped-partway toast only when work remains in scope:
-      the run's post-refetch cache still holds open suggestions for the tab
-      (or a next page, outside the advisor filter). Remaining history is not
-      remaining work. */
+  /** Refetch before reporting remaining partial work in the current scope. */
   const reportStoppedPartway = async () => {
     await queryClient.refetchQueries({
       queryKey: [PROACTIVE_INBOX_QUERY_ROOT],

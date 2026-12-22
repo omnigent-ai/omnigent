@@ -995,7 +995,8 @@ async def test_mark_read_dismisses_open_items_only_when_asked(
         )
     ).json()
     assert bounded["marked_ids"] == [newest["id"]]
-    assert bounded["first_cursor"] is not None
+    # The bounded walk's own top is the newest row it scanned: the reopened item.
+    assert bounded["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
 
     # Malformed cursors are rejected for both bounds.
     assert (
@@ -1021,56 +1022,6 @@ async def test_mark_read_dismisses_open_items_only_when_asked(
     assert plain["marked_ids"] == [again]
     [persisted] = (await client.get("/v1/inbox/items", params={"status": "read"})).json()["data"]
     assert persisted["id"] == again
-
-
-async def test_mark_read_newer_than_bounds_and_first_cursor(
-    client: httpx.AsyncClient, stores: SimpleNamespace
-) -> None:
-    headers = _from(_session(stores))
-    items = [
-        (await client.post("/v1/inbox/items", json=_body(topic=f"nt{n}"), headers=headers)).json()[
-            "item"
-        ]
-        for n in range(3)
-    ]
-
-    # The walk starts at the newest: the reply names it as the pass's first
-    # position.
-    first = (
-        await client.post("/v1/inbox/items/mark-read", json={"dismiss": True}, headers=headers)
-    ).json()
-    assert sorted(first["marked_ids"]) == sorted(entry["id"] for entry in items)
-    assert first["next_cursor"] is None
-    newest = max(items, key=lambda entry: (entry["created_at"], entry["id"]))
-    assert first["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
-
-    # Reopen the newest item (resolution "none" reopens a resolved item to
-    # read), then bound a walk at the second-newest item's key: it covers
-    # only the rows strictly newer than that key that are still open — the
-    # reopened item — leaving the bound row and the dismissed originals
-    # untouched.
-    reopened = await client.patch(f"/v1/inbox/items/{newest['id']}", json={"resolution": "none"})
-    assert reopened.json()["status"] == "read"
-    listed = (await client.get("/v1/inbox/items", headers=headers)).json()["data"]
-    second_newest = sorted((entry["created_at"], entry["id"]) for entry in listed)[-2]
-    bounded = (
-        await client.post(
-            "/v1/inbox/items/mark-read",
-            json={"dismiss": True, "newer_than": f"{second_newest[0]}:{second_newest[1]}"},
-            headers=headers,
-        )
-    ).json()
-    assert bounded["marked_ids"] == [newest["id"]]
-    # The bounded walk's own top: the newest scanned row (the reopened item).
-    assert bounded["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
-
-    # The bound row and the dismissed originals keep their state; the
-    # reopened item was closed by the bounded walk with the no-reason
-    # dismissal.
-    dismissed = (
-        await client.get("/v1/inbox/items", params={"status": "dismissed"}, headers=headers)
-    ).json()["data"]
-    assert sorted(entry["id"] for entry in dismissed) == sorted(entry["id"] for entry in items)
 
 
 async def test_telemetry_failure_does_not_change_successful_writes(

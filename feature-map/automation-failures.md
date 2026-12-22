@@ -29,15 +29,16 @@ and Kanban card instead.
   failed item, then choose Open automation or Mark as read. Agent-posted
   suggestion items offer a split Dismiss control: **Dismiss** closes the item
   right away, and **More dismiss options** opens a menu of dismissal reasons.
-  These items appear in
+  These automation-failure suggestions appear in
   All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.
-- **Inbox header:** on All, Mark all as read dismisses every listed
-  failure along with the tab's other unread items. Agent-posted suggestions
-  the server can dismiss in batches are closed too — unread and read-but-open
-  alike, and they leave the list; on older servers the unread ones are marked
-  read and stay listed.
+- **Inbox header:** Mark all as read sits on the All tab and, on the Omni
+  Advisor tab, works on that agent's suggestions only. On All it dismisses
+  every listed failure along with the tab's other unread items. Agent-posted
+  suggestions the server can dismiss in batches are closed too — unread and
+  read-but-open alike, and they leave the list; on older servers the unread
+  ones are marked read and stay listed.
 - **Command palette:** open Search or press Cmd+K (Mac) / Ctrl+K (Linux/Windows),
   then choose Go to Inbox or Go to Automations.
 - **Narrow screens / embedded UI:** the same Automations and Inbox pages are

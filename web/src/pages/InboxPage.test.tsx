@@ -1816,6 +1816,8 @@ describe("InboxPage mark all as read", () => {
     };
   }
 
+  type FakeServer = ReturnType<typeof fakeSuggestionServer>;
+
   /** Render on a fake suggestion server with the given server capabilities.
    *  Call `useRealProactiveInbox()` first: the journeys run the real hook. */
   function renderWithSuggestions(
@@ -1960,7 +1962,12 @@ describe("InboxPage mark all as read", () => {
       identityModule.authenticatedFetch,
     );
     fake.rejectDismissBatch();
-    renderPage(undefined, false, {}, { inbox_items_available: true, inbox_dismiss_all: true });
+    renderPage(
+      undefined,
+      false,
+      {},
+      { inbox_items_available: true, inbox_dismiss_all: true, inbox_mark_all_read: true },
+    );
     await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
@@ -1978,34 +1985,110 @@ describe("InboxPage mark all as read", () => {
     // Items are read (fallback), not dismissed.
     expect(fake.state.get("sug_open")).toMatchObject({ status: "read" });
     expect(fake.state.get("sug_second")).toMatchObject({ status: "read" });
+
+    // A later click stays downgraded: with a new unread item posted, it never
+    // retries the dismissal field.
+    fake.state.set("sug_third", {
+      ...suggestionItem({ id: "sug_third" }),
+      createdAt: 2,
+    });
+    // The hook refetches on window focus; the fresh list shows the new item.
+    fireEvent(window, new Event("focus"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    await waitFor(() =>
+      expect(fake.requests.filter((request) => request.url.endsWith("/mark-read"))).toHaveLength(3),
+    );
+    const laterBatch = fake.requests.filter((request) => request.url.endsWith("/mark-read"))[2];
+    expect(laterBatch?.body).toEqual({});
+    expect(fake.state.get("sug_third")).toMatchObject({ status: "read" });
   });
 
-  it("marks the listed suggestions read one at a time on an older server", async () => {
-    // WHY: the per-item fallback covers the loaded page and the unloaded
-    // pages alike; only read marks go out, and cards stay visible.
-    useRealProactiveInbox();
-    const fake = renderWithSuggestions(
-      [
+  // The per-item fallback on an older server: every journey pages through the
+  // unloaded rows, only read marks go out, and cards stay visible.
+  const legacyPerPageCases = [
+    {
+      name: "marks every listed and unloaded suggestion read",
+      records: [
         suggestionItem({ id: "sug_new", createdAt: 3 }),
         suggestionItem({ id: "sug_older", createdAt: 2 }),
         suggestionItem({ id: "sug_oldest", createdAt: 1 }),
       ],
-      {},
-      { pageSize: 1 },
-    );
-    await screen.findAllByTestId("inbox-suggestion");
-
+      options: { pageSize: 1 },
+      async arm() {},
+      toast: null as string[] | null,
+      async assert(fake: FakeServer, toasts: string[]) {
+        await waitFor(() => expect(fake.patches).toHaveLength(3));
+        expect(fake.patches.every((patch) => patch.body.status === "read")).toBe(true);
+        expect(fake.patches.map((patch) => patch.id)).toEqual([
+          "sug_new",
+          "sug_older",
+          "sug_oldest",
+        ]);
+        expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1);
+        for (const id of ["sug_new", "sug_older", "sug_oldest"]) {
+          expect(fake.state.get(id)).toMatchObject({ status: "read" });
+        }
+        expect(toasts).toEqual([]);
+      },
+    },
+    {
+      name: "still marks the loaded suggestions when listing the rest fails",
+      records: [
+        suggestionItem({ id: "sug_loaded", createdAt: 2 }),
+        suggestionItem({ id: "sug_rest", createdAt: 1 }),
+      ],
+      options: { pageSize: 1 },
+      async arm(fake: FakeServer) {
+        // Hold the walk's own list request and fail it while it is held.
+        fake.holdNextList();
+      },
+      toast: ["Couldn’t load every unread suggestion, so some are still unread. Try again."],
+      async assert(fake: FakeServer, toasts: string[]) {
+        await waitFor(() => expect(fake.heldListCount).toBe(1));
+        fake.failures.list = 1;
+        fake.releaseHeldLists();
+        await waitFor(() => expect(toasts).toHaveLength(1));
+        expect(fake.patches).toEqual([{ id: "sug_loaded", body: { status: "read" } }]);
+        expect(fake.state.get("sug_rest")).toMatchObject({ status: "unread" });
+      },
+    },
+    {
+      name: "says when listing stops at the page cap",
+      records: Array.from({ length: 25 }, (_, index) =>
+        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
+      ),
+      options: { pageSize: 1 },
+      async arm() {},
+      toast: [
+        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
+      ],
+      async assert(fake: FakeServer, toasts: string[]) {
+        await waitFor(() => expect(toasts).toHaveLength(1));
+        expect(fake.patches).toHaveLength(20);
+        for (let index = 21; index <= 25; index += 1) {
+          expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
+        }
+      },
+    },
+  ];
+  it.each(legacyPerPageCases)("$name on an older server", async (scenario) => {
+    // WHY: the per-item fallback covers the loaded page and the unloaded
+    // pages alike, keeps cards visible, and reports what stopped it.
+    useRealProactiveInbox();
+    const toasts = toastRecorder() as string[];
+    const fake = renderWithSuggestions(scenario.records, {}, scenario.options);
+    await screen.findByTestId("inbox-suggestion");
+    await scenario.arm(fake);
     fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    await waitFor(() => expect(fake.patches).toHaveLength(3));
-    expect(fake.patches.every((patch) => patch.body.status === "read")).toBe(true);
-    expect(fake.patches.map((patch) => patch.id)).toEqual(["sug_new", "sug_older", "sug_oldest"]);
-    // Items are only ever marked read; the loaded card stays listed and the
-    // unloaded ones were never rendered.
-    expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(1);
-    expect(fake.state.get("sug_new")).toMatchObject({ status: "read" });
-    expect(fake.state.get("sug_older")).toMatchObject({ status: "read" });
-    expect(fake.state.get("sug_oldest")).toMatchObject({ status: "read" });
+    await scenario.assert(fake, toasts);
+    if (scenario.toast === null) {
+      expect(toasts).toEqual([]);
+    } else {
+      expect(toasts).toEqual(scenario.toast);
+    }
   });
 
   it("reports a partial dismiss batch in one toast", async () => {
@@ -2079,60 +2162,6 @@ describe("InboxPage mark all as read", () => {
     expect([...fake.state.values()].every((record) => record.status === "unread")).toBe(true);
   });
 
-  it("still marks the loaded suggestions when listing the rest fails", async () => {
-    const toasts = toastRecorder();
-    useRealProactiveInbox();
-    const fake = renderWithSuggestions(
-      [
-        suggestionItem({ id: "sug_loaded", createdAt: 2 }),
-        suggestionItem({ id: "sug_rest", createdAt: 1 }),
-      ],
-      {},
-      { pageSize: 1 },
-    );
-    await screen.findByTestId("inbox-suggestion");
-
-    // Hold the walk's own list request and fail it while it is held.
-    fake.holdNextList();
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    await waitFor(() => expect(fake.heldListCount).toBe(1));
-    fake.failures.list = 1;
-    fake.releaseHeldLists();
-
-    await waitFor(() =>
-      expect(toasts).toEqual([
-        "Couldn’t load every unread suggestion, so some are still unread. Try again.",
-      ]),
-    );
-    expect(fake.patches).toEqual([{ id: "sug_loaded", body: { status: "read" } }]);
-    expect(fake.state.get("sug_rest")).toMatchObject({ status: "unread" });
-  });
-
-  it("says when listing stops at the page cap on an older server", async () => {
-    const toasts = toastRecorder();
-    useRealProactiveInbox();
-    const fake = renderWithSuggestions(
-      Array.from({ length: 25 }, (_, index) =>
-        suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
-      ),
-      {},
-      { pageSize: 1 },
-    );
-    await screen.findByTestId("inbox-suggestion");
-
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-
-    await waitFor(() =>
-      expect(toasts).toEqual([
-        "Stopped partway through your suggestions. Click Mark all as read again to continue.",
-      ]),
-    );
-    expect(fake.patches).toHaveLength(20);
-    for (let index = 21; index <= 25; index += 1) {
-      expect(fake.state.get(`sug_${index}`)).toMatchObject({ status: "unread" });
-    }
-  });
-
   it("is offered only while the tab lists something unread", async () => {
     renderPage();
     expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull();
@@ -2203,7 +2232,6 @@ describe("the Inbox in ⌘K", () => {
     expect(inboxPaletteCommands.renders).toBeGreaterThan(0);
     expect(markup(on.container)).toBe(withoutCommands);
   });
-
   it("marks a failed automation read and switches the tab from ⌘K, as the card and tabs do", async () => {
     const markRead = vi.fn();
     vi.mocked(automationInboxHook.useAutomationInbox).mockReturnValue(

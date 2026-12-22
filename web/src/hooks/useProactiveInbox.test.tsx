@@ -112,6 +112,20 @@ afterEach(() => {
   setOmnigentHostConfig({});
 });
 
+it.each([
+  ["absent", undefined],
+  ["false", false],
+])("offers no batch marking when the capability is %s", async (_name, capability) => {
+  // WHY: an older server (capability absent) or one that turned the feature
+  // off must not expose either batch control.
+  markAllAvailable = capability;
+  dismissAllAvailable = capability;
+  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(result.current.items).toHaveLength(1));
+  expect(result.current.canMarkAllRead).toBe(false);
+  expect(result.current.canDismissAll).toBe(false);
+});
+
 it("stays off when the server does not offer suggestions to this caller", () => {
   enabled = false;
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
@@ -484,25 +498,30 @@ it("marks the All tab's legacy batch read across batches until the walk reaches 
 it("resumes the advisor's legacy mark-read cursor across clicks until it reaches the agent's item", async () => {
   // WHY: the agent-scoped mark-read walk can sit behind more batches of other
   // agents' unread rows than one click's budget allows; its saved cursor must
-  // survive into the next click instead of restarting from the newest.
+  // survive into the next click instead of restarting from the newest. A
+  // resumed walk that reaches its end still owes a fresh pass in the same
+  // click: an advisor item posted above the saved cursor must not survive
+  // the run.
   markAllAvailable = true;
   dismissAllAvailable = false;
   useRealAdapter();
   const agentId = "b".repeat(32);
   const records: Suggestion[] = [];
   let tick = 200;
-  for (let index = 1; index <= 21; index += 1) {
+  for (let index = 1; index <= 19; index += 1) {
     tick -= 1;
     records.push({ ...item, id: `other_${index}`, agentId: "c".repeat(32), createdAt: tick });
   }
   tick -= 1;
   records.push({ ...item, id: "sug_advisor", agentId, createdAt: tick });
+  tick -= 1;
+  records.push({ ...item, id: "sug_advisor_old", agentId, createdAt: tick });
   const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {
     pageSize: 100,
     markReadLimit: 1,
   });
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(22));
+  await waitFor(() => expect(result.current.items).toHaveLength(21));
 
   const run = () => {
     let outcome: Promise<string> = Promise.resolve("");
@@ -511,92 +530,60 @@ it("resumes the advisor's legacy mark-read cursor across clicks until it reaches
     });
     return outcome;
   };
-  // Click 1 spends the whole budget on other agents' rows — none of them
-  // match the agent, so nothing closes and the run stops partway.
+  // Click 1 spends its 20 batches on other agents' rows and the first advisor
+  // item, stopping at the saved cursor on sug_advisor.
   await expect(run()).resolves.toBe("partial");
-  expect(fake.state.get("sug_advisor")).toMatchObject({ status: "unread" });
-
-  // Click 2 resumes from the saved cursor — click 1's last reply left it on
-  // the 20th row — and its walk reaches and marks the agent's item.
-  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
-  expect(batches).toHaveLength(20);
-  expect(batches[19]?.body?.after).toBe("181:other_19");
-  const lastCursorOfClick1 = "180:other_20";
-  await expect(run()).resolves.toBe("done");
-  const click2 = fake.requests
-    .filter((request) => request.url.endsWith("/mark-read"))
-    .slice(batches.length);
-  expect(click2[0]?.body?.after).toBe(lastCursorOfClick1);
   expect(fake.state.get("sug_advisor")).toMatchObject({ status: "read" });
-  for (let index = 1; index <= 21; index += 1) {
-    expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
-  }
-});
+  expect(fake.state.get("sug_advisor_old")).toMatchObject({ status: "unread" });
 
-it("does not report a resumed dismiss pass done while an item posted above its top is open", async () => {
-  // WHY: a resumed main walk can reach the oldest item through rows that no
-  // longer match; it must still run the newer-than catch-up before reporting
-  // done, or an item posted since the pass began stays open.
-  dismissAllAvailable = true;
-  useRealAdapter();
-  const agentId = "b".repeat(32);
-  const records: Suggestion[] = [];
-  let tick = 1_000;
-  for (let index = 1; index <= 20; index += 1) {
-    tick -= 1;
-    records.push({ ...item, id: `agent_${index}`, agentId, createdAt: tick });
-  }
-  for (let index = 1; index <= 10; index += 1) {
-    tick -= 1;
-    records.push({ ...item, id: `other_${index}`, agentId: "c".repeat(32), createdAt: tick });
-  }
-  const fake = fakeSuggestionServer(records, identityModule.authenticatedFetch, {
-    pageSize: 100,
-    markReadLimit: 1,
-  });
-  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(30));
-
-  const run = () => {
-    let outcome: Promise<string> = Promise.resolve("");
-    act(() => {
-      outcome = result.current.markAllRead(agentId, true);
-    });
-    return outcome;
-  };
-  // Click 1 closes the agent's 20 items and runs out of budget.
-  await expect(run()).resolves.toBe("partial");
-  expect(
-    [...fake.state.values()].filter(
-      (record) => record.agentId === agentId && record.status === "dismissed",
-    ),
-  ).toHaveLength(20);
-
-  // A new agent item lands above the saved top. Click 2 resumes into a tail
-  // of other agents' rows, reaches the oldest, catches the new item up with
-  // the newer-than walk, and only then reports done.
-  tick -= 1;
-  fake.state.set("agent_new", {
+  // An advisor item lands above the saved cursor. Click 2 resumes from the
+  // saved cursor — its first request's `after` is click 1's last cursor —
+  // finishes the resumed walk on sug_advisor_old, then starts the fresh pass
+  // this click still owes: it marks the new advisor item and runs out of
+  // budget on the other agents' unread rows.
+  fake.state.set("sug_advisor_new", {
     ...item,
-    id: "agent_new",
+    id: "sug_advisor_new",
     agentId,
-    createdAt: tick + 1_000,
+    createdAt: 300,
     status: "unread",
     resolution: "none",
   });
-  await expect(run()).resolves.toBe("done");
-  expect(fake.state.get("agent_new")).toMatchObject({ status: "dismissed", resolution: "not_now" });
-  const openLeft = [...fake.state.values()].filter((record) => record.status !== "dismissed");
-  expect(openLeft.map((record) => record.id)).toEqual(
-    Array.from({ length: 10 }, (_, index) => `other_${index + 1}`),
-  );
+  const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
+  await expect(run()).resolves.toBe("partial");
+  const click2 = fake.requests
+    .filter((request) => request.url.endsWith("/mark-read"))
+    .slice(batches.length);
+  expect(click2).toHaveLength(20);
+  expect(click2[0]?.body?.after).toBe("180:sug_advisor");
+  expect(fake.state.get("sug_advisor_new")).toMatchObject({ status: "read" });
+  expect(fake.state.get("sug_advisor_old")).toMatchObject({ status: "read" });
+  for (let index = 1; index <= 19; index += 1) {
+    expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
+  }
+
+  // Click 3 finishes the resumed walk, runs the fresh pass it owes, and both
+  // reach the end: the fresh pass covers the remaining unread rows exactly
+  // within the budget and reports done.
+  const outcome3 = await run();
+  const click3 = fake.requests.filter((request) => request.url.endsWith("/mark-read")).slice(40);
+  console.log("PROBE c3 count", click3.length, "outcome3", outcome3);
+
+  expect(outcome3).toBe("done");
+  for (let index = 1; index <= 19; index += 1) {
+    expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
+  }
+  expect(batches[0]?.body).toEqual({ agent_id: agentId });
 });
 
-it("keeps a multi-batch catch-up's newer_than fixed across its batches", async () => {
+it("keeps a multi-batch catch-up's newer_than fixed across its batches and clicks", async () => {
   // WHY: a catch-up bounded by the pass's top can need several batches; each
   // one must send the same newer_than while walking older, or the range
   // empties after the first batch and the items between the bound and the
-  // cursor are skipped.
+  // cursor are skipped. A catch-up resumed from an earlier click that
+  // reaches its end also owes a fresh catch-up in the new click: its
+  // remaining rows may match nothing while an item posted above its saved
+  // top is still open.
   dismissAllAvailable = true;
   useRealAdapter();
   const agentId = "b".repeat(32);
@@ -606,7 +593,9 @@ it("keeps a multi-batch catch-up's newer_than fixed across its batches", async (
     tick -= 1;
     records.push({ ...item, id: `agent_${index}`, agentId, createdAt: tick });
   }
-  for (let index = 1; index <= 10; index += 1) {
+  // The 18 other-agent rows make click 2's resumed main walk spend 18 of the
+  // 20 batches, so its catch-up crosses the cap after closing two items.
+  for (let index = 1; index <= 18; index += 1) {
     tick -= 1;
     records.push({ ...item, id: `other_${index}`, agentId: "c".repeat(32), createdAt: tick });
   }
@@ -615,7 +604,7 @@ it("keeps a multi-batch catch-up's newer_than fixed across its batches", async (
     markReadLimit: 1,
   });
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(30));
+  await waitFor(() => expect(result.current.items).toHaveLength(38));
 
   const run = () => {
     let outcome: Promise<string> = Promise.resolve("");
@@ -628,42 +617,85 @@ it("keeps a multi-batch catch-up's newer_than fixed across its batches", async (
   // and runs out of budget before reaching the oldest row.
   await expect(run()).resolves.toBe("partial");
   expect(fake.state.get("agent_1")).toMatchObject({ status: "dismissed" });
+  const passTop = `${1_000 - 1}:agent_1`;
 
-  // Three agent items land above the saved top. Click 2's catch-up covers
-  // them one batch at a time, all with the same newer_than, and the run ends
-  // done with nothing of the agent's open.
-  for (let index = 1; index <= 3; index += 1) {
-    tick -= 1;
-    fake.state.set(`agent_post_${index}`, {
-      ...item,
-      id: `agent_post_${index}`,
-      agentId,
-      createdAt: tick + 1_000 - index,
-      status: "unread",
-      resolution: "none",
-    });
-  }
+  // Two agent items and one other-agent item land above the saved top.
+  // Click 2's resumed main tail matches nothing, its catch-up closes the two
+  // agent items with the same newer_than, and the budget runs out mid-
+  // catch-up.
+  fake.state.set("agent_post_1", {
+    ...item,
+    id: "agent_post_1",
+    agentId,
+    createdAt: 2_000,
+    status: "unread",
+    resolution: "none",
+  });
+  fake.state.set("agent_post_2", {
+    ...item,
+    id: "agent_post_2",
+    agentId,
+    createdAt: 1_999,
+    status: "unread",
+    resolution: "none",
+  });
+  fake.state.set("other_post", {
+    ...item,
+    id: "other_post",
+    agentId: "c".repeat(32),
+    createdAt: 1_998,
+    status: "unread",
+    resolution: "none",
+  });
+  const before = fake.requests.filter((request) => request.url.endsWith("/mark-read")).length;
+  await expect(run()).resolves.toBe("partial");
+  const click2 = fake.requests
+    .filter((request) => request.url.endsWith("/mark-read"))
+    .slice(before);
+  expect(click2).toHaveLength(20);
+  expect(fake.state.get("agent_post_1")).toMatchObject({ status: "dismissed" });
+  expect(fake.state.get("agent_post_2")).toMatchObject({ status: "dismissed" });
+  expect(fake.state.get("other_post")).toMatchObject({ status: "unread" });
+  // The catch-up's batches kept the pass's top as their newer_than.
+  const catchUpBodies = click2
+    .filter((request) => request.body?.newer_than !== undefined)
+    .map((request) => request.body?.newer_than);
+  expect(catchUpBodies).toEqual([passTop, passTop]);
+
+  // An agent item lands above the catch-up's saved top (agent_post_1's key).
+  // Click 3's resumed catch-up suffix matches only the other-agent row, so
+  // the old completion rule would report done with agent_post_4 open; the
+  // fresh catch-up it owes closes agent_post_4 and the run then reports
+  // done.
+  fake.state.set("agent_post_4", {
+    ...item,
+    id: "agent_post_4",
+    agentId,
+    createdAt: 2_001,
+    status: "unread",
+    resolution: "none",
+  });
   await expect(run()).resolves.toBe("done");
-  for (let index = 1; index <= 3; index += 1) {
-    expect(fake.state.get(`agent_post_${index}`)).toMatchObject({
-      status: "dismissed",
-      resolution: "not_now",
-    });
+  expect(fake.state.get("agent_post_4")).toMatchObject({
+    status: "dismissed",
+    resolution: "not_now",
+  });
+  expect(fake.state.get("other_post")).toMatchObject({ status: "unread" });
+  for (let index = 1; index <= 18; index += 1) {
+    expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
   }
-  const openAgentItems = [...fake.state.values()].filter(
+  const agentItems = [...fake.state.values()].filter(
     (record) => record.agentId === agentId && record.status !== "dismissed",
   );
-  expect(openAgentItems).toHaveLength(0);
-  // Every catch-up request of the walk kept the pass's top as its bound.
-  const passTop = `${1_000 - 1}:agent_1`;
-  const catchUps = fake.requests.filter(
-    (request) => request.url.endsWith("/mark-read") && request.body?.newer_than !== undefined,
-  );
-  expect(catchUps.length).toBeGreaterThanOrEqual(4);
-  expect(catchUps.slice(0, 3).map((request) => request.body?.newer_than)).toEqual([
+  expect(agentItems).toHaveLength(0);
+  // Click 3's fresh catch-up was bounded by the resumed catch-up's top.
+  const click3 = fake.requests
+    .filter((request) => request.url.endsWith("/mark-read"))
+    .slice(before + 20);
+  expect(click3.map((request) => request.body?.newer_than)).toEqual([
     passTop,
-    passTop,
-    passTop,
+    "2000:agent_post_1",
+    "2001:agent_post_4",
   ]);
 });
 
