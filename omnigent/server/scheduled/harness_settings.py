@@ -50,6 +50,14 @@ _CONTINUATION_LABEL_KEYS = (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 
+# Every label scheduled_task_review and session_asks_before_pi_changes read.
+REVIEW_SELECTION_LABEL_KEYS: tuple[str, ...] = (
+    *_CONTINUATION_LABEL_KEYS,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+)
+
 # Native harnesses with no tool approval of their own: they ask a person only in a
 # mode Omnigent enforces, such as Pi's ``ask``, and never without one.
 _HARNESSES_WITHOUT_APPROVAL: frozenset[str] = frozenset({"pi-native"})

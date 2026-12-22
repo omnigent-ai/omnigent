@@ -717,6 +717,8 @@ def build_guard_policy_engine(
 
     No session, agent or admin policy applies, so the engine needs no spawn tree,
     usage or pricing: one fresh read of the conversation row decides the guards.
+    It reads only the labels that pick the guards, and the turn actor the hook
+    route attributes the call to.
 
     :param spec: The parsed agent spec, the root bundle's for a sub-agent.
     :param conversation_id: The conversation being evaluated, e.g. ``"conv_abc123"``.
@@ -727,7 +729,14 @@ def build_guard_policy_engine(
     :returns: A :class:`PolicyEngine` with the guards :func:`_required_approval_specs` picks.
     :raises OmnigentError: ``CONFLICT`` when the row is gone or bound to another agent.
     """
-    conv = conversation_store.get_conversation(conversation_id)
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.scheduled.harness_settings import REVIEW_SELECTION_LABEL_KEYS
+
+    conv = conversation_store.get_conversation(
+        conversation_id,
+        label_keys=(WRAPPER_LABEL_KEY, _TURN_ACTOR_LABEL, *REVIEW_SELECTION_LABEL_KEYS),
+    )
     if conv is None:
         raise OmnigentError(
             f"Conversation {conversation_id!r} disappeared while building its "

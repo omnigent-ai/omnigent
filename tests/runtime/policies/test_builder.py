@@ -47,6 +47,7 @@ from omnigent.runtime.policies.builder import (
     load_verified_session_tree,
     policy_build_needed,
 )
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
@@ -1734,7 +1735,9 @@ guardrails:
     body = "spec_version: 1\nname: pi-ask\n" + (guardrails if agent_policy else "")
     spec = parse(_write_spec(tmp_path, body))
     conv = conversation_store.create_conversation(
-        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+        harness_override=_PI,
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"],
+        labels={_TURN_ACTOR_LABEL: "owner@example.com", "note": "unrelated"},
     )
     build_needed = policy_build_needed(
         spec=spec,
@@ -1772,6 +1775,12 @@ guardrails:
     # Guards only: one primary-key read of the row, its metadata and its labels.
     # With a policy: the preloaded build's tree scan and bulk triplet.
     assert len(executed) == (4 if agent_policy else 3), [q[:80] for q in executed]
+    if not agent_policy:
+        # Only the labels that pick the guards and the turn actor, however many the session has.
+        [label_read] = [q for q in executed if "FROM conversation_labels" in q]
+        assert "conversation_labels.key IN (" in label_read.replace('"', ""), label_read
+    assert engine.labels[_TURN_ACTOR_LABEL] == "owner@example.com"
+    assert ("note" in engine.labels) is agent_policy
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(

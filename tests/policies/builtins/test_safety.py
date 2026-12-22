@@ -154,6 +154,10 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
 
 # ── Pi's ask-mode guards ─────────────────────────────────────────────────────
 
+# Longer than a card quotes: it shows the first and last 500 characters.
+_OVERSIZED_ARGUMENT = "a" * 600 + "b" * 5000 + "c" * 600
+_OVERSIZED_ARGUMENT_SHOWN = "a" * 500 + "..." + "c" * 500
+
 
 @pytest.mark.parametrize(
     ("guard", "tool", "args", "reason"),
@@ -161,6 +165,19 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
         # Every shell command asks, a read-only one too, like Claude Code's default mode.
         (ask_before_pi_changes, "bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
         (ask_before_pi_changes, "web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
+        # A huge or malformed argument is cut or named by its type before the card quotes it.
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": _OVERSIZED_ARGUMENT},
+            f"Pi wants to run bash('{_OVERSIZED_ARGUMENT_SHOWN}'). Approve?",
+        ),
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": {"script": ["x"] * 10_000}},
+            "Pi wants to run bash('<dict>'). Approve?",
+        ),
         (ask_before_pi_changes, "read", {"path": "."}, None),
         (ask_before_pi_changes, "manage_todo_list", {}, None),
         (
@@ -181,6 +198,13 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
             "sys_terminal_send",
             {"terminal": "bash", "session": "s1", "text": "make"},
             "Pi wants to run sys_terminal_send(\"bash/s1 text='make' keys='Enter'\"). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": _OVERSIZED_ARGUMENT},
+            "Pi wants to run sys_terminal_send("
+            f"\"bash/s1 text='{_OVERSIZED_ARGUMENT_SHOWN}' keys='Enter'\"). Approve?",
         ),
         # A new session doesn't take Pi's mode, so it would run unasked.
         (

@@ -396,18 +396,37 @@ def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
 # ── OS tool approval ────────────────────────────────────────────────────────
 
 
+# The most of one argument an approval card quotes.
+_ASK_PREVIEW_CHARS = 1000
+
+
+def _ask_preview_text(value: object) -> str:
+    """Bound an argument an approval card quotes, so a huge one costs no more to show.
+
+    Longer text keeps both ends around ``...``; a value that isn't text shows its type.
+    """
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    if len(value) <= _ASK_PREVIEW_CHARS:
+        return value
+    half = _ASK_PREVIEW_CHARS // 2
+    return f"{value[:half]}...{value[-half:]}"
+
+
 def _terminal_call_preview(tool: str | None, args: object) -> str:
     """Name a terminal call's instance, e.g. ``bash/s1``, then its overrides or typed text.
 
     Like the tool, a send with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
     """
     terminal_args = args if isinstance(args, dict) else {}
-    parts = [f"{terminal_args.get('terminal', '')}/{terminal_args.get('session', '')}"]
+    terminal = _ask_preview_text(terminal_args.get("terminal", ""))
+    session = _ask_preview_text(terminal_args.get("session", ""))
+    parts = [f"{terminal}/{session}"]
     for key in ("cwd", "sandbox", "text"):
         if key in terminal_args:
-            parts.append(f"{key}={terminal_args[key]!r}")
+            parts.append(f"{key}={_ask_preview_text(terminal_args[key])!r}")
     if tool == "sys_terminal_send":
-        parts.append(f"keys={terminal_args.get('keys', 'Enter')!r}")
+        parts.append(f"keys={_ask_preview_text(terminal_args.get('keys', 'Enter'))!r}")
     return " ".join(parts)
 
 
@@ -540,10 +559,10 @@ def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
     tool, args = _pi_guarded_call(event)
     if tool in PI_NATIVE_NO_ASK_TOOLS:
         return _ALLOW
-    preview = args.get("command") or args.get("path") or ""
+    preview = _ask_preview_text(args.get("command") or args.get("path") or "")
     return {
         "result": "ASK",
-        "reason": f"Pi wants to run {tool}({preview!r}). Approve?",
+        "reason": f"Pi wants to run {_ask_preview_text(tool)}({preview!r}). Approve?",
     }
 
 
@@ -577,9 +596,9 @@ def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
         return {"result": "ASK", "reason": f"Pi wants to run {tool}({preview!r}). Approve?"}
     if tool == _PI_SESSION_CREATE_TOOL:
         agent = args.get("agent_id") or args.get("config_path")
-        named = repr(agent) if agent else "the default agent"
+        named = repr(_ask_preview_text(agent)) if agent else "the default agent"
         return {"result": "ASK", "reason": f"Pi wants to start a session of {named}. Approve?"}
-    project_id = args.get("project_id", "")
+    project_id = _ask_preview_text(args.get("project_id", ""))
     return {
         "result": "ASK",
         "reason": f"Pi wants to file a ticket on another board, project {project_id!r}. Approve?",
