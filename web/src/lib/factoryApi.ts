@@ -47,7 +47,19 @@ export interface ApprovalCondition {
   risk: boolean | null;
   requester: "any" | "owner" | "non_owner" | "external";
 }
+export interface Approvers {
+  roles: ("owner" | "manager" | "editor")[];
+  members: string[];
+  revision?: string;
+}
+
+export function describeApprovers({ roles, members }: Approvers) {
+  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+  return [...roles.map((role) => labels[role]), ...members.map((id) => "@" + id)].join(" or ");
+}
+
 export interface ApprovalRule {
+  approvers?: Approvers;
   key: string;
   name: string;
   enabled: boolean;
@@ -82,8 +94,10 @@ export interface FactorySettings {
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
   software_template?: FactoryWorkRules;
+  approval_delegation?: boolean;
   approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
+  kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -762,6 +776,7 @@ export async function updateWorkRules(
   projectId: string,
   rules:
     | FactoryWorkRules
+    | { action: "add_kinds"; kinds: Omit<FactoryWorkRules["kinds"][number], "id">[] }
     | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
@@ -1098,6 +1113,7 @@ export function listTicketSessionNames(
 }
 
 export interface TicketSignOffs {
+  membership?: string | null;
   approvals?: {
     key: string;
     name: string;
@@ -1105,6 +1121,8 @@ export interface TicketSignOffs {
     ask_at?: "start" | "completion";
     applies: boolean;
     recorded: boolean;
+    approvers?: Approvers;
+    approved_by?: string | null;
     scope: "ticket" | "commit";
     action: "approve" | "withdraw" | null;
     unavailable_reason: string | null;
@@ -1122,6 +1140,7 @@ export interface TicketSignOffs {
 }
 
 export interface TicketSignOffSubmission {
+  sha?: string;
   key: string;
   withdraw?: boolean;
   snapshot: string;

@@ -1281,6 +1281,8 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),
         ("harness_not_configured", "isn't set up on the host"),
+        ("claude_prompt_pending", "answer a prompt"),
+        ("claude_terminal_not_ready", "didn't become ready"),
     ],
 )
 def test_describe_failure_code_known(code: str, expected_substring: str) -> None:

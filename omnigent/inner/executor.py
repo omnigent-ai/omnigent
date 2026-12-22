@@ -38,6 +38,9 @@ ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 ToolCallMetadata: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ExecutorExtra: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+# ``ExecutorConfig.extra`` key carrying the server conversation id, for executors that
+# expose it to a child process.
+CONVERSATION_ID_EXTRA_KEY = "conversation_id"
 ExecutorUsage: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 CompactedMessages: TypeAlias = list[Message]
 
