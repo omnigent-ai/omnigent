@@ -3598,7 +3598,7 @@ describe("CreateScheduledTaskDialog project", () => {
     fillRequired();
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Triage");
     expect(await submitCreate()).toMatchObject({ projectId: "proj_1" });
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("reseeds the initial project on each fresh open and ignores it when editing", () => {
