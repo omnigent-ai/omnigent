@@ -18,11 +18,10 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
-import { getSessionState } from "@/hooks/useSessionState";
+import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
-import { latestErrorFromLabels } from "@/lib/sessionError";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -223,7 +222,7 @@ function useTeamSessionStatus(
     row = query.data ?? undefined;
     if (!row) return "";
   }
-  const state = getSessionState(row, latestErrorFromLabels(row.labels, row.host_online));
+  const state = rowSessionState(row);
   if (state?.kind === "awaiting") return "Needs response";
   if (state?.kind === "running") return state.background ? "Running in background" : "Running";
   if (state?.kind === "error") return "Failed";
@@ -382,6 +381,10 @@ function TeamMemberRow({
           id={statusId}
           className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
         >
+          {status}
+        </Badge>
+      ) : status === "Failed" ? (
+        <Badge id={statusId} variant="destructive" className="shrink-0">
           {status}
         </Badge>
       ) : (

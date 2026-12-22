@@ -145,7 +145,7 @@ def _connected_shell_textarea(page: Page) -> Locator:
         except AssertionError as exc:
             last_error = exc
             # Close the stuck tab (confirming the kill) and retry fresh.
-            rail.get_by_role("button", name=re.compile(r"^Close ")).last.click()
+            rail.get_by_role("button", name=re.compile(r"^Close (?!right panel$)")).last.click()
             page.get_by_role("button", name=re.compile("Close")).last.click()
             page.wait_for_timeout(1_000)
             continue

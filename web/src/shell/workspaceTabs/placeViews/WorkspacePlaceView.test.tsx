@@ -142,6 +142,7 @@ function renderView(
     active = true,
     onCommentOnFile,
     position,
+    commentSelection,
     registerLeaveGuard,
     permissionLevel,
     keyboardTarget,
@@ -153,6 +154,7 @@ function renderView(
       | "active"
       | "onCommentOnFile"
       | "position"
+      | "commentSelection"
       | "registerLeaveGuard"
       | "keyboardTarget"
     > & {
@@ -200,6 +202,7 @@ function renderView(
           },
         }}
         position={position}
+        commentSelection={commentSelection}
         registerLeaveGuard={registerLeaveGuard}
         keyboardTarget={keyboardTarget}
       />
@@ -326,16 +329,25 @@ describe("Files tab", () => {
     );
   });
 
-  it("prefers the tab's own citation and passes its leave guard and linked comment to the viewer", () => {
+  it("prefers the tab's own citation and passes its leave guard, comments and selection to the viewer", () => {
     const citation = { line: 9 };
     const registerLeaveGuard = vi.fn(() => () => {});
+    const commentSelection = {
+      id: "selection-1",
+      path: "a.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
     renderView(
       { kind: "files", path: "a.ts", line: { start: 3 }, comment: "c1" },
-      { position: citation, registerLeaveGuard },
+      { position: citation, registerLeaveGuard, commentSelection },
     );
     expect(captured.viewer!.position).toBe(citation);
     expect(captured.viewer!.registerLeaveGuard).toBe(registerLeaveGuard);
     expect(captured.viewer!.commentId).toBe("c1");
+    expect(captured.viewer!.commentSelection).toBe(commentSelection);
   });
 
   it("opens a comment's thread in the same tab, as a comment link does", () => {

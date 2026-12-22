@@ -546,8 +546,9 @@ def run_isolated(
     if conflicts:
         raise ValueError(f"run_isolated manages process isolation; remove {sorted(conflicts)}")
     with subprocess.Popen(args, **popen_kwargs, **isolation) as process:
-        remember_process_group(process)
         try:
+            # Inside the try: a Ctrl-C while the group is recorded must still kill the child.
+            remember_process_group(process)
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             try:
