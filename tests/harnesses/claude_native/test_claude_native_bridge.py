@@ -6531,6 +6531,59 @@ def test_a_skill_command_with_images_splits_after_them_and_repastes_them_on_fall
     )
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["submitted", "prompt-before-enter"])
+def test_a_native_paste_is_noted_before_enter_and_not_when_the_submit_is_refused(
+    refused: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The paste token is written just before the submit Enter, so the forwarder sees it before
+    Claude Code can write the echo, and a submit refused before Enter leaves none.
+    """
+    from contextlib import nullcontext
+
+    from omnigent.harnesses.claude_native import bridge
+    from omnigent.inner import terminal_paste
+    from omnigent.native.image_content import native_images_delivery_token
+
+    pane = {"text": _composer_pane()}
+    prompt_checks = iter([False, refused])
+    token_at_enter: list[str] = []
+    monkeypatch.setattr(bridge, "has_pending_user_prompt", lambda _: next(prompt_checks))
+    monkeypatch.setattr(bridge, "_clear_composer", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "_capture_pane", lambda *a: pane["text"])
+    monkeypatch.setattr(bridge, "_verify_submit_accepted", lambda *a, **k: True)
+    monkeypatch.setattr(bridge.time, "sleep", lambda _: None)
+
+    def run_tmux(*args: object, **kwargs: object) -> None:
+        if args[-1] == "Enter":
+            token_at_enter.append(native_images_delivery_token(tmp_path))
+
+    def paste_images(socket_path: str, target: str, images: tuple[str, ...]) -> None:
+        pane["text"] = _composer_pane("[Image #1]")
+
+    monkeypatch.setattr(bridge, "_run_tmux", run_tmux)
+    monkeypatch.setattr(terminal_paste, "paste_image_paths", paste_images)
+    monkeypatch.setattr(
+        bridge,
+        "_paste_and_await_draft",
+        lambda *a, **k: (True, _composer_pane("[Image #1] look"), 1, 0, 0.0),
+    )
+    with pytest.raises(bridge.ClaudeUserPromptPending) if refused else nullcontext():
+        bridge._paste_and_submit(
+            tmp_path,
+            "/tmp/tmux.sock",
+            "main",
+            text="look",
+            needle="look",
+            image_paths=("/cache/one.png",),
+        )
+    if refused:
+        assert token_at_enter == []
+        assert native_images_delivery_token(tmp_path) == ""
+    else:
+        assert len(token_at_enter) == 1 and token_at_enter[0]
+
+
 @pytest.mark.parametrize("draft", ["[Image #1] [Image\n  #2]", "[Image #1] [Ima\n  ge #2]"])
 def test_image_labels_count_when_the_draft_wraps(draft: str) -> None:
     from omnigent.harnesses.claude_native import bridge

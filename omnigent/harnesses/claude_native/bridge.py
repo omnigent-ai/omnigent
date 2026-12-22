@@ -6028,12 +6028,13 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
+    if image_paths:
+        # Only recorded native images are pasted, so the forwarder hears the flag is on.
+        # Noted just before the submit Enter: after every check that can stop delivery, and
+        # before Claude Code can write the echo the forwarder reads it for.
+        record_native_images_delivered(bridge_dir)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
-    if image_paths:
-        # Only recorded native images are pasted, so the forwarder hears the flag is on;
-        # noted once submitted, so a delivery that failed before Enter leaves no token.
-        record_native_images_delivered(bridge_dir)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
         # The draft was never observed, so its absence proves nothing —
