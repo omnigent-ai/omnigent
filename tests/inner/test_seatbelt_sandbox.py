@@ -2005,6 +2005,42 @@ def test_m6_wrap_launcher_argv_uses_absolute_sandbox_exec_path(
     assert wrapped[0] == _SANDBOX_EXEC_PATH
 
 
+def test_sandbox_exec_path_ignores_earlier_path_entries(tmp_path: Path) -> None:
+    """The wrapper is the system ``sandbox-exec`` whatever PATH the importer has.
+
+    A ``sandbox-exec`` placed first on PATH (as a project ``.venv/bin``
+    could be) must not be picked up when the module is imported.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shadow = bin_dir / "sandbox-exec"
+    shadow.write_text("#!/bin/sh\nexit 0\n")
+    shadow.chmod(0o755)
+    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    # Control: a PATH lookup would pick the earlier entry.
+    assert shutil.which("sandbox-exec", path=path) == str(shadow)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.inner import seatbelt_sandbox as s; print(s._SANDBOX_EXEC_PATH)",
+        ],
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+
+    assert result.stdout.strip().splitlines()[-1] == "/usr/bin/sandbox-exec"
+    assert _SANDBOX_EXEC_PATH == "/usr/bin/sandbox-exec"
+
+
 def test_s1_default_read_subpaths_omits_broad_private_var_folders(
     tmp_path: Path,
 ) -> None:

@@ -139,17 +139,15 @@ _LOGGER = logging.getLogger(__name__)
 # Hardening constants
 # ---------------------------------------------------------------------------
 
-# M6 (security): resolve ``sandbox-exec`` to its absolute path once at
-# import time so the spawn call never goes through ``$PATH`` lookup at
-# ``subprocess.Popen`` time. Otherwise an attacker who can mutate
-# ``$PATH`` between the resolver's ``shutil.which`` check and the
-# Popen call could substitute a malicious ``sandbox-exec`` earlier in
-# the search path. ``/usr/bin/sandbox-exec`` is the canonical macOS
-# location; we still consult ``shutil.which`` first to support unusual
-# layouts (mocked tests, alternate macOS images). The literal fallback
-# means the attribute always exists even on non-macOS hosts where the
-# import would otherwise carry a ``None``.
-_SANDBOX_EXEC_PATH: str = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
+# ``sandbox-exec`` is spawned by absolute path, so ``subprocess.Popen``
+# never resolves it through ``$PATH``. The path is fixed rather than
+# looked up with ``shutil.which``: that lookup reads the importing
+# process's PATH, which on the host can be a terminal's PATH listing a
+# directory the agent can write to (a project ``.venv/bin`` or
+# ``node_modules/.bin``) ahead of ``/usr/bin``. The wrapper runs outside
+# the sandbox, so it must always be the system binary. macOS ships
+# ``sandbox-exec`` only at ``/usr/bin``, under SIP.
+_SANDBOX_EXEC_PATH: str = "/usr/bin/sandbox-exec"
 
 # H1/H2/H3 (security): paths that ``_ensure_executable_visible`` MUST
 # refuse to widen to via ``_topmost_non_root_ancestor``. These are
