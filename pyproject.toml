@@ -480,6 +480,8 @@ omnigent-ui-sdk = { path = "sdks/ui", editable = true }
 # Local resolution for the `slack` extra. Only pulled in when `omnigent[slack]`
 # is requested (the extra is opt-in), so a default install never builds it.
 omnigent-slack = { path = "integrations/slack", editable = true }
+# The source patch preserves snapshot behavior without unused logging dependencies.
+pytest-playwright-visual-snapshot = { path = "dev/vendor/pytest-playwright-visual-snapshot", editable = true }
 
 [tool.setuptools]
 include-package-data = true
