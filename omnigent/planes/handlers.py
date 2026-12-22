@@ -26,7 +26,6 @@ from omnigent.planes.api import (
     PlaneError,
     RoleSessionRequest,
     SessionEventsRequest,
-    SessionInterruptRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -203,24 +202,6 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     404, "gone", "Session cannot accept this turn", delivery_refused=True
                 )
             return TurnDeliveryReply(result=result)
-
-    @app.post("/internal/v1/sessions/{session_id}/interrupt")
-    async def interrupt(session_id: str, body: SessionInterruptRequest) -> Any:
-        from omnigent.planes.inprocess import InProcessTurnDelivery
-
-        with workspace_scope(body.workspace_id):
-            if not factory_may_be_enabled(session_app.state.feature_flags):
-                return _error(404, "gone", "Factory delivery is disabled")
-            if session_id != body.session_id:
-                return _error(422, "invalid", "Session does not match interrupt request")
-            try:
-                return await InProcessTurnDelivery(
-                    session_app, session_inputs(session_app)
-                ).interrupt(body)
-            except OmnigentError as exc:
-                if exc.code == ErrorCode.FORBIDDEN:
-                    return _error(404, "gone", "Session is not in this project")
-                return _error(503, "retry", "Interrupt is unavailable")
 
     @app.post("/internal/v1/turns/withdraw-forwards")
     async def withdraw_forwards(body: WithdrawForwardsRequest) -> Any:

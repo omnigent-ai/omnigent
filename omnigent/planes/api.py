@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from omnigent.stores.conversation_store import DeliveryClaim
 
-PLANE_API_VERSION = "1.3"
+PLANE_API_VERSION = "1.2"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 ROLE_SESSION_PATH = "/internal/v1/role-sessions"
@@ -88,6 +88,8 @@ class WithdrawForwardsReply(BaseModel):
 
 class TurnDelivery(Protocol):
     """Accept a turn without exposing session storage to its caller."""
+
+    # Set interrupt_reaches_other_replicas = True when routing by host to the runner's replica.
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for saved, False to drop, or None to retry.

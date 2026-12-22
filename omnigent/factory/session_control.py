@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import Request
@@ -15,6 +16,8 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.planes.api import SessionInterruptRequest
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY, ConversationStore
 from omnigent.util.uuid import normalize_uuid
+
+_logger = logging.getLogger(__name__)
 
 
 def session_in_project(sessions: ConversationStore, session_id: str, project_id: str) -> bool:
@@ -71,15 +74,16 @@ async def interrupt_session(
     try:
         result: dict[str, Any] = await handler(request, target_id, route_only=route_only)
     except WrongReplicaError as exc:
-        from omnigent.planes.inprocess import InProcessTurnDelivery
-
         refusal = OmnigentError(
             "This session is running on another server; ask its owner to press Stop",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
         delivery = getattr(request.app.state, "turn_delivery", None)
         interrupt = getattr(delivery, "interrupt", None)
-        if interrupt is None or isinstance(delivery, InProcessTurnDelivery):
+        if (
+            interrupt is None
+            or getattr(delivery, "interrupt_reaches_other_replicas", False) is not True
+        ):
             raise refusal from exc
         if route_only:
             return {}
@@ -92,8 +96,17 @@ async def interrupt_session(
                 )
             )
         except Exception as remote_error:
-            raise refusal from remote_error
-        if reply.result != "stopped":
+            _logger.warning(
+                "Couldn't confirm stop for session %s (%s)",
+                target_id,
+                type(remote_error).__name__,
+            )
+            raise OmnigentError(
+                "Couldn't confirm the stop on the server running this session; "
+                "check the session before stopping it again.",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            ) from remote_error
+        if getattr(reply, "result", None) != "stopped":
             raise refusal from exc
         result = {"queued": False}
     except OmnigentError as exc:

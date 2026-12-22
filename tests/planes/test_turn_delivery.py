@@ -411,7 +411,6 @@ async def test_delivery_acceptance_grid(
     "path",
     [
         "/internal/v1/sessions/missing/turns",
-        "/internal/v1/sessions/missing/interrupt",
         "/internal/v1/turns/withdraw-forwards",
         "/internal/v1/role-sessions",
         "/internal/v1/role-sessions/delegated",
@@ -1104,17 +1103,6 @@ async def test_an_older_session_plane_skips_withdrawing_forwards(
         else:
             assert await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32) == 0
     assert ("can't withdraw queued forwards" in caplog.text) is reply.endswith("missing")
-
-
-@pytest.mark.asyncio
-async def test_an_older_session_plane_does_not_support_interrupt() -> None:
-    async with HttpTurnDelivery(
-        token=TOKEN, transport=httpx.MockTransport(lambda request: httpx.Response(404))
-    ) as client:
-        body = SessionInterruptRequest(
-            workspace_id=WORKSPACE, project_id=PROJECT, session_id="d" * 32
-        )
-        assert (await client.interrupt(body)).result == "unsupported"
 
 
 @pytest.mark.asyncio

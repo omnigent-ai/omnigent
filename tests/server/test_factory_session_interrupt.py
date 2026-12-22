@@ -146,6 +146,8 @@ async def _answer_interrupt(
         "remote-default",
         "remote-decline",
         "remote-unreachable",
+        "remote-timeout",
+        "remote-unsupported",
         "ask-accept",
         "ask-decline",
         "ask-moved",
@@ -156,6 +158,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     db_uri: str,
     state: str,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # The real runner's cancellation floor and both input stores must match the human route.
     client, project, lead = await _board(
@@ -166,7 +169,14 @@ async def test_lead_interrupt_matches_a_persons_stop(
     )
     app = client._transport.app
     remote = state.startswith("remote")
-    no_stop = state in ("ask-decline", "ask-moved", "remote-decline", "remote-unreachable")
+    no_stop = state in (
+        "ask-decline",
+        "ask-moved",
+        "remote-decline",
+        "remote-unreachable",
+        "remote-timeout",
+        "remote-unsupported",
+    )
     target_client = client_for("factory") if remote else client
     target_app = target_client._transport.app
     if remote:
@@ -175,10 +185,16 @@ async def test_lead_interrupt_matches_a_persons_stop(
 
     async def remote_interrupt(request):
         plane_calls.append(request)
+        if state == "remote-timeout":
+            raise TimeoutError("Stop acknowledgement lost")
+        if state == "remote-unsupported":
+            return SimpleNamespace(result="unsupported")
         return await target_app.state.turn_delivery.interrupt(request)
 
     if remote and state != "remote-default":
-        app.state.turn_delivery = SimpleNamespace(interrupt=remote_interrupt)
+        app.state.turn_delivery = SimpleNamespace(
+            interrupt=remote_interrupt, interrupt_reaches_other_replicas=True
+        )
     store = app.state.factory.conversation_store
     host_id = "1234567890abcdef1234567890abcdef"
     if remote or state == "ask-moved":
@@ -362,7 +378,19 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                 client, proxy, spec, source, target, accept, before_answer
                             )
                             if no_stop:
-                                if state in ("ask-moved", "remote-unreachable"):
+                                if state in ("remote-unreachable", "remote-timeout"):
+                                    assert "Couldn't confirm the stop" in result.get("error", "")
+                                    error_type = (
+                                        "TimeoutError"
+                                        if state == "remote-timeout"
+                                        else "OmnigentError"
+                                    )
+                                    assert any(
+                                        record.levelname == "WARNING"
+                                        and f"{target} ({error_type})" in record.getMessage()
+                                        for record in caplog.records
+                                    )
+                                elif state in ("ask-moved", "remote-unsupported"):
                                     assert "running on another server" in result.get("error", "")
                                 else:
                                     assert result.get("error") in (
@@ -374,8 +402,13 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     None if state == "remote-unreachable" else saved
                                 )
                                 assert pending_inputs.has_pending(target)
-                                assert len(plane_calls) == (
-                                    1 if state == "remote-unreachable" else 0
+                                assert len(plane_calls) == int(
+                                    state
+                                    in (
+                                        "remote-unreachable",
+                                        "remote-timeout",
+                                        "remote-unsupported",
+                                    )
                                 )
                                 continue
                         else:
