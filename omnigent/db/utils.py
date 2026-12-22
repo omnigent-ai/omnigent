@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
@@ -25,6 +26,7 @@ from sqlalchemy.exc import DBAPIError, NoSuchModuleError
 if TYPE_CHECKING:
     from alembic.config import Config
     from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
+    from sqlalchemy.sql.compiler import Compiled
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
@@ -975,17 +977,30 @@ _WRITE_SQL_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
-# Longer statements (expanded IN lists, multi-row inserts) are classified
-# without caching so the cache cannot retain large SQL strings.
+# Longer statements skip the text LRU. Their result is cached per Compiled
+# object, with the classified text, so it lives only as long as SQLAlchemy
+# keeps that compiled statement.
 _MAX_CACHED_STATEMENT_LENGTH = 2048
+_compiled_read_only: weakref.WeakKeyDictionary[Compiled, tuple[str, bool]] = (
+    weakref.WeakKeyDictionary()
+)
 
 _write_tracking_lock = threading.Lock()
 
 
-def _is_read_only_statement(statement: str) -> bool:
-    if len(statement) > _MAX_CACHED_STATEMENT_LENGTH:
+def _is_read_only_statement(statement: str, compiled: Compiled | None = None) -> bool:
+    if len(statement) <= _MAX_CACHED_STATEMENT_LENGTH:
+        return _cached_read_only_statement(statement)
+    if compiled is None:
         return _classify_read_only_statement(statement)
-    return _cached_read_only_statement(statement)
+    entry = _compiled_read_only.get(compiled)
+    # Reuse only for identical text: expanded IN lists and statement-rewriting
+    # listeners can change it between executions of one compiled statement.
+    if entry is not None and entry[0] == statement:
+        return entry[1]
+    read_only = _classify_read_only_statement(statement)
+    _compiled_read_only[compiled] = (statement, read_only)
+    return read_only
 
 
 def _classify_read_only_statement(statement: str) -> bool:
@@ -1034,7 +1049,7 @@ def _record_transaction_write(
         ):
             info[_TRANSACTION_WROTE_KEY] = True
             return
-    if not _is_read_only_statement(statement):
+    if not _is_read_only_statement(statement, context.compiled if context is not None else None):
         info[_TRANSACTION_WROTE_KEY] = True
 
 
