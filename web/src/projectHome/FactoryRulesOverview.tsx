@@ -188,7 +188,7 @@ export function FactoryRulesOverview({
             Agent instructions
           </h4>
           <div className="max-h-[55dvh] overflow-y-auto break-words">
-            {settings.mandate ? (
+            {settings.mandate?.trim() ? (
               <FilePathAwareMessageResponse
                 mode="static"
                 breaks
