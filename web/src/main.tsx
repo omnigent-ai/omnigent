@@ -25,6 +25,7 @@ import { createBootServerInfo, followServerInfo, withBootTimeout } from "./lib/b
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
 import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
@@ -95,6 +96,8 @@ applyMacElectronShellAttribute();
 // Keep the desktop layout in the desktop app, whatever its window width.
 applyDesktopAppAttribute();
 applyMobileAppTargetAttribute();
+// Engines without highlight inheritance get the per-element ::selection/::highlight() rules.
+markMissingHighlightInheritance(document.documentElement);
 
 // The Chat/Terminal switcher lives in the header (ViewModeToggle) on every
 // shell; assert the iOS shell's legacy bottom pill hidden before the router

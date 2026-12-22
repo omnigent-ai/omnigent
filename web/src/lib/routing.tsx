@@ -228,15 +228,18 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
 export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
 
-/** Replace this page's query without host navigation, which may reload the app. */
+/**
+ * Replace this page's query, and its history state if given, without host navigation, which
+ * may reload the app.
+ */
 export function useReplaceSearchParams() {
   const navigate = useRRNavigate();
   const { hash, state } = useRRLocation();
   return useCallback(
-    (params: URLSearchParams | string) =>
+    (params: URLSearchParams | string, nextState: unknown = state) =>
       navigate(
         { search: typeof params === "string" ? params : params.toString(), hash },
-        { replace: true, state },
+        { replace: true, state: nextState },
       ),
     [navigate, hash, state],
   );

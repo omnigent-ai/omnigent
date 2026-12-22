@@ -150,7 +150,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     return _error(
                         404, "gone", "Session cannot accept this turn", delivery_refused=True
                     )
-                if conv.archived or is_session_closed(conv.labels, conv.title):
+                if conv.archived or is_session_closed(
+                    conv.labels, conv.title, conversation_id=conv.id
+                ):
                     if await asyncio.to_thread(
                         factory_input_saved, inputs.conversations, session_id, body.stable_id
                     ):

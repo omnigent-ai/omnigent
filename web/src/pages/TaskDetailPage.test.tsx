@@ -1880,6 +1880,28 @@ describe("auto-mark runs unread", () => {
   });
 });
 
+it("names an event trigger's events in place of its server-kept rule and next run", () => {
+  setTask(
+    task({
+      rrule: "FREQ=WEEKLY",
+      sessionMode: "continue",
+      nextRunAt: "2026-03-10T14:00:00Z",
+      triggerConfig: { provider: "omnigent", events: ["turn.completed", "turn.failed"] },
+    }),
+  );
+  render(
+    <CapabilitiesProvider
+      info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { automations_v2: true } }}
+    >
+      {pageTree()}
+    </CapabilitiesProvider>,
+  );
+  const schedule = screen.getByTestId("task-detail-schedule");
+  expect(schedule).toHaveTextContent("Runs on Turn completed, Turn failed");
+  expect(schedule).not.toHaveTextContent("Next run");
+  expect(schedule).not.toHaveTextContent("Weekly");
+});
+
 it.each(["continue", "new"] as const)(
   "keeps manual controls for new-session template prompts: %s",
   (sessionMode) => {

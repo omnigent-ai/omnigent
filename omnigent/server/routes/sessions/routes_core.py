@@ -137,7 +137,11 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
-from omnigent.server.permissions import check_session_access, project_session_levels
+from omnigent.server.permissions import (
+    check_session_access,
+    project_session_levels,
+    session_owner_id,
+)
 from omnigent.server.proactive_agent import (
     finish_provisioning as finish_proactive_provisioning,
 )
@@ -183,7 +187,9 @@ from omnigent.server.routes._mac_chrome_input import (
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
     _CLAUDE_NATIVE_UI_LABEL_VALUE,
@@ -210,6 +216,8 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _apply_liveness_to_items,
     _authorize_bundled_parent_and_inherit_runner,
+    _claude_launch_memory_labels_for_mode,
+    _claude_native_owner_mode_from_args,
     _codex_plan_mode_enabled,
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
@@ -241,6 +249,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_terminal_pending,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
+    _remembered_claude_continuation_mode,
     _remove_session_worktree_best_effort,
     _require_codex_approval_mode_forward,
     _require_collaboration_mode_forward,
@@ -348,7 +357,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
-    PROJECT_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -365,7 +374,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
 from omnigent.util.claude_launch_args import (
@@ -3411,31 +3420,20 @@ def register_core_routes(
         """
         Return the caller's project summaries in their preferred display order.
 
-        Dual-reads both project representations and unions them by name:
-        - **First-class projects** (``project_store``) — carry an ``id`` and
-          appear even when empty (the whole point of the first-class entity).
-        - **Legacy label-projects** (implicit ``omni_project`` label) — exist
-          while at least one owned session carries the label; ``id`` is
-          ``None`` until such a project is promoted to first-class.
-
-        A name present in both sources collapses to one entry that keeps the
-        first-class ``id``. Filing is owner-only, so both halves are scoped to
-        the caller (label-projects to their owned sessions, first-class to
-        their owned rows) — a project shared to them but owned by another user
-        does not surface as one of their own folders.
+        Only first-class projects owned by the caller appear, including empty
+        projects. Shared projects do not appear as the caller's own folders.
 
         :returns: Project summaries in custom order, or alphabetical order by default.
         """
         user_id = _require_user(request, auth_provider)
 
-        def _list_union() -> list[SessionProjectSummary]:
+        def _list_projects() -> list[SessionProjectSummary]:
             source = (
                 request.app.state.agent_session_scope.source(request)
                 if agent_scope_enabled(request)
                 else None
             )
-            # First-class first so its id wins when a name exists in both.
-            by_name: dict[str, SessionProjectSummary] = {}
+            summaries: list[SessionProjectSummary] = []
             if project_store is not None:
                 if source is None:
                     projects = project_store.list(user_id=user_id)
@@ -3446,29 +3444,26 @@ def register_core_routes(
                     )
                 for proj in projects:
                     icon = proj.config.get("icon")
-                    by_name[proj.name] = SessionProjectSummary(
-                        id=proj.id,
-                        name=proj.name,
-                        icon=icon if isinstance(icon, str) else None,
-                        muted=proj.config.get("muted") is True,
+                    summaries.append(
+                        SessionProjectSummary(
+                            id=proj.id,
+                            name=proj.name,
+                            icon=icon if isinstance(icon, str) else None,
+                            muted=proj.config.get("muted") is True,
+                            factory_enabled=factory_config_enabled(proj.config),
+                        )
                     )
-            # Legacy path: label-derived projects (id=None unless already first-class).
-            legacy_names = (
-                [] if source is not None else conversation_store.list_projects(owned_by=user_id)
-            )
-            for name in sorted(legacy_names):
-                by_name.setdefault(name, SessionProjectSummary(id=None, name=name))
             from omnigent.stores.project_store import apply_project_order
 
             order = project_store.get_order(user_id=user_id) if project_store is not None else None
             return apply_project_order(
-                list(by_name.values()),
+                summaries,
                 order,
                 project_id=lambda p: p.id,
                 project_name=lambda p: p.name,
             )
 
-        return await asyncio.to_thread(_list_union)
+        return await asyncio.to_thread(_list_projects)
 
     # ── PUT /sessions/{session_id}/read-state ─────────────────────
     #
@@ -3689,7 +3684,9 @@ def register_core_routes(
             raise _session_not_found()
         # Collapse per-user pin keys for this caller (never leak another
         # user's pin key to a native harness bridge).
-        labels = labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)
+        labels = labels_with_closed_status(
+            _labels_for_viewer(conv.labels, user_id), conv.title, conversation_id=conv.id
+        )
         if keys is not None:
             labels = {name: value for name, value in labels.items() if name in keys}
         return SessionLabelsResponse(id=conv.id, labels=labels)
@@ -3881,8 +3878,7 @@ def register_core_routes(
             # A specific project folder ("My sessions"-only) must show only the
             # viewer's own sessions — a session shared with them but filed under a
             # like-named project belongs on "Shared with me", not in this folder.
-            # Passing owned_by here also scopes the dual-read's first-class half:
-            # the store resolves the project NAME to the caller's own project id.
+            # The store resolves the project name to the caller's own project id.
             # The flat list (project=None) and Unfiled (project="") stay unscoped so
             # shared sessions still surface for the "Shared with me" tab.
             owned_by_param = user_id if project else None
@@ -5266,15 +5262,6 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
-        if PROJECT_LABEL_KEY in labels_to_set and (
-            not set_project or labels_to_set[PROJECT_LABEL_KEY]
-        ):
-            project_source = pre_write_conv
-            if project_source and project_source.family_id is not None:
-                raise OmnigentError(
-                    "Move a session family through its representative's project action",
-                    code=ErrorCode.INVALID_INPUT,
-                )
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -5413,6 +5400,14 @@ def register_core_routes(
                 f"invalid terminal_launch_args: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+
+        # An explicit launch-args write is the owner's own mode choice. Refresh the
+        # remembered launch-only mode from the new args: set when they pin one,
+        # cleared when they pin none. Omitted launch args leave it untouched.
+        # Pane observations never write this label.
+        launch_memory_mode: str | None = None
+        if terminal_launch_args is not None:
+            launch_memory_mode = _claude_native_owner_mode_from_args(terminal_launch_args) or ""
 
         conv = pre_write_conv
         if conv is None:
@@ -5796,9 +5791,15 @@ def register_core_routes(
             and (model_override is not None or clear_model or effort is not None or clear_effort)
         ):
             assert conv is not None
-            if not await _runner_supports_side_chat_settings(
-                conv, conversation_store, getattr(request.app.state, "tunnel_registry", None)
-            ):
+            registry = getattr(request.app.state, "tunnel_registry", None)
+            parent = (
+                await asyncio.to_thread(
+                    conversation_store.get_conversation, conv.parent_conversation_id
+                )
+                if registry is not None and conv.parent_conversation_id
+                else None
+            )
+            if not _runner_supports_side_chat_settings(parent, registry):
                 raise OmnigentError(
                     "This runner cannot apply side-chat settings. Update the host and restart the session.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -5896,6 +5897,13 @@ def register_core_routes(
                 body.nest_source_id,
                 user_id=user_id,
             )
+        # Revoke first; an incomplete metadata write cannot grant a launch mode.
+        if launch_memory_mode is not None:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""},
+            )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -5923,6 +5931,15 @@ def register_core_routes(
         if update_result is None:
             raise _session_not_found()
         updated = update_result.conversation
+        if launch_memory_mode:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: launch_memory_mode},
+            )
+            updated.labels.update(
+                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: launch_memory_mode}
+            )
         if body.title is not None and updated.title != title_before:
             session_triggers.notify("session.renamed", session_id, conversation=updated)
         effort_changed = update_result.reasoning_effort_changed
@@ -6145,6 +6162,9 @@ def register_core_routes(
                 _mode_result,
             )
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
+            labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
+                16
+            )
             # The launcher restores the mode from terminal_launch_args, not the
             # label above, so pin the confirmed mode there too — otherwise a
             # relaunch reopens in the launch mode, which is Claude's default
@@ -6156,12 +6176,32 @@ def register_core_routes(
                 updated.terminal_launch_args,
                 _confirmed_permission_mode,
             )
-            if updated.terminal_launch_args != _merged_permission_args:
+            # Keep the grant clear until the confirmed args are durable.
+            _memory_change = _claude_launch_memory_labels_for_mode(
+                updated, _confirmed_permission_mode
+            )
+            if (
+                updated.terminal_launch_args != _merged_permission_args
+                or _memory_change is not None
+            ):
                 await asyncio.to_thread(
-                    conversation_store.update_conversation,
+                    conversation_store.set_labels,
                     session_id,
-                    terminal_launch_args=_merged_permission_args,
+                    {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""},
                 )
+                if updated.terminal_launch_args != _merged_permission_args:
+                    await asyncio.to_thread(
+                        conversation_store.update_conversation_with_changes,
+                        session_id,
+                        terminal_launch_args=_merged_permission_args,
+                    )
+                _owner_mode = _claude_native_owner_mode_from_args(_merged_permission_args)
+                if _owner_mode is not None:
+                    await asyncio.to_thread(
+                        conversation_store.set_labels,
+                        session_id,
+                        {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: _owner_mode},
+                    )
         if requested_codex_approval_mode is not None and live_forward:
             _approval_result = await _forward_session_change_to_runner(
                 session_id,
@@ -6203,14 +6243,14 @@ def register_core_routes(
                 session_triggers.notify("session.archived", session_id)
             elif body.archived is False and archived_before:
                 session_triggers.notify("session.unarchived", session_id)
-        # Some labels are cleared by DELETE, not by upserting an empty value:
-        # the project membership (empty = "remove from project") and the pinned
-        # flag (empty = "unpin"). Split any empty-valued clear keys out before
-        # the bulk upsert so other labels are unaffected. Labels are upsert-only,
-        # so without this an empty string would linger as a stored value.
-        # The pinned key was rewritten to the caller's per-user key above, so
-        # clear that one (not the canonical bare key) on an empty value.
-        for _clear_key in (PROJECT_LABEL_KEY, pinned_label_key(user_id), muted_label_key(user_id)):
+        # Empty values delete pins, mutes and the retired project label. Web clients and
+        # 0.27–0.28 runners still send ""; in 0.29.0, remove those sends, the store's
+        # family clears and this delete together.
+        for _clear_key in (
+            RETIRED_PROJECT_LABEL_KEY,
+            pinned_label_key(user_id),
+            muted_label_key(user_id),
+        ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
@@ -6709,13 +6749,17 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
 
-        # Permission mode lives BOTH in launch args (``--permission-mode``) and
-        # as a copied label — and the label wins when both are present. So when
-        # the dialog picks explicit launch args, drop the source's mode-derived
-        # labels from the fork; otherwise the copied label would shadow the
-        # freshly chosen mode. Only on an explicit pick: an untouched picker
-        # sends no launch args and the label carries over as before.
-        dropped_label_keys_set: set[str] = set()
+        launch_args_owner_selected = launch_args_set
+        # Permission mode lives BOTH in launch args (``--permission-mode``) and as a
+        # copied label, and the label wins when both are present. An explicit pick
+        # drops the copied mode labels so they cannot shadow the choice. Without a
+        # pick, the display label carries over; the launch-only memory carries into
+        # a continuation only while the retained args still match it.
+        dropped_label_keys_set: set[str] = (
+            {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY}
+            if _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY in source.labels
+            else set()
+        )
         from omnigent.stores.conversation_store import (
             FACTORY_STARTED_BY_LABEL_KEY,
             FACTORY_STOPPED_BY_LABEL_KEY,
@@ -6729,6 +6773,7 @@ def register_core_routes(
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+                _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
                 _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
             }
         # The claude-native permission-mode label is Claude-specific; on an
@@ -6739,6 +6784,7 @@ def register_core_routes(
             from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 
             dropped_label_keys_set.add(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+            dropped_label_keys_set.add(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
             dropped_label_keys_set.update(
                 key for key in source.labels if key.startswith(MCP_SELECTION_PREFIX)
             )
@@ -6827,7 +6873,8 @@ def register_core_routes(
                     harness or "", source.labels, source.terminal_launch_args
                 )
                 mode = source.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-                if harness == "claude-native" and mode is not None:
+                # An unreadable pane (``unknown``) keeps the validated stored args.
+                if harness == "claude-native" and mode not in (None, "unknown"):
                     override_launch_args = role_permission_args(harness, mode)
             launch_args_set = True
             extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
@@ -6835,6 +6882,27 @@ def register_core_routes(
                 extra_labels[PROJECT_IDENTITY_LABEL_KEY] = continuation_identity_id
                 extra_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
 
+        if launch_args_owner_selected:
+            fork_launch_mode = _claude_native_owner_mode_from_args(override_launch_args)
+        elif continue_source or (
+            # The owner's own fork keeps the owner's remembered choice, as a continuation does.
+            not switching_agent
+            and (
+                permission_store is None
+                or await asyncio.to_thread(
+                    session_owner_id, conversation_store, permission_store, source
+                )
+                == user_id
+            )
+        ):
+            fork_launch_mode = _remembered_claude_continuation_mode(
+                source.labels,
+                override_launch_args if launch_args_set else source.terminal_launch_args,
+            )
+        else:
+            fork_launch_mode = None
+        if fork_launch_mode is not None:
+            extra_labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = fork_launch_mode
         # Written after the drop rules, so the continuation keeps its cap whatever they drop.
         if continuation_cap is not None:
             extra_labels[_TURN_LEVEL_CAP_LABEL] = str(continuation_cap)

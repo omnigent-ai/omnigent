@@ -312,6 +312,8 @@ import {
   isAutoHarness,
   SMART_ROUTING_LABEL,
   useBrainHarnessLabels,
+  useWorkspaceTrustPreAnsweredHarnesses,
+  useFactoryRoleModes,
 } from "@/lib/agentLabels";
 import {
   SMART_ROUTING_ARMS,
@@ -337,6 +339,12 @@ import {
   nativeCodingAgentForAvailableAgent,
   nativeWrapperLabelsForAgent,
 } from "@/lib/nativeCodingAgents";
+import {
+  workspaceTrustDisclosureCopy,
+  workspaceTrustFolderKey,
+  workspaceTrustPreAnswered,
+} from "@/lib/workspaceTrustDisclosure";
+import { WorkspaceTrustNotice } from "@/components/composer/WorkspaceTrustNotice";
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
@@ -3566,11 +3574,13 @@ function NewChatLandingContent({
   const projectSandboxProvider =
     homeProjectDraft !== null && sandboxSelected ? effectiveSandboxProvider : null;
   const projectSandboxProfiles = useSandboxProfileCatalog(projectSandboxProvider, null);
+  // A default the provider no longer lists counts as none.
   const projectProfileIssue =
     projectSandboxProvider !== null &&
     projectSandboxProfiles.required &&
     projectSandboxProfiles.query.isSuccess &&
-    projectSandboxProfiles.query.data.default_profile_ids?.[projectSandboxProvider] == null
+    (projectSandboxProfiles.query.data.default_profile_ids?.[projectSandboxProvider] == null ||
+      projectSandboxProfiles.defaultMissing)
       ? "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host."
       : null;
   // The profile issue that blocks this composer's launch, and the notice that explains it.
@@ -4056,6 +4066,14 @@ function NewChatLandingContent({
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
+  const selectedNativeCodingAgent = nativeCodingAgentForAvailableAgent(selectedAgent);
+  // Only harnesses whose workspace trust Omnigent answers at launch show the notice.
+  const workspaceTrustPreAnsweredHarnesses = useWorkspaceTrustPreAnsweredHarnesses();
+  const workspaceTrustDisclosure =
+    selectedNativeCodingAgent &&
+    workspaceTrustPreAnswered(selectedNativeCodingAgent.harness, workspaceTrustPreAnsweredHarnesses)
+      ? workspaceTrustDisclosureCopy(selectedNativeCodingAgent.displayName)
+      : null;
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -5130,6 +5148,8 @@ function NewChatLandingContent({
               : undefined;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
+  // Only project mode reads role modes, so the plain composer doesn't fetch them.
+  const factoryRoleModes = useFactoryRoleModes(homeProjectDraft !== null);
   // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
   const projectFallbackMode =
     homeProjectDraft !== null &&
@@ -5142,7 +5162,9 @@ function NewChatLandingContent({
   // otherwise the project keeps the harness default.
   const rolePermissionMode =
     projectModesSaved &&
-    identityPermissionModes(projectLeadHarness).some(({ value }) => value === selectedDirectMode)
+    identityPermissionModes(projectLeadHarness, factoryRoleModes).some(
+      ({ value }) => value === selectedDirectMode,
+    )
       ? selectedDirectMode
       : undefined;
   const projectLeadIssue =
@@ -5153,6 +5175,7 @@ function NewChatLandingContent({
           agentName: nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName ?? "this agent",
           permissionMode: rolePermissionMode,
           modesSaved: projectModesSaved,
+          roleModes: factoryRoleModes,
         });
   // The skipping mode project mode set aside, which ✕ puts back unless the user picked another.
   const projectReplacedModeRef = useRef<{ harness: string; mode: string } | null>(null);
@@ -5184,13 +5207,21 @@ function NewChatLandingContent({
     selectDirectMode(mode);
     homeProject.setModeReset(null);
   };
-  const leaveHomeProject = () => {
+  const restoreReplacedMode = useStableCallback(() => {
     const replaced = projectReplacedModeRef.current;
+    if (replaced === null) return;
     projectReplacedModeRef.current = null;
+    homeProject.setModeReset(null);
+    if (replaced.harness === selectedNativeHarness) selectDirectMode(replaced.mode, false);
+  });
+  // Project mode also ends when a flag turns off, and that exit puts the mode back as ✕ does.
+  const projectModeOn = homeProjectDraft !== null;
+  useEffect(() => {
+    if (!projectModeOn) restoreReplacedMode();
+  }, [projectModeOn, restoreReplacedMode]);
+  const leaveHomeProject = () => {
+    restoreReplacedMode();
     homeProject.leave();
-    if (replaced !== null && replaced.harness === selectedNativeHarness) {
-      selectDirectMode(replaced.mode, false);
-    }
     textareaRef.current?.focus();
   };
   // Clear shared state on agent changes; the harness seed restores its own
@@ -7967,6 +7998,16 @@ function NewChatLandingContent({
               </div>
             </PopoverContent>
           </Popover>
+          {workspaceTrustDisclosure && selectedNativeCodingAgent && (
+            <WorkspaceTrustNotice
+              disclosure={workspaceTrustDisclosure}
+              displayName={selectedNativeCodingAgent.displayName}
+              testId="new-chat-landing-workspace-trust"
+              folderKey={workspaceTrustFolderKey({
+                repoUrls: sandboxRepoSelections.map((repo) => repo.url),
+              })}
+            />
+          )}
           <SandboxProfilePicker
             provider={effectiveSandboxProvider}
             // A project shows the default its sandboxes use; ✕ brings back the composer's pick.
@@ -7981,6 +8022,7 @@ function NewChatLandingContent({
             }}
             rememberedProfileId={homeProjectDraft !== null ? null : rememberedSandboxProfileId}
             disabled={homeProjectDraft !== null}
+            emptyLabel={projectProfileIssue !== null ? "No default profile" : undefined}
           />
         </ComposerWorkspaceBar>
       )}
@@ -8085,6 +8127,17 @@ function NewChatLandingContent({
               </MenuItem>
             </PopoverContent>
           </Popover>
+          {workspaceTrustDisclosure && selectedNativeCodingAgent && (
+            <WorkspaceTrustNotice
+              disclosure={workspaceTrustDisclosure}
+              displayName={selectedNativeCodingAgent.displayName}
+              testId="new-chat-landing-workspace-trust"
+              folderKey={workspaceTrustFolderKey({
+                hostId: selectedHostId,
+                folderPath: workspaceTrimmed,
+              })}
+            />
+          )}
           {/* Worktree selection stays a separate real action from the directory picker. */}
           {(!workspaceLoading || cachedWorkspace !== null) &&
             (noExecutionTargetSelected || workspaceIsGit) && (
@@ -8273,7 +8326,8 @@ function NewChatLandingContent({
   // The chord the panel advertises beside Send, in ARIA's spelling.
   const sendKeyShortcuts = submitWithModEnter ? `${ARIA_MOD_KEY}+Enter` : "Enter";
   let composerAppearance: "panel" | "glass" | "default" = "default";
-  const centerNewSessionHome = showNewSessionHome && info !== "loading" && !showFactoryIdeas;
+  // Center immediately; only confirmed starter cards opt into the top-aligned layout.
+  const centerNewSessionHome = showNewSessionHome && !showFactoryIdeas;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
@@ -8299,6 +8353,14 @@ function NewChatLandingContent({
       }}
     />
   );
+
+  const poweredByFooter = poweredBy ? (
+    <footer className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center pb-4">
+      <div className="pointer-events-auto">
+        <PoweredByOmnigent />
+      </div>
+    </footer>
+  ) : null;
 
   return (
     // The full-page home scrolls as one column; project and floating composers
@@ -9235,159 +9297,160 @@ function NewChatLandingContent({
             }
           />
         </fieldset>
-        <div
-          className="mt-1 flex w-full flex-col gap-1 max-md:empty:hidden"
-          data-testid="new-chat-landing-notices"
-        >
-          {homeProjectDraft !== null && (
-            <HomeProjectNote
-              name={homeProjectDraft.name}
-              // The host picker's label, unless it shows no host or a connection in progress.
-              hostLabel={
-                hostLabel === (sandboxSelected ? selectedSandboxLabel : selectedHostDisplayName)
-                  ? hostLabel
-                  : null
-              }
-              modeReset={homeProject.modeReset}
-              modeLabel={
-                directModeOptions.find((option) => option.value === selectedDirectMode)?.label ??
-                "the default mode"
-              }
-              error={homeProject.error}
-              leadIssue={projectProfileIssue ?? projectLeadIssue}
-              defaultProfile={projectSandboxProfiles.required}
-              retryDisabled={creating}
-              onRetry={() => void handleCreate()}
-            />
-          )}
-          {supportsAgySkipPermissions &&
-            !autoRoutingSelected &&
-            agySkipMode === AGY_NATIVE_SKIP_VALUE && (
-              <div
-                role="alert"
-                data-testid="new-chat-landing-agy-skip-banner"
-                className="flex items-start gap-1.5 rounded-md border border-destructive bg-destructive/10 px-2 py-1.5 text-xs font-medium leading-relaxed text-destructive"
-              >
-                <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-                <span>
-                  Danger: this session runs Antigravity with all tool permission prompts disabled.
-                  It can edit any file and run any command without asking.
-                </span>
-              </div>
+        <div className="new-session-home-followup">
+          <div
+            className="mt-1 flex w-full flex-col gap-1 max-md:empty:hidden"
+            data-testid="new-chat-landing-notices"
+          >
+            {homeProjectDraft !== null && (
+              <HomeProjectNote
+                name={homeProjectDraft.name}
+                // The host picker's label, unless it shows no host or a connection in progress.
+                hostLabel={
+                  hostLabel === (sandboxSelected ? selectedSandboxLabel : selectedHostDisplayName)
+                    ? hostLabel
+                    : null
+                }
+                modeReset={homeProject.modeReset}
+                modeLabel={
+                  directModeOptions.find((option) => option.value === selectedDirectMode)?.label ??
+                  "the default mode"
+                }
+                error={homeProject.error}
+                leadIssue={projectProfileIssue ?? projectLeadIssue}
+                defaultProfile={projectSandboxProfiles.required}
+                retryDisabled={creating}
+                onRetry={() => void handleCreate()}
+              />
             )}
-          {/* Warn (don't block) when the selected agent's harness isn't
+            {supportsAgySkipPermissions &&
+              !autoRoutingSelected &&
+              agySkipMode === AGY_NATIVE_SKIP_VALUE && (
+                <div
+                  role="alert"
+                  data-testid="new-chat-landing-agy-skip-banner"
+                  className="flex items-start gap-1.5 rounded-md border border-destructive bg-destructive/10 px-2 py-1.5 text-xs font-medium leading-relaxed text-destructive"
+                >
+                  <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    Danger: this session runs Antigravity with all tool permission prompts disabled.
+                    It can edit any file and run any command without asking.
+                  </span>
+                </div>
+              )}
+            {/* Warn (don't block) when the selected agent's harness isn't
               configured on the selected host — the host re-checks at
               launch, so submitting surfaces a specific error if it
               really can't run. Normal-flow directly under the composer
               (like the createError line below) so it reads as part of it. */}
-          {selectedAgentUnconfigured && (
-            <HarnessSetupNotice
-              agentName={selectedAgent?.display_name}
-              hostName={harnessWarningHost?.name}
-              harness={selectedAgent?.harness ?? null}
-              reason={harnessUnavailableReasonOnHost(selectedAgent?.harness, harnessWarningHost)}
-              featureEnabled={harnessInstallEnabled}
-              onSetup={() =>
-                setSetupTarget({
-                  agentName: selectedAgent?.display_name,
-                  nativeAgent: nativeCodingAgentForAvailableAgent(selectedAgent),
-                  harness: selectedAgent?.harness ?? null,
-                  host: harnessWarningHost,
-                })
-              }
-            />
-          )}
+            {selectedAgentUnconfigured && (
+              <HarnessSetupNotice
+                agentName={selectedAgent?.display_name}
+                hostName={harnessWarningHost?.name}
+                harness={selectedAgent?.harness ?? null}
+                reason={harnessUnavailableReasonOnHost(selectedAgent?.harness, harnessWarningHost)}
+                featureEnabled={harnessInstallEnabled}
+                onSetup={() =>
+                  setSetupTarget({
+                    agentName: selectedAgent?.display_name,
+                    nativeAgent: nativeCodingAgentForAvailableAgent(selectedAgent),
+                    harness: selectedAgent?.harness ?? null,
+                    host: harnessWarningHost,
+                  })
+                }
+              />
+            )}
 
-          {/* Same slot, same styling as the readiness notice above: the host
+            {/* Same slot, same styling as the readiness notice above: the host
               switch took Smart Routing away, so say so instead of quietly
               leaving a different agent selected. Suppressed while the
               readiness notice is up — one slot, and "set up this harness" is
               the more actionable of the two. */}
-          {smartRoutingDropped && !selectedAgentUnconfigured && (
-            <p
-              className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
-              data-testid="new-chat-landing-smart-routing-dropped"
-            >
-              <TriangleAlertIcon className="size-3.5 shrink-0" />
-              <span>
-                {smartRoutingDroppedMessage(smartRoutingDropped, {
-                  hostName: harnessWarningHost?.name,
-                  fallbackAgentName: selectedAgent?.display_name,
-                })}
-              </span>
-            </p>
-          )}
+            {smartRoutingDropped && !selectedAgentUnconfigured && (
+              <p
+                className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
+                data-testid="new-chat-landing-smart-routing-dropped"
+              >
+                <TriangleAlertIcon className="size-3.5 shrink-0" />
+                <span>
+                  {smartRoutingDroppedMessage(smartRoutingDropped, {
+                    hostName: harnessWarningHost?.name,
+                    fallbackAgentName: selectedAgent?.display_name,
+                  })}
+                </span>
+              </p>
+            )}
 
-          {automaticHarnessFallback?.candidate && automaticHarnessFallback.rejectedPreference && (
-            <p
-              className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
-              data-testid="new-chat-landing-harness-fallback"
-            >
-              <TriangleAlertIcon className="size-3.5 shrink-0" />
-              <span>
-                {automaticHarnessFallback.rejectedPreference.readiness.explanation?.label ??
-                  "Preferred harness unavailable"}
-                . Using {automaticHarnessFallback.candidate.value.display_name} instead. You can
-                choose another harness from the picker.
-              </span>
-            </p>
-          )}
+            {automaticHarnessFallback?.candidate && automaticHarnessFallback.rejectedPreference && (
+              <p
+                className="flex items-center gap-2 pl-2 text-xs text-amber-600 dark:text-amber-500"
+                data-testid="new-chat-landing-harness-fallback"
+              >
+                <TriangleAlertIcon className="size-3.5 shrink-0" />
+                <span>
+                  {automaticHarnessFallback.rejectedPreference.readiness.explanation?.label ??
+                    "Preferred harness unavailable"}
+                  . Using {automaticHarnessFallback.candidate.value.display_name} instead. You can
+                  choose another harness from the picker.
+                </span>
+              </p>
+            )}
 
-          {sandboxCatalogError && (
-            <p
-              className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive"
-              role="alert"
-            >
-              <span>{sandboxCatalogError}</span>
-              {sandboxCatalogError.includes("Connect Databricks") && (
+            {sandboxCatalogError && (
+              <p
+                className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive"
+                role="alert"
+              >
+                <span>{sandboxCatalogError}</span>
+                {sandboxCatalogError.includes("Connect Databricks") && (
+                  <button
+                    type="button"
+                    className="underline underline-offset-2 hover:no-underline"
+                    onClick={() => openAppPage("/settings/integrations")}
+                    data-testid="sandbox-catalog-error-integrations-link"
+                  >
+                    Go to Integrations
+                  </button>
+                )}
+              </p>
+            )}
+            {launchProfileError && launchProfileError !== projectProfileIssue && (
+              <p className="text-sm text-muted-foreground" role="status">
+                {launchProfileError}
+              </p>
+            )}
+            {pickerSelectionError && (
+              <p className="mt-3 text-sm text-destructive" role="alert">
+                {pickerSelectionError}
+              </p>
+            )}
+            {createError && (
+              <p className="text-sm text-destructive" data-testid="new-chat-landing-error">
+                {createError}
+              </p>
+            )}
+
+            {connectError && (
+              <p
+                className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive select-text"
+                data-testid="new-chat-landing-connect-error"
+              >
+                <span>{renderTextWithInlineCode(connectError)}</span>
                 <button
                   type="button"
-                  className="underline underline-offset-2 hover:no-underline"
-                  onClick={() => openAppPage("/settings/integrations")}
-                  data-testid="sandbox-catalog-error-integrations-link"
+                  className="underline underline-offset-2 hover:no-underline disabled:opacity-60"
+                  onClick={() => void connectThisMachine()}
+                  disabled={connectingThisMachine}
+                  data-testid="new-chat-landing-connect-error-retry"
                 >
-                  Go to Integrations
+                  Try again
                 </button>
-              )}
-            </p>
-          )}
-          {launchProfileError && launchProfileError !== projectProfileIssue && (
-            <p className="text-sm text-muted-foreground" role="status">
-              {launchProfileError}
-            </p>
-          )}
-          {pickerSelectionError && (
-            <p className="mt-3 text-sm text-destructive" role="alert">
-              {pickerSelectionError}
-            </p>
-          )}
-          {createError && (
-            <p className="text-sm text-destructive" data-testid="new-chat-landing-error">
-              {createError}
-            </p>
-          )}
-
-          {connectError && (
-            <p
-              className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive select-text"
-              data-testid="new-chat-landing-connect-error"
-            >
-              <span>{renderTextWithInlineCode(connectError)}</span>
-              <button
-                type="button"
-                className="underline underline-offset-2 hover:no-underline disabled:opacity-60"
-                onClick={() => void connectThisMachine()}
-                disabled={connectingThisMachine}
-                data-testid="new-chat-landing-connect-error-retry"
-              >
-                Try again
-              </button>
-            </p>
-          )}
-
+              </p>
+            )}
+          </div>
           {arcaError && (
             <p
-              className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive"
+              className="new-session-home-connection-notice flex w-full flex-wrap items-center gap-x-1.5 text-sm text-destructive"
               data-testid="new-chat-landing-arca-error"
             >
               <span>{arcaError}</span>
@@ -9402,46 +9465,41 @@ function NewChatLandingContent({
               </button>
             </p>
           )}
+          {hasNoSessions && !floating && !importPromptDismissed ? (
+            <div className="mt-5 flex items-center justify-center gap-2">
+              <Button
+                variant="outline"
+                className="mobile-touch-target mobile-app:h-auto"
+                onClick={() => navigate("/settings/import")}
+                data-testid="landing-import-sessions"
+              >
+                Import your recent sessions
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="mobile-touch-target text-muted-foreground"
+                aria-label="Dismiss import suggestion"
+                onClick={() => {
+                  setImportPromptDismissed(true);
+                  try {
+                    localStorage.setItem(LANDING_IMPORT_DISMISSED_STORAGE_KEY, "true");
+                  } catch {
+                    // Dismissal still works when browser storage is unavailable.
+                  }
+                }}
+              >
+                <XIcon className="size-4" aria-hidden="true" />
+              </Button>
+            </div>
+          ) : null}
+          {showNewSessionHome && factoryIdeas}
         </div>
-        {hasNoSessions && !floating && !importPromptDismissed ? (
-          <div className="mt-5 flex items-center justify-center gap-2">
-            <Button
-              variant="outline"
-              className="mobile-touch-target mobile-app:h-auto"
-              onClick={() => navigate("/settings/import")}
-              data-testid="landing-import-sessions"
-            >
-              Import your recent sessions
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="mobile-touch-target text-muted-foreground"
-              aria-label="Dismiss import suggestion"
-              onClick={() => {
-                setImportPromptDismissed(true);
-                try {
-                  localStorage.setItem(LANDING_IMPORT_DISMISSED_STORAGE_KEY, "true");
-                } catch {
-                  // Dismissal still works when browser storage is unavailable.
-                }
-              }}
-            >
-              <XIcon className="size-4" aria-hidden="true" />
-            </Button>
-          </div>
-        ) : null}
-        {showNewSessionHome && factoryIdeas}
+        {centerNewSessionHome && poweredByFooter}
       </div>
 
-      {poweredBy ? (
-        <footer className="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center pb-4">
-          <div className="pointer-events-auto">
-            <PoweredByOmnigent />
-          </div>
-        </footer>
-      ) : null}
+      {!centerNewSessionHome && poweredByFooter}
 
       {/* Connect-host instructions, reachable from the host dropdown even when
           no hosts are online — the zero-host escape hatch. */}
