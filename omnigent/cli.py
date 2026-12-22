@@ -115,6 +115,7 @@ from omnigent.host.local_server import (
     local_server_status,
     local_server_still_serves,
     local_server_url_if_healthy,
+    local_url_has_foreign_listener,
     server_config_signature,
     stop_local_omnigent_server,
     stop_untracked_local_server,
@@ -11346,7 +11347,11 @@ def _daemon_base_url(record: _HostDaemonRecord) -> str | None:
         ``None`` when a local daemon's server cannot be discovered.
     """
     if record.mode == "local":
-        if record.resolved_server_url:
+        # The caller sends the stored local token to this URL, so never hand it to a port
+        # another user is listening on.
+        if record.resolved_server_url and not local_url_has_foreign_listener(
+            record.resolved_server_url.rstrip("/")
+        ):
             return record.resolved_server_url.rstrip("/")
         local_url = local_server_url_if_healthy()
         return local_url.rstrip("/") if local_url else None
