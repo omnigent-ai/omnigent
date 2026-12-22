@@ -26,7 +26,10 @@ and Kanban card instead.
 - **Automations:** open Automations from the sidebar. Failed active and paused
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation
-  failed item, then choose Open automation or Mark as read. These items appear in
+  failed item, then choose Open automation or Mark as read. Agent-posted
+  suggestion items offer a split Dismiss control: **Dismiss** closes the item
+  right away, and **More dismiss options** opens a menu of dismissal reasons.
+  These items appear in
   All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.

@@ -1949,6 +1949,37 @@ describe("InboxPage mark all as read", () => {
     await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
   });
 
+  it("downgrades to mark-read when an older server rejects the dismissal field", async () => {
+    // WHY: in a rolling deploy (or rollback) /v1/info can reach a newer
+    // replica while the POST reaches an older one that rejects `dismiss` with
+    // a 422. The batch must restart without the dismissal cursor and finish
+    // over mark-read, leaving items read rather than dismissing them.
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer(
+      [suggestionItem({ id: "sug_open" }), suggestionItem({ id: "sug_second" })],
+      identityModule.authenticatedFetch,
+    );
+    fake.rejectDismissBatch();
+    renderPage(undefined, false, {}, { inbox_items_available: true, inbox_dismiss_all: true });
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+
+    // The dismissed batch is rejected with the field-naming 422; the
+    // downgraded mark-read batch then runs, and the run reports done.
+    await waitFor(() =>
+      expect(fake.requests.filter((request) => request.url.endsWith("/mark-read"))).toHaveLength(2),
+    );
+    const [dismissBatch, fallbackBatch] = fake.requests.filter((request) =>
+      request.url.endsWith("/mark-read"),
+    );
+    expect(dismissBatch?.body).toEqual({ dismiss: true });
+    expect(fallbackBatch?.body).toEqual({});
+    // Items are read (fallback), not dismissed.
+    expect(fake.state.get("sug_open")).toMatchObject({ status: "read" });
+    expect(fake.state.get("sug_second")).toMatchObject({ status: "read" });
+  });
+
   it("marks the listed suggestions read one at a time on an older server", async () => {
     // WHY: the per-item fallback covers the loaded page and the unloaded
     // pages alike; only read marks go out, and cards stay visible.

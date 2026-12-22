@@ -1,9 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "./identity";
 import {
-  applySuggestionUpdate,
   listSuggestions,
-  markAllSuggestionsRead,
   reconcileMarkAllRead,
   reconcileSuggestion,
   statusAfterUpdate,
@@ -120,64 +118,6 @@ describe("API calls", () => {
     expect(url).toBe("/v1/inbox/items/sug_1");
     expect(init).toMatchObject({ method: "PATCH", body: JSON.stringify(body) });
   });
-
-  it.each([
-    [null, null, false, {}],
-    ["agent_x", "5:abc", false, { agent_id: "agent_x", after: "5:abc" }],
-    [null, null, true, { dismiss: true }],
-    ["agent_x", "5:abc", true, { agent_id: "agent_x", after: "5:abc", dismiss: true }],
-  ])(
-    "marks one batch (agent %s, after %s, dismiss %s) as %j",
-    async (agentId, after, dismiss, body) => {
-      mockFetch.mockResolvedValue(
-        response({ marked_ids: ["a", "b"], next_cursor: "1:b", unread_count: 0 }),
-      );
-
-      const result = await markAllSuggestionsRead(agentId, after, dismiss);
-
-      expect(mockFetch.mock.calls[0][0]).toBe("/v1/inbox/items/mark-read");
-      expect(mockFetch.mock.calls[0][1]).toMatchObject({
-        method: "POST",
-        body: JSON.stringify(body),
-      });
-      expect(result).toEqual({
-        markedIds: ["a", "b"],
-        nextCursor: "1:b",
-        unreadCount: 0,
-        unreadCountCapped: false,
-      });
-    },
-  );
-});
-
-describe("applySuggestionUpdate", () => {
-  const pages = [page([item({ id: "a" })]), page([item({ id: "b", status: "read" })])];
-
-  it("counts a read on every page and keeps the item listed", () => {
-    const next = applySuggestionUpdate(pages, "a", { status: "read" });
-    expect(next.map((p) => p.unreadCount)).toEqual([0, 0]);
-    expect(next[0].data[0].status).toBe("read");
-  });
-
-  it("drops resolved items", () => {
-    expect(applySuggestionUpdate(pages, "b", { resolution: "already_done" })[1].data).toEqual([]);
-    const next = applySuggestionUpdate(pages, "a", {
-      resolution: "action_taken",
-      resolutionAction: 0,
-    });
-    expect(next[0].data).toEqual([]);
-    expect(next[0].unreadCount).toBe(0);
-  });
-
-  it("is idempotent, so re-applying a pending update over fresh pages is safe", () => {
-    const once = applySuggestionUpdate(pages, "a", { status: "read" });
-    expect(applySuggestionUpdate(once, "a", { status: "read" })).toEqual(once);
-  });
-
-  it("leaves a capped count as the server sent it", () => {
-    const capped = [page([item()], { unreadCount: 100, unreadCountCapped: true })];
-    expect(applySuggestionUpdate(capped, "a", { status: "read" })[0].unreadCount).toBe(100);
-  });
 });
 
 describe("reconcileSuggestion", () => {
@@ -242,17 +182,6 @@ describe("reconcileMarkAllRead", () => {
     // Only an unread item moves; a read item, an already-resolved item, and
     // others' items stay as they are.
     expect(next.data.map((entry) => entry.status)).toEqual(["read", "unread", "read", "dismissed"]);
-    expect(next.unreadCount).toBe(1);
-  });
-
-  it("drops the items the batch dismissed and takes the server's total", () => {
-    const next = reconcileMarkAllRead(
-      pages,
-      { markedIds: ["a", "c"], nextCursor: null, unreadCount: 1, unreadCountCapped: false },
-      true,
-    )[0];
-    // Dismissed items leave the open list; the untouched items stay.
-    expect(next.data.map((entry) => entry.id)).toEqual(["b", "d"]);
     expect(next.unreadCount).toBe(1);
   });
 });

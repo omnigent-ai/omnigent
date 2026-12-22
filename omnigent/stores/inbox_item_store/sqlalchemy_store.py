@@ -8,7 +8,17 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any, TypeVar
 
-from sqlalchemy import ColumnElement, Select, and_, func, or_, select, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    bindparam,
+    case,
+    func,
+    or_,
+    select,
+    tuple_,
+)
 from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
@@ -16,6 +26,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import SqlInboxItem, current_workspace_id
 from omnigent.db.enum_codecs import decode_inbox_item_status, encode_inbox_item_status
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -413,7 +424,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 SqlInboxItem.user_id == user_id,
             )
             if after is not None:
-                stmt = stmt.where(self._before_cursor(after))
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlInboxItem.created_at, SqlInboxItem.id),
+                        after,
+                        descending=True,
+                    )
+                )
             stmt = (
                 stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
                 .limit(limit + 1)
@@ -428,42 +446,43 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 if row.status in open_codes and (agent_id is None or row.agent_id == agent_id)
             ]
             if ids:
-                # Each item keeps the feedback it already carried: the
-                # dismissal envelope preserves the stored text, so the rows
-                # are grouped by the feedback they get.
+                # One UPDATE for the whole batch: each item keeps the feedback
+                # it already carried (the dismissal envelope preserves the
+                # stored text) via a CASE on the bounded page's ids.
                 resolved_at = now if now is not None else now_epoch()
-                groups: dict[str | None, tuple[list[str], dict[str, Any]]] = {}
-                for row in batch:
-                    if row.id not in ids:
-                        continue
-                    _, _, feedback = _answer(row.resolution)
-                    group = groups.setdefault(
-                        feedback,
-                        (
-                            [],
-                            {
-                                "status": encode_inbox_item_status("dismissed"),
-                                "resolved_at": resolved_at,
-                                "resolution": _resolution_envelope("not_now", None, feedback),
-                            },
+                # The dismissal envelopes bind through the resolution
+                # column's envelope type, so the CASE values pass through the
+                # same encoding as a single-item write.
+                resolution_type = SqlInboxItem.__table__.c.resolution.type
+                whens = [
+                    (
+                        SqlInboxItem.id == row.id,
+                        bindparam(
+                            f"dismissal_envelope_{position}",
+                            _resolution_envelope("not_now", None, _answer(row.resolution)[2]),
+                            type_=resolution_type,
                         ),
                     )
-                    group[0].append(row.id)
-                for ids_group, values in groups.values():
-                    session.execute(
-                        sql_update(SqlInboxItem)
-                        .where(
-                            SqlInboxItem.workspace_id == current_workspace_id(),
-                            SqlInboxItem.id.in_(ids_group),
-                            SqlInboxItem.user_id == user_id,
-                            # Re-checked in the write: an item resolved
-                            # between the read and this update keeps its
-                            # resolution.
-                            SqlInboxItem.status.in_(open_codes),
-                        )
-                        .values(**values)
-                        .execution_options(synchronize_session=False)
+                    for position, row in enumerate(batch)
+                    if row.id in ids
+                ]
+                session.execute(
+                    sql_update(SqlInboxItem)
+                    .where(
+                        SqlInboxItem.workspace_id == current_workspace_id(),
+                        SqlInboxItem.id.in_(ids),
+                        SqlInboxItem.user_id == user_id,
+                        # Re-checked in the write: an item resolved between
+                        # the read and this update keeps its resolution.
+                        SqlInboxItem.status.in_(open_codes),
                     )
+                    .values(
+                        status=encode_inbox_item_status("dismissed"),
+                        resolved_at=resolved_at,
+                        resolution=case(*whens),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
             # The cursor advances over every scanned row, closed rows
             # included, so a sparse page just costs more batches.
             next_cursor = (batch[-1].created_at, batch[-1].id) if len(scanned) > limit else None
@@ -480,8 +499,8 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         after: tuple[int, str] | None,
         limit: int,
     ) -> tuple[list[str], tuple[int, str] | None]:
-        """Origin/main's bounded mark-read: one seek over the owner's unread
-        range, marking read the rows the given agent posted (all of them when
+        """Mark one bounded batch of the owner's unread items, newest first,
+        marking read the rows the given agent posted (all of them when
         ``agent_id`` is ``None``)."""
         unread = encode_inbox_item_status("unread")
         stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(

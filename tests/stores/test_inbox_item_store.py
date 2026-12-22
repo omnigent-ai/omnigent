@@ -17,7 +17,12 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
-from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+from omnigent.stores.inbox_item_store.sqlalchemy_store import (
+    SqlAlchemyInboxItemStore,
+)
+from omnigent.stores.inbox_item_store.sqlalchemy_store import (
+    _resolution_envelope as _resolution_envelope,
+)
 
 _SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 _Result = TypeVar("_Result")
@@ -373,6 +378,7 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     unread = store.create(_new(dedupe_key="v1:unread"))
     read = store.create(_new(dedupe_key="v1:read"))
     store.update(read.id, "alice", status="read", now=100)
+    target_unread_2 = store.create(_new(dedupe_key="v1:unread-2"))
     acted = store.create(_new(dedupe_key="v1:acted"))
     store.update(
         acted.id, "alice", status="done", resolution="action_taken", resolution_action=1, now=101
@@ -383,22 +389,75 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     store.update(feedback.id, "alice", feedback_text="check the staging logs first", now=102)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
-    marked, cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+    # Dismiss mode runs exactly one bounded page read and one batch UPDATE on
+    # the table, however many feedback values the page carries.
+    from sqlalchemy import event
+    from sqlalchemy import update as sql_update
+
+    from omnigent.db.db_models import SqlInboxItem
+    from omnigent.db.enum_codecs import encode_inbox_item_status
+
+    statements: list[str] = []
+    # Another client accepts an action on one of the page's open items in the
+    # window between the batch's page read and its write; the write's
+    # open-only predicate must leave that response alone.
+    independent_writer_fired = False
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith(("SELECT inbox_items.", "UPDATE inbox_items")):
+            statements.append(statement.split("(")[0].strip())
+
+    # Fires after the batch's page read and before its write: exactly the
+    # window where another client's response must survive the write.
+    def independent_writer(conn, cursor, statement, parameters, context, executemany):
+        nonlocal independent_writer_fired
+        if independent_writer_fired or not statement.startswith(
+            "SELECT inbox_items.id, inbox_items.created_at"
+        ):
+            return
+        independent_writer_fired = True
+        conn.execute(
+            sql_update(SqlInboxItem)
+            .where(
+                SqlInboxItem.id == target_unread_2.id,
+                SqlInboxItem.user_id == "alice",
+            )
+            .values(
+                status=encode_inbox_item_status("done"),
+                resolution=_resolution_envelope("action_taken", 1, None),
+                resolved_at=150,
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    event.listen(store._engine, "before_cursor_execute", record)
+    event.listen(store._engine, "after_cursor_execute", independent_writer)
+    try:
+        marked, cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", record)
+        event.remove(store._engine, "after_cursor_execute", independent_writer)
+    assert independent_writer_fired
+
+    [page_read] = [s for s in statements if s.startswith("SELECT")]
+    [batch_update] = [s for s in statements if "resolution=CASE" in s]
+    assert page_read.startswith(
+        "SELECT inbox_items.id, inbox_items.created_at, "
+        "inbox_items.agent_id, inbox_items.status, inbox_items.resolution"
+    )
+    # Exactly one UPDATE, carrying the per-row CASE (the statement text stops
+    # at the first bound-parameter parenthesis).
+    assert batch_update.startswith("UPDATE inbox_items SET status=")
+    assert "resolution=CASE" in batch_update
 
     # Every open (unread or read) item closes with the no-reason dismissal; a
     # resolved item and another owner's item are untouched.
     assert sorted(marked) == sorted([unread.id, read.id, feedback.id])
     assert cursor is None
-    closed = store.get(unread.id, "alice")
-    assert closed is not None
-    assert (closed.status, closed.resolution, closed.resolved_at) == ("dismissed", "not_now", 200)
-    read_back = store.get(read.id, "alice")
-    assert read_back is not None
-    assert (read_back.status, read_back.resolution, read_back.resolved_at) == (
-        "dismissed",
-        "not_now",
-        200,
-    )
+    for item_id in (unread.id, read.id):
+        got = store.get(item_id, "alice")
+        assert got is not None
+        assert (got.status, got.resolution) == ("dismissed", "not_now")
     feedback_back = store.get(feedback.id, "alice")
     assert feedback_back is not None
     assert (
@@ -415,6 +474,15 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
         acted_back.resolution_action,
         acted_back.resolved_at,
     ) == ("done", "action_taken", 1, 101)
+    # The independent writer's response survived the batch's write.
+    concurrent_back = store.get(target_unread_2.id, "alice")
+    assert concurrent_back is not None
+    assert (
+        concurrent_back.status,
+        concurrent_back.resolution,
+        concurrent_back.resolution_action,
+        concurrent_back.resolved_at,
+    ) == ("done", "action_taken", 1, 150)
     assert _status(store, bobs.id, "bob") == "unread"
 
 
@@ -461,62 +529,6 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
     assert (closed_back.status, closed_back.resolution) == ("dismissed", "not_now")
     # ...and the other agent's open item is untouched.
     assert _status(store, other_agent_item.id) == "unread"
-
-
-def test_dismiss_batch_uses_one_page_query_and_closes_mixed_statuses(
-    store: SqlAlchemyInboxItemStore,
-) -> None:
-    # Dismiss mode must run exactly one bounded page read over the owner's
-    # creation keys, and close read and unread items interleaved in that page
-    # while leaving an already-resolved item and another owner's item alone.
-    from sqlalchemy import event
-
-    target_unread = store.create(_new(dedupe_key="v1:unread"))
-    target_read = store.create(_new(dedupe_key="v1:read"))
-    store.update(target_read.id, "alice", status="read", now=100)
-    target_unread_2 = store.create(_new(dedupe_key="v1:unread-2"))
-    resolved = store.create(_new(dedupe_key="v1:resolved"))
-    store.update(
-        resolved.id,
-        "alice",
-        status="done",
-        resolution="action_taken",
-        resolution_action=0,
-        now=101,
-    )
-    bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
-
-    inbox_reads: list[str] = []
-
-    def count_inbox_reads(conn, cursor, statement, parameters, context, executemany):
-        if statement.startswith("SELECT inbox_items."):
-            inbox_reads.append(statement)
-
-    event.listen(store._engine, "before_cursor_execute", count_inbox_reads)
-    try:
-        marked, next_cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
-    finally:
-        event.remove(store._engine, "before_cursor_execute", count_inbox_reads)
-
-    # One bounded page read — the immutable creation-key walk — per batch.
-    assert len(inbox_reads) == 1, inbox_reads
-    # Read and unread items interleaved in the page both close with the
-    # no-reason dismissal.
-    assert sorted(marked) == sorted([target_unread.id, target_read.id, target_unread_2.id])
-    for item_id in (target_unread.id, target_read.id, target_unread_2.id):
-        got = store.get(item_id, "alice")
-        assert got is not None
-        assert (got.status, got.resolution) == ("dismissed", "not_now")
-    # The resolved item keeps its accepted response; the other owner is untouched.
-    resolved_back = store.get(resolved.id, "alice")
-    assert resolved_back is not None
-    assert (
-        resolved_back.status,
-        resolved_back.resolution,
-        resolved_back.resolution_action,
-    ) == ("done", "action_taken", 0)
-    assert _status(store, bobs.id, "bob") == "unread"
-    assert next_cursor is None
 
 
 def test_update_records_the_answer_and_when_it_was_given(

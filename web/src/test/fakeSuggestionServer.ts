@@ -31,6 +31,8 @@ export function fakeSuggestionServer(
   const patches: { id: string; body: Record<string, unknown> }[] = [];
   const requests: FakeSuggestionRequest[] = [];
   const failures = { list: 0, patch: 0, markRead: 0, markReadAfter: 0 };
+  /** Simulate an older replica rejecting the `dismiss` field with a 422. */
+  const dismissRejected = { value: false };
   let holdingList = false;
   let listHoldsLeft = 0;
   let holdingPatch = false;
@@ -76,8 +78,8 @@ export function fakeSuggestionServer(
     created_at: record.createdAt,
   });
 
-  const respond = (body: unknown): FakeSuggestionResponse =>
-    ({ ok: true, status: 200, json: async () => body }) as FakeSuggestionResponse;
+  const respond = (body: unknown, status = 200): FakeSuggestionResponse =>
+    ({ ok: status === 200, status, json: async () => body }) as FakeSuggestionResponse;
 
   const listPage = (url: URL): FakeSuggestionResponse => {
     const wanted = url.searchParams.getAll("status");
@@ -191,6 +193,21 @@ export function fakeSuggestionServer(
     }
     if (url.pathname.endsWith("/inbox/items/mark-read")) {
       requests.push({ method, url: url.pathname, body });
+      if (dismissRejected.value && body.dismiss === true) {
+        // FastAPI's extra-field validation body for `extra="forbid"`.
+        return respond(
+          {
+            detail: [
+              {
+                type: "extra_forbidden",
+                loc: ["body", "dismiss"],
+                msg: "Extra inputs are not permitted",
+              },
+            ],
+          },
+          422,
+        );
+      }
       if (failures.markReadAfter > 0) {
         // Let this batch succeed; the counter arms the failure for the next.
         failures.markReadAfter -= 1;
@@ -250,6 +267,10 @@ export function fakeSuggestionServer(
     holdNextList() {
       holdingList = true;
       listHoldsLeft = 1;
+    },
+    /** Make the next dismiss batch answer 422 like an older replica. */
+    rejectDismissBatch() {
+      dismissRejected.value = true;
     },
     /** Answer every held list call from the state at release time. */
     releaseHeldLists() {

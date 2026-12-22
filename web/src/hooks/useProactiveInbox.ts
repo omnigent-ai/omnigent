@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
 import { showToast } from "@/components/ui/toast";
+import { ApiError } from "@/lib/apiError";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import {
@@ -65,6 +66,11 @@ interface ScopeState {
    */
   markAllCursors: Map<string, string>;
   /**
+   * An older replica rejected the dismissal field with a 422, so this page
+   * session falls back to mark-read for every later run.
+   */
+  dismissUnsupported: boolean;
+  /**
    * The status the server last agreed to for each pending item, so a list
    * whose loaded pages never reach the item still moves its total the same way.
    */
@@ -104,6 +110,7 @@ function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState 
       inFlight: 0,
       chain: Promise.resolve(),
       resolved: new Set(),
+      dismissUnsupported: false,
       markAllCursors: new Map(),
       confirmed: new Map(),
       started: new Map(),
@@ -338,14 +345,35 @@ export function useProactiveInbox(
           // agent-scoped cursors only, because its walk only reads
           // unread rows, so a fresh pass from the newest never loses progress.
           const cursorKey = agentId ?? "";
-          let cursor = scope.markAllCursors.get(cursorKey) ?? null;
-          if (!dismiss) cursor = agentId === null ? null : cursor;
+          let runDismiss = dismiss && !scope.dismissUnsupported;
+          // A downgrade drops the dismissal cursor: the fallback walk reads
+          // only unread rows, so continuing from the dismissal walk's position
+          // would skip the open items it scanned past.
+          if (!runDismiss) scope.markAllCursors.delete(cursorKey);
+          let cursor = runDismiss ? (scope.markAllCursors.get(cursorKey) ?? null) : null;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
             try {
               // oxlint-disable-next-line no-await-in-loop -- Each batch starts at the cursor the one before returned.
-              reply = await markAllSuggestionsRead(agentId, cursor, dismiss);
-            } catch {
+              reply = await markAllSuggestionsRead(agentId, cursor, runDismiss);
+            } catch (error) {
+              if (
+                runDismiss &&
+                error instanceof ApiError &&
+                error.status === 422 &&
+                /(^|\W)dismiss(\W|$)/.test(error.message)
+              ) {
+                // An older replica rejects the dismissal field with a 422
+                // (rolling deploy or rollback): downgrade this page session to
+                // mark-read and restart without the dismissal cursor. The
+                // fallback walk reads only unread rows, so starting from the
+                // newest is always safe.
+                scope.dismissUnsupported = true;
+                scope.markAllCursors.delete(cursorKey);
+                runDismiss = false;
+                cursor = null;
+                continue;
+              }
               // The caller reports the failure; the refetch below restores the list.
               return "failed";
             }
@@ -353,9 +381,9 @@ export function useProactiveInbox(
             await queryClient.cancelQueries({ queryKey: key });
             applyBatch(reply);
             cursor = reply.nextCursor;
-            if (cursor === null && (dismiss || agentId !== null)) {
+            if (cursor === null && (runDismiss || agentId !== null)) {
               scope.markAllCursors.delete(cursorKey);
-            } else if (cursor !== null && (dismiss || agentId !== null)) {
+            } else if (cursor !== null && (runDismiss || agentId !== null)) {
               scope.markAllCursors.set(cursorKey, cursor);
             }
             if (cursor === null) return "done";
