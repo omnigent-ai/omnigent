@@ -162,9 +162,9 @@ function itemsOf(blocks: AnyBlock[]): RenderItem[] {
   );
 }
 
-/** A chat as the transcript shows it: its replies, then what the newest one pins. */
-function Chat({ blocks }: { blocks: AnyBlock[] }) {
-  const pins = useFactoryCardPins(blocks, SESSION);
+/** A chat as the transcript shows it: its replies, then what the newest one pins, if it pins. */
+function Chat({ blocks, pinning }: { blocks: AnyBlock[]; pinning: boolean }) {
+  const pins = useFactoryCardPins(blocks, pinning ? SESSION : null);
   return (
     <FactoryCardPinsProvider pins={pins}>
       <BlockRenderer items={itemsOf(blocks)} sessionStatus="idle" />
@@ -173,7 +173,7 @@ function Chat({ blocks }: { blocks: AnyBlock[] }) {
   );
 }
 
-function renderChat(blocks: AnyBlock[], { factory = true, owned = true } = {}) {
+function renderChat(blocks: AnyBlock[], { factory = true, owned = true, pinning = true } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
   });
@@ -188,7 +188,7 @@ function renderChat(blocks: AnyBlock[], { factory = true, owned = true } = {}) {
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
         <MemoryRouter>
           <ConversationScopeContext.Provider value={SESSION}>
-            <Chat blocks={shown} />
+            <Chat blocks={shown} pinning={pinning} />
           </ConversationScopeContext.Provider>
         </MemoryRouter>
       </CapabilitiesProvider>
@@ -215,6 +215,16 @@ const settled = (client: QueryClient) => waitFor(() => expect(client.isFetching(
 const stubs = () => screen.queryAllByTestId("pinned-card-stub").map((stub) => stub.textContent);
 const proposalCard = (scope: HTMLElement) =>
   within(scope).getByRole("region", { name: "Mandate proposal" });
+const proposalCards = () => screen.getAllByRole("region", { name: "Mandate proposal" });
+const editIn = (card: HTMLElement, value: string) =>
+  fireEvent.change(within(card).getByRole("textbox", { name: "Edited mandate" }), {
+    target: { value },
+  });
+const draftIn = (card: HTMLElement) =>
+  within(card).queryByRole("textbox", { name: "Edited mandate" });
+const lostDraftNotices = () => screen.queryAllByText(/Your edits weren’t saved/);
+const PROPOSAL_STUB = "Mandate proposal, pinned at the end of the chat";
+const TEAM_STUB = "Team, pinned at the end of the chat";
 
 beforeEach(() => window.localStorage.clear());
 
@@ -232,10 +242,7 @@ describe("the pinned Factory cards", () => {
     const team = await within(tray).findByRole("region", { name: "Your team" });
     await within(proposalCard(tray)).findByText("· Waiting for review");
     expect(proposalCard(tray).compareDocumentPosition(team)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(stubs()).toEqual([
-      "Mandate proposal, pinned at the end of the chat",
-      "Team, pinned at the end of the chat",
-    ]);
+    expect(stubs()).toEqual([PROPOSAL_STUB, TEAM_STUB]);
     // Only the team card can be unpinned.
     expect(within(proposalCard(tray)).queryByRole("button", { name: /unpin/i })).toBeNull();
     expect(screen.getAllByRole("button", { name: "Unpin the team card" })).toHaveLength(1);
@@ -257,32 +264,30 @@ describe("the pinned Factory cards", () => {
   it.each([
     ["older", "Accept", "Accepted"],
     ["older", "Dismiss", "Dismissed"],
-    ["pinned", "Accept", "Accepted"],
-    ["pinned", "Dismiss", "Dismissed"],
+    ["newer", "Accept", "Accepted"],
+    ["newer", "Dismiss", "Dismissed"],
   ])(
-    "keep the %s copy's open edit to copy when the other is %sed",
+    "keep the %s inline copy's open edit to copy when the other is %sed",
     async (edited, button, status) => {
       serve();
       const written = fakeClipboard();
+      // The newest reply has no proposal, so nothing pins and both copies show inline.
       renderChat([
         said("u1"),
         replied("t1", proposalText()),
         said("u2"),
         replied("t2", proposalText()),
+        said("u3"),
+        replied("t3", "Done."),
       ]);
-      const tray = await pinned();
-      // The older reply's copy comes first. The pinned one moves into its reply once resolved.
-      const cards = () => screen.getAllByRole("region", { name: "Mandate proposal" });
-      expect(cards().map((card) => tray.contains(card))).toEqual([false, true]);
+      expect(await screen.findAllByText("· Waiting for review")).toHaveLength(2);
       const [mine, other] = edited === "older" ? [0, 1] : [1, 0];
-      const card = () => cards()[mine]!;
-      fireEvent.click(await within(card()).findByRole("button", { name: "Edit" }));
-      fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
-        target: { value: "## Goals\nShip at dawn." },
-      });
-      fireEvent.click(within(cards()[other]!).getByRole("button", { name: button }));
-      await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
-      expect(within(card()).getByText(`· ${status}`)).toBeInTheDocument();
+      const card = () => proposalCards()[mine]!;
+      fireEvent.click(within(card()).getByRole("button", { name: "Edit" }));
+      editIn(card(), "## Goals\nShip at dawn.");
+      fireEvent.click(within(proposalCards()[other]!).getByRole("button", { name: button }));
+      expect(await within(card()).findByText(`· ${status}`)).toBeInTheDocument();
+      expect(lostDraftNotices()).toHaveLength(1);
       fireEvent.click(within(card()).getByRole("button", { name: "Copy your edits" }));
       expect(await within(card()).findByRole("button", { name: "Copied" })).toBeVisible();
       expect(written).toEqual(["## Goals\nShip at dawn."]);
@@ -290,33 +295,157 @@ describe("the pinned Factory cards", () => {
   );
 
   it.each([
+    ["accepted on another surface", [], "accepted", "Accepted", "Ship at noon."],
     ["a newer one replaced", [NEWER], "replaced", "Replaced by a newer proposal", "Ship hourly."],
     // Resolved by another server with no outcome on record: its state reads as not found.
     ["left with no outcome on record", [], undefined, "No longer waiting", "Ship on Fridays."],
   ])(
-    "unpin a proposal %s, keeping an open edit to copy",
+    "unpin a proposal %s, offering an open edit to copy once, in the reply it was pinned from",
     async (_case, pending, outcome, label, goal) => {
       const server = serve();
       const written = fakeClipboard();
-      const { client } = renderChat([said("u1"), replied("t1", proposalText())]);
+      const { client } = renderChat([
+        said("u1"),
+        replied("t1", proposalText()),
+        said("u2"),
+        replied("t2", proposalText()),
+      ]);
       const tray = await pinned();
+      // The older copy is a stub too, so the pinned card is the only one to edit.
+      expect(stubs()).toEqual([PROPOSAL_STUB, PROPOSAL_STUB]);
+      expect(proposalCards()).toHaveLength(1);
       fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
-      fireEvent.change(
-        within(proposalCard(tray)).getByRole("textbox", { name: "Edited mandate" }),
-        { target: { value: `## Goals\n${goal}` } },
-      );
+      editIn(proposalCard(tray), `## Goals\n${goal}`);
       server.pending = [...pending];
       if (outcome !== undefined) server.outcomes.set(PROPOSAL, outcome);
       await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
       await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
       expect(stubs()).toEqual([]);
-      const inline = proposalCard(document.body);
-      expect(await within(inline).findByText(`· ${label}`)).toBeInTheDocument();
-      fireEvent.click(within(inline).getByRole("button", { name: "Copy your edits" }));
-      expect(await within(inline).findByRole("button", { name: "Copied" })).toBeVisible();
+      const [older, own] = proposalCards();
+      expect(await within(older!).findByText(`· ${label}`)).toBeInTheDocument();
+      expect(await within(own!).findByText(`· ${label}`)).toBeInTheDocument();
+      expect(lostDraftNotices()).toHaveLength(1);
+      fireEvent.click(within(own!).getByRole("button", { name: "Copy your edits" }));
+      expect(await within(own!).findByRole("button", { name: "Copied" })).toBeVisible();
       expect(written).toEqual([`## Goals\n${goal}`]);
     },
   );
+
+  it.each([
+    // Polly's sequence, in both orders: the edit moves to the other copy and is cancelled there.
+    ["newer", "cancel", true],
+    ["older", "cancel", true],
+    ["newer", "re-pin", true],
+    // With no pins, as while a message sends, the copies hand the edit over just the same.
+    ["newer", "save", false],
+    ["older", "resolve", false],
+  ] as const)(
+    "keep one open edit per proposal, moved from the %s copy by Edit, then %s",
+    async (start, ending, pinning) => {
+      const server = serve();
+      const written = fakeClipboard();
+      const saves = () =>
+        server.requests.filter((request) => request.endsWith(`/${PROPOSAL}/accept-edited`));
+      const blocks = [
+        said("u1"),
+        replied("t1", proposalText()),
+        said("u2"),
+        replied("t2", proposalText()),
+        said("u3"),
+      ];
+      const { client, rerender } = renderChat(blocks, { pinning });
+      expect(await screen.findAllByText("· Waiting for review")).toHaveLength(2);
+      const [from, to] = start === "older" ? proposalCards() : proposalCards().reverse();
+      fireEvent.click(within(from!).getByRole("button", { name: "Edit" }));
+      editIn(from!, "## Goals\nShip at dusk.");
+      // The edit moves with its text, closing the first copy's editor with no notice.
+      fireEvent.click(within(to!).getByRole("button", { name: "Edit" }));
+      expect(draftIn(to!)).toHaveValue("## Goals\nShip at dusk.");
+      expect(draftIn(from!)).toBeNull();
+      expect(lostDraftNotices()).toHaveLength(0);
+      if (ending === "cancel") {
+        fireEvent.click(within(to!).getByRole("button", { name: "Cancel" }));
+        rerender([...blocks, replied("t3", proposalText())]);
+        expect(stubs()).toEqual([PROPOSAL_STUB, PROPOSAL_STUB, PROPOSAL_STUB]);
+        expect(draftIn(proposalCard(await pinned()))).toBeNull();
+      } else if (ending === "re-pin") {
+        rerender([...blocks, replied("t3", proposalText())]);
+        const card = proposalCard(await pinned());
+        expect(draftIn(card)).toHaveValue("## Goals\nShip at dusk.");
+        fireEvent.click(within(card).getByRole("button", { name: "Save as mandate" }));
+        await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+        expect(await screen.findAllByText("· Accepted with edits")).toHaveLength(3);
+      } else if (ending === "save") {
+        let release = () => {};
+        server.acceptGate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        fireEvent.click(within(to!).getByRole("button", { name: "Save as mandate" }));
+        await waitFor(() => expect(saves()).toHaveLength(1));
+        // The other copy can't take the edit back while its save is out.
+        expect(within(from!).getByRole("button", { name: "Edit" })).toBeDisabled();
+        await act(async () => release());
+        expect(await screen.findAllByText("· Accepted with edits")).toHaveLength(2);
+      } else {
+        server.pending = [];
+        server.outcomes.set(PROPOSAL, "accepted");
+        await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
+        expect(await within(to!).findByText("· Accepted")).toBeInTheDocument();
+        fireEvent.click(within(to!).getByRole("button", { name: "Copy your edits" }));
+        expect(await within(to!).findByRole("button", { name: "Copied" })).toBeVisible();
+        expect(written).toEqual(["## Goals\nShip at dusk."]);
+      }
+      expect(lostDraftNotices()).toHaveLength(ending === "resolve" ? 1 : 0);
+      const saved = ending === "re-pin" || ending === "save";
+      expect(saves()).toHaveLength(saved ? 1 : 0);
+      if (saved) expect(server.mandate).toBe("## Goals\nShip at dusk.");
+    },
+  );
+
+  it("carry an older copy's open edit into the pin when a newer reply pins the same proposal", async () => {
+    serve();
+    const blocks = [said("u1"), replied("t1", proposalText()), said("u2")];
+    const { rerender } = renderChat(blocks);
+    const older = proposalCard(document.body);
+    fireEvent.click(await within(older).findByRole("button", { name: "Edit" }));
+    editIn(older, "## Goals\nShip at dusk.");
+    const repinned = [...blocks, replied("t2", proposalText())];
+    rerender(repinned);
+    const tray = await pinned();
+    // Every copy is a stub, so only the pinned card can hold the edit.
+    expect(stubs()).toEqual([PROPOSAL_STUB, PROPOSAL_STUB]);
+    expect(proposalCards()).toHaveLength(1);
+    expect(draftIn(proposalCard(tray))).toHaveValue("## Goals\nShip at dusk.");
+
+    // Once the pin goes, only the reply it was pinned from takes the edit back.
+    rerender([...repinned, said("u3")]);
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    const [first, own] = proposalCards();
+    expect(draftIn(own!)).toHaveValue("## Goals\nShip at dusk.");
+    expect(draftIn(first!)).toBeNull();
+
+    // Cancelling ends the edit, so no copy, pinned or inline, opens with it again.
+    fireEvent.click(within(own!).getByRole("button", { name: "Cancel" }));
+    rerender([...repinned, said("u3"), replied("t3", proposalText())]);
+    expect(draftIn(proposalCard(await pinned()))).toBeNull();
+    rerender([...repinned, said("u3"), replied("t3", proposalText()), said("u4")]);
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(proposalCards()).toHaveLength(3);
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("stub every copy of the pinned team, and bring them all back with its X", async () => {
+    serve({ pending: [] });
+    renderChat([said("u1"), replied("t1", teamText()), said("u2"), replied("t2", teamText())]);
+    const tray = await pinned();
+    expect(await within(tray).findByRole("region", { name: "Your team" })).toBeInTheDocument();
+    expect(stubs()).toEqual([TEAM_STUB, TEAM_STUB]);
+    expect(screen.getAllByRole("region", { name: "Your team" })).toHaveLength(1);
+    fireEvent.click(within(tray).getByRole("button", { name: "Unpin the team card" }));
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    expect(stubs()).toEqual([]);
+    expect(await screen.findAllByRole("region", { name: "Your team" })).toHaveLength(2);
+  });
 
   it("unpin the team card with its X, remembered in this browser", async () => {
     serve({ pending: [] });
@@ -371,7 +500,7 @@ describe("the pinned Factory cards", () => {
     await within(proposalCard(tray)).findByText("· Waiting for review");
     await settled(client);
     expect(within(tray).queryByRole("region", { name: "Your team" })).toBeNull();
-    expect(stubs()).toEqual(["Mandate proposal, pinned at the end of the chat"]);
+    expect(stubs()).toEqual([PROPOSAL_STUB]);
   });
 
   it("leave the team inline until the project has every role it lists, then pin it", async () => {
@@ -386,7 +515,7 @@ describe("the pinned Factory cards", () => {
     await client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
     const tray = await pinned();
     expect(await within(tray).findByRole("region", { name: "Your team" })).toBeInTheDocument();
-    expect(stubs()).toEqual(["Team, pinned at the end of the chat"]);
+    expect(stubs()).toEqual([TEAM_STUB]);
   });
 
   it("stub only the team they pin when one text lists two", async () => {
@@ -398,7 +527,7 @@ describe("the pinned Factory cards", () => {
     renderChat([said("u1"), replied("t1", `${draft}\n\n${teamText()}`)]);
     const tray = await pinned();
     expect(await within(tray).findByRole("region", { name: "Your team" })).toBeInTheDocument();
-    expect(stubs()).toEqual(["Team, pinned at the end of the chat"]);
+    expect(stubs()).toEqual([TEAM_STUB]);
     const inline = await screen.findByRole("region", { name: "First draft" });
     expect(tray.contains(inline)).toBe(false);
   });

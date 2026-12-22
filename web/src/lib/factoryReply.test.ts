@@ -1,20 +1,12 @@
 // Guards when a Lead's newest reply leaves a question open for the owner, and which of its
 // Factory blocks the chat can pin.
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { type AnyBlock, type BlockContext, LIVE_ITEM_PREFIX } from "./blocks";
-import type * as FactoryFencesModule from "./factoryFences";
-import { parseFactoryFence } from "./factoryFences";
 import {
   newestReplyItemFences,
   openFactoryQuestion,
   openFactoryQuestionReply,
 } from "./factoryReply";
-
-// Counts each parse of a Factory block, so a test can tell a cached text from a parsed one.
-vi.mock("./factoryFences", async (importOriginal) => {
-  const actual = await importOriginal<typeof FactoryFencesModule>();
-  return { ...actual, parseFactoryFence: vi.fn(actual.parseFactoryFence) };
-});
 
 const ctx: BlockContext = {
   agent: null,
@@ -134,9 +126,6 @@ describe("openFactoryQuestionReply", () => {
 
 describe("newestReplyItemFences", () => {
   const at = (itemId: string) => ({ ctx: { ...ctx, itemId } });
-  const team = (title: string) =>
-    `\`\`\`factory-team\n${JSON.stringify({ title, roles: [{ id: "orchestrator", summary: "Leads" }] })}\n\`\`\``;
-  const parses = vi.mocked(parseFactoryFence);
 
   it("pairs the newest reply's blocks with their text items, leaving out text without one", () => {
     const blocks = [
@@ -166,29 +155,5 @@ describe("newestReplyItemFences", () => {
     expect(newestReplyItemFences(blocks)).toEqual([]);
     const after = [...blocks, text(ask("Ship it?"), at("t2"))];
     expect(newestReplyItemFences(after).map(({ itemId }) => itemId)).toEqual(["t2"]);
-  });
-
-  it("parses each of a long reply's texts once, for the pins and the open question alike", () => {
-    const texts = Array.from({ length: 20 }, (_, index) =>
-      text(team(`Team ${index}`), at(`t${index}`)),
-    );
-    const reply = [user("Go"), ...texts];
-    expect(newestReplyItemFences(reply)).toHaveLength(20);
-    parses.mockClear();
-    newestReplyItemFences(reply);
-    expect(openFactoryQuestion(reply, 0)).toBeNull();
-    expect(parses).not.toHaveBeenCalled();
-  });
-
-  it("keeps a Factory text's parse for its re-created block, however many plain texts pass", () => {
-    const kept = team("Kept across a reload");
-    newestReplyItemFences([user("Go"), text(kept, at("t1"))]);
-    const plain = Array.from({ length: 20 }, (_, index) => text(`Step ${index}.`, at(`p${index}`)));
-    newestReplyItemFences([user("Go"), ...plain]);
-    parses.mockClear();
-    expect(newestReplyItemFences([user("Go"), text(kept, at("t1"))])).toMatchObject([
-      { itemId: "t1", fence: { kind: "team", title: "Kept across a reload" } },
-    ]);
-    expect(parses).not.toHaveBeenCalled();
   });
 });

@@ -1685,7 +1685,7 @@ function SideChatComposer({
     return true;
   };
 
-  // "Use this" on the open question's card sends its suggestion and leaves any draft alone.
+  // "Use this" in the question's tray sends its suggestion and leaves any draft alone.
   const answerQuestion = (answer: string) =>
     !pending && agentId !== null && !settingsSavePending() && deliver(answer, agentId);
   const suggested = useFactoryQuestionComposer({
@@ -1815,7 +1815,11 @@ function SideChatComposer({
         </TooltipProvider>
       )}
       {openQuestion !== null && (
-        <FactoryQuestionTray question={openQuestion.question} suggested={suggested} />
+        <FactoryQuestionTray
+          conversationId={pending ? null : childId}
+          question={openQuestion.question}
+          suggested={suggested}
+        />
       )}
       <ChatComposer
         engine={composerEngine}

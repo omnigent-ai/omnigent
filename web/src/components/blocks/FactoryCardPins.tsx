@@ -1,8 +1,8 @@
 // The Factory cards a role's newest reply pins at the end of its chat, right above the composer:
-// a waiting mandate proposal, then the team. The reply shows a one-line stub where each was.
+// a waiting mandate proposal, then the team. Every copy in the replies shows a one-line stub.
 
 import { useQuery } from "@tanstack/react-query";
-import { ScrollTextIcon, UsersIcon } from "lucide-react";
+import { MessageCircleQuestionMarkIcon, ScrollTextIcon, UsersIcon } from "lucide-react";
 import {
   createContext,
   type ReactNode,
@@ -17,7 +17,6 @@ import type { AnyBlock } from "@/lib/blocks";
 import { subscribeUnpinnedTeams, teamPinKey, unpinnedTeam, unpinTeam } from "@/lib/factoryCardPins";
 import type { FactoryFence, TeamFence } from "@/lib/factoryFences";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
-import { FactoryReplyItemContext } from "@/lib/factoryQuestionAnswer";
 import { newestReplyItemFences } from "@/lib/factoryReply";
 import { cn } from "@/lib/utils";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
@@ -26,15 +25,15 @@ import { FactoryTeamCard, teamCardProject } from "./FactoryTeamCard";
 import {
   MandateProposalCard,
   mandateProposalsQuery,
+  ProposalCardMemories,
   ProposalCardMemoryContext,
-  type ProposalCardMemory,
 } from "./MandateProposalCard";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
 
 type PinnedCard =
   | { kind: "mandate-proposal"; itemId: string; proposalId: string }
-  | { kind: "team"; itemId: string; fence: TeamFence; key: string };
+  | { kind: "team"; fence: TeamFence; key: string };
 
 /** The chat's pinned cards, the mandate proposal first. */
 export interface FactoryCardPins {
@@ -55,7 +54,7 @@ export function FactoryCardPinsProvider({
   pins: FactoryCardPins;
   children: ReactNode;
 }) {
-  const [memory] = useState(() => new Map<string, ProposalCardMemory>());
+  const [memory] = useState(() => new ProposalCardMemories());
   return (
     <FactoryCardPinsContext.Provider value={pins}>
       <ProposalCardMemoryContext.Provider value={memory}>
@@ -120,9 +119,9 @@ export function useFactoryCardPins(
     if (pinning === null) return NO_PINS;
     const cards: PinnedCard[] = [];
     const waitingIds = new Set(waitingItems?.map((item) => item.id));
-    let team: { itemId: string; fence: TeamFence } | null = null;
+    let team: TeamFence | null = null;
     for (const { itemId, fence } of fences) {
-      if (fence.kind === "team") team = { itemId, fence };
+      if (fence.kind === "team") team = fence;
       if (fence.kind !== "mandate-proposal" || !waitingIds.has(fence.proposalId)) continue;
       const { proposalId } = fence;
       if (cards.some((card) => card.kind === "mandate-proposal" && card.proposalId === proposalId))
@@ -130,32 +129,40 @@ export function useFactoryCardPins(
       cards.push({ kind: "mandate-proposal", itemId, proposalId });
     }
     const rosterIds = new Set(rosterIdentities?.map((identity) => identity.id));
-    if (teamPinning && team !== null && team.fence.roles.every((role) => rosterIds.has(role.id))) {
-      const key = teamPinKey(team.fence);
-      if (key !== unpinned) cards.push({ kind: "team", ...team, key });
+    if (teamPinning && team !== null && team.roles.every((role) => rosterIds.has(role.id))) {
+      const key = teamPinKey(team);
+      if (key !== unpinned) cards.push({ kind: "team", fence: team, key });
     }
     return cards.length === 0 ? NO_PINS : { conversationId, cards };
   }, [pinning, teamPinning, fences, waitingItems, rosterIdentities, unpinned, conversationId]);
 }
 
-/** The card that shows *fence*, in the reply text item *itemId*, above the composer instead. */
-function pinnedCard(
-  pins: FactoryCardPins,
-  itemId: string | null,
-  fence: FactoryFence,
-): PinnedCard | undefined {
-  if (itemId === null) return undefined;
-  return pins.cards.find((card) => {
-    if (card.itemId !== itemId) return false;
-    if (card.kind === "mandate-proposal")
-      return fence.kind === "mandate-proposal" && fence.proposalId === card.proposalId;
-    return fence.kind === "team" && teamPinKey(fence) === card.key;
-  });
+/** The pinned card that shows *fence*, in any reply, so the chat has one live copy of it. */
+function pinnedCard(pins: FactoryCardPins, fence: FactoryFence): PinnedCard | undefined {
+  return pins.cards.find((card) =>
+    card.kind === "mandate-proposal"
+      ? fence.kind === "mandate-proposal" && fence.proposalId === card.proposalId
+      : fence.kind === "team" && teamPinKey(fence) === card.key,
+  );
 }
 
-/** The line a pinned card leaves in its reply: only the card's name. */
-export function PinnedCardStub({ kind }: { kind: PinnedCard["kind"] }) {
-  const Icon = kind === "team" ? UsersIcon : ScrollTextIcon;
+const STUB = {
+  "mandate-proposal": {
+    Icon: ScrollTextIcon,
+    name: "Mandate proposal",
+    where: "pinned at the end of the chat",
+  },
+  team: { Icon: UsersIcon, name: "Team", where: "pinned at the end of the chat" },
+  question: {
+    Icon: MessageCircleQuestionMarkIcon,
+    name: "Question",
+    where: "shown above the message box",
+  },
+};
+
+/** The line a card shown elsewhere leaves in its reply: only the card's name. */
+export function PinnedCardStub({ kind }: { kind: keyof typeof STUB }) {
+  const { Icon, name, where } = STUB[kind];
   return (
     <div
       data-testid="pinned-card-stub"
@@ -165,8 +172,8 @@ export function PinnedCardStub({ kind }: { kind: PinnedCard["kind"] }) {
       )}
     >
       <Icon className="size-3.5 shrink-0" aria-hidden />
-      {kind === "team" ? "Team" : "Mandate proposal"}
-      <span className="sr-only">, pinned at the end of the chat</span>
+      {name}
+      <span className="sr-only">, {where}</span>
     </div>
   );
 }
@@ -184,6 +191,7 @@ export function PinnedFactoryCards({ pins }: { pins: FactoryCardPins }) {
               key={`proposal:${card.proposalId}`}
               proposalId={card.proposalId}
               fallback={null}
+              pinnedFrom={card.itemId}
             />
           ) : (
             <FactoryTeamCard
@@ -199,8 +207,7 @@ export function PinnedFactoryCards({ pins }: { pins: FactoryCardPins }) {
   );
 }
 
-/** The kind of card the chat pinned in the shown fenced block's place, or `null` if none. */
+/** The kind of card the chat pinned for the shown fenced block, or `null` if none. */
 export function usePinnedFence(fence: FactoryFence): PinnedCard["kind"] | null {
-  const pins = useContext(FactoryCardPinsContext);
-  return pinnedCard(pins, useContext(FactoryReplyItemContext), fence)?.kind ?? null;
+  return pinnedCard(useContext(FactoryCardPinsContext), fence)?.kind ?? null;
 }

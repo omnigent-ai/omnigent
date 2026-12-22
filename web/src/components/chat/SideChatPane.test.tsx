@@ -4207,6 +4207,8 @@ describe("side-chat Factory question tray", () => {
   const input = () => screen.getByTestId("side-chat-input");
   const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
   const useThis = () => screen.queryByTestId("factory-question-use-suggestion");
+  const stubs = () => screen.queryAllByTestId("pinned-card-stub").map((stub) => stub.textContent);
+  const QUESTION_STUB = "Question, shown above the message box";
   const sentTexts = (post: { mock: { calls: unknown[][] } }) =>
     post.mock.calls.map(
       (call) => (call[1] as { data: { content: { text: string }[] } }).data.content[0]?.text,
@@ -4322,6 +4324,8 @@ describe("side-chat Factory question tray", () => {
     expect(useThis()).toBeVisible();
     expect(input()).toHaveValue("");
     expect(suggestionNote()).toBeNull();
+    expect(stubs()).toEqual([QUESTION_STUB]);
+    expect(tray()).toHaveTextContent("Suggested answer: The billing service");
     expect(getSessionDraft(childId)).toBeUndefined();
 
     // Remounted, the cell still restores no draft and fills nothing.
@@ -4344,6 +4348,10 @@ describe("side-chat Factory question tray", () => {
     const entry = renderLead();
     expect(input()).toHaveValue("My own notes");
     expect(suggestionNote()).toBeNull();
+    // The tray carries the card's suggestion, so the reply keeps only a stub.
+    expect(stubs()).toEqual([QUESTION_STUB]);
+    expect(screen.queryByTestId("factory-question-card")).toBeNull();
+    expect(tray()).toContainElement(useThis());
 
     // A failed send reopens the question, so "Use this" can send it again.
     fireEvent.click(useThis()!);
@@ -4357,6 +4365,9 @@ describe("side-chat Factory question tray", () => {
     expect(input()).toHaveValue("My own notes");
     expect(useThis()).toBeNull();
     expect(tray()).toBeNull();
+    // Answered, the question is back in its reply.
+    expect(stubs()).toEqual([]);
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
   });
 
   it("clears for a newer reply without a question, and shows a newer reply's question", () => {
@@ -4379,11 +4390,9 @@ describe("side-chat Factory question tray", () => {
       entry.setState({ blocks: itemsToBlocks(next as Parameters<typeof itemsToBlocks>[0]) }),
     );
     expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
-    // Only the open question's card takes "Use this".
-    const cards = screen.getAllByTestId("factory-question-card");
-    expect(cards).toHaveLength(2);
-    expect(within(cards[0]!).queryByTestId("factory-question-use-suggestion")).toBeNull();
-    expect(within(cards[1]!).getByTestId("factory-question-use-suggestion")).toBeVisible();
+    // Only the open question's card gives way to the tray; an older one stays.
+    expect(screen.getAllByTestId("factory-question-card")).toHaveLength(1);
+    expect(stubs()).toEqual([QUESTION_STUB]);
 
     // A newer reply with the very same text takes it from the older one.
     const repeated = [
@@ -4394,10 +4403,11 @@ describe("side-chat Factory question tray", () => {
     act(() =>
       entry.setState({ blocks: itemsToBlocks(repeated as Parameters<typeof itemsToBlocks>[0]) }),
     );
-    const repeatedCards = screen.getAllByTestId("factory-question-card");
-    expect(repeatedCards).toHaveLength(3);
-    expect(within(repeatedCards[1]!).queryByTestId("factory-question-use-suggestion")).toBeNull();
-    expect(within(repeatedCards[2]!).getByTestId("factory-question-use-suggestion")).toBeVisible();
+    const [, older] = screen.getAllByTestId("factory-question-card");
+    expect(stubs()).toEqual([QUESTION_STUB]);
+    expect(older!.compareDocumentPosition(screen.getByTestId("pinned-card-stub"))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
   });
 
   it("offers Use this on neither card when a reply holds the same question twice", () => {
@@ -4410,6 +4420,7 @@ describe("side-chat Factory question tray", () => {
     expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
     expect(input()).toHaveValue("The billing service");
     expect(screen.getAllByTestId("factory-question-card")).toHaveLength(3);
+    expect(stubs()).toEqual([]);
     expect(useThis()).toBeNull();
   });
 
@@ -4424,7 +4435,8 @@ describe("side-chat Factory question tray", () => {
       );
       expect(tray()).toHaveTextContent("The Lead asked a question: What runs first?");
       expect(input()).toHaveValue(suggestion);
-      expect(screen.getAllByTestId("factory-question-card")).toHaveLength(2);
+      expect(screen.getAllByTestId("factory-question-card")).toHaveLength(1);
+      expect(stubs()).toEqual([QUESTION_STUB]);
       expect(useThis()).toBeNull();
     },
   );
