@@ -179,6 +179,9 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
             "A comment or an @mention alone isn't an ask and shows no card or highlight."
             in _flat(found)
         )
+        assert "The Lead files each shared entry under the suggested /project/ layout:" in found
+        assert "Other roles name the folder when suggesting a memory to the Lead." in found
+        assert "human_area_experts" in found and "decisions" in found
         return found
 
     # The guidance comes last, after the session's own identity block. Anything the

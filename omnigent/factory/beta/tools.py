@@ -33,6 +33,9 @@ from omnigent.factory.beta.kpi_values import (
 from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS,
+    PROJECT_MEMORY_FOLDERS,
+    PROJECT_MEMORY_LAYOUT_HELP,
     MemoryList,
     MemoryRead,
     MemorySearch,
@@ -348,6 +351,14 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
             raise BetaStoreError("A role cannot change another role's memory")
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
+            if in_prefix(path, "/project") and not any(
+                in_prefix(path, f"/project/{folder}") for folder in PROJECT_MEMORY_FOLDERS
+            ):
+                return (
+                    "Memory saved.\nSuggested /project/ folders: "
+                    + ", ".join(PROJECT_MEMORY_FOLDERS)
+                    + ". Consider moving this entry to one of them."
+                )
             return "Memory saved."
         return "Memory deleted." if memory.delete(path) else "Memory entry not found."
     entry = memory.read(path)
@@ -359,6 +370,7 @@ _PATH_HELP = (
     "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "
