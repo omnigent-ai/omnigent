@@ -7042,7 +7042,9 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    label_keys: tuple[str, ...] | None = None,
     raise_wrong_replica: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -7056,7 +7058,8 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
-    :param raise_wrong_replica: Re-raise wrong-replica errors; bound control ancestor labels.
+    :param label_keys: Labels for control routing, including ancestor lookups.
+    :param raise_wrong_replica: Re-raise wrong-replica errors and default to routing labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -7070,8 +7073,13 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
-            if for_control and raise_wrong_replica:
-                resolve = partial(resolve, label_keys=ROUTING_LABEL_KEYS)
+            if for_control:
+                if ancestry is not None:
+                    resolve = partial(resolve, ancestry=ancestry)
+                if label_keys is None and raise_wrong_replica:
+                    label_keys = ROUTING_LABEL_KEYS
+                if label_keys is not None:
+                    resolve = partial(resolve, label_keys=label_keys)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
@@ -11034,8 +11042,14 @@ def _filesystem_attachment_in_history(
     retained = up_to_response_id is None and before_item_id is None
     items_after: str | None = None
     while True:
+        # A fork cutoff can land on any item. Once inside the retained
+        # history, only messages can reference the files we check here.
         page = conversation_store.list_items(
-            session_id, limit=1000, after=items_after, order="desc"
+            session_id,
+            limit=1000,
+            after=items_after,
+            order="desc",
+            type="message" if retained else None,
         )
         for item in page.data:
             if item.response_id == up_to_response_id:

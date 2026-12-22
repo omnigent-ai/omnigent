@@ -2797,10 +2797,11 @@ def create_app(
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
         ``app.state`` to ``False``, read on each call. Project deletion also uses
         the provider's grant cleanup, even while Factory access is off.
-    :param factory_sharing_allowed: Whether a project's owner may create new project shares
-        and Slack channel links, called with the owner's id on each create. ``None`` allows
-        every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
-        and links are not checked.
+    :param factory_sharing_allowed: Whether a project's owner may create Editor/Manager
+        shares and Slack channel links. Called with the owner's id on each create and when
+        listing a project's shares to report Editor/Manager grantability, so it must be cheap.
+        ``None`` allows every owner. A call that raises or doesn't return ``True`` refuses.
+        Existing access and links are not revalidated.
     :param factory_owner_scope: Owner context for Factory work; ``None`` uses account authority.
         Entered for each project on every notification page and at other per-call sites,
         so it must be cheap, work without a workspace request and accept a ``None`` owner.
@@ -4150,9 +4151,6 @@ def create_app(
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
             ticket_numbers_ready=project_store.ticket_numbers_ready,
-            approval_delegation_enabled=lambda: deployment_gate_enabled(
-                app.state.factory_approval_writers_ready, "factory_approval_writers_ready"
-            ),
             owner_handoffs_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
                 "factory_owner_handoffs",
@@ -6225,9 +6223,6 @@ def create_app(
     # and the project's opt-in. Always, by default; deployments can replace it, for
     # example while their beta tables roll out.
     app.state.factory_beta_ready = lambda: True
-    # Only a deployment enforcing compatible readers and membership writers, including
-    # rollback targets, can attest readiness. Factory opt-in alone is insufficient.
-    app.state.factory_approval_writers_ready = lambda: False
 
     if user_settings_store is not None:
         app.include_router(

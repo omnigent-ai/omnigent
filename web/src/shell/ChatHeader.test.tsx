@@ -1,7 +1,7 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -17,6 +17,7 @@ import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferenc
 import { useFeatureFlagsPickerStore } from "@/store/featureFlagsPicker";
 import { wireListRow } from "@/test/sessionListWire";
 import { ChatHeader } from "./ChatHeader";
+import { MobileHeaderButtonGroup, MobileHeaderLink } from "./MobileHeaderButton";
 import { claimChatPaneViewToggleHost, releaseChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import {
   TerminalFirstContextProvider,
@@ -78,6 +79,11 @@ const mobileMenu = {
   onOpenMainExecutionLog: () => {},
 };
 
+function CurrentLocation() {
+  const { pathname, search } = useLocation();
+  return <output aria-label="Current URL">{pathname + search}</output>;
+}
+
 function renderHeader(props: {
   sidebarOpen: boolean;
   queryClient?: QueryClient;
@@ -113,6 +119,7 @@ function renderHeader(props: {
     props.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <MemoryRouter initialEntries={["/"]}>
+      <CurrentLocation />
       <QueryClientProvider client={qc}>
         <TooltipProvider delayDuration={0}>
           <ChatHeader
@@ -463,7 +470,16 @@ describe("ChatHeader — conversation breadcrumb", () => {
         conversationTitle: "Lead",
         projectName: "Example Factory",
         projectLinkTo: "/projects/Example%20Factory?projectId=example",
+        serverInfo: { ...SERVER_INFO_OFFLINE_FALLBACK, factory_available: true },
       });
+      const viewBoard = screen.getByRole("link", { name: "View board" });
+      expect(viewBoard).toHaveAttribute("href", "/projects/Example%20Factory?projectId=example");
+      if (mobile) expect(viewBoard).not.toHaveTextContent(/\S/);
+      else expect(viewBoard).toHaveTextContent("View board");
+      fireEvent.click(viewBoard);
+      expect(screen.getByLabelText("Current URL")).toHaveTextContent(
+        "/projects/Example%20Factory?projectId=example",
+      );
       if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
       else
         expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent(
@@ -471,6 +487,45 @@ describe("ChatHeader — conversation breadcrumb", () => {
         );
     },
   );
+  it("counts links when the phone header group decides whether to hide", () => {
+    isMobileMock.mockReturnValue(true);
+    render(
+      <MemoryRouter>
+        <MobileHeaderButtonGroup>
+          <MobileHeaderLink
+            to="/projects/Example%20Factory?projectId=example"
+            aria-label="View board"
+          />
+        </MobileHeaderButtonGroup>
+      </MemoryRouter>,
+    );
+    const viewBoard = screen.getByRole("link", { name: "View board" });
+    const group = viewBoard.closest<HTMLElement>("[data-mobile-header-group]")!;
+    expect(within(group).queryByRole("button")).toBeNull();
+    expect(within(group).getAllByRole("link")).toEqual([viewBoard]);
+    // jsdom can't evaluate :has(), so pin the selector rather than rendered visibility.
+    expect(group).toHaveClass("[&:not(:has(button,a))]:hidden");
+  });
+  it.each([
+    { factoryAvailable: true, projectLinkTo: undefined },
+    {
+      factoryAvailable: false,
+      projectLinkTo: "/projects/Example%20Factory?projectId=example",
+    },
+  ])("hides View board without an available Factory role link (%j)", (scenario) => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "session",
+      conversationTitle: "Chat",
+      projectName: "Example Factory",
+      projectLinkTo: scenario.projectLinkTo,
+      serverInfo: {
+        ...SERVER_INFO_OFFLINE_FALLBACK,
+        factory_available: scenario.factoryAvailable,
+      },
+    });
+    expect(screen.queryByRole("link", { name: "View board" })).toBeNull();
+  });
   it("renders nothing in the breadcrumb without a resolved title", () => {
     // Landing composer (no conversationId) / snapshot still loading.
     renderHeader({ sidebarOpen: true });
