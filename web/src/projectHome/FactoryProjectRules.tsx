@@ -144,7 +144,7 @@ export function FactoryProjectRules({
         <h2 className="sr-only">Config</h2>
         <nav
           aria-label="Config sections"
-          className="flex shrink-0 gap-1 overflow-x-auto pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start @min-[48rem]/rules:overflow-visible"
+          className="flex shrink-0 flex-wrap gap-1 pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start"
         >
           {sections.map(({ key, label, icon: Icon }) => {
             const next = new URLSearchParams(search);
