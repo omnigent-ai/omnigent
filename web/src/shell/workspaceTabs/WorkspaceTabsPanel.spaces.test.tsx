@@ -346,6 +346,31 @@ describe("space tabs in the tabs sidebar", () => {
     expect(props.onToggleMaximized).toHaveBeenCalled();
   });
 
+  it("keeps the X in a full screen space only under the session tool strip", async () => {
+    const onHide = vi.fn();
+    const { rerender } = renderPanel({ onHide, onMaximizeKeepingSidebar: vi.fn() });
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true }));
+    await waitFor(() =>
+      expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    const fullScreen = { maximized: true, sidebarOpen: false, onOpenSidebar: vi.fn() };
+    rerender(fullScreen);
+    expect(await screen.findByRole("button", { name: "Open session" })).toBeInTheDocument();
+    // Without the strip, the header's toggle beside Share closes the panel.
+    expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
+
+    // The strip hides that toggle, so the full screen space keeps its own X.
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    rerender({ ...fullScreen, toolStripHost: host });
+    fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
+    expect(onHide).toHaveBeenCalledTimes(1);
+  });
+
   it("shows a requested space docked in a narrow window's drawer, which can't fill the window", async () => {
     const onToggleMaximized = vi.fn();
     const onMaximizeKeepingSidebar = vi.fn();
