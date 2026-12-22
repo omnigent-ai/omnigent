@@ -51,7 +51,9 @@ def _cli(
     """Run ``omnigent <args>`` through ``main()`` with CLI state under *home*."""
     return subprocess.run(
         [sys.executable, "-c", "from omnigent.cli import main\n\nmain()\n", *args],
-        env=isolated_process_env(home, {"TERM": "dumb", "COLUMNS": "200", **env}, None),
+        env=isolated_process_env(
+            home, {"TERM": "dumb", "COLUMNS": "200", "CLAUDE_CONFIG_DIR": None, **env}, None
+        ),
         cwd=home,
         input=stdin,
         stdin=None if stdin is not None else subprocess.DEVNULL,

@@ -7617,9 +7617,8 @@ def _is_host_related_import_failure(code: str | None) -> bool:
 def _rejected_import_credential_hint(base_url: str) -> str:
     """What to check when the server refuses the CLI's own credential (HTTP 401).
 
-    The CLI signs with the first credential it finds, so a token another server,
-    profile or workspace minted can shadow a valid ``omnigent login``; logging in
-    again changes nothing then.
+    The override token, when set, takes precedence over a saved ``omnigent login``,
+    so a token minted elsewhere can refuse a login that would otherwise succeed.
     """
     from omnigent.chat import _REMOTE_AUTH_TOKEN_ENV
 
@@ -7635,7 +7634,7 @@ def _rejected_import_credential_hint(base_url: str) -> str:
     return (
         "The server rejected the credential this CLI sent. Check which profile or "
         "workspace minted it: a Databricks CLI profile (DATABRICKS_CONFIG_PROFILE, "
-        "DATABRICKS_HOST) for another workspace is rejected however often you log in. "
+        "DATABRICKS_HOST) for another workspace is not accepted here. "
         f"If your login expired or was revoked, run `{cli_invocation()} login {display}`."
     )
 
