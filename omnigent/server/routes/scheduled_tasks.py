@@ -99,6 +99,8 @@ from omnigent.server.routes.scheduled_task_permissions import (
 from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.harness_settings import (
+    owned_project_continuation,
+    owned_task_update_allowed,
     role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
@@ -2049,6 +2051,13 @@ def create_scheduled_tasks_router(
         """Create a scheduled task and arm it on the live scheduler."""
         return await _create_task(request, body)
 
+    @router.post("/scheduled-tasks/guarded", include_in_schema=False)
+    async def guarded_task_create(
+        request: Request, body: CreateScheduledTaskRequest
+    ) -> dict[str, Any]:
+        """Require a verified runner origin and recheck an owned project continuation."""
+        return await _create_task(request, body, guarded=True)
+
     @router.post("/scheduled-tasks/{scheduled_task_id}/clone")
     async def clone_scheduled_task(
         request: Request,
@@ -2108,6 +2117,7 @@ def create_scheduled_tasks_router(
         body: CreateScheduledTaskRequest,
         *,
         cloned_from: ScheduledTask | None = None,
+        guarded: bool = False,
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
@@ -2119,6 +2129,7 @@ def create_scheduled_tasks_router(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            required=guarded,
         )
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
@@ -2267,6 +2278,25 @@ def create_scheduled_tasks_router(
                 await lock.acquire()
                 registration = lock
                 try:
+                    if guarded and (
+                        agent_source_id is None
+                        or body.session_mode != "continue"
+                        or permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+                        or not await asyncio.to_thread(
+                            owned_project_continuation,
+                            agent_source_id,
+                            body.session_id,
+                            owner=owner_id,
+                            project_id=project_id,
+                            agent_id=agent.id,
+                            conversations=conversation_store,
+                            permissions=permission_store,
+                        )
+                    ):
+                        raise OmnigentError(
+                            "The continued session changed. Retry for review.",
+                            code=ErrorCode.CONFLICT,
+                        )
                     if source is not None:
                         source_copy = await _copy_source_session(
                             source,
@@ -3042,6 +3072,24 @@ def create_scheduled_tasks_router(
         body: UpdateScheduledTaskRequest,
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
+        return await _update_task(request, scheduled_task_id, body, guarded=False)
+
+    @router.patch("/scheduled-tasks/{scheduled_task_id}/guarded", include_in_schema=False)
+    async def guarded_task_update(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+    ) -> dict[str, Any]:
+        """Runner-only PATCH with an extra condition for an edit without a human review."""
+        return await _update_task(request, scheduled_task_id, body, guarded=True)
+
+    async def _update_task(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+        *,
+        guarded: bool,
+    ) -> dict[str, Any]:
         owner = _owner(request)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
@@ -3051,6 +3099,7 @@ def create_scheduled_tasks_router(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            required=guarded,
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
@@ -3070,6 +3119,37 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
+
+        # Keep the original PATCH for the locked check. Derived fields can depend on
+        # the snapshot (for example, a fresh run clears the previous continuation).
+        requested = fields.copy() if guarded else {}
+        if guarded and "policies" in body.model_fields_set:
+            raise OmnigentError("Policy changes require review.", code=ErrorCode.FORBIDDEN)
+
+        def check_target(task: ScheduledTask) -> None:
+            if not guarded:
+                return
+            if (
+                agent_source_id is None
+                or not owns_scheduled_task(task, owner_id)
+                or task.permission_mode != existing.permission_mode
+                or task.session_id != existing.session_id
+                or task.session_mode != existing.session_mode
+                or task.agent_id != existing.agent_id
+                or task.project_id != existing.project_id
+                or not owned_task_update_allowed(
+                    task,
+                    requested,
+                    agent_source_id,
+                    conversations=conversation_store,
+                    permissions=permission_store,
+                )
+            ):
+                raise OmnigentError(
+                    "The task or its permission mode changed. Retry the edit for review.",
+                    code=ErrorCode.CONFLICT,
+                )
+
         if body.policies is not None:
             fields["policies"] = await _validated_policies(request, body.policies)
         _require_retry_support(request, fields.get("max_retries", 0))
@@ -3340,8 +3420,12 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
+        if guarded:
+            await asyncio.to_thread(check_target, existing)
         picked = None
-        if fields.get("session_id") is not None:
+        if fields.get("session_id") is not None or (
+            guarded and continuing.continues_session and continuing.session_id != agent_source_id
+        ):
             picked = await _require_continuable(request, continuing)
             _require_mcp_services_fit_session(
                 request, picked, fields.get("mcp_services", existing.mcp_services)
@@ -3380,6 +3464,7 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
+            check_target(locked)
             if manager_guard is not None:
                 manager_guard(locked)
             if agent_scope_enabled(request):
