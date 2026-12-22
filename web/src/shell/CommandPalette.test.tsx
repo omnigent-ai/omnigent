@@ -327,11 +327,13 @@ describe("CommandPalette — sessions", () => {
     },
   );
 
-  it("uses legacy project labels and omits the parent breadcrumb on the representative", () => {
+  it("uses first-class project membership and omits the parent breadcrumb on the representative", () => {
+    useProjects.mockReturnValue({ data: [{ id: "Legacy project", name: "Legacy project" }] });
     setSessions([
       {
         ...conv("parent", "Planning"),
-        labels: { omni_project: "Legacy project" },
+        project_id: "Legacy project",
+        labels: {},
         family: {
           id: "family",
           representative_id: "parent",

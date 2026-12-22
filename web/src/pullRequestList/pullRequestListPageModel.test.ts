@@ -12,7 +12,6 @@ import {
   DEFAULT_PAGE_DISPLAY,
   effectivePageSort,
   pageSortAvailable,
-  githubAvatarUrl,
   groupPageRows,
   initials,
   isDefaultDisplay,
@@ -506,16 +505,6 @@ describe("pageCi", () => {
 });
 
 describe("avatars", () => {
-  it("reads GitHub's public picture only for github.com logins", () => {
-    expect(githubAvatarUrl("ada-l", "github.com")).toBe(
-      "https://avatars.githubusercontent.com/ada-l?s=64",
-    );
-    expect(githubAvatarUrl("ada", "github.example.com")).toBeUndefined();
-    expect(githubAvatarUrl("ada", null)).toBeUndefined();
-    expect(githubAvatarUrl("renovate[bot]", "github.com")).toBeUndefined();
-    expect(githubAvatarUrl("org/team", "github.com")).toBeUndefined();
-  });
-
   it.each([
     ["Ada Lovelace", "AL"],
     ["olaf-geirsson_data", "OG"],

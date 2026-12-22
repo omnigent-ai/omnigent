@@ -36,7 +36,12 @@ from pydantic import ValidationError
 
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
+    CHROME_BROWSER_LOOPBACK_HELD_ENV,
+    LOOPBACK_GRANT,
+    LOOPBACK_RENEW_S,
     MAX_DEVICE_SCALE_FACTOR,
+    CdpCommandError,
+    CdpConnection,
     configured_cdp_url,
     connect_cdp,
     resolve_browser_websocket_url,
@@ -46,6 +51,7 @@ from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserState,
     chrome_browser_dir,
+    read_state,
     state_file_path,
     update_state,
 )
@@ -484,6 +490,8 @@ class ChromeBrowserHost:
         # The supervisor's loop, so a stop signal's thread can wake it.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready_pid: int | None = None
+        # Holds Chrome's loopback grant: Chrome drops a DevTools client's grants when it leaves.
+        self._loopback_holder: asyncio.Task[None] | None = None
 
     @property
     def mode(self) -> ChromeBrowserMode:
@@ -527,6 +535,7 @@ class ChromeBrowserHost:
         return {
             CHROME_BROWSER_CDP_URL_ENV: self.cdp_url,
             CHROME_BROWSER_STATE_FILE_ENV: str(self._state_file),
+            CHROME_BROWSER_LOOPBACK_HELD_ENV: "1",
         }
 
     def prepare(self) -> None:
@@ -657,7 +666,8 @@ class ChromeBrowserHost:
         runner that last showed its tabs, such as one ``/clear`` continued it on.
         Pop-ups an ended session's tabs opened while nobody watched close too.
         Each tab stays unclaimable until Chrome confirms its close; one that
-        fails stays queued and is retried on the next stop.
+        fails stays queued and is retried on the next stop. The tabs close even
+        when the state file can't be written: nothing would close them later.
 
         :param runner_id: The stopped runner.
         :param launches: Session id -> the runner launched for it last, among the
@@ -688,7 +698,15 @@ class ChromeBrowserHost:
                         progressed = True
             closing.extend(state.closing_tabs)
 
-        await asyncio.to_thread(update_state, self._state_file, mark)
+        try:
+            await asyncio.to_thread(update_state, self._state_file, mark)
+        except Exception:  # The tabs still close, from the file as it reads now.
+            _logger.warning(
+                "Could not record the stopped session's Chrome tabs; closing them anyway",
+                exc_info=True,
+            )
+            closing.clear()
+            mark(await asyncio.to_thread(read_state, self._state_file))
         if not closing or self._port is None:
             return
         closed = await self._close_targets(closing)
@@ -696,7 +714,10 @@ class ChromeBrowserHost:
         def forget(state: ChromeBrowserState) -> None:
             state.closing_tabs = [tab for tab in state.closing_tabs if tab not in closed]
 
-        await asyncio.to_thread(update_state, self._state_file, forget)
+        try:
+            await asyncio.to_thread(update_state, self._state_file, forget)
+        except Exception:  # A session's next claim drops tabs Chrome no longer has.
+            _logger.warning("Could not record the closed Chrome tabs", exc_info=True)
 
     async def _list_pages(self) -> list[Mapping[str, object]]:
         """Chrome's pages with their openers; empty when Chrome doesn't answer."""
@@ -848,10 +869,58 @@ class ChromeBrowserHost:
             except BaseException:
                 await self._terminate(process)
                 raise
+            await self._release_loopback()
+            self._loopback_holder = asyncio.create_task(self._hold_loopback())
             await asyncio.to_thread(self._record_launched)
             self._ready_pid = process.pid
             _logger.info("Chrome browser started (pid %s) on %s", process.pid, self.cdp_url)
             return process
+
+    async def _hold_loopback(self) -> None:
+        """Grant browser-wide loopback access while Chrome runs, keeping the granting connection.
+
+        Chrome takes the grant back when a client that gave it leaves, any other one included,
+        so it's renewed; a failed connection or grant is tried again. Only Chrome refusing the
+        permission stops it. Chrome runs either way.
+        """
+        cdp: CdpConnection | None = None
+        try:
+            while True:
+                try:
+                    if cdp is None:
+                        cdp = await asyncio.wait_for(
+                            connect_cdp(await resolve_browser_websocket_url(self.cdp_url)),
+                            timeout=_PROBE_TIMEOUT_S,
+                        )
+                    await asyncio.wait_for(
+                        cdp.command("Browser.setPermission", LOOPBACK_GRANT),
+                        timeout=_PROBE_TIMEOUT_S,
+                    )
+                except CdpCommandError as exc:
+                    _logger.info("Chrome browser loopback access not granted: %s", exc)
+                    return
+                except Exception as exc:  # noqa: BLE001 - tried again on the next round
+                    _logger.debug("Chrome browser loopback grant failed: %s", exc)
+                    if cdp is not None:
+                        with contextlib.suppress(Exception):
+                            await cdp.close()
+                        cdp = None
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    # A stop's cancel that a client took in without raising it.
+                    raise asyncio.CancelledError
+                await asyncio.sleep(LOOPBACK_RENEW_S)
+        finally:
+            if cdp is not None:
+                with contextlib.suppress(Exception):
+                    await cdp.close()
+
+    async def _release_loopback(self) -> None:
+        holder, self._loopback_holder = self._loopback_holder, None
+        if holder is not None:
+            holder.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await holder
 
     async def _wait_until_answering(self, process: asyncio.subprocess.Process, port: int) -> None:
         deadline = time.monotonic() + self._startup_timeout_s
@@ -902,6 +971,7 @@ class ChromeBrowserHost:
             _logger.warning("Could not record why Chrome didn't start", exc_info=True)
 
     async def _stop_process(self) -> None:
+        await self._release_loopback()
         async with self._process_lock:
             process, self._process = self._process, None
             if process is not None:

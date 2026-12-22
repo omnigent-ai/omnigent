@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterator
 
 import click
@@ -19,7 +21,10 @@ from omnigent.server_rejection import (
     ServerRejection,
     ServerRejectionError,
     rejection_of,
+    send_waiting_out_rate_limits,
     server_rejection,
+    transient_server_error,
+    transport_failure_of,
 )
 from omnigent.util import http_retry
 
@@ -97,6 +102,71 @@ def test_rejection_of_follows_the_cause_chain_and_sdk_errors() -> None:
     assert rejection_of(OmnigentError(str({"detail": BAN_DETAIL}), 403, "")) == banned
     assert rejection_of(OmnigentError("forbidden", 403, "")) is None
     assert rejection_of(click.ClickException("No server configured.")) is None
+
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_rejection_of_reports_a_gateway_or_availability_status_as_transient(status: int) -> None:
+    """A 502, 503 or 504 left to ``main()`` is a transient failure, not a crash.
+
+    :param status: The server's status.
+    :returns: None.
+    """
+    response = _response(status, {"detail": "unavailable"}, {"retry-after": "5"})
+    error = httpx.HTTPStatusError(str(status), request=response.request, response=response)
+    expected = ServerRejection(
+        banned=False, message=f"Server unavailable ({status}); retry in 5 s."
+    )
+
+    assert transient_server_error(response) == expected
+    assert rejection_of(error) == expected
+    assert rejection_of(OmnigentError("unavailable", status, "")) == ServerRejection(
+        banned=False, message=f"Server unavailable ({status}); retry shortly."
+    )
+    assert expected.exit_code == RATE_LIMITED_EXIT_CODE
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.RemoteProtocolError("Server disconnected without sending a response."),
+        httpx.ReadError("[Errno 104] Connection reset by peer"),
+        httpx.ConnectError("[Errno 111] Connection refused"),
+        httpx.ReadTimeout(""),
+    ],
+    ids=["disconnected", "reset", "refused", "read-timeout"],
+)
+def test_rejection_of_reports_a_failed_connection_as_transient(error: httpx.HTTPError) -> None:
+    """A dropped, refused or timed-out connection, even wrapped, says to retry.
+
+    :param error: The transport failure.
+    :returns: None.
+    """
+    wrapped = click.ClickException("Could not read the session.")
+    wrapped.__cause__ = error
+
+    rejection = transport_failure_of(wrapped)
+
+    assert rejection is not None
+    assert not rejection.banned
+    assert rejection.message.startswith(f"Couldn't reach the server ({type(error).__name__}")
+    assert rejection.message.endswith("retry shortly.")
+    # A command's own ClickException for the failure keeps its exit code in main().
+    assert rejection_of(wrapped) is None
+
+
+@pytest.mark.parametrize("status", [500, 501, 404])
+def test_rejection_of_leaves_other_server_errors_alone(status: int) -> None:
+    """A 500 may be a bug worth reporting, so it is no transient failure.
+
+    :param status: The server's status.
+    :returns: None.
+    """
+    response = _response(status, {"detail": "boom"})
+    error = httpx.HTTPStatusError(str(status), request=response.request, response=response)
+
+    assert transient_server_error(response) is None
+    assert rejection_of(error) is None
+    assert transport_failure_of(httpx.LocalProtocolError("bad request line")) is None
 
 
 class _VirtualTime:
@@ -251,6 +321,47 @@ def test_streamed_body_is_not_resent(virtual_time: _VirtualTime) -> None:
     assert (len(sent), virtual_time.sleeps) == (1, [])
 
 
+def test_a_set_stop_returns_the_429_without_waiting_or_resending(
+    virtual_time: _VirtualTime,
+) -> None:
+    """A 429 that comes back after the stop was set is returned at once, unannounced.
+
+    :param virtual_time: The pacing's deterministic clock.
+    :returns: None.
+    """
+    stop = threading.Event()
+    sent: list[int] = []
+
+    def send() -> httpx.Response:
+        sent.append(1)
+        stop.set()  # e.g. the user pressed Ctrl-C while this request was in flight
+        return httpx.Response(429, headers={"retry-after": "1"})
+
+    response = send_waiting_out_rate_limits(send, stop=stop)
+
+    assert (response.status_code, len(sent), virtual_time.sleeps) == (429, 1, [])
+
+
+def test_setting_the_stop_ends_a_wait_without_a_resend() -> None:
+    """A stop set mid-wait ends the wait at once and returns the last 429, unsent again.
+
+    :returns: None.
+    """
+    stop = threading.Event()
+    sent: list[int] = []
+
+    def send() -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(429, headers={"retry-after": "30"})
+
+    threading.Timer(0.2, stop.set).start()
+    started = time.monotonic()
+    response = send_waiting_out_rate_limits(send, stop=stop)
+
+    assert (response.status_code, len(sent)) == (429, 1)
+    assert time.monotonic() - started < 5
+
+
 def test_cli_help_documents_the_rejection_exit_codes() -> None:
     """``omnigent --help`` names both exit codes so scripts can act on them.
 
@@ -265,3 +376,73 @@ def test_cli_help_documents_the_rejection_exit_codes() -> None:
     assert result.exit_code == 0, result.output
     assert f"{RATE_LIMITED_EXIT_CODE}  Rate limited for longer than" in result.output
     assert f"{BANNED_EXIT_CODE}  An administrator has disabled execution" in result.output
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["feature-on", "feature-off"])
+def test_a_read_rides_out_a_gateway_error_only_with_the_feature(
+    virtual_time: _VirtualTime,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    on: bool,
+) -> None:
+    if on:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    else:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    client, bodies = _scripted_client((502, {}), (503, {}))
+
+    response = client.get("/v1/sessions/s1")
+
+    assert (response.status_code, len(bodies)) == ((200, 3) if on else (502, 1))
+    err = capsys.readouterr().err
+    assert err.count("Server temporarily unavailable (") == (2 if on else 0)
+
+
+def test_with_the_feature_an_unkeyed_write_is_not_resent_after_a_gateway_error(
+    virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    client, bodies = _scripted_client((502, {}))
+
+    response = client.post("/v1/sessions/s1/events", json={"text": "hi"})
+
+    assert (response.status_code, len(bodies)) == (502, 1)
+
+
+def test_with_the_feature_a_reset_lookup_is_sent_again(
+    virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    sent: list[int] = []
+
+    def send() -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise httpx.RemoteProtocolError("Server disconnected")
+        return httpx.Response(200)
+
+    response = send_waiting_out_rate_limits(send, method="GET")
+
+    assert (response.status_code, len(sent)) == (200, 2)
+
+
+def test_with_the_feature_a_redirected_write_is_not_resent_after_a_connect_failure(
+    virtual_time: _VirtualTime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The POST was taken before the redirect; a failed redirected GET says nothing else.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "transient_error_retries")
+    posts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(1)
+            return httpx.Response(303, headers={"location": "/v1/read"})
+        raise httpx.ConnectError("refused", request=request)
+
+    client = RateLimitRetryingClient(
+        transport=httpx.MockTransport(handler), base_url="http://s", follow_redirects=True
+    )
+    with client, pytest.raises(httpx.ConnectError):
+        client.post("/v1/write", json={"text": "hi"})
+
+    assert (len(posts), virtual_time.sleeps) == (1, [])

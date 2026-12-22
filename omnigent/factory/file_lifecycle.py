@@ -317,7 +317,7 @@ class FactoryFileLifecycle:
             settings[FILES_DELETING] = True
             config[FACTORY_CONFIG_KEY] = settings
             try:
-                row.config = encode_config(config)
+                row.config = encode_config(config, seal=False)
             except OmnigentError as exc:
                 raise OmnigentError(
                     "Not enough room to start project deletion: shorten project defaults, "

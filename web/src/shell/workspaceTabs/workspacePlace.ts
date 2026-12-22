@@ -44,7 +44,8 @@ export type WorkspacePlace =
       comparisonRoot?: string;
       fileTab?: true;
     }
-  | { kind: "pulls" }
+  /** `chosen`: the person asked for the list, so it stays the list even with one PR. */
+  | { kind: "pulls"; chosen?: true }
   | {
       kind: "pull";
       url: string;
@@ -55,6 +56,11 @@ export type WorkspacePlace =
       line?: LineRange;
       /** The session's pull requests show beside it, and choosing one shows it in this tab. */
       list?: true;
+      /**
+       * The Pull Requests app, which opened on the session's only pull request: opening the app
+       * again finds this tab, as it would its list.
+       */
+      app?: true;
     }
   | { kind: "terminal"; key: string }
   | { kind: "agents" }
@@ -113,6 +119,7 @@ export function placeIdentity(place: WorkspacePlace): string | null {
     case "pulls":
       return "pulls";
     case "pull":
+      if (place.app) return "pulls";
       // A pull request beside the list never stands in for its own tab, nor it for the list.
       return place.list ? `pull-list:${place.url}` : `pull:${place.url}`;
     case "terminal":

@@ -2,7 +2,7 @@ import { getApiBasePath } from "./basePath";
 import { durableServerScope } from "./durableServerScope";
 import { getOmnigentHostGeneration } from "./host";
 import { getCurrentUserId } from "./identity";
-import { ApiError } from "./sessionsApi";
+import { isLastingRefusal } from "./queryRetry";
 import { currentWorkspaceAuthGeneration, subscribeWorkspaceUser } from "./workspaceDraftOwner";
 
 type RoleResource = "settings" | "identities";
@@ -68,7 +68,7 @@ export function observeFactoryRoleResource(
   return {
     succeeded: () => record(false),
     failed: (error: unknown) => {
-      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) record(true);
+      if (isLastingRefusal(error)) record(true);
     },
   };
 }
