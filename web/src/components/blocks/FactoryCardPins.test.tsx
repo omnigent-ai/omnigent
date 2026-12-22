@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import type { AnyBlock, BlockContext } from "@/lib/blocks";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -14,9 +14,6 @@ import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import type { RenderItem } from "@/lib/renderItems";
 import { BlockRenderer } from "./BlockRenderer";
 import { FactoryCardPinsProvider, PinnedFactoryCards, useFactoryCardPins } from "./FactoryCardPins";
-
-const copyTextMock = vi.hoisted(() => vi.fn(async (_text: string) => undefined));
-vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const PROJECT = `/v1/projects/${PROJECT_ID}`;
@@ -201,6 +198,17 @@ function renderChat(blocks: AnyBlock[], { factory = true, owned = true } = {}) {
   return { client, view, rerender: (next: AnyBlock[]) => view.rerender(wrap(next)) };
 }
 
+/** A browser clipboard for the real copy helper; returns the texts written to it. */
+function fakeClipboard() {
+  const written: string[] = [];
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: async (text: string) => void written.push(text) },
+  });
+  onTestFinished(() => void Reflect.deleteProperty(navigator, "clipboard"));
+  return written;
+}
+
 const pinned = () => screen.findByTestId("pinned-factory-cards");
 /** Waits until no read is out, so nothing is left that could still pin a card. */
 const settled = (client: QueryClient) => waitFor(() => expect(client.isFetching()).toBe(0));
@@ -247,6 +255,41 @@ describe("the pinned Factory cards", () => {
   });
 
   it.each([
+    ["older", "Accept", "Accepted"],
+    ["older", "Dismiss", "Dismissed"],
+    ["pinned", "Accept", "Accepted"],
+    ["pinned", "Dismiss", "Dismissed"],
+  ])(
+    "keep the %s copy's open edit to copy when the other is %sed",
+    async (edited, button, status) => {
+      serve();
+      const written = fakeClipboard();
+      renderChat([
+        said("u1"),
+        replied("t1", proposalText()),
+        said("u2"),
+        replied("t2", proposalText()),
+      ]);
+      const tray = await pinned();
+      // The older reply's copy comes first. The pinned one moves into its reply once resolved.
+      const cards = () => screen.getAllByRole("region", { name: "Mandate proposal" });
+      expect(cards().map((card) => tray.contains(card))).toEqual([false, true]);
+      const [mine, other] = edited === "older" ? [0, 1] : [1, 0];
+      const card = () => cards()[mine]!;
+      fireEvent.click(await within(card()).findByRole("button", { name: "Edit" }));
+      fireEvent.change(within(card()).getByRole("textbox", { name: "Edited mandate" }), {
+        target: { value: "## Goals\nShip at dawn." },
+      });
+      fireEvent.click(within(cards()[other]!).getByRole("button", { name: button }));
+      await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+      expect(within(card()).getByText(`· ${status}`)).toBeInTheDocument();
+      fireEvent.click(within(card()).getByRole("button", { name: "Copy your edits" }));
+      expect(await within(card()).findByRole("button", { name: "Copied" })).toBeVisible();
+      expect(written).toEqual(["## Goals\nShip at dawn."]);
+    },
+  );
+
+  it.each([
     ["a newer one replaced", [NEWER], "replaced", "Replaced by a newer proposal", "Ship hourly."],
     // Resolved by another server with no outcome on record: its state reads as not found.
     ["left with no outcome on record", [], undefined, "No longer waiting", "Ship on Fridays."],
@@ -254,6 +297,7 @@ describe("the pinned Factory cards", () => {
     "unpin a proposal %s, keeping an open edit to copy",
     async (_case, pending, outcome, label, goal) => {
       const server = serve();
+      const written = fakeClipboard();
       const { client } = renderChat([said("u1"), replied("t1", proposalText())]);
       const tray = await pinned();
       fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
@@ -270,7 +314,7 @@ describe("the pinned Factory cards", () => {
       expect(await within(inline).findByText(`· ${label}`)).toBeInTheDocument();
       fireEvent.click(within(inline).getByRole("button", { name: "Copy your edits" }));
       expect(await within(inline).findByRole("button", { name: "Copied" })).toBeVisible();
-      expect(copyTextMock).toHaveBeenLastCalledWith(`## Goals\n${goal}`);
+      expect(written).toEqual([`## Goals\n${goal}`]);
     },
   );
 

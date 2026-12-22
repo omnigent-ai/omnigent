@@ -4,6 +4,7 @@
 
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 import {
+  type MutationState,
   queryOptions,
   useMutation,
   useMutationState,
@@ -59,9 +60,15 @@ const STATUS_LABEL: Record<CardState, string> = {
   gone: "No longer waiting",
 };
 
+/** What a card asks of its proposal: accept it, as proposed or with an edit, or dismiss it. */
+interface ResolveAction {
+  accept: boolean;
+  edited?: string;
+}
+
 /** What a proposal's card leaves for one that mounts in its place. */
 export interface ProposalCardMemory {
-  /** The open edit's draft; unset while no edit is open. */
+  /** The open edit's draft, or one closed unsaved, for a later card to offer; unset otherwise. */
   draft?: string;
   /** The text it last showed waiting, for when it leaves the list with no outcome on record. */
   seenText?: string;
@@ -217,12 +224,12 @@ export function MandateProposalCard({
   const resolveKey = ["factory", tracked ?? "", "mandate-proposal-resolve", proposalId];
   const lastResolve = useMutationState({
     filters: { mutationKey: resolveKey, exact: true },
-    select: (mutation) => mutation.state,
+    select: (mutation) => mutation.state as MutationState<unknown, Error, ResolveAction>,
   }).at(-1);
   const resolving = lastResolve?.status === "pending";
   const resolve = useMutation({
     mutationKey: resolveKey,
-    mutationFn: async (action: { accept: boolean; edited?: string }) => {
+    mutationFn: async (action: ResolveAction) => {
       if (!action.accept) {
         await dismissMandateProposal(tracked!, proposalId);
         return "dismissed" as const;
@@ -234,8 +241,11 @@ export function MandateProposalCard({
       const result = await acceptEditedMandateProposal(tracked!, proposalId, action.edited);
       return result.edited ? ("edited" as const) : ("accepted" as const);
     },
-    onSuccess: async (outcome) => {
-      setEditing(false);
+    onSuccess: async (outcome, action) => {
+      setEditingOpen(false);
+      // Only the draft this save sent is forgotten; another copy's open edit keeps its own.
+      if (action.edited !== undefined && memory?.get(proposalId)?.draft === action.edited)
+        remember({ draft: undefined });
       await settle(outcome, text ?? "");
     },
     // Someone may have resolved it elsewhere meanwhile; the list and its state say how.
@@ -250,11 +260,15 @@ export function MandateProposalCard({
   });
 
   // Not while its accept is in flight: a list read landing then already lacks the proposal,
-  // which the server removes once the edit saves. One this page saved just closes.
+  // which the server removes once the edit saves. A draft this page's save sent just closes;
+  // any other stays remembered, so a card mounted in this one's place offers it too.
   if (editingOpen && !resolving && cardState !== null && cardState !== "pending") {
-    setEditing(false);
-    if (lastResolve?.status !== "success")
+    if (lastResolve?.status === "success" && lastResolve.variables?.edited === draft)
+      setEditing(false);
+    else {
+      setEditingOpen(false);
       setLostDraft({ text: draft, replaced: cardState === "replaced" });
+    }
   }
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
