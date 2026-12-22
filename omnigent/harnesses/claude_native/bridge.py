@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -44,7 +45,6 @@ import os
 import queue
 import re
 import secrets
-import select
 import selectors
 import shlex
 import socket
@@ -2800,6 +2800,7 @@ def build_hook_settings(
     launch_effort: str | None = None,
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    plugin_dirs: Sequence[Path] = (),
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2856,6 +2857,9 @@ def build_hook_settings(
         routing round trip (25s worst case on a degraded server) in front of
         every prompt of every native session, to be told every time that the
         session does not route.
+    :param plugin_dirs: Omnigent-materialized ``--plugin-dir`` bundles, e.g.
+        ``(Path("/tmp/tmpab12/bundle"),)``. With the config edit guard on,
+        agent edits under them are denied like the bridge directory's.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -3194,6 +3198,11 @@ def build_hook_settings(
     if config_edit_guard:
         permissions["ask"] = _claude_config_edit_rules()
         bridge_rules = _claude_bridge_edit_rules(bridge_dir)
+        # Claude Code live-loads the --plugin-dir bundles' skills, and Omnigent,
+        # not the agent, writes them, so agent edits there are denied too.
+        bridge_rules += [
+            rule for directory in plugin_dirs for rule in _claude_bridge_edit_rules(directory)
+        ]
         if bridge_rules:
             permissions["deny"] = bridge_rules
         settings["disableAllHooks"] = False
@@ -3538,6 +3547,7 @@ def augment_claude_args(
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
+        plugin_dirs=() if bundle_dir is None else (bundle_dir,),
     )
     hook_settings = _apply_native_mcp_settings(
         hook_settings,
@@ -7710,8 +7720,10 @@ def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
 
 def _user_prompt_visible(pane: str) -> bool:
     """Recognize a native decision dialog, excluding text above a mounted composer."""
-    if not pane.strip() or _composer_row(pane) is not None or _scrolled_box_rows(pane):
+    if not pane.strip():
         return False
+    if _composer_row(pane) is not None or _scrolled_box_rows(pane):
+        return _dialog_controls_below_composer(pane)
     lines = [line for line in pane.splitlines() if line.strip()]
     rules = [i for i, line in enumerate(lines) if _is_box_rule(line)]
     region = "\n".join(lines[rules[-2] + 1 :] if len(rules) >= 2 else lines)
@@ -8266,6 +8278,60 @@ def _composer_rows(pane: str) -> list[str]:
             end = next((rule for rule in rules if rule > idx), idx + 1)
             return non_empty[idx:end]
     return []
+
+
+# A dialog's option row with the selector on it, e.g. "❯ 1. Yes" or "│ ❯ 2. No".
+_SELECTED_DIALOG_OPTION_RE = re.compile(r"^[│\s]*❯\s*\d+\.\s")
+# Any of a dialog's numbered option rows, selected or not, e.g. "   2. No".
+_DIALOG_OPTION_RE = re.compile(r"^[│\s]*(?:❯\s*)?\d+\.\s")
+_DECISION_DIALOG_PHRASES = ("Do you want to ", "Yes, and don't ask again")
+
+
+def _dialog_controls_below_composer(pane: str) -> bool:
+    """
+    Return whether decision-dialog controls render below the input box.
+
+    The live input box is the bottom surface: only its mode footer, a status line or the
+    shortcuts panel follows its closing rule. Claude Code shows a dialog in place of the box,
+    so a selected numbered option (or a permission question) below what reads as the box means
+    that box was drawn inside the dialog's content, such as a command or file preview, and the
+    dialog is what holds the terminal. Rows of the box itself never count, so a draft that
+    quotes dialog wording or starts with "1." is not taken for a dialog.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: ``True`` when a selected dialog option, or a permission question followed by a
+        numbered option below a closed box, follows the box.
+    """
+    lines = [line for line in pane.splitlines() if line.strip()]
+    rules = _composer_frame_rule_indices(lines)
+    if not rules:
+        return False
+    glyph_row = next(
+        (
+            idx
+            for idx in ([rules[-2] + 1] if len(rules) >= 2 else []) + [rules[-1] + 1]
+            if idx < len(lines) and lines[idx].strip()[:1] in _COMPOSER_MODE_GLYPHS
+        ),
+        None,
+    )
+    closed = len(rules) >= 2 and (glyph_row is None or glyph_row <= rules[-1])
+    # Below a closed box: everything after its closing rule. A clipped box runs to the bottom of
+    # the pane, so only rows after its glyph row can be a dialog's, and only its selector shows it.
+    # Content can force the clipped reading (two rules, then a glyph row): the selector match is
+    # then the only guard, and a draft row never starts with Claude Code's selector glyph and a
+    # number, which only a dialog draws.
+    tail = lines[rules[-1] + 1 :] if closed else lines[(glyph_row or rules[-1]) + 1 :]
+    if any(_SELECTED_DIALOG_OPTION_RE.match(line) for line in tail):
+        return True
+    if not closed:
+        return False
+    # The footer below the box (status line, sub-agent rows, a history-search query) can carry
+    # the same words, so the question counts only with a numbered option after it.
+    return any(
+        any(phrase in line for phrase in _DECISION_DIALOG_PHRASES)
+        and any(_DIALOG_OPTION_RE.match(after) for after in tail[index + 1 :])
+        for index, line in enumerate(tail)
+    )
 
 
 class _ComposerBox(NamedTuple):
@@ -8871,7 +8937,9 @@ def _terminal_dialog_headline(pane: str) -> str | None:
         ``"New MCP server found in this project: srv0"``, or ``None`` when
         no dialog is holding the terminal.
     """
-    if not pane.strip() or _composer_row(pane) is not None:
+    if not pane.strip() or (
+        _composer_row(pane) is not None and not _dialog_controls_below_composer(pane)
+    ):
         return None
     lines = [line for line in pane.splitlines() if line.strip()]
     last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
@@ -10118,7 +10186,8 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
-            self._proxy_parked_request(payload, "/policies/evaluate")
+            # A hook that gave up re-POSTs at once; drop its abandoned upstream.
+            self._proxy_parked_request(payload, "/policies/evaluate", watch_disconnect=True)
 
         def _handle_pi_extension_ui(self, payload: _JsonObject) -> None:
             self._proxy_parked_request(payload, "/hooks/pi-extension-ui", watch_disconnect=True)
@@ -10133,24 +10202,14 @@ def _tool_relay_handler_factory(
             url = f"/v1/sessions/{session_component}{path}"
             future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
             try:
-                if watch_disconnect:
-                    deadline = time.monotonic() + 86400.0
-                    while not future.done():
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("Dialog wait expired")
-                        try:
-                            readable, _, _ = select.select([self.connection], [], [], 0.1)
-                            if readable:
-                                # EOF or pipelined bytes end this single-request wait.
-                                return
-                        except OSError:
-                            return
+                if watch_disconnect and self._client_left_before(future):
+                    return
                 resp = future.result(timeout=86400.0)
             except Exception as exc:  # noqa: BLE001
                 self._send_policy_proxy_error(exc)
                 return
             finally:
-                # Closing a dialog releases the upstream parked card.
+                # A client that left releases the upstream parked card.
                 future.cancel()
             raw = resp.content
             self.send_response(resp.status_code)
@@ -10162,6 +10221,27 @@ def _tool_relay_handler_factory(
                 self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _client_left_before(self, future: concurrent.futures.Future[Any]) -> bool:
+            """Wait for *future*, returning ``True`` if this request's client leaves first.
+
+            A selector, unlike ``select.select``, takes descriptors above 1023.
+            """
+            deadline = time.monotonic() + 86400.0
+            with selectors.DefaultSelector() as connection_monitor:
+                try:
+                    connection_monitor.register(self.connection, selectors.EVENT_READ)
+                except (OSError, ValueError):
+                    return True
+                while not future.done():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Parked request wait expired")
+                    # EOF or pipelined bytes end this single-request wait.
+                    if connection_monitor.select(0):
+                        return True
+                    # Returns as soon as the upstream answers.
+                    concurrent.futures.wait((future,), timeout=0.1)
+            return False
 
         def _send_policy_proxy_error(self, exc: Exception) -> None:
             """Return a 502 whose body names why the upstream forward failed.

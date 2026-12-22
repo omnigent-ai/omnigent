@@ -84,6 +84,8 @@ class Feature(StrEnum):
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
+    ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
+    OWNER_ONLY_EXECUTABLE_CONFIG_WRITES = "owner_only_executable_config_writes"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -145,6 +147,18 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.ISOLATE_HOST_TOOL_PROCESSES,
+        description=(
+            "Start stdio MCP servers and uv-launched local Python tools for sandboxed agents "
+            "outside the agent-writable workspace, in a runner-private directory with no "
+            "workspace project or config discovery; a server may declare a cwd outside the "
+            "workspace; the runner must enable it"
+        ),
+        owner="runner",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",
@@ -411,6 +425,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.OWNER_ONLY_EXECUTABLE_CONFIG_WRITES,
+        description=(
+            "Require OWNER to write, edit or delete harness configuration (.claude, .mcp.json, "
+            ".codex, .git, ...) inside a session workspace through the file API; collaborators "
+            "keep EDIT for every other path"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,
@@ -936,6 +961,9 @@ HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
 
 
+CHROME_BROWSER_PROFILE_SETUP_GATE = "chrome_browser_profile_setup"
+
+
 # The flags this process serves with, read live, so what it sends runners can carry
 # its current answers; unset outside a server.
 _serving_feature_flags: Callable[[], FeatureFlags] | None = None
@@ -1174,6 +1202,51 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
     return FeatureFlags(
         resolve_effective_features(FEATURE_DEFINITIONS, intents), MappingProxyType(intents)
     )
+
+
+def host_tool_isolation_enabled() -> bool:
+    """Whether the isolate_host_tool_processes feature is enabled for this process.
+
+    Defined here, not in ``omnigent.tools.local``: the runner entry point imports it at module
+    load, and importing the tools package pulls in the client SDK.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed. Isolation must not turn off
+        silently.
+    """
+    return resolve_feature_flags().enabled(Feature.ISOLATE_HOST_TOOL_PROCESSES)
+
+
+def host_tools_isolated_for_spec(spec: object) -> bool:
+    """Whether host-side tool processes for the agent *spec* start outside its workspace.
+
+    Only an agent its root runs explicitly sandboxed needs it: an ``os_env`` whose sandbox type
+    is one that confines the agent's writes (``linux_bwrap``, ``darwin_seatbelt``). A root agent
+    without ``os_env`` has no OS tools, and ``sandbox: none`` or ``windows_jobobject`` runs
+    unconfined, so those keep the workspace. A sub-agent follows its root, whose ``os_env``
+    AgentSpec stamps onto every nested sub-agent.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed.
+    """
+    if not host_tool_isolation_enabled():
+        return False
+    if getattr(spec, "host_tools_sub_agent", False):
+        os_env = getattr(spec, "host_tools_root_os_env", None)
+    else:
+        os_env = getattr(spec, "os_env", None)
+    return _os_env_confines_writes(os_env)
+
+
+def _os_env_confines_writes(os_env: object | None) -> bool:
+    if os_env is None:
+        return False
+    # Imported here: the sandbox module is large and only needed with the feature on.
+    from omnigent.inner.sandbox import (  # noqa: FlagLocalImports
+        _SPAWN_WRAP_BACKENDS,
+        _default_sandbox_for_platform,
+    )
+
+    sandbox = getattr(os_env, "sandbox", None) or _default_sandbox_for_platform()
+    return getattr(sandbox, "type", None) in _SPAWN_WRAP_BACKENDS
 
 
 def resolve_effective_features(
