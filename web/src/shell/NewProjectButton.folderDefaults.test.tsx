@@ -55,27 +55,38 @@ beforeEach(() => localStorage.clear());
 afterEach(() => vi.unstubAllGlobals());
 
 describe("NewProjectButton remembered folder defaults", () => {
-  it.each([true, false])(
-    "preselects an existing remembered folder (Factory %s)",
-    async (factory) => {
-      writeLastProjectWorkspace("host_1", "/home/example/repo");
-      const fetch = vi.fn(async (_input: RequestInfo | URL) =>
-        Response.json({ data: [], has_more: false }),
-      );
-      vi.stubGlobal("fetch", fetch);
-      openProject(factory);
+  it("preselects an existing remembered folder for a Factory project", async () => {
+    writeLastProjectWorkspace("host_1", "/home/example/repo");
+    const fetch = vi.fn(async (_input: RequestInfo | URL) =>
+      Response.json({ data: [], has_more: false }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    openProject(true);
 
-      await waitFor(() =>
-        expect(screen.getByTestId("new-project-workspace")).toHaveAccessibleName(
-          "Working directory: /home/example/repo",
-        ),
-      );
-      expect(folderCheckbox()).not.toBeChecked();
-      expect(fetch.mock.calls.filter(([url]) => String(url).includes("/filesystem/"))).toHaveLength(
-        1,
-      );
-    },
-  );
+    await waitFor(() =>
+      expect(screen.getByTestId("new-project-workspace")).toHaveAccessibleName(
+        "Working directory: /home/example/repo",
+      ),
+    );
+    expect(folderCheckbox()).not.toBeChecked();
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes("/filesystem/"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("leaves a plain project without a folder even when one is remembered", async () => {
+    writeLastProjectWorkspace("host_1", "/home/example/repo");
+    const fetch = vi.fn(async (_input: RequestInfo | URL) =>
+      Response.json({ data: [], has_more: false }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    openProject(false);
+    await waitFor(() => expect(screen.getByTestId("new-project-confirm")).toBeInTheDocument());
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes("/filesystem/"))).toHaveLength(
+      0,
+    );
+    expect(screen.queryByText("/home/example/repo")).toBeNull();
+  });
 
   it.each(["none", "missing", "offline", "network"])(
     "keeps the current project-named default when memory is %s",
@@ -166,6 +177,7 @@ describe("NewProjectButton remembered folder defaults", () => {
   });
 
   it("does not remember a folder created for the project's name", async () => {
+    let created = false;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -174,16 +186,17 @@ describe("NewProjectButton remembered folder defaults", () => {
         }
         if (String(input).startsWith("/v1/sessions/projects")) return Response.json([]);
         if (String(input) === "/v1/projects" && init?.method === "POST") {
+          created = true;
           return Response.json({ id: "project_1", name: "Garden", config: {} });
         }
         return Response.json({ data: [], has_more: false });
       }),
     );
-    openProject(false);
-    fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
-    fireEvent.click(folderCheckbox());
+    openProject(true);
+    // A Factory project starts with the project-named folder checked.
+    expect(folderCheckbox()).toBeChecked();
     fireEvent.click(screen.getByTestId("new-project-confirm"));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(created).toBe(true));
     expect(readLastProjectWorkspace("host_1")).toBeNull();
   });
 
@@ -200,8 +213,8 @@ describe("NewProjectButton remembered folder defaults", () => {
         return Response.json({ data: [], has_more: false });
       }),
     );
-    openProject(false);
-    fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
+    openProject(true);
+    fireEvent.click(folderCheckbox());
     fireEvent.click(screen.getByTestId("new-project-workspace"));
     const path = screen.getByRole("textbox", { name: "Current folder path" });
     fireEvent.change(path, { target: { value: "/home/example/repo" } });
@@ -210,7 +223,7 @@ describe("NewProjectButton remembered folder defaults", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     fireEvent.click(screen.getByTestId("new-project-confirm"));
     await waitFor(() => expect(readLastProjectWorkspace("host_1")).toBe("/home/example/repo"));
-    expect(saved).toEqual({
+    expect(saved).toMatchObject({
       name: "Garden",
       config: { host_id: "host_1", workspace: "/home/example/repo" },
     });

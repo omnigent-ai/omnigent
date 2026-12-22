@@ -371,7 +371,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   }, [runOn, hostId, open]);
 
   useEffect(() => {
-    if (!open || !folderMode || hostTarget === null) return;
+    // Only replaces the Factory project-named default; plain projects stay folder-free.
+    if (!open || !workingDirectoryRequired || hostTarget === null) return;
     let checked = rememberedWorkspaces.current.get(hostTarget);
     if (!checked) {
       const path = readLastProjectWorkspace(hostTarget);
@@ -390,7 +391,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     return () => {
       current = false;
     };
-  }, [open, folderMode, hostTarget]);
+  }, [open, workingDirectoryRequired, hostTarget]);
 
   useEffect(
     () => () => {
@@ -600,7 +601,12 @@ export const NewProjectButton = memo(function NewProjectButton({
           isCurrent,
           onCreated: (project, factory) => {
             // Remember a folder the user picked, not one made for this project's name.
-            if (folderMode && !createWorkspaceFolder && selectedWorkspace && config.workspace) {
+            if (
+              workingDirectoryRequired &&
+              !createWorkspaceFolder &&
+              selectedWorkspace &&
+              config.workspace
+            ) {
               writeLastProjectWorkspace(selectedWorkspace.hostId, selectedWorkspace.path);
             }
             if (factory) setFactoryProject(project);
