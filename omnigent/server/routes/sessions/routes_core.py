@@ -7366,7 +7366,8 @@ def register_core_routes(
         A session with no host and no runner (an import, or one a failed move
         left unbound) has nothing to move from, so the same request attaches a
         sandbox instead: no old host is read or detached, and a failed launch
-        leaves the session without a host.
+        leaves the session without a host. Only an attach may choose a sandbox
+        profile, and only for a session with none saved.
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session to move, e.g. ``"conv_abc123"``.
@@ -7375,7 +7376,8 @@ def register_core_routes(
             null and ``sandbox_status`` reporting the launch.
         :raises OmnigentError: 403/404 unless the caller owns the session;
             400 for a sub-agent or side chat, a session with no agent, one
-            already on a sandbox, or a sandbox this server has not configured;
+            already on a sandbox, a sandbox this server has not configured, or
+            a sandbox profile the session can't take;
             409 while a runner is bound, while a sandbox is already starting
             for a session with no host, if the binding changed during the
             move, or if ``body.host_id`` is taken.
@@ -7414,6 +7416,11 @@ def register_core_routes(
                 "sandbox, or it needs resuming on a machine.",
                 code=ErrorCode.CONFLICT,
             )
+        if not attach and body.sandbox_profile_id is not None:
+            raise OmnigentError(
+                "A sandbox profile can only be chosen for a session with no host.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         previous_host_id, previous_workspace = conv.host_id, conv.workspace
         host_store = getattr(request.app.state, "host_store", None)
         managed_launches = getattr(request.app.state, "managed_launches", None)
@@ -7449,6 +7456,7 @@ def register_core_routes(
                 conv.project_id,
                 moving=True,
             )
+        requested_profile = None
         if attach:
             # The launch resolves the provider's default profile for a session
             # with none; a saved profile is immutable, so the provider must match it.
@@ -7476,16 +7484,43 @@ def register_core_routes(
                     f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            if (
+                saved_profile is not None
+                and body.sandbox_profile_id is not None
+                and body.sandbox_profile_id != saved_profile["id"]
+            ):
+                raise OmnigentError(
+                    f"This session already has the sandbox profile '{saved_profile['id']}', "
+                    "which can't be changed.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            choose_profile = saved_profile is None and body.sandbox_profile_id is not None
             if sandbox_config is not None and factory_active is not None:
                 from omnigent.server.auth import RESERVED_USER_LOCAL
 
-                body.sandbox_provider, _ = await asyncio.to_thread(
+                body.sandbox_provider, factory_profile = await asyncio.to_thread(
                     sandbox_config.factory_provider,
                     body.sandbox_provider,
                     user_id or RESERVED_USER_LOCAL,
                     conv.project_id,
                     factory_active=factory_active,
                     catalog=profile_catalog,
+                    profile_id=body.sandbox_profile_id if choose_profile else None,
+                    profile_revision=body.sandbox_profile_revision if choose_profile else None,
+                )
+                if choose_profile:
+                    requested_profile = factory_profile
+            if choose_profile and requested_profile is None:
+                if profile_catalog is None:
+                    raise OmnigentError(
+                        "Sandbox profiles are unavailable", code=ErrorCode.INVALID_INPUT
+                    )
+                requested_profile = await asyncio.to_thread(
+                    profile_catalog.resolve,
+                    body.sandbox_profile_id,
+                    expected_revision=body.sandbox_profile_revision,
+                    provider=body.sandbox_provider,
+                    user_id=user_id,
                 )
         elif (
             sandbox_config is not None
@@ -7582,6 +7617,14 @@ def register_core_routes(
             }
             for key in stale_labels:
                 await _settled_write(session_id, conversation_store.delete_label, session_id, key)
+            if requested_profile is not None:
+                # Saved like a create-time selection, so the launch and later wakes use it.
+                await _settled_write(
+                    session_id,
+                    request.app.state.sandbox_profiles.bind_session,
+                    session_id,
+                    requested_profile,
+                )
             await _schedule_managed_launch(
                 request,
                 session_id=session_id,

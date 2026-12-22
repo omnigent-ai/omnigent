@@ -413,6 +413,69 @@ async def test_retried_attach_reuses_the_saved_profile(
     assert env.recording.allocations == [_PROVIDER_CONFIG]
 
 
+async def test_hostless_session_attaches_with_a_chosen_profile(env):
+    """An imported session takes the profile its owner picks when it first gets a sandbox."""
+    session_id = await _hostless_session(env)
+    # With no default profile configured, an attach that names none can't start.
+    unchosen = await _attach(env, session_id)
+    assert unchosen.status_code == 202, unchosen.text
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is not None and "Choose a sandbox profile" in launch.error
+    await poll_until_async(
+        lambda: (
+            (failed := env.conversations.get_conversation(session_id)) is not None
+            and (failed.host_id, failed.runner_id) == (None, None)
+        )
+    )
+
+    response = await _attach(
+        env,
+        session_id,
+        sandbox_profile_id="build",
+        sandbox_profile_revision=_PROVIDER_PROFILE.revision,
+    )
+
+    assert response.status_code == 202, response.text
+    launch = env.app.state.managed_launches.get(session_id)
+    if launch is not None:
+        await asyncio.wait_for(launch.settled.wait(), timeout=10)
+        assert launch.error is None, launch.error
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None and conversation.host_id is not None
+    assert not is_move_claim(conversation.runner_id)
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None
+    assert (snapshot["id"], snapshot["revision"]) == ("build", _PROVIDER_PROFILE.revision)
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
+    info = await env.client.get("/v1/info")
+    assert info.json().get("managed_host_sandbox_profile") is True
+
+
+@pytest.mark.parametrize("reason", ["has a host", "saved profile differs", "revision changed"])
+async def test_attach_refuses_a_profile_the_session_cannot_take(env, reason):
+    session_id = await _hostless_session(env)
+    profile = {"sandbox_profile_id": "build"}
+    if reason == "has a host":
+        host_id = "0123456789abcdef0123456789abcdef"
+        env.hosts.upsert_on_connect(host_id, "laptop", _OWNER)
+        env.conversations.set_host_id(session_id, host_id, "/repo")
+    elif reason == "saved profile differs":
+        env.catalog.bind_session(session_id, env.profile)
+        profile = {"sandbox_profile_id": "other"}
+    else:
+        profile["sandbox_profile_revision"] = "release/2026.09+1"
+    before = env.conversations.get_conversation(session_id)
+
+    response = await _attach(env, session_id, **profile)
+
+    assert response.status_code == (409 if reason == "revision changed" else 400), response.text
+    assert env.conversations.get_conversation(session_id) == before
+    assert env.app.state.managed_launches.get(session_id) is None
+    assert env.recording.allocations == []
+
+
 async def test_attach_refuses_a_provider_other_than_the_saved_profile_s(env):
     session_id = await _hostless_session(env)
     env.catalog.bind_session(session_id, env.profile)
