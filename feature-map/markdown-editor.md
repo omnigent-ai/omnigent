@@ -80,7 +80,10 @@ and the recording protocol for comparing revisions.
   breadcrumb lists each folder's files; picking one opens it in the same tab.
   A text file's **Show comments** lists its comments beside the editor. **Add comment** on a
   selection there, or in the Changes tab's uncommitted diff, opens them with a comment box on
-  that selection; a previewed file takes the Changes selection in the app's viewer.
+  that selection; a previewed file takes the Changes selection in the app's viewer. While that
+  box is open the editor is read-only, with a notice whose **Discard comment** drops the comment
+  and unlocks it. Leaving the file with a typed comment asks **Unsent comment**: **Keep writing**
+  stays, **Discard comment** leaves without it.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment
