@@ -959,6 +959,46 @@ async def test_a_runner_attributed_owners_grant_is_read_once(
     assert _marked(db_uri, target["id"])
 
 
+async def test_a_runner_attributed_commenter_with_project_edit_marks_the_session(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """An author whose project lets them edit passes the author check, but their Comment
+    grant on the root ranks below Owner, though its raw level is higher, so their message
+    marks the session."""
+    from omnigent.server.permissions import project_session_access_scope
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+    runner = _bind_runner(db_uri, target["id"])
+
+    class ProjectEditors:
+        """A project giving carol edit access to its sessions."""
+
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+            return {session.id: LEVEL_EDIT for session in sessions} if user_id == "carol" else {}
+
+        def shares_input(self, user_id: str, session: Any) -> bool:
+            del user_id, session
+            return True
+
+    with project_session_access_scope(ProjectEditors()):
+        posted = await auth_client.post(
+            f"/v1/sessions/{target['id']}/events",
+            json={**_MESSAGE, "created_by": "carol"},
+            headers={**_ALICE, **runner},
+        )
+
+    assert posted.status_code < 300, posted.text
+    # The author check passed: the message is credited to the author.
+    items = SqlAlchemyConversationStore(db_uri).list_items(target["id"]).data
+    assert [item.created_by for item in items if item.id == posted.json()["item_id"]] == ["carol"]
+    assert _marked(db_uri, target["id"])
+
+
 @pytest.mark.parametrize("chrome_browser", [True, False])
 async def test_a_write_to_an_untracked_session_reads_its_row_once_and_marks_nothing(
     auth_app: FastAPI,
