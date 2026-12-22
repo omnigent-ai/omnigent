@@ -112,7 +112,9 @@ permission prompt or an approval request in a session's own chat.
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
-Match enabled approvals by requester, risk and kind. For no_kind, include tickets
+Match any one group of an enabled approval. Within a group, match requester, kind and
+all label checks. Match each key and optional exact value, reversing the match for exclude.
+The risk field checks the label named risk. For no_kind, include tickets
 with no kind or a kind outside the current registry.
 Ask for required decisions before starting work for ask_at=start or before completing
 for ask_at=completion. Check existing decisions first. Informational approvals never

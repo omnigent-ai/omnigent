@@ -82,6 +82,7 @@ def applies(
         )
         and condition.requester in requesters
         and (condition.risk is None or condition.risk == (RISK_LABEL in values))
+        and all(label.matches(values) for label in condition.labels or ())
         for condition in rule.when
     )
 

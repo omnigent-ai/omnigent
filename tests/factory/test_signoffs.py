@@ -587,6 +587,32 @@ def test_configured_kind_policy_grid() -> None:
             for kind in ("", " BUG ", "feature", "other")
         ] == expected
 
+    rule = ApprovalRule.model_validate(
+        {
+            "name": "Release",
+            "when": [
+                {
+                    "kinds": ["feature"],
+                    "requester": "owner",
+                    "labels": [
+                        {"key": "priority", "value": "high"},
+                        {"key": "draft", "exclude": True},
+                        {"key": "release"},
+                        {"key": "area", "value": "docs", "exclude": True},
+                    ],
+                },
+                {"kinds": ["bug"]},
+            ],
+        }
+    )
+    labels = {"kind": "feature", "priority": "high", "release": "", "area": "app"}
+    assert applies(rules, rule, labels, OWNER, OWNER)
+    assert not applies(rules, rule, labels, EDITOR, OWNER)
+    assert not applies(rules, rule, {"kind": "feature", "priority": "high"}, OWNER, OWNER)
+    for mismatch in ({"priority": "High"}, {"area": "docs"}, {"draft": ""}, {"kind": "other"}):
+        assert not applies(rules, rule, labels | mismatch, OWNER, OWNER)
+    assert applies(rules, rule, {"kind": "bug"}, EDITOR, OWNER)
+
 
 def test_approval_rules_replace_implicit_requirements() -> None:
     from omnigent.factory.role_guidance import LEAD_SKILL, _kind_policy_applied, for_session
@@ -737,3 +763,24 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
         )
     factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
     assert not any(row["recorded"] for row in view(EDITOR)["approvals"])
+
+    # A caller loaded before a policy edit must still respect the new filters.
+    editor = _caller(board, EDITOR)
+    risk["when"] = [
+        {"labels": [{"key": "priority", "value": "high"}, {"key": "draft", "exclude": True}]}
+    ]
+    risk["required"] = True
+    save()
+    factory._approval_delegation_enabled = lambda: False
+    with pytest.raises(OmnigentError, match="Approval filters changed"):
+        tickets.update_ticket(factory, editor, ticket, add_labels=[{"key": "draft"}])
+    editor = _caller(board, EDITOR)
+    tickets.update_ticket(
+        factory, editor, ticket, add_labels=[{"key": "priority", "value": "high"}]
+    )
+    for label in ({"key": "priority", "value": "low"}, {"key": "draft"}):
+        with pytest.raises(OmnigentError, match="remove an approval requirement"):
+            tickets.update_ticket(factory, editor, ticket, add_labels=[label])
+    tickets.update_ticket(factory, _caller(board, MANAGER), ticket, remove_labels=["priority"])
+    factory._approval_delegation_enabled = lambda: True
+    assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["approvals"])

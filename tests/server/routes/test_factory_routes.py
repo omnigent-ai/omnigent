@@ -302,6 +302,9 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
 
     # A named Editor signs via the action, never through a Manager label or an agent.
     rules = opened["work_rules"]
+    filters = [{"key": "draft", "exclude": True}]
+    rules["approvals"][0]["when"][0]["labels"] = filters
+    assert (await save()).status_code == 409
     rules["approvals"][0]["approvers"] = {"members": [BOB]}
     assert (await save(AS_BOB)).status_code == 403
     assert not (await _view(client, project))["approval_delegation"]
@@ -310,6 +313,11 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert (await _view(client, project))["approval_delegation"]
     configured = await save()
     assert configured.status_code == 200, configured.text
+    opened = configured.json()
+    assert opened["approval_label_filters"]
+    rules = opened["work_rules"]
+    del rules["approvals"][0]["when"][0]["labels"]
+    assert (await save()).status_code == 409
     state = (await client.get(url, headers=AS_BOB)).json()
     delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
     assert (

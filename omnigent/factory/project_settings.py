@@ -383,19 +383,23 @@ def _check_approvers(
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
 
-    def selections(config: dict[str, Any]) -> dict[str, set[str]]:
-        work = project_work_rules(config)
-        if not isinstance(work, WorkRules):
-            return {}
+    def selections(work: WorkRules) -> dict[str, set[str]]:
         return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
 
-    selected = selections(settings)
+    work = project_work_rules(settings)
+    selected = selections(work) if isinstance(work, WorkRules) else {}
+    has_filters = isinstance(work, WorkRules) and any(
+        condition.labels is not None for rule in work.approvals for condition in rule.when
+    )
+    if (selected or has_filters) and not enabled():
+        raise OmnigentError(
+            "Approval delegation or label filters are unavailable", code=ErrorCode.CONFLICT
+        )
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
-    if not enabled():
-        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
-    old = selections(previous)
+    before = project_work_rules(previous)
+    old = selections(before) if isinstance(before, WorkRules) else {}
     revision = config.get(APPROVAL_MEMBERSHIP)
     if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
         config[APPROVAL_MEMBERSHIP] = uuid4().hex

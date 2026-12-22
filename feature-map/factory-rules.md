@@ -65,9 +65,12 @@ Only project owners can edit **Approvals**.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
-  Name the approval, select ticket kinds, requester and risk, then choose whether
-  to show it only or ask before starting or completing. All filters in a group
-  must match. Any matching group is sufficient. **Save** writes one change and
+  Name the approval. In **Add condition**, select one or more kinds, a requester
+  and label filters. Match a label by name or include its exact value. Suggestions
+  come from recent tickets. A ticket must meet every filter in a group, with any
+  selected kind. **Add condition (OR)** adds another way to match. No filters
+  means all tickets. Choose whether to show the rule or ask before starting
+  or completing. **Save** writes one change and
   **Cancel** discards it. **Delete** requires confirmation and retains history.
   Owners can preview the software development template when no approvals are configured.
   Select approvals to see which ticket kinds **Apply template** will create. Existing
@@ -77,7 +80,8 @@ Only project owners can edit **Approvals**.
   Delegation is staged off by default. Only deployments enforcing compatible
   readers and membership writers (including rollback targets) may supply
   `app.state.factory_approval_writers_ready`. With that guarantee and built-in sharing,
-  owners select **Approvers** by exact role or named Editor or Manager. Any selected
+  owners select **Approvers** by exact role or named Editor or Manager. Remove a
+  selection with its ×. General label filters require the same readiness. Any selected
   person can sign. Commit rules require the full reviewed SHA. The signer or owner
   can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
   rule and membership changes reset all configured decisions. Unconfigured custom

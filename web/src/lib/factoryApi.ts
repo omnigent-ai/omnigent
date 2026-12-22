@@ -40,11 +40,18 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
+export interface ApprovalLabelFilter {
+  key: string;
+  value?: string | null;
+  exclude?: boolean;
+}
+
 /** Filters within a condition must all match. */
 export interface ApprovalCondition {
   no_kind?: boolean;
   kinds: string[];
   risk: boolean | null;
+  labels?: ApprovalLabelFilter[];
   requester: "any" | "owner" | "non_owner" | "external";
 }
 export interface Approvers {
@@ -53,9 +60,10 @@ export interface Approvers {
   revision?: string;
 }
 
+export const approverRoles = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+
 export function describeApprovers({ roles, members }: Approvers) {
-  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
-  return [...roles.map((role) => labels[role]), ...members.map((id) => "@" + id)].join(" or ");
+  return [...roles.map((role) => approverRoles[role]), ...members.map((id) => "@" + id)].join(", ");
 }
 
 export interface ApprovalRule {
@@ -95,6 +103,7 @@ export interface FactorySettings {
   work_rules_fingerprint?: string;
   software_template?: FactoryWorkRules;
   approval_delegation?: boolean;
+  approval_label_filters?: boolean;
   approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
   kind_slots_available?: number;

@@ -1,4 +1,10 @@
-import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+import { PlusIcon, XIcon } from "lucide-react";
+import {
+  FactoryApprovalConditions,
+  allTickets,
+  describe,
+  type ConditionGroup,
+} from "./FactoryApprovalConditions";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -19,20 +25,13 @@ import {
   writeErrorMessage,
   type Approvers,
   describeApprovers,
+  approverRoles,
   type ApprovalRule,
-  type ApprovalCondition,
   type FactoryWorkRules,
   type FactorySettings,
 } from "@/lib/factoryApi";
 
-const requesters = {
-  any: "Any requester",
-  owner: "Requested by project owner",
-  non_owner: "Requested by someone else",
-  external: "External requester",
-};
-type DraftCondition = ApprovalCondition & { rowId: string };
-type DraftRule = Omit<ApprovalRule, "when"> & { when: DraftCondition[] };
+type DraftRule = Omit<ApprovalRule, "when"> & { when: ConditionGroup[] };
 
 function editable(rule: ApprovalRule): DraftRule {
   return {
@@ -40,8 +39,6 @@ function editable(rule: ApprovalRule): DraftRule {
     when: rule.when.map((item) => ({ ...item, rowId: randomUUID() })),
   };
 }
-
-const any: ApprovalCondition = { kinds: [], risk: null, requester: "any" };
 
 function signer({ key, approvers }: Pick<ApprovalRule, "key" | "approvers">) {
   if (approvers && !approvers.members.length && !approvers.roles.length) return "";
@@ -56,25 +53,6 @@ function signer({ key, approvers }: Pick<ApprovalRule, "key" | "approvers">) {
   return "Project owner";
 }
 
-function kindNames(condition: ApprovalCondition, work: FactoryWorkRules) {
-  if (condition.no_kind) return "No kind";
-  return condition.kinds
-    .map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id)
-    .join(", ");
-}
-
-function describe(condition: ApprovalCondition, work: FactoryWorkRules) {
-  return (
-    [
-      kindNames(condition, work),
-      condition.requester !== "any" && requesters[condition.requester],
-      condition.risk !== null && (condition.risk ? "With risk" : "Without risk"),
-    ]
-      .filter(Boolean)
-      .join(" · ") || "All tickets"
-  );
-}
-
 const timing = {
   info: "Show only",
   start: "Ask before starting",
@@ -85,67 +63,21 @@ function action(rule: ApprovalRule) {
   return rule.required ? (rule.ask_at ?? "completion") : "info";
 }
 
-function savedRule({ when, ...rule }: DraftRule): ApprovalRule {
+function savedRule({ when, ...rule }: DraftRule, previous?: ApprovalRule): ApprovalRule {
+  const clearingLabels =
+    previous?.when.some((item) => item.labels?.length) && !when.some((item) => item.labels?.length);
   return {
     ...rule,
     enabled: true,
     name: rule.name.trim(),
-    when: when.map(({ requester, kinds, no_kind, risk }) => ({ requester, kinds, no_kind, risk })),
+    when: when.map(({ requester, kinds, no_kind, risk, labels }, index) => ({
+      requester,
+      kinds,
+      no_kind,
+      risk,
+      labels: clearingLabels && index === 0 ? [] : labels,
+    })),
   };
-}
-
-function KindSelector({
-  work,
-  condition,
-  edit,
-}: {
-  work: FactoryWorkRules;
-  condition: ApprovalCondition;
-  edit: (fields: Partial<ApprovalCondition>) => void;
-}) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <ComposerHarnessTrigger
-          label="Ticket kinds"
-          model={kindNames(condition, work) || "All tickets"}
-          className="min-h-9 gap-1.5 text-foreground md:min-h-9"
-        />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-56">
-        <DropdownMenuCheckboxItem
-          checked={!condition.no_kind && !condition.kinds.length}
-          onSelect={() => edit({ no_kind: false, kinds: [] })}
-        >
-          All tickets
-        </DropdownMenuCheckboxItem>
-        <DropdownMenuCheckboxItem
-          checked={condition.no_kind === true}
-          onSelect={() => edit({ no_kind: true, kinds: [] })}
-        >
-          No kind
-        </DropdownMenuCheckboxItem>
-        {!!work.kinds.length && <DropdownMenuSeparator />}
-        {work.kinds.map((kind) => (
-          <DropdownMenuCheckboxItem
-            key={kind.id}
-            checked={condition.kinds.includes(kind.id)}
-            onSelect={(event) => event.preventDefault()}
-            onCheckedChange={(checked) =>
-              edit({
-                no_kind: false,
-                kinds: checked
-                  ? [...condition.kinds, kind.id]
-                  : condition.kinds.filter((id) => id !== kind.id),
-              })
-            }
-          >
-            {kind.name}
-          </DropdownMenuCheckboxItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
 }
 
 function SoftwareTemplate({
@@ -221,7 +153,7 @@ function SoftwareTemplate({
                 <span className="text-muted-foreground">Conditions · </span>
                 {rule.when
                   .map((condition) => describe(condition, { ...template, kinds: resolved }))
-                  .join(" or ")}
+                  .join(" OR ")}
               </span>
               <span className="block">
                 <span className="text-muted-foreground">Rule · </span>
@@ -282,82 +214,99 @@ function ApproverSelector({
     roles: rule.key === "product-ok" || rule.key === "risk-ok" ? ["owner", "manager"] : ["owner"],
     members: [],
   };
-  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
-  if (!people.supported) return <p>{signer(rule)}. Approval delegation is unavailable.</p>;
+  if (!people.supported) return <p>{signer(rule)} · Approval delegation is unavailable.</p>;
   const options = [...new Set([...members, ...people.members])];
+  const selected = [
+    ...roles.map((role) => ({
+      name: approverRoles[role],
+      remove: () => change({ roles: roles.filter((item) => item !== role), members }),
+    })),
+    ...members.map((id) => ({
+      name: "@" + id,
+      remove: () => change({ roles, members: members.filter((item) => item !== id) }),
+    })),
+  ];
   return (
     <div className="space-y-1.5">
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <ComposerHarnessTrigger
-            label="Approvers"
-            model={signer(rule) || "Select approvers"}
-            className="min-h-9 gap-1.5 text-foreground md:min-h-9"
-          />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-56 max-h-80 overflow-y-auto">
-          {(["owner", "manager", "editor"] as const).map((role) => (
-            <DropdownMenuCheckboxItem
-              key={role}
-              checked={roles.includes(role)}
-              onSelect={(event) => event.preventDefault()}
-              onCheckedChange={(checked) =>
-                change({
-                  roles: checked ? [...roles, role] : roles.filter((entry) => entry !== role),
-                  members,
-                })
-              }
+      <div className="flex flex-wrap items-center gap-2">
+        {rule.approvers ? (
+          selected.map(({ name, remove }) => (
+            <button
+              key={name}
+              type="button"
+              aria-label={`Remove ${name}`}
+              onClick={remove}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border bg-muted/40 px-2 py-1.5 hover:bg-muted"
             >
-              {labels[role]}
-            </DropdownMenuCheckboxItem>
-          ))}
-          <DropdownMenuSeparator />
-          {options.map((id) => (
-            <DropdownMenuCheckboxItem
-              key={id}
-              checked={members.includes(id)}
-              onSelect={(event) => event.preventDefault()}
-              onCheckedChange={(checked) =>
-                change({
-                  roles,
-                  members: checked ? [...members, id] : members.filter((entry) => entry !== id),
-                })
-              }
-            >
-              @{id}
-            </DropdownMenuCheckboxItem>
-          ))}
-          {people.loadMore && (
-            <Button variant="ghost" size="sm" onClick={people.loadMore}>
-              Load more people
+              <span className="break-all">{name}</span>
+              <XIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+            </button>
+          ))
+        ) : (
+          <span>{signer(rule)}</span>
+        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="sm" type="button">
+              <PlusIcon aria-hidden /> {rule.approvers ? "Add approver" : "Choose approvers"}
             </Button>
-          )}
-          {(people.loading || people.unavailable || !options.length) && (
-            <p className="p-2 text-xs text-muted-foreground">
-              {people.unavailable
-                ? "Member list unavailable"
-                : people.loading
-                  ? "Loading members…"
-                  : "No Editors or Managers"}
-            </p>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="min-w-56 max-h-80 overflow-y-auto">
+            {(["owner", "manager", "editor"] as const).map((role) => (
+              <DropdownMenuCheckboxItem
+                key={role}
+                checked={roles.includes(role)}
+                onSelect={(event) => event.preventDefault()}
+                onCheckedChange={(checked) =>
+                  change({
+                    roles: checked ? [...roles, role] : roles.filter((entry) => entry !== role),
+                    members,
+                  })
+                }
+              >
+                {approverRoles[role]}
+              </DropdownMenuCheckboxItem>
+            ))}
+            <DropdownMenuSeparator />
+            {options.map((id) => (
+              <DropdownMenuCheckboxItem
+                key={`member-${id}`}
+                disabled={members.length >= 20 && !members.includes(id)}
+                checked={members.includes(id)}
+                onSelect={(event) => event.preventDefault()}
+                onCheckedChange={(checked) =>
+                  change({
+                    roles,
+                    members: checked ? [...members, id] : members.filter((entry) => entry !== id),
+                  })
+                }
+              >
+                @{id}
+              </DropdownMenuCheckboxItem>
+            ))}
+            {people.loadMore && (
+              <Button variant="ghost" size="sm" onClick={people.loadMore}>
+                Load more people
+              </Button>
+            )}
+            {(people.loading || people.unavailable || !options.length) && (
+              <p className="p-2 text-xs text-muted-foreground">
+                {people.unavailable
+                  ? "Member list unavailable"
+                  : people.loading
+                    ? "Loading members…"
+                    : "No Editors or Managers"}
+              </p>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
       {rule.approvers && !roles.length && !members.length && (
         <p role="alert">Select at least one approver.</p>
-      )}
-      {(roles.length + members.length > 1 || roles.some((role) => role !== "owner")) && (
-        <p className="text-muted-foreground">Only one approval is needed.</p>
       )}
       {rule.key === "approved" && (
         <p className="text-muted-foreground">
           Selecting people or roles replaces reviewer agents for this rule.
-        </p>
-      )}
-      {rule.approvers && (
-        <p className="text-muted-foreground">
-          Changing conditions, action or approvers resets this rule’s approvals. Changes to project
-          membership reset all configured approvals.
         </p>
       )}
     </div>
@@ -365,6 +314,7 @@ function ApproverSelector({
 }
 
 export function FactoryApprovalRules({
+  labelFilters,
   people,
   projectId,
   work,
@@ -374,6 +324,7 @@ export function FactoryApprovalRules({
   fingerprint,
 }: {
   projectId: string;
+  labelFilters: boolean;
   work: FactoryWorkRules;
   template?: FactoryWorkRules;
   people: People;
@@ -425,7 +376,10 @@ export function FactoryApprovalRules({
           item.name.trim().toLowerCase() === rule.name.trim().toLowerCase(),
       );
     function submit() {
-      const next = savedRule(rule);
+      const next = savedRule(
+        rule,
+        rules.find((item) => item.key === rule.key),
+      );
       const approvals =
         mode === "add"
           ? [...rules, next]
@@ -445,6 +399,8 @@ export function FactoryApprovalRules({
           </div>
         ) : (
           <ApprovalForm
+            projectId={projectId}
+            labelFilters={labelFilters}
             people={people}
             rule={rule}
             work={work}
@@ -546,7 +502,7 @@ export function FactoryApprovalRules({
                 name: "",
                 enabled: true,
                 required: false,
-                when: [any],
+                when: [allTickets],
               })
             }
           >
@@ -562,7 +518,9 @@ export function FactoryApprovalRules({
         >
           <div className="min-w-0 flex-1 space-y-1 break-words">
             <p className="font-medium">{rule.name}</p>
-            <p>{rule.when.map((condition) => describe(condition, work)).join(" or ")}</p>
+            <p className="whitespace-pre-line">
+              {rule.when.map((condition) => describe(condition, work)).join("\nOR ")}
+            </p>
             <p className="text-muted-foreground">
               {!rule.enabled && "Paused · "}
               {timing[action(rule)]} · {signer(rule)}
@@ -599,12 +557,16 @@ export function FactoryApprovalRules({
 }
 
 function ApprovalForm({
+  projectId,
+  labelFilters,
   people,
   rule,
   work,
   update,
 }: {
   rule: DraftRule;
+  projectId: string;
+  labelFilters: boolean;
   work: FactoryWorkRules;
   people: People;
   update: (fields: Partial<DraftRule>) => void;
@@ -628,68 +590,13 @@ function ApprovalForm({
       </div>
       <div className="space-y-3 border-t pt-4">
         <h4 className="font-medium">Conditions</h4>
-        {rule.when.map((condition, position) => {
-          function edit(fields: Partial<ApprovalCondition>) {
-            update({
-              when: rule.when.map((item, i) => (i === position ? { ...item, ...fields } : item)),
-            });
-          }
-          return (
-            <div key={condition.rowId} className="space-y-2">
-              {position > 0 && <div className="text-xs font-medium text-muted-foreground">OR</div>}
-              <div className="flex flex-wrap items-end gap-3 rounded-lg bg-muted/40 p-3">
-                <div className="min-w-0">
-                  <p className="px-2 text-xs text-muted-foreground">Ticket kinds</p>
-                  <KindSelector work={work} condition={condition} edit={edit} />
-                </div>
-                <div>
-                  <p className="px-2 text-xs text-muted-foreground">Requester</p>
-                  <FactoryRuleMenu
-                    label="Requester"
-                    value={condition.requester}
-                    options={requesters}
-                    onChange={(value) =>
-                      edit({ requester: value as ApprovalCondition["requester"] })
-                    }
-                  />
-                </div>
-                <div>
-                  <p className="px-2 text-xs text-muted-foreground">Risk label</p>
-                  <FactoryRuleMenu
-                    label="Risk label"
-                    value={String(condition.risk)}
-                    options={{ null: "Any risk", true: "With risk", false: "Without risk" }}
-                    onChange={(value) => edit({ risk: value === "null" ? null : value === "true" })}
-                  />
-                </div>
-                {rule.when.length > 1 && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Remove group ${position + 1}`}
-                    onClick={() => update({ when: rule.when.filter((_, i) => i !== position) })}
-                  >
-                    Remove group
-                  </Button>
-                )}
-              </div>
-            </div>
-          );
-        })}
-        {rule.when.length < 8 && (
-          <Button
-            variant="link"
-            size="sm"
-            className="h-auto px-0"
-            onClick={() =>
-              update({
-                when: [...rule.when, { ...rule.when[rule.when.length - 1], rowId: randomUUID() }],
-              })
-            }
-          >
-            Add another group (OR)
-          </Button>
-        )}
+        <FactoryApprovalConditions
+          groups={rule.when}
+          projectId={projectId}
+          work={work}
+          labelFilters={labelFilters}
+          change={(when) => update({ when })}
+        />
       </div>
       <div className="space-y-2 border-t pt-4">
         <h4 className="font-medium">Rule</h4>

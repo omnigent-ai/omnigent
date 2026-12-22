@@ -1948,6 +1948,7 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         edit: TicketEdit,
         lock_project: bool = False,
+        check_label_policy: Callable[[Project], None] | None = None,
         check_project: Callable[[Session, Project], None] | None = None,
         latest_kind: str | None = None,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
@@ -1960,6 +1961,7 @@ class SqlAlchemyProjectTicketStore:
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
         A comment that settles a session's handoffs settles them in this transaction.
         *check_project* runs under both locks using the write session.
+        *check_label_policy* may reject a stale edit after a nonlocking policy read.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
@@ -1987,6 +1989,14 @@ class SqlAlchemyProjectTicketStore:
             )
             if row is None:
                 return None
+            policy_project = project
+            if check_label_policy is not None:
+                if policy_project is None:
+                    stored = session.get(SqlProject, key[:2], populate_existing=True)
+                    if stored is None:
+                        return None
+                    policy_project = project_entity(stored)
+                check_label_policy(policy_project)
             if check_project is not None and project is not None:
                 check_project(session, project)
             latest = (
@@ -2047,7 +2057,7 @@ class SqlAlchemyProjectTicketStore:
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
             if changed or events:
-                _keep_filter_columns(session, row)
+                _keep_filter_columns(session, row, policy_project)
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
@@ -3709,7 +3719,9 @@ def _cell(stmt: Any, project_id: str, lane: TicketFilter, stage_id: str) -> Any:
     )
 
 
-def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
+def _keep_filter_columns(
+    session: Session, row: SqlProjectTicket, source: Project | None = None
+) -> None:
     """Derive filter values from current sources, preserving every encrypted label."""
     # Import locally: assignee encoding also uses this store's id parser.
     from omnigent.factory.assignees import assigned_identity
@@ -3719,8 +3731,8 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
         row.owner_id = owner_filter_id(row.requested_by)
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
-    config: dict[str, Any] = {}
-    if kind:
+    config = source.config if source is not None else {}
+    if kind and source is None:
         with session.no_autoflush:
             project = session.get(
                 SqlProject,

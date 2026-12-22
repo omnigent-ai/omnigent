@@ -279,6 +279,7 @@ export function FactoryRulesOverview({
               projectId={projectId}
               work={work}
               rules={approvals}
+              labelFilters={settings.approval_label_filters === true}
               people={{
                 supported: settings.approval_delegation === true,
                 members:
