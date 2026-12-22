@@ -618,10 +618,14 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
 
 
 @pytest.mark.asyncio
-async def test_a_failing_router_lookup_waits_out_its_backoff_across_board_scans(scan_board):
+async def test_a_failing_router_lookup_waits_out_its_backoff_across_board_scans(
+    scan_board, caplog
+):
     # A due timed wait set by a person has no setter, so each scan asks the router. The router's
-    # lookup fails, so the scans inside its backoff do not ask the hook again.
+    # lookup fails, so the scans inside its backoff do not ask the hook again. Without a delivery
+    # adapter the scan logs a traceback, which must not carry the hook's error text.
     board, clock = scan_board
+    private_marker = "private-hook-detail-7f3a"
     project = board.project()
     board.lead(project)
     role = board.role(project, "Engineer")
@@ -637,7 +641,7 @@ async def test_a_failing_router_lookup_waits_out_its_backoff_across_board_scans(
 
     def lookup(project, session_ids):
         calls.append(tuple(session_ids))
-        raise TimeoutError("The session plane timed out")
+        raise TimeoutError(f"The session plane timed out: {private_marker}")
 
     board.worker = _worker(board, clock, resolve_sessions=lookup, scan_interval=lambda: 5.0)
     clock.now += 120
@@ -650,6 +654,8 @@ async def test_a_failing_router_lookup_waits_out_its_backoff_across_board_scans(
     board.worker._end_pass_sessions()
     await board.worker._board_scan.maybe_scan(leased=False)
     assert len(calls) == 2
+    assert "deferred project" in caplog.text
+    assert private_marker not in caplog.text
 
 
 @pytest.mark.asyncio

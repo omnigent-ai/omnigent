@@ -1271,7 +1271,8 @@ class FactoryNotifications:
             ) from None
         except SessionLookupUnavailableError:
             self._defer_batch(key)
-            raise
+            # The resolver's error may hold private hook data; the scan logs only this message.
+            raise SessionLookupUnavailableError("The router lookup failed; retry later") from None
         self._forget_batch(key)
         return router
 
