@@ -6,7 +6,6 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
-import { Link, useSearchParams } from "@/lib/routing";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -272,7 +271,6 @@ export function FactoryApprovalRules({
   const client = useQueryClient();
   const [previewRevision, setPreview] = useState<string | null>(null);
 
-  const [search] = useSearchParams();
   const [draft, setDraft] = useState<{
     mode: "add" | "edit" | "delete";
     rule: DraftRule;
@@ -295,9 +293,6 @@ export function FactoryApprovalRules({
     0,
     (limits?.ordinary ?? 20) - rules.filter((rule) => rule.key !== limits?.confirmation_key).length,
   );
-  const kindsLink = new URLSearchParams(search);
-  kindsLink.set("tab", "rules");
-  kindsLink.set("rules_section", "kinds");
 
   function open(mode: "add" | "edit" | "delete", rule: ApprovalRule) {
     if (!fingerprint) return;
@@ -471,11 +466,6 @@ export function FactoryApprovalRules({
       ))}
       {fingerprint && !remaining && (
         <p className="text-muted-foreground">Approval limit reached.</p>
-      )}
-      {!work.kinds.length && fingerprint && (
-        <Link className="block underline" to={`?${kindsLink}`}>
-          Create a ticket kind
-        </Link>
       )}
     </>
   );
