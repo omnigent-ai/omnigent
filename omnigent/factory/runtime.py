@@ -1219,8 +1219,14 @@ class FactoryRuntime:
 
     def forward_ticket_activity(self, forwarder: TicketActivityForwarder) -> Callable[[], None]:
         """Send each local activity hint through *forwarder*; remote hints never are.
-        Returns the function that stops forwarding."""
-        return self.on_ticket_activity(forwarder.offer)
+        Returns the function that stops forwarding and closes the forwarder."""
+        remove_listener = self.on_ticket_activity(forwarder.offer)
+
+        def stop() -> None:
+            remove_listener()
+            forwarder.close()
+
+        return stop
 
     def ticket_activity_hinted(
         self, project_id: str, ticket_ids: Iterable[str] | None = None

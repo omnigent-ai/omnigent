@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from omnigent.planes.api import (
     MAX_TICKET_ACTIVITY_IDS,
     TicketActivityPeer,
+    TicketActivityProjectUnavailable,
     TicketActivityRequest,
     TicketActivityUnsupported,
 )
@@ -26,6 +27,7 @@ FLUSH_SECONDS = 1.0
 UNSUPPORTED_SECONDS = 300.0
 FAILURE_BACKOFF_SECONDS = 30.0
 FAILURE_BACKOFF_MAX_SECONDS = 300.0
+CLOSE_JOIN_SECONDS = 2.0
 _GATE_NAME = "factory_ticket_activity_forward"
 
 
@@ -50,6 +52,7 @@ class TicketActivityForwarder:
     :meth:`offer` runs on writer threads and only queues. A daemon thread sends while the
     queue has work and exits once it empties, so an idle or disabled forwarder runs nothing.
     A failed send drops its hints and pauses sends; it never fails the write that made them.
+    A 409 drops only its project's hints. :meth:`close` stops the thread and drops the queue.
     """
 
     def __init__(
@@ -67,6 +70,7 @@ class TicketActivityForwarder:
         self._thread: threading.Thread | None = None
         self._pause_until = 0.0
         self._failures = 0
+        self._stop = threading.Event()
 
     @property
     def running(self) -> bool:
@@ -76,7 +80,9 @@ class TicketActivityForwarder:
 
     def offer(self, hint: TicketActivityHint) -> None:
         """Queue a local hint. The gate is read first, so while it is off nothing is queued."""
-        if hint.remote or not deployment_gate_enabled(self._enabled, _GATE_NAME):
+        if hint.remote or self._stop.is_set():
+            return
+        if not deployment_gate_enabled(self._enabled, _GATE_NAME):
             return
         key = (hint.workspace_id, hint.project_id)
         with self._lock:
@@ -99,9 +105,19 @@ class TicketActivityForwarder:
             return
         self._thread = thread
 
+    def close(self) -> None:
+        """Stop the send thread and drop queued hints; waits briefly for an in-flight send."""
+        self._stop.set()
+        with self._lock:
+            thread, self._thread = self._thread, None
+            self._pending = {}
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(CLOSE_JOIN_SECONDS)
+            if thread.is_alive():
+                _logger.warning("Ticket activity forwarding did not stop within the join timeout")
+
     def _drain(self) -> None:
-        while True:
-            time.sleep(FLUSH_SECONDS)
+        while not self._stop.wait(FLUSH_SECONDS):
             with self._lock:
                 batches, self._pending = self._pending, {}
                 if not batches:
@@ -127,6 +143,9 @@ class TicketActivityForwarder:
                 UNSUPPORTED_SECONDS,
             )
             self._pause(UNSUPPORTED_SECONDS)
+        except TicketActivityProjectUnavailable:
+            # Only this project's hints are dropped; the peer's other projects still send.
+            _logger.debug("Ticket activity peer does not serve project %s", project_id)
         except Exception:
             # Each failure starts one pause, so this logs once per pause, not per send.
             with self._lock:

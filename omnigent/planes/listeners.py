@@ -66,6 +66,20 @@ def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
         )
 
 
+def open_ticket_activity_client(
+    stack: contextlib.ExitStack, transport: ChildTransport
+) -> httpx.Client:
+    """The project plane's client for ticket hints, posted to the session plane socket."""
+    return stack.enter_context(
+        httpx.Client(
+            base_url="http://session-plane",
+            headers={PLANE_TOKEN_HEADER: transport.token},
+            transport=httpx.HTTPTransport(uds=transport.internal_socket),
+            trust_env=False,
+        )
+    )
+
+
 async def serve(
     app: Any,
     config: uvicorn.Config,
@@ -84,16 +98,9 @@ async def serve(
                 transport=httpx.AsyncHTTPTransport(uds=transport.internal_socket),
             )
             app.state.turn_delivery = delivery
-            # Ticket hints go to the session plane's internal socket, where board sockets live.
-            ticket_activity_client = stack.enter_context(
-                httpx.Client(
-                    base_url="http://session-plane",
-                    headers={PLANE_TOKEN_HEADER: transport.token},
-                    transport=httpx.HTTPTransport(uds=transport.internal_socket),
-                    trust_env=False,
-                )
+            app.state.ticket_activity_peer = HttpTicketActivity(
+                open_ticket_activity_client(stack, transport)
             )
-            app.state.ticket_activity_peer = HttpTicketActivity(ticket_activity_client)
             public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:

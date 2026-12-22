@@ -175,6 +175,10 @@ class TicketActivityUnsupported(RuntimeError):
     """The peer has no ticket activity route; stop sending to it for a while."""
 
 
+class TicketActivityProjectUnavailable(RuntimeError):
+    """The peer does not serve this project now; drop its hints, other projects still send."""
+
+
 class RoleSessionAuthority(BaseModel):
     """The account generation captured when the caller authenticated."""
 

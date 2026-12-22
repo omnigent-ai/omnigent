@@ -31,6 +31,7 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    TicketActivityProjectUnavailable,
     TicketActivityRequest,
     TicketActivityUnsupported,
     TicketCommentRequest,
@@ -663,5 +664,7 @@ class HttpTicketActivity:
         )
         if response.status_code == 404:
             raise TicketActivityUnsupported("The peer has no ticket activity route")
+        if response.status_code == 409:
+            raise TicketActivityProjectUnavailable("The peer does not serve this project")
         if response.status_code != 200:
             raise RuntimeError(f"Ticket activity was refused ({response.status_code})")
