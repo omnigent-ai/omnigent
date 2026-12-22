@@ -152,8 +152,10 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ProjectsApi>()),
   createProject: (...args: unknown[]) => createProject(...args),
+  listProjects: (...args: unknown[]) => listProjects(...args),
 }));
 const createProject = vi.hoisted(() => vi.fn());
+const listProjects = vi.hoisted(() => vi.fn());
 const setConversationMuted = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof ConversationsModule>()),
@@ -389,6 +391,7 @@ beforeEach(() => {
   projectsQuery.current = { data: PROJECTS, isPending: false, isSuccess: true, isError: false };
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
+  listProjects.mockReset().mockResolvedValue([]);
   createProject
     .mockReset()
     .mockResolvedValue({ id: "proj_automation", name: "Omnigent Automation" });
@@ -3528,6 +3531,15 @@ describe("CreateScheduledTaskDialog project", () => {
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     return mutateAsync.mock.calls[0][0];
   }
+
+  it("finds the default project in the first-class list before attempting a create", async () => {
+    listProjects.mockResolvedValueOnce([{ id: "proj_existing", name: "Omnigent Automation" }]);
+    renderWithProjects();
+    fillRequired();
+    expect(await submitCreate()).toMatchObject({ projectId: "proj_existing" });
+    expect(listProjects).toHaveBeenCalledTimes(1);
+    expect(createProject).not.toHaveBeenCalled();
+  });
 
   it("files new automations in the default project at save time", async () => {
     createProject.mockResolvedValueOnce({ id: "proj_automation" });

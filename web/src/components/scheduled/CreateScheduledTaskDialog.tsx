@@ -1,5 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { createProject as apiCreateProject, projectAfterCreateConflict } from "@/lib/projectsApi";
+import {
+  createProject as apiCreateProject,
+  listProjects as apiListProjects,
+  projectAfterCreateConflict,
+} from "@/lib/projectsApi";
 import { ScheduleSelect as Select } from "./ScheduleSelect";
 import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
@@ -2111,7 +2115,9 @@ function ScheduledTaskDialogContent({
         pickedProjectId,
         savedProjectId,
         async (requestedName) => {
-          const existing = projects.find((project) => project.name === requestedName);
+          const existing =
+            projects.find((project) => project.name === requestedName) ??
+            (await apiListProjects()).find((project) => project.name === requestedName);
           if (existing) return existing.id;
           const created = await apiCreateProject(requestedName).catch((creationError: unknown) =>
             projectAfterCreateConflict(requestedName, creationError),

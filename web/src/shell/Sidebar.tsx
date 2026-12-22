@@ -248,7 +248,7 @@ import {
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
-import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { getProject, projectByIdKey, projectAfterCreateConflict } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -9786,6 +9786,7 @@ function ProjectPickerMenu({
 }) {
   const { data: projects = [] } = useProjects();
   const createProject = useCreateProject({ retryRateLimited: false });
+  const createQueryClient = useQueryClient();
   const [search, setSearch] = useState("");
 
   const trimmed = search.trim();
@@ -9838,7 +9839,13 @@ function ProjectPickerMenu({
             disabled={createProject.isPending}
             onSelect={async () => {
               try {
-                const project = await createProject.mutateAsync({ name: trimmed });
+                const project = await createProject
+                  .mutateAsync({ name: trimmed })
+                  .catch(async (error: unknown) => {
+                    const recovered = await projectAfterCreateConflict(trimmed, error);
+                    void createQueryClient.invalidateQueries({ queryKey: ["projects"] });
+                    return recovered;
+                  });
                 onSelect(project.name);
               } catch (error) {
                 showToast(

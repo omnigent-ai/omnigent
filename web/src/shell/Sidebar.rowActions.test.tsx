@@ -4,7 +4,7 @@ import {
   setSidebarWidth,
 } from "@/test/sidebarTestHelpers";
 import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -25,7 +25,8 @@ import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import type { ServerInfo } from "@/lib/capabilities";
-import type * as IdentityModule from "@/lib/identity";
+import * as identity from "@/lib/identity";
+import { ApiError } from "@/lib/apiError";
 import type * as ClipboardModule from "@/lib/clipboard";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { USER_SESSION_TITLE_MAX_CHARS } from "@/lib/sessionTitles";
@@ -200,7 +201,7 @@ vi.mock("@/lib/serverOrigin", () => ({ isCurrentServerLocal: () => false }));
 // which reads as "not the owner" for shared rows but leaves Leave with no id
 // to revoke.
 vi.mock("@/lib/identity", async (importOriginal) => ({
-  ...(await importOriginal<typeof IdentityModule>()),
+  ...(await importOriginal<typeof identity>()),
   getCurrentUserId: () => mocks.viewerId,
   resolveIdentity: () => Promise.resolve(mocks.viewerId),
 }));
@@ -2248,6 +2249,36 @@ describe("mobile in-place project picker", () => {
       id: "conv_1",
       project: "Roadmap",
     });
+  });
+
+  it("files into an existing project after an inline create conflict", async () => {
+    mocks.isMobile = true;
+    mocks.projects = ["Sprint 42"];
+    mocks.createProject.mockRejectedValueOnce(new ApiError("Project exists", 409, null));
+    const realFetch = identity.authenticatedFetch;
+    // Another sidebar read can fetch first, so only the project list is stubbed.
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementation((url, init) =>
+        url === "/v1/projects" && !init?.method
+          ? Promise.resolve(Response.json({ data: [{ id: "p_roadmap", name: "Roadmap" }] }))
+          : realFetch(url, init),
+      );
+    onTestFinished(() => fetchSpy.mockRestore());
+    renderSidebar();
+
+    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+    fireEvent.click(screen.getByTestId("move-to-project"));
+    fireEvent.change(screen.getByPlaceholderText("Search or create project"), {
+      target: { value: "Roadmap" },
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: /Create Roadmap/ }));
+
+    await waitFor(() =>
+      expect(mocks.moveToProject.mutate).toHaveBeenCalledWith({ id: "conv_1", project: "Roadmap" }),
+    );
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledWith("/v1/projects");
   });
 
   it("offers no create row when the typed name already exists", () => {

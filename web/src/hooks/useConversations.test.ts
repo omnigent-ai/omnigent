@@ -2833,7 +2833,13 @@ describe("useTogglePinnedConversation failure rollback", () => {
       rejectPatch(mockResponse({}, { ok: false, status: 500 }));
       await waitFor(() => expect(result.current.pin.isError).toBe(true));
 
-      // The move's label survives; only the pin key is rolled back.
+      // The move survives; only the pin key is rolled back.
+      expect(
+        queryClient
+          .getQueryData<ConversationsInfiniteData>(["conversations", "", false])
+          ?.pages.flatMap((page) => page.data)
+          .find((item) => item.id === "conv_x")?.project_id,
+      ).toBe("B");
       expect(listLabels()).toEqual(labels());
       const pinnedIds =
         queryClient

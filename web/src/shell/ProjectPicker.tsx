@@ -1,3 +1,5 @@
+import { projectAfterCreateConflict } from "@/lib/projectsApi";
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { CheckIcon, FolderIcon, PlusIcon, SearchIcon } from "lucide-react";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
@@ -58,6 +60,7 @@ export function ProjectPicker({
 }) {
   const { data: projects = [] } = useProjects();
   const createProject = useCreateProject({ retryRateLimited: false });
+  const createQueryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const trimmed = search.trim();
   const filtered = projectsMatching(projects, search);
@@ -108,7 +111,13 @@ export function ProjectPicker({
                 return;
               }
               try {
-                const project = await createProject.mutateAsync({ name: trimmed });
+                const project = await createProject
+                  .mutateAsync({ name: trimmed })
+                  .catch(async (error: unknown) => {
+                    const recovered = await projectAfterCreateConflict(trimmed, error);
+                    void createQueryClient.invalidateQueries({ queryKey: ["projects"] });
+                    return recovered;
+                  });
                 onSelect(project.name, project.id);
               } catch (error) {
                 showToast(

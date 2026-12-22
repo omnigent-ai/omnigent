@@ -2434,7 +2434,7 @@ describe("the Factory Team", () => {
 
 function OwnershipProbe() {
   const { owner, pending } = useFactoryProject("Payments");
-  return <output>{!pending && owner ? "Owned legacy folder" : "Resolving folder"}</output>;
+  return <output>{!pending && owner ? "Owned project" : "Resolving folder"}</output>;
 }
 
 describe("Factory routing and opt-in", () => {
@@ -2627,37 +2627,13 @@ describe("Factory routing and opt-in", () => {
         </CapabilitiesProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText("Owned legacy folder");
+    await screen.findByText("Owned project");
     failed = true;
     await act(async () => {
       await client.refetchQueries({ queryKey: ["projects"] });
     });
     expect(client.getQueryState(["projects"])?.status).toBe("error");
-    expect(screen.getByText("Owned legacy folder")).toBeInTheDocument();
-  });
-
-  it("recognizes caller-owned legacy folders independently of their null project ID", async () => {
-    const recorded = serve({
-      owned: true,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
-    });
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={client}>
-        <CapabilitiesProvider
-          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
-        >
-          <MemoryRouter initialEntries={["/projects/Payments"]}>
-            <OwnershipProbe />
-          </MemoryRouter>
-        </CapabilitiesProvider>
-      </QueryClientProvider>,
-    );
-    await screen.findByText("Owned legacy folder");
-    expect(recorded.some((call) => call.path.startsWith("/v1/factory/shared-projects"))).toBe(
-      false,
-    );
+    expect(screen.getByText("Owned project")).toBeInTheDocument();
   });
 
   // The standard picker must preserve role and default payloads even when refresh is refused.

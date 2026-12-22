@@ -317,6 +317,28 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
   );
   const unfiltered = filtersFromConversationQueryKey(["conversations", "", true]);
 
+  it("evicts a moved row without a cached project list", () => {
+    const before = data([conv("a", { project_id: "project-alpha" })]);
+    const filters = filtersFromConversationQueryKey(["conversations", "", true, "Alpha"]);
+    const { data: after, needsRefetch } = mergeItemsIntoPages(
+      before,
+      new Map([["a", { id: "a", project_id: "project-beta" }]]),
+      filters,
+    );
+    expect(after!.pages[0].data).toEqual([]);
+    expect(needsRefetch).toBe(true);
+  });
+
+  it("keeps an archived scope row when includeArchived is false", () => {
+    const before = data([conv("a", { archived: true })]);
+    const { data: after } = mergeItemsIntoPages(
+      before,
+      new Map([["a", { id: "a", title: "Updated" }]]),
+      { searchQuery: "", includeArchived: false, visibility: "archived" },
+    );
+    expect(after!.pages[0].data).toEqual([expect.objectContaining({ id: "a", title: "Updated" })]);
+  });
+
   it("evicts a row relabeled OUT of the selected project and flags a refetch", () => {
     const before = data([
       conv("a", { archived: true, project_id: "Alpha", labels: {} }),

@@ -1,8 +1,10 @@
+import { ApiError } from "@/lib/apiError";
+import * as identity from "@/lib/identity";
 import type * as ProjectsApi from "@/lib/projectsApi";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
@@ -530,30 +532,44 @@ describe("WorkflowSessionDialog", () => {
     expect(screen.getByTestId("workflow-session-project")).toHaveTextContent("No project");
   });
 
-  it("creates a typed project before launching a sandbox and remembers its id", async () => {
-    setHosts([]);
-    createProject.mockResolvedValue({ id: "proj_new", name: "Release checks" });
-    startedSession();
-    renderDialog(SANDBOXES);
-    fireEvent.keyDown(screen.getByTestId("workflow-session-project"), { key: "Enter" });
-    fireEvent.change(await screen.findByLabelText("Search or create project"), {
-      target: { value: "Release checks" },
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Create Release checks/ }));
-    await waitFor(() =>
-      expect(screen.getByTestId("workflow-session-project")).toHaveTextContent("Release checks"),
-    );
-    fireEvent.click(submit());
-    await waitFor(() => expect(navigate).toHaveBeenCalled());
-    expect(createProject).toHaveBeenCalledWith("Release checks");
-    expect(vi.mocked(createSession).mock.calls[0]![2]).toMatchObject({
-      projectId: "proj_new",
-      sandbox: { provider: "modal" },
-    });
-    expect(JSON.parse(localStorage.getItem(CHOICES)!)[`run:${WORKFLOW.id}`].projectId).toBe(
-      "proj_new",
-    );
-  });
+  it.each([false, true])(
+    "creates or recovers a typed project before launching a sandbox (conflict=%s)",
+    async (conflict) => {
+      setHosts([]);
+      createProject.mockResolvedValue({ id: "proj_new", name: "Release checks" });
+      if (conflict) {
+        createProject.mockRejectedValueOnce(new ApiError("Project exists", 409, null));
+        const fetchSpy = vi
+          .spyOn(identity, "authenticatedFetch")
+          .mockResolvedValueOnce(
+            Response.json({ data: [{ id: "proj_new", name: "Release checks" }] }),
+          );
+        onTestFinished(() => fetchSpy.mockRestore());
+      }
+      startedSession();
+      renderDialog(SANDBOXES);
+      fireEvent.keyDown(screen.getByTestId("workflow-session-project"), { key: "Enter" });
+      fireEvent.change(await screen.findByLabelText("Search or create project"), {
+        target: { value: "Release checks" },
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Create Release checks/ }));
+      await waitFor(() =>
+        expect(screen.getByTestId("workflow-session-project")).toHaveTextContent("Release checks"),
+      );
+      fireEvent.click(submit());
+      await waitFor(() => expect(navigate).toHaveBeenCalled());
+      expect(createProject).toHaveBeenCalledWith("Release checks");
+      expect(createProject).toHaveBeenCalledTimes(1);
+      if (conflict) expect(identity.authenticatedFetch).toHaveBeenCalledWith("/v1/projects");
+      expect(vi.mocked(createSession).mock.calls[0]![2]).toMatchObject({
+        projectId: "proj_new",
+        sandbox: { provider: "modal" },
+      });
+      expect(JSON.parse(localStorage.getItem(CHOICES)!)[`run:${WORKFLOW.id}`].projectId).toBe(
+        "proj_new",
+      );
+    },
+  );
 
   it.each([
     { state: "loading", isSuccess: false, isError: false, label: "Loading…" },

@@ -1,6 +1,9 @@
 import type { ReactElement } from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ApiError } from "@/lib/apiError";
+import * as identity from "@/lib/identity";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { HeaderProjectTag } from "./HeaderProjectTag";
@@ -22,7 +25,12 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => {
 });
 
 function renderTag(ui: ReactElement) {
-  return render(<TooltipProvider>{ui}</TooltipProvider>);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<TooltipProvider>{ui}</TooltipProvider>, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
 }
 
 function openTag() {
@@ -104,6 +112,28 @@ describe("HeaderProjectTag", () => {
     await act(async () => finish({ id: "p_roadmap", name: "Roadmap" }));
 
     expect(mocks.moveToProject).toHaveBeenCalledWith({ id: "conv-1", project: "Roadmap" });
+  });
+
+  it("recovers an existing project after an inline create conflict", async () => {
+    mocks.createProject.mockRejectedValueOnce(new ApiError("Project exists", 409, null));
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "p_roadmap", name: "Roadmap" }] }));
+    onTestFinished(() => fetchSpy.mockRestore());
+    renderTag(<HeaderProjectTag conversationId="conv-1" projectName={null} />);
+    openTag();
+    fireEvent.change(screen.getByRole("textbox", { name: "Search or create project" }), {
+      target: { value: "Roadmap" },
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: /Create Roadmap/ }));
+    await waitFor(() =>
+      expect(mocks.moveToProject).toHaveBeenCalledWith({
+        id: "conv-1",
+        project: "Roadmap",
+      }),
+    );
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledWith("/v1/projects");
   });
 
   it("offers no create row when the typed name already exists", () => {

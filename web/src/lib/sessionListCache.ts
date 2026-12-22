@@ -202,7 +202,7 @@ function violatesKnownMembership(conv: Conversation, filters: ConversationListFi
     // The archived cache holds only archived rows. A non-archived row (or one
     // that just got un-archived) does not belong; evict it so the overlay paths
     // don't leave stale active sessions in this cache.
-    if (conv.archived !== true) return true;
+    return conv.archived !== true;
   }
   if (filters.visibility === "mine" || filters.visibility === "shared") {
     // Mine/shared caches hold only active (non-archived) sessions. Evict if archived.
@@ -360,7 +360,12 @@ export function mergeItemsIntoPages(
       const nextConv = { ...conv, ...wire };
       const fields = changedMembershipFields(conv, nextConv, changed);
       if (fields.size > 0) changes.set(conv.id, { row: nextConv, fields });
-      if (violatesKnownMembership(nextConv, filters)) {
+      // A loaded project row identifies its scope even before the project list loads.
+      const membershipFilters =
+        filters.project && !filters.projectId
+          ? { ...filters, projectId: conv.project_id ?? undefined }
+          : filters;
+      if (violatesKnownMembership(nextConv, membershipFilters)) {
         rowChanged = true;
         needsRefetch = true;
         continue;

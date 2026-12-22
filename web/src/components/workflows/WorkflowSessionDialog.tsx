@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { createProject as apiCreateProject } from "@/lib/projectsApi";
+import { createProject as apiCreateProject, projectAfterCreateConflict } from "@/lib/projectsApi";
 import { useId, useState } from "react";
 import { ChevronDownIcon, WorkflowIcon } from "lucide-react";
 
@@ -180,7 +180,9 @@ export function WorkflowSessionForm({
       }
       let projectId = request.kind === "run" ? project?.id : undefined;
       if (request.kind === "run" && project && projectId === undefined) {
-        const created = await apiCreateProject(project.name);
+        const created = await apiCreateProject(project.name).catch((creationError: unknown) =>
+          projectAfterCreateConflict(project.name, creationError),
+        );
         projectId = created.id;
         setPickedProject({ ...project, id: created.id });
         void queryClient.invalidateQueries({ queryKey: ["projects"] });
