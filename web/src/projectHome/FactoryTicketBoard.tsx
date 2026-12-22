@@ -834,8 +834,9 @@ function FactoryProjectHome({
           <FactoryProjectMemory
             key={projectId}
             projectId={projectId}
+            canEdit={canEditBoard(level)}
             selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
-            onSelectPath={(path) => setMemorySelection({ projectId, path })}
+            onSelectPath={(path) => setMemorySelection(path === null ? null : { projectId, path })}
             focusOnOpen={loadedTool !== "memory"}
             onClose={closeTool}
           />

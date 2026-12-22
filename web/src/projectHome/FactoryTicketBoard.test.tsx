@@ -2299,13 +2299,8 @@ describe("Factory project navigation", () => {
     };
   }
 
-  async function expandMemoryTree() {
-    const treeElement = await screen.findByRole("tree", { name: "Memory entries" });
-    const tree = within(treeElement);
-    fireEvent.click(tree.getByRole("treeitem", { name: "project" }));
-    fireEvent.click(tree.getByRole("treeitem", { name: "identities" }));
-    fireEvent.click(tree.getByRole("treeitem", { name: "reviewer" }));
-    return { treeElement, tree };
+  function memoryRow(path: string) {
+    return within(screen.getByRole("heading", { name: path }).closest("[data-memory-row]")!);
   }
 
   it("opens Memory for a reader and retries a failed entry as literal text", async () => {
@@ -2319,16 +2314,14 @@ describe("Factory project navigation", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
     expect(memory).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("heading", { name: "Memory" })).toHaveFocus();
-    expect.soft(screen.queryByText("Select a memory to read it.")).toBeNull();
-    const { treeElement, tree } = await expandMemoryTree();
-    expect(tree.getByRole("treeitem", { name: "checkpoint" })).toHaveAttribute("aria-level", "3");
-    fireEvent.click(tree.getByRole("treeitem", { name: "notes" }));
-    expect.soft(treeElement).not.toBeVisible();
-    expect.soft(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
-    await screen.findByText("Loading memory…");
+    await screen.findByRole("heading", { name: "/project/notes" });
+    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
+    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
+    await screen.findByText("Loading memory...");
     await waitFor(() => expect(reader.finishEntry).toBeTypeOf("function"));
     await act(async () => reader.finishEntry!([503, { detail: "Memory temporarily unavailable" }]));
-    fireEvent.click(await screen.findByRole("button", { name: "Retry memory" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry loading memory" }));
     const text = await screen.findByText(literalText);
     expect(text.tagName).toBe("PRE");
     expect(text.querySelector("b")).toBeNull();
@@ -2336,70 +2329,56 @@ describe("Factory project navigation", () => {
       `${readerMemoryBase}/entry?path=%2Fproject%2Fnotes`,
     );
     expect(listReads()).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-    expect(tree.getByRole("treeitem", { name: "notes" })).toHaveFocus();
+    const hide = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
+    fireEvent.click(hide);
+    expect(hide).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(literalText)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete selected memories" })).toBeNull();
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
     expect(
       recorded.filter(({ method, path }) => path.startsWith(readerMemoryBase) && method !== "GET"),
     ).toEqual([]);
   });
 
-  it("keeps a reader's Memory tree and selection through paging failures and retry", async () => {
+  it("pages a reader's Memory list through failures and retry", async () => {
     const { recorded, listReads } = serveReaderMemory();
     fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));
-    const { treeElement, tree } = await expandMemoryTree();
-    fireEvent.click(tree.getByRole("treeitem", { name: "notes" }));
-    const text = await screen.findByText(literalText);
-    fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-    const retry = await screen.findByRole("button", { name: "Retry memories" });
-    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t load memories. Try again.");
-    expect(tree.getByRole("treeitem", { name: "notes" })).toBeVisible();
-    expect(tree.getByRole("treeitem", { name: "checkpoint" })).toBeVisible();
-    expect(text).not.toBeInTheDocument();
-    expect(tree.queryByRole("treeitem", { name: "later" })).toBeNull();
-    expect(listReads().map(({ path }) => path)).toEqual([
+    await screen.findByRole("heading", { name: "/project/notes" });
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    const retry = await screen.findByRole("button", { name: "Retry loading memories" });
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load memories.");
+    fireEvent.click(retry);
+    expect(await screen.findByRole("heading", { name: "/project/later" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+    expect(await screen.findByRole("heading", { name: "/project/notes" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "/identities/reviewer/checkpoint" })).toBeVisible();
+    expect(
+      listReads()
+        .slice(0, 3)
+        .map(({ path }) => path),
+    ).toEqual([
       `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50`,
       `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
+      `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
     ]);
-    fireEvent.click(retry);
-    await waitFor(() =>
-      expect(listReads().map(({ path }) => path)).toEqual([
-        `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50`,
-        `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
-        `${readerMemoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
-      ]),
-    );
-    expect(await tree.findByRole("treeitem", { name: "later" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
-    fireEvent.click(tree.getByRole("treeitem", { name: "notes" }));
-    expect(treeElement).not.toBeVisible();
-    expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
-    fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-    expect(tree.getByRole("treeitem", { name: "notes" })).toHaveFocus();
-    expect(tree.getByRole("treeitem", { name: "notes" })).toHaveAttribute("aria-selected", "true");
-    expect(tree.getByRole("treeitem", { name: "checkpoint" })).toBeVisible();
-    expect(tree.getByRole("treeitem", { name: "later" })).toBeVisible();
-    expect(listReads()).toHaveLength(3);
     expect(
       recorded.filter(({ method, path }) => path.startsWith(readerMemoryBase) && method !== "GET"),
     ).toEqual([]);
   });
 
-  it("restores a reader's Memory entry across keyboard navigation, reopen and search", async () => {
+  it("restores a reader's Memory entry across keyboard navigation, reopen and ticket search", async () => {
     const { recorded } = serveReaderMemory();
     const views = within(await screen.findByRole("navigation", { name: "Project views" }));
     const memory = screen.getByRole("tab", { name: "Memory" });
     fireEvent.click(memory);
-    const tree = within(await screen.findByRole("tree", { name: "Memory entries" }));
-    fireEvent.click(tree.getByRole("treeitem", { name: "project" }));
-    fireEvent.click(tree.getByRole("treeitem", { name: "notes" }));
-    await screen.findByText(literalText);
-    fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-    expect(tree.getByRole("treeitem", { name: "notes" })).toHaveFocus();
+    await screen.findByRole("heading", { name: "/project/notes" });
+    const view = memoryRow("/project/notes").getByRole("button", { name: "View memory" });
+    act(() => view.focus());
     await userEvent.setup().keyboard("{Enter}");
+    expect(await screen.findByText(literalText)).toBeVisible();
     expect(screen.getByRole("heading", { name: "/project/notes" })).toHaveFocus();
     expect(views.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("tabpanel", { name: "Memory" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Close memory" }));
     expect(memory).toHaveFocus();
     expect(memory).toHaveAttribute("aria-selected", "false");
@@ -2411,7 +2390,6 @@ describe("Factory project navigation", () => {
     expect(
       recorded.filter(({ method, path }) => path.startsWith(readerMemoryBase) && method !== "GET"),
     ).toEqual([]);
-    // Ticket search keeps the Memory tool open beside its results.
     vi.useFakeTimers({ shouldAdvanceTime: true });
     fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
       target: { value: "login redirect" },
@@ -2423,74 +2401,53 @@ describe("Factory project navigation", () => {
     expect(screen.getByRole("tabpanel", { name: "Memory" })).toBeVisible();
   });
 
-  // Guards hidden-page cancellation and cached selection; missed because refreshes resolved before navigation.
-  it("stops a stale Memory refresh when another tool opens and keeps cached pages when reopened", async () => {
+  it("cancels a stale Memory refresh when another tool opens and restores the selected entry", async () => {
     const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
-    const page = (later: boolean): Reply => [
-      200,
-      {
-        entries: [{ path: later ? "/project/later" : "/project/notes", snippet: "Saved note" }],
-        next_page_token: later ? null : "next-page",
-      },
-    ];
     let refreshing = false;
     let finishRefresh: ((reply: Reply) => void) | undefined;
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
       betaAvailable: true,
-      override: (_method, path, _body, url) => {
+      override: (_method, path) => {
         if (path === `${memoryBase}/entry`)
-          return [200, { path: "/project/later", text: "Cached later memory" }];
+          return [200, { path: "/project/notes", text: "Cached memory" }];
         if (path !== `${memoryBase}/entries`) return undefined;
-        const later = url.searchParams.has("page_token");
-        if (refreshing && !later)
+        if (refreshing) {
           return new Promise<Reply>((resolve) => {
             finishRefresh = resolve;
           });
-        return page(later);
+        }
+        return [
+          200,
+          { entries: [{ path: "/project/notes", snippet: "Saved note" }], next_page_token: null },
+        ];
       },
     });
     const client = renderHome(true, "/projects/Payments?tool=memory");
-    fireEvent.click(await screen.findByRole("treeitem", { name: "project" }));
-    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-    fireEvent.click(await screen.findByRole("treeitem", { name: "later" }));
-    expect(await screen.findByText("Cached later memory")).toBeVisible();
+    await screen.findByRole("heading", { name: "/project/notes" });
+    fireEvent.click(memoryRow("/project/notes").getByRole("button", { name: "View memory" }));
+    expect(await screen.findByText("Cached memory")).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     await act(() =>
-      client.invalidateQueries({
-        queryKey: factoryKeys.memoryEntries(PROJECT_ID),
-        refetchType: "none",
-      }),
+      client.invalidateQueries({ queryKey: factoryKeys.memory(PROJECT_ID), refetchType: "none" }),
     );
     refreshing = true;
     fireEvent.click(screen.getByRole("tab", { name: "Memory" }));
-    await waitFor(() => expect(finishRefresh).toBeTypeOf("function"));
+    await waitFor(() => expect(finishRefresh).toBeDefined());
+    const refreshSignal = vi
+      .mocked(fetch)
+      .mock.calls.filter(([input]) => String(input).startsWith(`${memoryBase}/entries?`))
+      .at(-1)?.[1]?.signal;
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
-    await waitFor(() =>
-      expect(client.getQueryState(factoryKeys.memoryEntries(PROJECT_ID))?.fetchStatus).toBe("idle"),
-    );
-    await act(async () => finishRefresh!(page(false)));
-    await waitFor(() =>
-      expect(client.getQueryState(factoryKeys.memoryEntries(PROJECT_ID))?.fetchStatus).toBe("idle"),
-    );
-    expect(
-      recorded
-        .filter(({ path }) => path.startsWith(`${memoryBase}/entries?`))
-        .map(({ path }) => path),
-    ).toEqual([
-      `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
-      `${memoryBase}/entries?path_prefix=%2F&page_size=50&page_token=next-page`,
-      `${memoryBase}/entries?path_prefix=%2F&page_size=50`,
-    ]);
+    await waitFor(() => expect(refreshSignal?.aborted).toBe(true));
+    await act(async () => finishRefresh!([200, { entries: [], next_page_token: null }]));
+    refreshing = false;
     fireEvent.click(screen.getByRole("tab", { name: "Memory" }));
-    expect(screen.getByText("Cached later memory")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-    expect(screen.getByRole("treeitem", { name: "notes" })).toBeVisible();
-    expect(screen.getByRole("treeitem", { name: "later" })).toHaveAttribute(
-      "aria-selected",
-      "true",
+    expect(await screen.findByText("Cached memory")).toBeVisible();
+    expect(recorded.filter(({ path }) => path.startsWith(`${memoryBase}/entries?`))).toHaveLength(
+      3,
     );
   });
 
@@ -2513,7 +2470,7 @@ describe("Factory project navigation", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Memory" });
     expect(panel).toHaveClass("fixed", "inset-0");
     expect(within(panel).getByRole("heading", { name: "Memory" })).toHaveFocus();
-    expect(await within(panel).findByText("No memories yet")).toBeVisible();
+    expect(await within(panel).findByText("No memories on this page.")).toBeVisible();
     expect(screen.getByTestId("factory-ticket-board")).not.toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("tool=memory");
     fireEvent.keyDown(within(panel).getByRole("heading"), { key: "Escape" });
@@ -2531,80 +2488,6 @@ describe("Factory project navigation", () => {
     expect(screen.queryByRole("tabpanel", { name: "Memory" })).toBeNull();
     expect(recorded.some(({ path }) => path.includes("/memory/"))).toBe(false);
   });
-
-  // Guards canonical selection across pages; missed because collisions arrived before selection.
-  it.each([
-    { laterPaths: ["/project/a/b"], entryLabel: "a (entry)", collision: false },
-    { laterPaths: ["/project/a/a (entry)"], entryLabel: "a (entry) 2", collision: true },
-  ])(
-    "opens a memory entry and its paged descendants: $entryLabel",
-    async ({ laterPaths, entryLabel, collision }) => {
-      const memoryBase = `/v1/projects/${PROJECT_ID}/memory`;
-      serve({
-        owned: false,
-        level: LEVEL_READ,
-        betaAvailable: true,
-        override: (_method, path, _body, url) => {
-          if (path === `${memoryBase}/entry`) {
-            const entryPath = url.searchParams.get("path");
-            return [200, { path: entryPath, text: `Saved text for ${entryPath}` }];
-          }
-          if (path !== `${memoryBase}/entries`) return undefined;
-          const nextPage = url.searchParams.has("page_token");
-          return [
-            200,
-            {
-              entries: (nextPage
-                ? laterPaths
-                : collision
-                  ? ["/project/a", "/project/a/b"]
-                  : ["/project/a"]
-              ).map((entryPath) => ({
-                path: entryPath,
-                snippet: "Saved note",
-              })),
-              next_page_token: nextPage ? null : "next-page",
-            },
-          ];
-        },
-      });
-      renderHome(true);
-      fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));
-      const tree = within(await screen.findByRole("tree", { name: "Memory entries" }));
-      fireEvent.click(tree.getByRole("treeitem", { name: "project" }));
-      fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
-      if (collision) fireEvent.click(tree.getByRole("treeitem", { name: "a (entry)" }));
-      expect(await screen.findByText("Saved text for /project/a")).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-      if (collision) {
-        await tree.findByRole("treeitem", { name: entryLabel });
-        expect(tree.getByRole("treeitem", { name: entryLabel })).toHaveAttribute(
-          "aria-selected",
-          "true",
-        );
-        const realEntry = tree.getByRole("treeitem", { name: "a (entry)" });
-        expect(realEntry).toHaveAttribute("aria-selected", "false");
-        fireEvent.click(realEntry);
-        expect(await screen.findByText("Saved text for /project/a/a (entry)")).toBeVisible();
-        expect(realEntry).toHaveAttribute("aria-selected", "true");
-        fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-      } else {
-        await waitFor(() =>
-          expect(tree.getByRole("treeitem", { name: "a" })).toHaveAttribute(
-            "aria-expanded",
-            "false",
-          ),
-        );
-        fireEvent.click(tree.getByRole("treeitem", { name: "a" }));
-      }
-      fireEvent.click(tree.getByRole("treeitem", { name: "b" }));
-      expect(await screen.findByText("Saved text for /project/a/b")).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: "← Memory" }));
-      fireEvent.click(tree.getByRole("treeitem", { name: entryLabel }));
-      expect(await screen.findByText("Saved text for /project/a")).toBeVisible();
-    },
-  );
 
   it("counts waiting mandate proposals on Rules and the phone header for a Manager", async () => {
     viewport.phone = true;
