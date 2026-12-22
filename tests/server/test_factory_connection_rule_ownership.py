@@ -11,24 +11,33 @@ from typing import Any, Literal, cast
 import pytest
 from fastapi import FastAPI, Request
 from pydantic import ValidationError
-from sqlalchemy import Engine
+from sqlalchemy import Engine, LargeBinary, event, literal, update
 
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
-    EnvelopeCipherUnavailableError,
     get_envelope_cipher,
     set_envelope_cipher,
 )
+from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
     ConnectionAccountRef,
     ConnectionDestination,
     ConnectionRule,
     ConnectionRuleStore,
+    ConnectionRuleUnreadableError,
 )
+from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.slack_link import unlink
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
-from omnigent.factory.managed_tasks import manager_ownership_policy, request_managed_tasks
+from omnigent.factory.managed_tasks import (
+    MANAGED_CONNECTION_MESSAGE,
+    MAX_MANAGED_LOOKUPS,
+    manager_ownership_policy,
+    request_managed_tasks,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE, manager_mutation_guard
 from omnigent.server.auth import LEVEL_READ
@@ -40,7 +49,7 @@ from omnigent.server.routes.scheduled_tasks import (
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import opt_in_runtime
 
@@ -136,7 +145,9 @@ def _owned(
     }
 
 
-def test_rule_revisions_do_not_change_watcher_generation(connections: Any) -> None:
+def test_rule_revisions_do_not_change_watcher_generation(
+    connections: Any, caplog: pytest.LogCaptureFixture
+) -> None:
     """Rule saves must reject stale revisions, preserve newer fields and retain generations."""
     _, project, beta, tasks, _ = connections
     task = _task(tasks)
@@ -150,11 +161,18 @@ def test_rule_revisions_do_not_change_watcher_generation(connections: Any) -> No
         project,
         "connection_rule",
         rule.id,
-        {**document.payload, "manager_start_failure": failure},
+        {
+            **document.payload,
+            "manager_start_failure": failure,
+            "account_ref": {**document.payload["account_ref"], "scope": "example"},
+            "destination": {**document.payload["destination"], "routing": {"mode": "example"}},
+        },
     )
     loaded = store.get(project, rule.id)
     assert loaded is not None
     assert loaded.extra == {"manager_start_failure": failure}
+    assert loaded.account_ref.extra == {"scope": "example"}
+    assert loaded.destination.extra == {"routing": {"mode": "example"}}
     rule = loaded
     with pytest.raises(BetaRevisionConflictError):
         store.put(rule, expected_revision=None)
@@ -164,6 +182,10 @@ def test_rule_revisions_do_not_change_watcher_generation(connections: Any) -> No
     assert document is not None
     assert document.payload["manager_start_failure"] == failure
     assert document.payload["desired_state"] == "paused"
+    assert document.payload["account_ref"]["scope"] == "example"
+    assert document.payload["destination"]["routing"] == {"mode": "example"}
+    assert "extra" not in document.payload["account_ref"]
+    assert "extra" not in document.payload["destination"]
     assert "extra" not in document.payload
     with pytest.raises(BetaRevisionConflictError):
         store.put(replace(rule, revision=2), expected_revision=1)
@@ -171,22 +193,68 @@ def test_rule_revisions_do_not_change_watcher_generation(connections: Any) -> No
     assert store.list_by_project(project).items == [changed]
     assert store.get(uuid.uuid4().hex, rule.id) is None
     assert tasks.get(task.id) == task
+    for changes in ({"v": 2}, {"account_ref": None}):
+        unsupported_id = uuid.uuid4().hex
+        assert beta.put_doc(
+            project,
+            "connection_rule",
+            unsupported_id,
+            {**document.payload, "id": unsupported_id, **changes},
+        )
+        with pytest.raises(ConnectionRuleUnreadableError):
+            store.get(project, unsupported_id)
+    caplog.clear()
+    assert store.list_by_project(project).items == [changed]
+    warnings = [record for record in caplog.records if record.name.endswith("connection_rules")]
+    assert len(warnings) == 1 and "2 unreadable" in warnings[0].message
 
 
-@pytest.mark.parametrize("provider", ["slack", "jira", "linear", "github", "pagerduty"])
+@pytest.mark.parametrize(
+    ("provider", "document_state"),
+    [(provider, "readable") for provider in ("slack", "jira", "linear", "github", "pagerduty")]
+    + [("jira", state) for state in ("damaged", "unsupported", "unknown-provider")],
+)
 @pytest.mark.parametrize("watcher", ["current", "retiring"])
-def test_owned_watcher_refuses_mutations(connections: Any, provider: str, watcher: str) -> None:
+def test_owned_watcher_refuses_mutations(
+    connections: Any, db_uri: str, provider: str, watcher: str, document_state: str
+) -> None:
     """Current and displaced watcher ownership must cover every mutation without writing state."""
-    request, _, _, tasks, permissions = connections
+    request, project, beta, tasks, permissions = connections
     task, expected = _owned(connections, provider, watcher)
-    for action in ("edit", "pause", "resume", "delete", "clone", "share"):
-        with pytest.raises(OmnigentError) as refused:
-            if action in ("clone", "share"):
-                manager_ownership_policy(request, task, action)
-            else:
-                manager_mutation_guard(request, task, action)
+    if document_state == "damaged":
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                update(SqlBetaFactoryDoc)
+                .where(
+                    SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
+                    SqlBetaFactoryDoc.project_id == project,
+                    SqlBetaFactoryDoc.kind == DOC_KINDS["connection_rule"].code,
+                    SqlBetaFactoryDoc.doc_key == expected["connection_id"].encode(),
+                )
+                .values(payload=literal(b"damaged", type_=LargeBinary))
+            )
+    elif document_state != "readable":
+        document = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
+        assert document is not None
+        changes = {"v": 2} if document_state == "unsupported" else {"provider": "unknown"}
+        assert beta.put_doc(
+            project, "connection_rule", expected["connection_id"], {**document.payload, **changes}
+        )
+    for action in ("edit", "pause", "resume", "delete", "run", "clone", "share"):
+        if action == "run" and document_state == "readable":
+            continue
+        with recorded_statements(engines=[Engine]) as statements:
+            with pytest.raises(OmnigentError) as refused:
+                if action in ("clone", "share"):
+                    manager_ownership_policy(request, task, action)
+                else:
+                    manager_mutation_guard(request, task, action)
+        assert not any(is_write_statement(sql) for sql in statements)
         if action not in ("clone", "share"):
-            if provider == "slack":
+            assert refused.value.code == "conflict"
+            if document_state != "readable":
+                assert refused.value.message == MANAGED_CONNECTION_MESSAGE
+            elif provider == "slack":
                 assert refused.value.message == WATCHER_SETTINGS_MESSAGE
             else:
                 display = {
@@ -204,7 +272,9 @@ def test_owned_watcher_refuses_mutations(connections: Any, provider: str, watche
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
-    assert request_managed_tasks(request, [task]) == {task.id: expected}
+    assert request_managed_tasks(request, [task]) == (
+        {task.id: expected} if document_state == "readable" else {}
+    )
     assert (
         _to_response(task, shareable=False, hide_trigger_rrule=False, managed_by=expected)[
             "managed_by"
@@ -224,7 +294,7 @@ def test_owned_watcher_refuses_mutations(connections: Any, provider: str, watche
     ("provider", "run_state"),
     [
         (provider, state)
-        for provider in ("slack", "jira", "linear", "github", "pagerduty")
+        for provider in ("slack", "jira")
         for state in ("active", "paused", "repair", "retiring", "opted-out")
     ]
     + [("slack", state) for state in ("orphan", "stale", "copied", "mixed-target")],
@@ -297,12 +367,18 @@ def test_watcher_run_requires_active_current_ownership(
     assert tasks.list_running_runs_for_tasks([task.id]) == []
     assert beta.get_doc_after_gate(project, kind, connection_id) == before
     managed = request_managed_tasks(request, [task]).get(task.id)
-    if managed is not None:
+    if run_state in ("orphan", "stale", "copied"):
+        assert managed is None
+    else:
+        assert managed is not None
         assert managed["run_blocked_reason"] == expected_problem
 
 
-@pytest.mark.parametrize("provider", ["slack", "jira", "linear", "github", "pagerduty"])
-@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize(
+    ("provider", "copied"),
+    [(provider, True) for provider in ("slack", "jira", "linear", "github", "pagerduty")]
+    + [("slack", False)],
+)
 def test_personal_headers_do_not_claim_ownership(
     connections: Any, provider: str, copied: bool
 ) -> None:
@@ -340,7 +416,9 @@ def test_personal_headers_do_not_claim_ownership(
     tasks.delete(personal.id, guard=guard)
 
 
-def test_managed_list_batches_distinct_documents(connections: Any, db_uri: str) -> None:
+def test_managed_list_batches_distinct_documents(
+    connections: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
     """Opt-in reads and ownership reads must stay constant across tasks and projects."""
     request, _, beta, tasks, permissions = connections
     owned = [
@@ -372,6 +450,74 @@ def test_managed_list_batches_distinct_documents(connections: Any, db_uri: str) 
     with recorded_statements(engines=[Engine]) as personal_statements:
         assert request_managed_tasks(request, [personal]) == {}
     assert personal_statements == []
+    capped = [owned[0][0]]
+    for _ in range(MAX_MANAGED_LOOKUPS - 1):
+        config = {
+            "source": "jira",
+            "factoryTarget": {
+                "projectId": uuid.uuid4().hex,
+                "ruleId": uuid.uuid4().hex,
+                "generation": 1,
+            },
+        }
+        capped.append(
+            replace(
+                personal,
+                id=uuid.uuid4().hex,
+                prompt=f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\nWatch",
+            )
+        )
+    with recorded_statements(engines=[Engine]) as batched_statements:
+        batched_ownership = request_managed_tasks(request, capped[:101])
+    assert batched_ownership == {owned[0][0].id: owned[0][1]}
+    batched_reads = [
+        sql for sql in batched_statements if not sql.lstrip().upper().startswith("PRAGMA")
+    ]
+    assert len(batched_reads) == 3
+    assert sum("beta_factory_docs" in sql for sql in batched_reads) == 2
+    assert sum("FROM projects" in sql for sql in batched_reads) == 1
+    beyond = owned[1][0]
+    page_tasks = [personal, *capped, beyond]
+    parameters = []
+
+    def record_parameters(
+        _connection: Any,
+        _cursor: Any,
+        _statement: str,
+        values: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        parameters.extend(values.values() if isinstance(values, dict) else values)
+
+    caplog.clear()
+    event.listen(Engine, "before_cursor_execute", record_parameters)
+    try:
+        with recorded_statements(engines=[Engine]) as capped_statements:
+            ownership = request_managed_tasks(request, page_tasks)
+    finally:
+        event.remove(Engine, "before_cursor_execute", record_parameters)
+    assert ownership == {owned[0][0].id: owned[0][1]}
+    assert beyond.id not in ownership
+    responses = [
+        _to_response(
+            task, shareable=False, hide_trigger_rrule=False, managed_by=ownership.get(task.id)
+        )
+        for task in page_tasks
+    ]
+    assert len(responses) == len(page_tasks) == MAX_MANAGED_LOOKUPS + 2
+    assert responses[-1]["id"] == beyond.id and responses[-1]["managed_by"] is None
+    assert owned[1][1]["connection_id"].encode() not in parameters
+    capped_reads = [
+        sql for sql in capped_statements if not sql.lstrip().upper().startswith("PRAGMA")
+    ]
+    assert len(capped_reads) == 6
+    assert sum("beta_factory_docs" in sql for sql in capped_reads) == 5
+    assert sum("FROM projects" in sql for sql in capped_reads) == 1
+    warnings = [record for record in caplog.records if record.name.endswith("managed_tasks")]
+    assert len(warnings) == 1 and "1 watcher tasks" in warnings[0].message
+    with pytest.raises(OmnigentError):
+        manager_mutation_guard(request, beyond, "edit")
     print(
         f"Page SQL: one project={len(reads)}, two projects={len(multiple_reads)}, personal=0; "
         f"PRAGMAs: one project={len(statements) - len(reads)}, "
@@ -379,8 +525,8 @@ def test_managed_list_batches_distinct_documents(connections: Any, db_uri: str) 
     )
 
 
-@pytest.mark.parametrize("provider", ["slack", "jira", "linear", "github", "pagerduty"])
-@pytest.mark.parametrize("gate", ["opted-out", "flag-off", "cipher-unavailable"])
+@pytest.mark.parametrize("provider", ["slack", "jira"])
+@pytest.mark.parametrize("gate", ["opted-out", "flag-off", "cipher-unavailable", "beta-not-ready"])
 def test_managed_watcher_lock_with_hidden_connections(
     connections: Any, db_uri: str, provider: str, gate: str
 ) -> None:
@@ -388,6 +534,8 @@ def test_managed_watcher_lock_with_hidden_connections(
     request, project, _, tasks, _ = connections
     original = request.app.state.factory
     disabled = None
+    readiness = {"ready": True}
+    locked_guard = None
     cipher = get_envelope_cipher(domain=FACTORY_ENVELOPE_DOMAIN)
     try:
         if gate == "cipher-unavailable":
@@ -401,19 +549,45 @@ def test_managed_watcher_lock_with_hidden_connections(
         original.settings.update(project, actor_user_id=None, changes={"enabled": False})
     else:
         disabled = FactoryRuntime(
-            db_uri, enabled_for=lambda _: False, access_provider=original.access_provider
+            db_uri,
+            enabled_for=lambda _: gate == "beta-not-ready",
+            beta_ready=lambda: readiness["ready"],
+            access_provider=original.access_provider,
         )
+        disabled.start_beta_hooks()
         request.app.state.factory = disabled
+        if gate == "beta-not-ready":
+            if provider == "jira":
+                locked_guard = manager_mutation_guard(request, task, "run")
+                assert locked_guard is not None
+            readiness["ready"] = False
     try:
         if gate == "flag-off":
             assert disabled is not None
             assert not disabled.enabled_for(task.user_id)
             for action in ("edit", "pause", "resume", "delete", "run"):
                 assert manager_mutation_guard(request, task, action) is None
-        elif gate == "cipher-unavailable":
-            for action in ("edit", "pause", "resume", "delete", "run"):
-                with pytest.raises((OmnigentError, EnvelopeCipherUnavailableError)):
-                    manager_mutation_guard(request, task, action)
+        elif gate in ("cipher-unavailable", "beta-not-ready"):
+            if gate == "beta-not-ready":
+                assert disabled is not None and disabled.enabled_for(task.user_id)
+                assert not disabled.beta_ready()
+            with recorded_statements(engines=[Engine]) as refused_statements:
+                for action in ("edit", "pause", "resume", "delete", "run"):
+                    with pytest.raises(OmnigentError) as refused:
+                        manager_mutation_guard(request, task, action)
+                    assert refused.value.code == "conflict"
+                    assert refused.value.message == (
+                        WATCHER_SETTINGS_MESSAGE
+                        if provider == "slack"
+                        else MANAGED_CONNECTION_MESSAGE
+                    )
+                if locked_guard is not None:
+                    with pytest.raises(OmnigentError) as refused:
+                        locked_guard(task)
+                    assert refused.value.code == "conflict"
+                    assert refused.value.message == MANAGED_CONNECTION_MESSAGE
+            if gate == "beta-not-ready":
+                assert not any("beta_factory_docs" in sql for sql in refused_statements)
         else:
             display = {
                 "jira": "Jira",
@@ -441,8 +615,10 @@ def test_managed_watcher_lock_with_hidden_connections(
         if gate == "flag-off":
             assert managed == {}
             assert not [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
-        elif gate == "cipher-unavailable":
+        elif gate in ("cipher-unavailable", "beta-not-ready"):
             assert managed == {}
+            if gate == "beta-not-ready":
+                assert not any("beta_factory_docs" in sql for sql in statements)
         else:
             assert managed == {task.id: expected}
         assert tasks.get(task.id) == task

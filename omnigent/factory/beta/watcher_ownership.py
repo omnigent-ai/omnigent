@@ -31,6 +31,15 @@ from omnigent.factory.slack_trigger import factory_target
 
 _logger = logging.getLogger(__name__)
 
+OWNERSHIP_READ_ERRORS = (
+    BetaStoreError,
+    SQLAlchemyError,
+    EnvelopeCipherUnavailableError,
+    EnvelopeDecodeError,
+    EnvelopeWorkspaceError,
+    json.JSONDecodeError,
+)
+
 
 def management_documents(
     session: Session, tasks: Iterable[tuple[str, str]]
@@ -132,15 +141,11 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
         with factory.beta._session("resolve_managed_automations") as session:
             documents = management_documents(session, marked)
             ownerships = managed_tasks(session, marked, documents=documents)
-        projects = factory.projects({target.project_id for target in documents})
-    except (
-        BetaStoreError,
-        SQLAlchemyError,
-        EnvelopeCipherUnavailableError,
-        EnvelopeDecodeError,
-        EnvelopeWorkspaceError,
-        json.JSONDecodeError,
-    ):
+        project_ids = list({target.project_id for target in documents})
+        projects = {}
+        for offset in range(0, len(project_ids), 500):
+            projects.update(factory.projects(project_ids[offset : offset + 500]))
+    except OWNERSHIP_READ_ERRORS:
         _logger.warning("Could not resolve Factory-managed automation metadata")
         return {}
     from omnigent.server.routes.scheduled_task_permissions import (

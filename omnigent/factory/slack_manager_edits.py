@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.managed_tasks import (
+    MANAGED_CONNECTION_MESSAGE,
     managed_run_problem,
     managed_task_message,
     managed_tasks,
@@ -49,20 +50,39 @@ def manager_mutation_guard(
         ):
             return None
 
+        if not factory.beta_ready():
+            raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
+
+        from omnigent.factory.beta.watcher_ownership import OWNERSHIP_READ_ERRORS
+
         runtime = factory
-        project = runtime.project(marker.project_id, refresh_gate=False)
-        opted_in = project is not None and factory_enabled(project.config)
+        try:
+            project = runtime.project(marker.project_id, refresh_gate=False)
+            opted_in = project is not None and factory_enabled(project.config)
+        except OWNERSHIP_READ_ERRORS as error:
+            raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT) from error
 
         def rule_guard(current: ScheduledTask) -> None:
             if current.prompt != task.prompt or current.user_id != task.user_id:
                 raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
-            with runtime.beta._session("resolve_managed_automation") as session:
-                documents = management_documents(session, [(current.id, current.prompt)])
-                ownership = managed_tasks(
-                    session, [(current.id, current.prompt)], documents=documents
-                ).get(current.id)
+            if not runtime.beta_ready():
+                raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
+            try:
+                with runtime.beta._session("resolve_managed_automation") as session:
+                    documents = management_documents(session, [(current.id, current.prompt)])
+                    ownership = managed_tasks(
+                        session, [(current.id, current.prompt)], documents=documents
+                    ).get(current.id)
+            except OWNERSHIP_READ_ERRORS as error:
+                raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT) from error
+            payload = documents.get(marker)
+            if marker in documents and (
+                payload is None
+                or payload.get("v") != 1
+                or payload.get("provider") not in ("jira", "linear", "github", "pagerduty")
+            ):
+                raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
             if ownership is not None:
-                payload = documents.get(marker)
                 problem = (
                     managed_run_problem(ownership, payload, current.id, opted_in)
                     if action == "run"

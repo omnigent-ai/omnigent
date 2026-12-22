@@ -354,7 +354,9 @@ async def test_schedule_validation_keeps_requests_responsive(
     assert "time limit" in result.text
 
 
-async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str) -> None:
+async def test_create_lists_and_gets(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str, factory_connections: Any
+) -> None:
     _make_user(db_uri)
     headers = {
         **_headers(),
@@ -396,6 +398,25 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert got.status_code == 200
     assert got.json()["id"] == task_id
     assert got.json()["max_cost_usd"] == 2.5
+    assert got.json()["managed_by"] is None
+    factory_request, _, _, _, _ = factory_connections
+    watcher, expected = connection_rule_ownership._owned(
+        factory_connections, "jira", "current", owner="alice@example.com"
+    )
+    previous_factory = auth_app.state.factory
+    auth_app.state.factory = factory_request.app.state.factory
+    try:
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert listed.status_code == 200, listed.text
+        by_id = {task["id"]: task for task in listed.json()["scheduled_tasks"]}
+        assert set(by_id) == {task_id, watcher.id}
+        assert by_id[task_id]["managed_by"] is None
+        assert by_id[watcher.id]["managed_by"] == expected
+        detail = await auth_client.get(f"/v1/scheduled-tasks/{watcher.id}", headers=_headers())
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["managed_by"] == expected
+    finally:
+        auth_app.state.factory = previous_factory
 
 
 @pytest.mark.parametrize(
@@ -5593,52 +5614,48 @@ async def test_run_now_conflict_when_already_in_flight(
     assert resp.status_code == 409, resp.text
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["personal", "managed"])
 async def test_run_now_404_for_nonowned_task(
-    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    factory_connections: Any,
+    managed: bool,
 ) -> None:
-    """Running another user's task 404s (not enumerable across users)."""
-    _make_user(db_uri, "alice@example.com")
-    _make_user(db_uri, "bob@example.com")
-    created = (
-        await auth_client.post(
-            "/v1/scheduled-tasks", json=_create_body(), headers=_headers("alice@example.com")
+    """Running another user's task 404s and never creates a run, including managed watchers."""
+    owner, other = "alice@example.com", "bob@example.com"
+    _make_user(db_uri, owner)
+    _make_user(db_uri, other)
+    previous_factory = auth_app.state.factory
+    if managed:
+        factory_request, _, _, store, _ = factory_connections
+        task, _ = connection_rule_ownership._owned(
+            factory_connections, "jira", "current", owner=owner
         )
-    ).json()
+        guard = manager_mutation_guard(factory_request, task, "run")
+        assert guard is not None
+        guard(task)
+        task_id = task.id
+        auth_app.state.factory = factory_request.app.state.factory
+    else:
+        created = (
+            await auth_client.post(
+                "/v1/scheduled-tasks", json=_create_body(), headers=_headers(owner)
+            )
+        ).json()
+        task_id = created["id"]
+        store = auth_app.state.scheduled_task_store
 
     async def _fake_run_now(workspace_id: int, scheduled_task_id: str) -> bool:
         raise AssertionError("run_now must not be reached for a non-owned task")
 
     auth_app.state.scheduled_task_run_now = _fake_run_now
-    resp = await auth_client.post(
-        f"/v1/scheduled-tasks/{created['id']}/run", headers=_headers("bob@example.com")
-    )
-    assert resp.status_code == 404, resp.text
-
-
-async def test_nonowner_cannot_run_active_current_managed_watcher(
-    auth_client: httpx.AsyncClient,
-    auth_app: FastAPI,
-    factory_connections: Any,
-    db_uri: str,
-) -> None:
-    """A signed-in non-owner must not create a run for an otherwise runnable managed watcher."""
-    owner, other = "owner@example.test", "other@example.test"
-    _make_user(db_uri, owner)
-    _make_user(db_uri, other)
-    factory_request, _, _, store, _ = factory_connections
-    task, _ = connection_rule_ownership._owned(factory_connections, "jira", "current", owner=owner)
-    assert task.user_id == owner and task.state == "active"
-    guard = manager_mutation_guard(factory_request, task, "run")
-    assert guard is not None
-    guard(task)
-    previous_factory = auth_app.state.factory
-    auth_app.state.factory = factory_request.app.state.factory
     try:
-        response = await auth_client.post(
-            f"/v1/scheduled-tasks/{task.id}/run", headers=_headers(other)
+        resp = await auth_client.post(
+            f"/v1/scheduled-tasks/{task_id}/run", headers=_headers(other)
         )
-        assert response.status_code == 404, response.text
-        assert store.list_runs(task.id)[0] == []
+        assert resp.status_code == 404, resp.text
+        assert store.list_runs(task_id)[0] == []
     finally:
         auth_app.state.factory = previous_factory
 

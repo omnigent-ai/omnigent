@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -16,6 +17,12 @@ from omnigent.factory.slack_trigger import (
     factory_target,
 )
 from omnigent.factory.ticket_store import parse_id
+
+MAX_MANAGED_LOOKUPS = 500
+MANAGED_CONNECTION_MESSAGE = (
+    "This automation is managed by a connection. Use Connections to manage it."
+)
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -117,17 +124,22 @@ def request_managed_tasks(request: Any, tasks: Iterable[Any]) -> dict[str, dict[
     factory = getattr(request.app.state, "factory", None)
     if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
         return {}
-    tasks = [
-        task
-        for task in tasks
-        if watcher_target(task.prompt) is not None and factory.enabled_for(task.user_id)
-    ]
-    marked = [(task.id, task.prompt) for task in tasks]
-    if not marked:
+    selected = []
+    skipped = 0
+    for task in tasks:
+        if watcher_target(task.prompt) is None or not factory.enabled_for(task.user_id):
+            continue
+        if len(selected) < MAX_MANAGED_LOOKUPS:
+            selected.append(task)
+        else:
+            skipped += 1
+    if skipped:
+        _logger.warning("Skipped Factory ownership metadata for %d watcher tasks", skipped)
+    if not selected:
         return {}
     from omnigent.factory.beta.watcher_ownership import resolve_managed_tasks
 
-    return resolve_managed_tasks(factory, tasks)
+    return resolve_managed_tasks(factory, selected)
 
 
 def managed_task_header_message(prompt: str, operation: str) -> str | None:
@@ -147,7 +159,7 @@ def managed_task_header_message(prompt: str, operation: str) -> str | None:
     source = json.loads(match[1]).get("source")
     if isinstance(source, str) and source in ("jira", "linear", "github", "pagerduty"):
         return managed_task_message({"kind": target.kind, "provider": source})
-    return "This automation is managed by a connection. Use Connections to manage it."
+    return MANAGED_CONNECTION_MESSAGE
 
 
 def manager_ownership_policy(_request: Any, task: Any, operation: str) -> None:
