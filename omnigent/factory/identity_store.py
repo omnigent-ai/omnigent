@@ -1066,6 +1066,8 @@ class SqlAlchemyProjectIdentityStore:
             for field, value in changes.items():
                 if field == "agent_id":
                     row.agent_id = _agent_reference(value)
+                    if row.agent_id != identity.agent_id:
+                        overrides.pop("harness", None)
                 elif value is None:
                     overrides.pop(field, None)
                 else:

@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -13,6 +14,7 @@ from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
 from omnigent.inference_config import inference_config_scope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
+from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -193,8 +195,9 @@ async def test_choice_resource_grid_and_sparse_copy(
     assert copied.status_code == 200, copied.text
     stored = identities.get_identity(project_id, identity_id)
     assert stored is not None and all(
-        stored.session_overrides[key] == value for key, value in kept.items()
+        stored.session_overrides[key] == value for key, value in kept.items() if key != "harness"
     )
+    assert "harness" not in stored.session_overrides
     assert {
         key: stored.session_overrides[key]
         for key in ("host_id", "workspace", "use_worktree", "base_branch")
@@ -237,10 +240,17 @@ async def test_choice_resource_grid_and_sparse_copy(
             },
         }
     ):
+        identities.update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            session_overrides={**kept, "model": "model-a"},
+        )
+        fresh = (await client.get(url, headers=AS_BOB)).json()["expected"]
         native_override = await client.put(
             url,
             headers=AS_BOB,
-            json={"agent": {"from": "server", "agent_id": acp_id}, "expected": copied.json()},
+            json={"agent": {"from": "server", "agent_id": acp_id}, "expected": fresh},
         )
         assert native_override.status_code == 200, native_override.text
         for harness, model, valid in (
@@ -409,8 +419,9 @@ async def test_repair_conflicts_and_live_access(client_for: Any, db_uri: str) ->
 
 
 # Guard the repaired owner's host and folder at the external launch boundary.
+@pytest.mark.parametrize("repair_agent", [False, True], ids=["placement", "agent-and-harness"])
 async def test_lead_starts_repaired_role_as_owner(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, repair_agent: bool
 ) -> None:
     client = client_for("factory")
     app = client._transport.app
@@ -442,13 +453,27 @@ async def test_lead_starts_repaired_role_as_owner(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={"host_id": uuid.uuid4().hex, "workspace": "/unavailable"},
+        session_overrides={
+            "host_id": uuid.uuid4().hex,
+            "workspace": "/unavailable",
+            **({"harness": "codex-native"} if repair_agent else {}),
+        },
     )
     url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
     expected = (await client.get(url, headers=AS_BOB)).json()["expected"]
     assert (
         await client.put(
-            url, headers=AS_BOB, json={"placement": {"from": "project"}, "expected": expected}
+            url,
+            headers=AS_BOB,
+            json={
+                "placement": {"from": "project"},
+                "expected": expected,
+                **(
+                    {"agent": {"from": "server", "agent_id": sessions.NATIVE_AGENT_ID}}
+                    if repair_agent
+                    else {}
+                ),
+            },
         )
     ).status_code == 200
     assert not frames
@@ -456,10 +481,21 @@ async def test_lead_starts_repaired_role_as_owner(
     identities.set_active_session(
         project_id, "orchestrator", headers[sessions.ORCHESTRATION_SOURCE_HEADER]
     )
-    result = await sessions._start(client, project_id, identity_id, headers)
+    with patch.object(
+        orchestration,
+        "_reject_ungatewayed_model_routing",
+        wraps=orchestration._reject_ungatewayed_model_routing,
+    ) as setup:
+        result = await sessions._start(client, project_id, identity_id, headers)
     assert result.status_code == 200, result.text
     stored = SqlAlchemyConversationStore(db_uri).get_conversation(result.json()["session_id"])
     assert stored is not None and (stored.host_id, stored.workspace) == (host_id, "/project")
+    if repair_agent:
+        repaired = identities.get_identity(project_id, identity_id)
+        assert repaired is not None and "harness" not in repaired.session_overrides
+        assert stored.agent_id == sessions.NATIVE_AGENT_ID
+        assert stored.harness_override is None
+        assert setup.call_args.args[-1] == "claude-native"
     owner = SqlAlchemyPermissionStore(db_uri).get(ALICE, stored.id)
     assert owner is not None and owner.level == LEVEL_OWNER
     assert any(

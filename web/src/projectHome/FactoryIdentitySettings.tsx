@@ -484,27 +484,23 @@ function OwnerSettings({
     const pickedHarness = next
       ? nativeCodingAgentForAvailableAgent(agentFor(next))?.harness
       : undefined;
-    let changed = withOverride(overrides, "harness", pickedHarness);
-    onAgentChange(next || null);
-    // A mode belongs to its agent's harness, so one the new agent doesn't offer goes.
-    const nextHarness = canonicalNativeHarness(
-      pickedHarness ||
-        projectConfig?.harness ||
-        harnessOf(next || projectConfig?.agent_id || "") ||
-        "",
+    const inheritedHarness = canonicalNativeHarness(
+      projectConfig?.harness || harnessOf(next || projectConfig?.agent_id || "") || "",
     );
+    const nextHarness = canonicalNativeHarness(pickedHarness || inheritedHarness);
+    let changed = withOverride(
+      overrides,
+      "harness",
+      nextHarness !== inheritedHarness ? nextHarness : undefined,
+    );
+    onAgentChange(next || null);
     const offered = identityPermissionModes(nextHarness, roleModes);
     const comparableMode =
-      nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
+      harness === "codex-native" && nextHarness === "codex-native" && mode === "default"
+        ? "approve-for-me"
+        : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      const inheritsProjectMode =
-        !next &&
-        identityPermissionModes(projectConfig?.harness, roleModes).some(
-          (option) => option.value === projectConfig?.permission_mode,
-        );
-      const needsMode =
-        (nextHarness === "cursor-native" || nextHarness === "devin-native") && !inheritsProjectMode;
-      changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
+      changed = withOverride(changed, "permission_mode", offered[0]?.value);
     }
     onChange(changed);
   }

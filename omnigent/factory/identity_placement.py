@@ -369,6 +369,8 @@ class PlacementChoices:
                 else choice.get("agent_id")
             )
         overrides = dict(self.identity.session_overrides)
+        if changes.get("agent_id", self.identity.agent_id) != self.identity.agent_id:
+            overrides.pop("harness", None)
         for key in PLACEMENT_KEYS:
             if key in changes:
                 if changes[key] is None:
