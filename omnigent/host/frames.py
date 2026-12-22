@@ -96,6 +96,8 @@ CAP_HARNESS_ACCOUNTS = "harness_accounts"
 CAP_HARNESS_LOGIN = "harness_login"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_TCP_EGRESS = "tcp_egress"
+# The runner transports Codex SDK sender notices outside user input.
+CAP_CODEX_SENDER_CONTEXT = "codex_sender_context"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
 CAP_WORKTREE_CREATE_BUDGET = "worktree_create_budget"
 # The host clones a git repository into a new directory (``host.clone_repository``):
