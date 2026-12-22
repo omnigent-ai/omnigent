@@ -3346,6 +3346,7 @@ export type DeleteProjectResult =
   | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /** Archive and unfile every member before deleting its project container.
+ * Factory projects leave member cleanup to DELETE; others use per-session PATCHes.
  * Running agents and Factory tickets require confirmation before any writes. */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
@@ -3371,6 +3372,18 @@ export function useDeleteProject() {
         return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
+      const factoryProject = queryClient
+        .getQueryData<ProjectSummary[]>(["projects"])
+        ?.some((project) => project.id === id && project.factory_enabled === true);
+      if (id !== null && factoryProject) {
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
+        // Factory membership can only be removed by the authorized DELETE.
+        await apiDeleteProject(id);
+        for (const member of members) markConversationSeen(member.id, member.updated_at);
+        return { status: "deleted", succeeded: ids, failed: [] };
+      }
       const representatives = new Map(
         members
           .filter(

@@ -57,6 +57,7 @@ from omnigent.entities import (
     Agent,
     CommentsFingerprint,
     Conversation,
+    Project,
     ResolvedAccess,
     ScheduledTask,
     StoredFile,
@@ -5140,18 +5141,28 @@ def register_core_routes(
 
     async def archive_session_for_person(
         request: Request,
-        user_id: str,
+        user_id: str | None,
         session_id: str,
         *,
+        deleting_project: Project | None = None,
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
     ) -> bool:
-        """Archive a session for a verified owner through the normal lifecycle path."""
-        await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
-        )
+        """Archive under session ownership or the DELETE route's verified project ownership."""
+        if deleting_project is None:
+            await _require_access(
+                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            )
+        else:
+            member = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if (
+                deleting_project.user_id != user_id
+                or member is None
+                or member.project_id != deleting_project.id
+            ):
+                raise OmnigentError("Project member changed", code=ErrorCode.CONFLICT)
         await _require_archive_teardown_replica(request, session_id, conversation_store)
         if not await _set_session_archived(
             request,
@@ -5705,31 +5716,11 @@ def register_core_routes(
                     else set()
                 )
                 if moving and (target_factory or factory_source_ids):
-                    # Project deletion leaves members for the owner's client to archive
-                    # and unfile. Its private-source check already ran above.
-                    archive_for_project_deletion = False
-                    if (
-                        body.archived is True
-                        and body.project_id == ""
-                        and project_store is not None
-                    ):
-                        deleting_user_id = _require_user(request, auth_provider)
-                        archive_for_project_deletion = True
-                        for source_project_id in factory_source_ids:
-                            if (
-                                await asyncio.to_thread(
-                                    project_store.get, source_project_id, user_id=deleting_user_id
-                                )
-                                is None
-                            ):
-                                archive_for_project_deletion = False
-                                break
-                    if not archive_for_project_deletion:
-                        raise OmnigentError(
-                            "Sessions cannot move into or out of a Factory project. "
-                            "Create a new session in the project instead.",
-                            code=ErrorCode.FORBIDDEN,
-                        )
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project. "
+                        "Create a new session in the project instead.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
         if set_nest:
             from omnigent.server.session_orchestration import require_owned_session
 

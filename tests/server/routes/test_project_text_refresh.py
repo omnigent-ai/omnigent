@@ -52,7 +52,8 @@ OTHER_ROLE_ID = "role-other"
 _BACKGROUND_TASK_PREFIXES = ("project-text-refresh:", "relaunch-stale-runner:")
 MakeApp = Callable[[str], Awaitable[tuple[httpx.AsyncClient, Any]]]
 # One page: edit and refresh reads include a fresh project and Lead witness per pass.
-# Each push rechecks the Lead; every SQLite read includes two connection PRAGMAs.
+# The old per-push budget of 9 was stale; the existing path uses 3 statements.
+# Every SQLite read includes two connection PRAGMAs.
 FIXED_STATEMENTS = 34
 _UNLABELLED_PAST_CAP = 60
 PUSH_STATEMENTS = 3

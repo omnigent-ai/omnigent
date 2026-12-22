@@ -550,18 +550,41 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
                 json={"archived": True, "project_id": "", "labels": {"omni_project": ""}},
                 headers=headers,
             )
+            assert archived.status_code == 403, archived.text
+            assert "Sessions cannot move" in archived.text
+            assert sessions.get_conversation(session_id) == before
             if not project_owner:
-                assert archived.status_code == 403, archived.text
-                assert "Sessions cannot move" in archived.text
-                assert sessions.get_conversation(session_id) == before
                 refused = await client.delete(f"/v1/projects/{project_id}", headers=headers)
                 assert refused.status_code == 404, refused.text
                 assert projects.get(project_id, user_id=ALICE) is not None
                 return
-            assert archived.status_code == 200, archived.text
-            assert archived.json()["archived"] and archived.json()["project_id"] is None
-            deleted = await client.delete(f"/v1/projects/{project_id}", headers=headers)
+            # Cross the member-page boundary, including a family, a child,
+            # a side chat and an already archived member. Project ownership
+            # authorizes cleanup even without individual session grants.
+            member_ids = [session_id]
+            for index in range(130):
+                member = sessions.create_conversation(
+                    agent_id=AGENT_ID,
+                    project_id=project_id,
+                    parent_conversation_id=session_id if index == 1 else None,
+                    side_chat_parent_id=session_id if index == 2 else None,
+                    labels={"omni_project": "Board"},
+                )
+                member_ids.append(member.id)
+                if index == 3:
+                    sessions.update_conversation(member.id, archived=True)
+            sessions.add_new_sibling(session_id, member_ids[1], user_id=ALICE, move_existing=True)
+            sessions.update_conversation(session_id, archived=True)
+            with _statements(db_uri) as statements:
+                deleted = await client.delete(f"/v1/projects/{project_id}", headers=headers)
             assert deleted.status_code == 200, deleted.text
+            pages = [
+                sql
+                for name, sql in statements
+                if name
+                and name.endswith(".list_project_conversation_ids_page")
+                and sql.lstrip().upper().startswith("SELECT")
+            ]
             assert deleted.json() == {
                 "id": project_id,
                 "object": "project.deleted",
@@ -571,9 +594,11 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
             assert (
                 await client.get(f"/v1/projects/{project_id}", headers=headers)
             ).status_code == 404
-            kept = sessions.get_conversation(session_id)
-            assert kept is not None and kept.archived and kept.project_id is None
-            assert "omni_project" not in kept.labels
+            for member_id in member_ids:
+                kept = sessions.get_conversation(member_id)
+                assert kept is not None and kept.archived and kept.project_id is None
+                assert "omni_project" not in kept.labels
+            assert len(pages) == 3 and all("LIMIT" in sql.upper() for sql in pages), pages
     finally:
         app.state.factory.close()
 

@@ -42,7 +42,8 @@ from omnigent.server.schemas import (
     UpdateProjectRequest,
 )
 from omnigent.server.session_orchestration import require_named_source_private
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.server.session_sharing import project_uses_factory
+from omnigent.stores.conversation_store import RETIRED_PROJECT_LABEL_KEY, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
@@ -415,8 +416,8 @@ def create_projects_router(
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
         """Delete one of the caller's projects.
 
-        Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``). Factory tickets must first be
+        Factory members are archived and unfiled before deleting the project;
+        other projects leave that step to the caller. Factory tickets must first be
         explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
         until its ``remaining`` count is zero; this DELETE never removes tickets.
 
@@ -450,6 +451,44 @@ def create_projects_router(
                             "Project cleanup is incomplete; retry deletion",
                             code=ErrorCode.CONFLICT,
                         )
+            if project is not None and project_uses_factory(project):
+                if conversation_store is None:
+                    raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
+                after = None
+                while member_ids := await asyncio.to_thread(
+                    conversation_store.list_project_conversation_ids_page,
+                    project_id,
+                    after=after,
+                    limit=128,
+                ):
+                    for session_id in member_ids:
+                        members = await asyncio.to_thread(
+                            conversation_store.get_session_family, session_id
+                        )
+                        if not any(member.project_id == project_id for member in members):
+                            continue
+                        if any(member.project_id != project_id for member in members):
+                            raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                        for member in members:
+                            if not await request.app.state.session_archive(
+                                request, user_id, member.id, deleting_project=project
+                            ):
+                                raise OmnigentError(
+                                    "Session archive failed", code=ErrorCode.CONFLICT
+                                )
+                        # All are archived now; the bounded family helper orders its
+                        # original member first, matching the store's representative.
+                        if not await asyncio.to_thread(
+                            conversation_store.set_conversation_project, members[0].id, None
+                        ):
+                            raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
+                        for member in members:
+                            await asyncio.to_thread(
+                                conversation_store.delete_label,
+                                member.id,
+                                RETIRED_PROJECT_LABEL_KEY,
+                            )
+                    after = member_ids[-1]
             deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

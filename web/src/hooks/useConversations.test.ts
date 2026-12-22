@@ -5411,11 +5411,11 @@ describe("useDeleteProject", () => {
     });
   }
 
-  it("archives + unfiles every member, then deletes the first-class project", async () => {
-    // 1st call: page of project members. Then one PATCH per member, then the
-    // DELETE of the first-class container.
-    fetchMock
-      .mockResolvedValueOnce(
+  it.each([true, false, undefined])(
+    "archives and unfiles through the appropriate authority (factory_enabled=%s)",
+    async (factoryEnabled) => {
+      // Factory DELETE owns member cleanup; other projects retain client PATCHes.
+      fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
             { id: "conv_a", object: "conversation", title: "A", created_at: 0, updated_at: 1 },
@@ -5425,52 +5425,64 @@ describe("useDeleteProject", () => {
           last_id: "conv_b",
           has_more: false,
         }),
-      )
-      .mockResolvedValueOnce(archivedConv("conv_a"))
-      .mockResolvedValueOnce(archivedConv("conv_b"))
-      .mockResolvedValueOnce(mockResponse({ id: "p_1", object: "project.deleted", deleted: true }));
+      );
+      if (!factoryEnabled) {
+        fetchMock.mockResolvedValueOnce(archivedConv("conv_a"));
+        fetchMock.mockResolvedValueOnce(archivedConv("conv_b"));
+      }
+      fetchMock.mockResolvedValueOnce(
+        mockResponse({ id: "p_1", object: "project.deleted", deleted: true }),
+      );
 
-    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
-    const wrapper = ({ children }: { children: ReactNode }) =>
-      createElement(QueryClientProvider, { client: queryClient }, children);
-    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [{ id: "p_1", name: "Sprint 42", factory_enabled: factoryEnabled }],
+      );
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
 
-    result.current.mutate({ id: "p_1", name: "Sprint 42" });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      result.current.mutate({ id: "p_1", name: "Sprint 42" });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    // The list fetch is filtered by project and includes archived members.
-    const listUrl = fetchMock.mock.calls[0][0] as string;
-    expect(listUrl).toContain("project=Sprint+42");
-    expect(listUrl).toContain("include_archived=true");
-    expect(listUrl).toContain("visibility=all");
+      // The list fetch is filtered by project and includes archived members.
+      const listUrl = fetchMock.mock.calls[0][0] as string;
+      expect(listUrl).toContain("project=Sprint+42");
+      expect(listUrl).toContain("include_archived=true");
+      expect(listUrl).toContain("visibility=all");
 
-    // Each member is archived AND detached (project_id cleared + label removed)
-    // via PATCH — never deleted.
-    const patches = (fetchMock.mock.calls.slice(1, 3) as [string, RequestInit][]).map(
-      ([url, init]) => ({ url, init }),
-    );
-    expect(patches.map((p) => p.url).sort()).toEqual([
-      "/v1/sessions/conv_a",
-      "/v1/sessions/conv_b",
-    ]);
-    for (const { init } of patches) {
-      expect(init.method).toBe("PATCH");
-      expect(JSON.parse(init.body as string)).toEqual({
-        archived: true,
-        project_id: "",
-        labels: { omni_project: "" },
+      // Only non-Factory clients archive and detach each member via PATCH.
+      const patches = (fetchMock.mock.calls.slice(1, -1) as [string, RequestInit][]).map(
+        ([url, init]) => ({ url, init }),
+      );
+      expect(patches.map((p) => p.url).sort()).toEqual(
+        factoryEnabled ? [] : ["/v1/sessions/conv_a", "/v1/sessions/conv_b"],
+      );
+      expect(result.current.data).toEqual({
+        status: "deleted",
+        succeeded: ["conv_a", "conv_b"],
+        failed: [],
       });
-    }
+      for (const { init } of patches) {
+        expect(init.method).toBe("PATCH");
+        expect(JSON.parse(init.body as string)).toEqual({
+          archived: true,
+          project_id: "",
+          labels: { omni_project: "" },
+        });
+      }
 
-    // Finally the first-class container is removed.
-    const [delUrl, delInit] = fetchMock.mock.calls[3] as [string, RequestInit];
-    expect(delUrl).toBe("/v1/projects/p_1");
-    expect(delInit.method).toBe("DELETE");
+      // Finally the first-class container is removed.
+      const [delUrl, delInit] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
+      expect(delUrl).toBe("/v1/projects/p_1");
+      expect(delInit.method).toBe("DELETE");
 
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
-  });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    },
+  );
 
   it("unfiles the family through its representative before archiving peers", async () => {
     const family = { id: "family", representative_id: "a", pinned: false };
