@@ -149,7 +149,6 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
     if (info === "loading") return;
-    if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
     let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');

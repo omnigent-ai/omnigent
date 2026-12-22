@@ -1363,9 +1363,12 @@ describe("Expanded Factory ticket", () => {
 });
 
 describe("Factory project home gate", () => {
-  it.each([false, true])(
+  it.each([
+    [false, "?tab=rules", "Payments · Config"],
+    [true, "", "Payments · Board"],
+  ])(
     "waits for server capabilities before mounting a board (factory=%s)",
-    async (factory) => {
+    async (factory, search, loadingTitle) => {
       const recorded = serve({ owned: true, level: LEVEL_READ });
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       function Home({ loading }: { loading: boolean }) {
@@ -1379,7 +1382,7 @@ describe("Factory project home gate", () => {
                     : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
                 }
               >
-                <MemoryRouter initialEntries={["/projects/Payments"]}>
+                <MemoryRouter initialEntries={[`/projects/Payments${search}`]}>
                   <Routes>
                     <Route
                       path="/projects/:projectName"
@@ -1399,6 +1402,8 @@ describe("Factory project home gate", () => {
       }
       const view = render(<Home loading />);
       expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
+      // Until the settings load, the tab names the view the link asks for.
+      expect(document.title).toBe(loadingTitle);
       expect(screen.queryByTestId("sessions-board")).toBeNull();
       expect(recorded).toEqual([]);
       view.rerender(<Home loading={false} />);
@@ -2643,12 +2648,14 @@ describe("Factory project navigation", () => {
     const panel = await screen.findByTestId("factory-ticket-panel");
     const draft = await within(panel).findByRole("textbox", { name: "Comment" });
     fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
+    expect(document.title).toBe("Payments · Board");
     const beforeRules = recorded.length;
     fireEvent.click(projectViews().getByRole("link", { name: "Config" }));
     const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
     const sections = within(rules().getByRole("navigation", { name: "Config sections" }));
     const rulesSections = () => sections;
     expect(rules().getByRole("heading", { name: "Config" })).toBeVisible();
+    expect(document.title).toBe("Payments · Config");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(
