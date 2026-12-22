@@ -2528,10 +2528,14 @@ def test_submit_key_is_never_typed_into_a_menu_shown_after_the_paste(
         inject_user_message_via_tui(bridge_dir, content="do the thing", timeout_s=0.5)
 
     assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == submit_keys
-    assert isinstance(raised.value, AgyMessageNotSentError) is not submit_keys
+    assert isinstance(raised.value, AgyMessageNotSentError) == (not submit_keys)
 
 
 _THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
+_WRAPPED_CHIP = (
+    "▸ a queued message long enough that agy wraps it\n"
+    "  onto a second row (alt+m to send immediately)"
+)
 
 
 @pytest.mark.parametrize(
@@ -2558,12 +2562,34 @@ _THINKING_ROW = "Thinking... (Enter/Esc to cancel)"
             f"{_RULE}\n{_THINKING_ROW}\n> 1. also check lint\n{_RULE}\nesc to cancel",
             "M-m",
         ),
+        # agy's rows left above the prompt after a cancelled or failed turn.
+        (
+            "1. run the tests",
+            f"{_RULE}\nInterrupted\n>\n{_RULE}\n? for shortcuts",
+            f"{_RULE}\nInterrupted\n> 1. run the tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        (
+            "1. run the tests",
+            f"{_RULE}\n▸ queued message\n>\n{_RULE}\n? for shortcuts",
+            f"{_RULE}\n▸ queued message\n> 1. run the tests\n{_RULE}\n? for shortcuts",
+            "Enter",
+        ),
+        (
+            "1. also check lint",
+            f"{_RULE}\n{_WRAPPED_CHIP}\n>\n{_RULE}\nesc to cancel",
+            f"{_RULE}\n{_WRAPPED_CHIP}\n> 1. also check lint\n{_RULE}\nesc to cancel",
+            "M-m",
+        ),
     ],
     ids=[
         "numbered-list",
         "numbered-reply",
         "numbered-yes-and-no",
         "numbered-steer-under-a-status-row",
+        "numbered-under-interrupted",
+        "numbered-under-chip-without-hint",
+        "numbered-steer-under-wrapped-chip",
     ],
 )
 def test_message_starting_with_a_number_is_delivered(
@@ -2584,6 +2610,9 @@ def test_message_starting_with_a_number_is_delivered(
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
     assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == [key]
+    assert all(
+        typed[3] in {"load-buffer", "paste-buffer", "send-keys"} for typed in agy_pane.typed
+    )
 
 
 def test_boxed_menu_that_replaces_the_pasted_draft_gets_no_submit_key(

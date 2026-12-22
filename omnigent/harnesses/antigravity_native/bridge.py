@@ -1807,6 +1807,13 @@ _AGY_ACTIVITY_ROW_RE = re.compile(
 _AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
 # agy's status row while it thinks, e.g. ``Thinking... (Enter/Esc to cancel)``.
 _AGY_THINKING_ROW_PREFIX = "Thinking..."
+# agy's row after a cancelled turn, which it can draw above the prompt in the box.
+_AGY_INTERRUPTED_ROW_RE = re.compile(r"^Interrupted\.?$")
+# A message queued behind a turn, drawn above the prompt with or without the
+# "send immediately" hint, e.g. ``▸ fix lint`` in an idle box after a failed turn.
+_AGY_QUEUED_CHIP_PREFIX = "▸ "
+# The hint closing a queued chip, on its own row when agy wraps a long chip.
+_AGY_SEND_IMMEDIATELY_HINT = "(alt+m to send immediately)"
 # Rows above the composer's top rule that can hold agy's activity rows.
 _AGY_ACTIVITY_WINDOW_ROWS = 3
 # Bottom rows that can hold agy's footer when no prompt box is visible.
@@ -2445,9 +2452,11 @@ def _agy_composer_context_row(line: str) -> bool:
     return bool(
         _AGY_PASTE_PLACEHOLDER_RE.search(line)
         or _AGY_SCROLL_INDICATOR_RE.match(stripped)
-        or stripped.startswith(_AGY_THINKING_ROW_PREFIX)
+        or stripped.startswith((_AGY_THINKING_ROW_PREFIX, _AGY_QUEUED_CHIP_PREFIX))
         or _AGY_GENERATING_ROW_RE.match(stripped)
         or _AGY_ACTIVITY_ROW_RE.match(stripped)
+        or _AGY_INTERRUPTED_ROW_RE.match(stripped)
+        or stripped.endswith(_AGY_SEND_IMMEDIATELY_HINT)
     )
 
 
