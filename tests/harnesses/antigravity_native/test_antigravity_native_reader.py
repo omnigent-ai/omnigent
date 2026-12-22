@@ -3300,7 +3300,9 @@ async def test_clean_turn_close_records_reader_completion(
 ) -> None:
     """A clean reader close records its cascade and input time for the executor."""
     bridge_dir = _bridge_dir(tmp_path)
-    user_input_at = "2026-06-01T12:00:01Z"
+    summary_user_input_at = "2026-06-01T12:00:01Z"
+    user_input_step = _load("user_input")
+    user_input_at = user_input_step["metadata"]["createdAt"]
     monkeypatch.setattr(
         reader,
         "get_all_cascade_trajectories",
@@ -3308,7 +3310,7 @@ async def test_clean_turn_close_records_reader_completion(
             "trajectorySummaries": {
                 _CASCADE_ID: {
                     "status": "CASCADE_RUN_STATUS_IDLE",
-                    "lastUserInputTime": user_input_at,
+                    "lastUserInputTime": summary_user_input_at,
                     "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
                 }
             }
@@ -3320,7 +3322,7 @@ async def test_clean_turn_close_records_reader_completion(
         sink=_PostSink(),
         stream=_FrameScript(
             [
-                _frame([_load("user_input")]),
+                _frame([user_input_step]),
                 _frame([_load("stream_planner_text_done")]),
             ]
         ),
