@@ -602,11 +602,13 @@ async def test_runner_shell_retires_helper_and_owned_background_processes(
     sandbox_pythonpath_env: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A completed shell request closes its Linux tool-helper namespace before return."""
+    """Unsupported request launchers retire the disposable helper and its descendants."""
     import asyncio
 
     import psutil
 
+    import omnigent.inner._bwrap_shell_request as shell_request_module
+    import omnigent.inner.os_env as os_env_module
     from omnigent.inner.os_env import CallerProcessOSEnvironment
     from omnigent.runner.resource_registry import SessionResourceRegistry
     from omnigent.runner.tool_dispatch import _execute_os_env_tool
@@ -618,6 +620,7 @@ async def test_runner_shell_retires_helper_and_owned_background_processes(
     sandbox_spec = active_sandbox_spec_factory(
         env_passthrough=[passthrough_name], write_paths=[str(tmp_path)]
     )
+    monkeypatch.setattr(shell_request_module, "request_launcher", lambda *_args: None)
     if sandbox_spec.type != "linux_bwrap":
         pytest.skip("Complete descendant retirement here depends on a Linux PID namespace")
     spec = OSEnvSpec(type="caller_process", cwd=str(tmp_path), sandbox=sandbox_spec)
@@ -644,6 +647,16 @@ async def test_runner_shell_retires_helper_and_owned_background_processes(
         helper = replacement.environment._helper._proc
         assert helper is not None
         await replacement.release(reusable=True)
+        file_helper = helper
+        processes: list[subprocess.Popen[str]] = []
+        start_helper = os_env_module._HelperProcessClient._start_locked
+
+        def record_start(client: os_env_module._HelperProcessClient) -> None:
+            start_helper(client)
+            assert client._proc is not None
+            processes.append(client._proc)
+
+        monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
         task = asyncio.create_task(
             _execute_os_env_tool(
                 "sys_os_shell",
@@ -661,14 +674,26 @@ async def test_runner_shell_retires_helper_and_owned_background_processes(
             )
         )
         await poll_until_async((tmp_path / "started").exists, timeout_s=5)
-        descendants = psutil.Process(helper.pid).children(recursive=True)
-        sleepers = []
-        for process in descendants:
-            try:
-                if process.cmdline() == ["sleep", "30"]:
-                    sleepers.append(process)
-            except psutil.NoSuchProcess:
-                pass
+        assert len(processes) == 1
+        helper = processes[0]
+        assert helper.pid != file_helper.pid
+        assert file_helper.poll() is None
+        descendants: list[psutil.Process] = []
+        sleepers: list[psutil.Process] = []
+
+        def background_sleep_started() -> bool:
+            nonlocal descendants, sleepers
+            descendants = psutil.Process(helper.pid).children(recursive=True)
+            sleepers = []
+            for process in descendants:
+                try:
+                    if process.cmdline() == ["sleep", "30"]:
+                        sleepers.append(process)
+                except psutil.NoSuchProcess:
+                    pass
+            return bool(sleepers)
+
+        await poll_until_async(background_sleep_started, timeout_s=5)
         assert sleepers
         (tmp_path / "release").touch()
         result = json.loads(await task)
@@ -683,12 +708,22 @@ async def test_runner_shell_retires_helper_and_owned_background_processes(
                 return True
 
         await poll_until_async(lambda: all(stopped(p) for p in descendants), timeout_s=5)
+        reused = await registry.lease_tool_environment(session_id, spec)
+        assert reused is replacement
+        assert (await reused.environment.read("note.txt"))["content"] == "owned test workspace"
+        assert isinstance(reused.environment, CallerProcessOSEnvironment)
+        reused_helper = reused.environment._helper._proc
+        assert reused_helper is not None
+        assert reused_helper.pid == file_helper.pid
+        assert file_helper.poll() is None
+        await reused.release(reusable=True)
     finally:
         (tmp_path / "release").touch()
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await registry.cleanup_session(session_id)
+    assert file_helper.poll() is not None
 
 
 def test_sandbox_hides_dotfiles_created_after_helper_start(

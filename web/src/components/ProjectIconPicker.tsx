@@ -44,24 +44,26 @@ export function EmojiPicker({ onSelect }: { onSelect: (native: string) => void }
 /**
  * The project-header icon on the new-chat landing. Reads/writes the emoji
  * through the project's `config.icon`, merging so the other stored defaults
- * (host / workspace / agent) survive an icon change or removal. A label-only
- * folder (`projectId === null`) is promoted on demand by the mutation.
+ * (host / workspace / agent) survive an icon change or removal.
  *
  * `configReady` gates editing: the PATCH replaces the whole config blob, so a
  * write before the config has loaded would merge onto `{}` and silently wipe
  * those defaults. The caller passes `true` only once the config has resolved
- * (or when there's no first-class config to lose).
+ * for the selected project.
  */
 export function ProjectLandingIcon({
   projectId,
   projectName,
   config,
   configReady,
+  small = false,
 }: {
   projectId: string | null;
   projectName: string;
   config: ProjectConfig | undefined;
   configReady: boolean;
+  /** A 48px tile instead of 56px. */
+  small?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const update = useUpdateProjectConfig();
@@ -71,7 +73,7 @@ export function ProjectLandingIcon({
     if (configReady) setOpen(true);
   };
   const save = (native: string) => {
-    if (!configReady) return;
+    if (!configReady || projectId === null) return;
     update.mutate({
       id: projectId,
       name: projectName,
@@ -80,17 +82,17 @@ export function ProjectLandingIcon({
     setOpen(false);
   };
   const clear = () => {
-    if (!configReady) return;
+    if (!configReady || projectId === null) return;
     const next = { ...(config ?? {}) };
     delete next.icon;
     update.mutate({ id: projectId, name: projectName, config: next });
   };
 
   return (
-    <span className="group/icon relative flex h-16 shrink-0 items-center">
-      {/* Edit / remove affordances, revealed above the tile on hover. Remove is
+    <span className={cn("group/icon relative flex shrink-0 items-center", small ? "h-14" : "h-16")}>
+      {/* Edit / remove affordances, revealed below the tile on hover. Remove is
           hidden until an emoji is set (nothing to reset to). */}
-      <div className="absolute -top-1 left-1/2 flex -translate-x-1/2 -translate-y-full items-center gap-0.5 rounded-lg bg-popover p-0.5 opacity-0 shadow-menu ring-1 ring-foreground/10 transition-opacity focus-within:opacity-100 group-hover/icon:opacity-100">
+      <div className="absolute bottom-2 left-1/2 flex -translate-x-1/2 translate-y-full items-center gap-0.5 rounded-lg bg-popover p-0.5 opacity-0 shadow-menu ring-1 ring-foreground/10 transition-opacity focus-within:opacity-100 group-hover/icon:opacity-100">
         <Button
           type="button"
           variant="ghost"
@@ -124,16 +126,19 @@ export function ProjectLandingIcon({
             data-testid="project-icon-tile"
             onClick={openPicker}
             className={cn(
-              "flex size-14 cursor-pointer items-center justify-center rounded-xl transition-colors",
+              "flex cursor-pointer items-center justify-center rounded-xl transition-colors",
+              small ? "size-12 [&_svg]:size-5" : "size-14 [&_svg]:size-6",
               icon ? "bg-muted" : "bg-tag-pink",
             )}
           >
             {update.isPending ? (
-              <Loader2Icon className="size-6 animate-spin text-muted-foreground" />
+              <Loader2Icon className="animate-spin text-muted-foreground" />
             ) : icon ? (
-              <span className="text-[30px] leading-none">{icon}</span>
+              <span className={cn("leading-none", small ? "text-[26px]" : "text-[30px]")}>
+                {icon}
+              </span>
             ) : (
-              <FolderIcon className="size-6 text-brand-accent" />
+              <FolderIcon className="text-brand-accent" />
             )}
           </button>
         </PopoverAnchor>

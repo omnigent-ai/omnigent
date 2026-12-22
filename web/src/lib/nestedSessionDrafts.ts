@@ -2,7 +2,7 @@ import { type QueryClient, skipToken, useQuery } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "./types";
 import { CLIENT_CREATE_TOKEN_LABEL, TEMP_CONV_ID_PREFIX } from "./tempConversationId";
-import { PINNED_LABEL_KEY, PROJECT_LABEL_KEY } from "./sessionListCache";
+import { PINNED_LABEL_KEY } from "./sessionListCache";
 
 const EMPTY_DRAFTS: readonly NestedSessionDraft[] = [];
 const DRAFTS_KEY = ["nested-session-drafts"] as const;
@@ -15,6 +15,7 @@ export interface NestedSessionDraft {
   creating: boolean;
   created: boolean;
   createdAt: number;
+  onDiscard?: (id: string) => void;
 }
 
 export function useNestedSessionDrafts(): readonly NestedSessionDraft[] {
@@ -29,9 +30,20 @@ export function useNestedSessionDrafts(): readonly NestedSessionDraft[] {
   );
 }
 
-export function addNestedSessionDraft(client: QueryClient, id: string, source: Session): void {
+export function addNestedSessionDraft(
+  client: QueryClient,
+  id: string,
+  source: Session,
+  onDiscard?: NestedSessionDraft["onDiscard"],
+): void {
+  if (
+    client
+      .getQueryData<readonly NestedSessionDraft[]>(DRAFTS_KEY)
+      ?.some((draft) => draft.key === id)
+  )
+    return;
   client.setQueryData<readonly NestedSessionDraft[]>(DRAFTS_KEY, (drafts = []) => [
-    ...drafts.filter((draft) => draft.key !== id),
+    ...drafts,
     {
       id,
       key: id,
@@ -54,6 +66,7 @@ export function addNestedSessionDraft(client: QueryClient, id: string, source: S
       creating: false,
       created: false,
       createdAt: Date.now() / 1000,
+      onDiscard,
     },
   ]);
 }
@@ -73,6 +86,16 @@ export function removeNestedSessionDraft(client: QueryClient, key: string): void
   client.setQueryData<readonly NestedSessionDraft[]>(DRAFTS_KEY, (drafts = []) =>
     drafts.filter((draft) => draft.key !== key),
   );
+}
+
+export function discardNestedSessionDraft(client: QueryClient, key: string): boolean {
+  const draft = client
+    .getQueryData<readonly NestedSessionDraft[]>(DRAFTS_KEY)
+    ?.find((candidate) => candidate.key === key);
+  if (!draft || draft.creating) return false;
+  draft.onDiscard?.(key);
+  removeNestedSessionDraft(client, key);
+  return true;
 }
 
 export function nestedSessionSidebarKey(id: string): string {
@@ -115,12 +138,7 @@ export function withNestedSessionDrafts(
       created_at: existing?.created_at ?? draft.createdAt,
       // Opening the composer must not move the family above unrelated sessions.
       updated_at: existing?.updated_at ?? source.updated_at,
-      labels: {
-        ...(!existing?.family && source.labels[PROJECT_LABEL_KEY]
-          ? { [PROJECT_LABEL_KEY]: source.labels[PROJECT_LABEL_KEY] }
-          : {}),
-        ...existing?.labels,
-      },
+      labels: { ...existing?.labels },
       permission_level: existing ? existing.permission_level : source.permission_level,
       project_id: existing?.family ? existing.project_id : source.project_id,
       family: existing?.family ?? family,

@@ -1,4 +1,8 @@
 import { type RefObject, useLayoutEffect, useRef } from "react";
+import {
+  isComposerTextarea,
+  type ComposerTextTarget,
+} from "@/components/composer/engine/composerInput";
 
 /**
  * Cache scrollTop of all ancestor elements up to document.documentElement.
@@ -61,13 +65,15 @@ function cacheAncestorScrollTops(el: HTMLElement): () => void {
  * to `height: auto` is skipped completely because the content height can only
  * grow or stay equal. Skipping the collapse eliminates Gecko scroll-anchoring
  * jitter entirely during normal typing.
+ *
+ * Returns the key of the box it sized, or null when the element has no layout yet.
  */
 function measureTextarea(
   ta: HTMLTextAreaElement,
   maxRows: number,
   onGrowth?: (px: number) => void,
   testForHeightReduction = true,
-): void {
+): string | null {
   const wrapper = ta.parentElement;
   const wrapperHeight = wrapper?.getBoundingClientRect().height ?? 0;
   const restoreHeight = wrapper?.style.height ?? "";
@@ -84,6 +90,7 @@ function measureTextarea(
   const restoreScrollTop = ta.scrollTop;
   let restoreAncestorScrollTops: (() => void) | undefined;
   let growth = 0;
+  let sizedBox: string | null = null;
   try {
     if (testForHeightReduction) {
       restoreAncestorScrollTops = cacheAncestorScrollTops(ta);
@@ -101,6 +108,8 @@ function measureTextarea(
       // the same way the browser would — the height can land below the old
       // offset (a large deletion, or re-measuring a draft that just capped).
       ta.scrollTop = Math.min(restoreScrollTop, Math.max(0, ta.scrollHeight - ta.clientHeight));
+      // Layout is clean here, so reading the box costs nothing.
+      sizedBox = boxKey(getComputedStyle(ta));
       if (restoreAncestorScrollTops) {
         restoreAncestorScrollTops();
       }
@@ -125,6 +134,25 @@ function measureTextarea(
   // post-release geometry — while the wrapper is still pinned, the sibling
   // hasn't shrunk yet and a pin written then is a silent no-op.
   onGrowth?.(growth);
+  return sizedBox;
+}
+
+/** The box a measure sized: what decides its result besides the draft and the row cap. */
+function boxKey(cs: CSSStyleDeclaration): string {
+  // Computed sizes ignore ancestor transforms (a dialog's scale-in), unlike the client rect, and
+  // read back identically in the observer. Longhands: an engine may serialize shorthands as "".
+  return [
+    cs.width,
+    cs.height,
+    cs.paddingTop,
+    cs.paddingRight,
+    cs.paddingBottom,
+    cs.paddingLeft,
+    cs.borderTopWidth,
+    cs.borderRightWidth,
+    cs.borderBottomWidth,
+    cs.borderLeftWidth,
+  ].join(" ");
 }
 
 /**
@@ -144,7 +172,7 @@ function measureTextarea(
  * for callers that need to coordinate nearby controls with the resized input.
  */
 export function useAutoGrowTextarea(
-  ref: RefObject<HTMLTextAreaElement | null>,
+  ref: RefObject<ComposerTextTarget | null>,
   value: string,
   maxRows = 10,
   onGrowth?: (px: number) => void,
@@ -158,11 +186,16 @@ export function useAutoGrowTextarea(
   });
 
   const prevValueRef = useRef(value);
+  // The textarea last measured, so a newly mounted one is measured exactly once.
+  const measuredRef = useRef<HTMLTextAreaElement | null>(null);
+  // The box the last measure sized; null when it found no layout.
+  const sizedBoxRef = useRef<string | null>(null);
 
   // Re-measure on content / maxRows change.
   useLayoutEffect(() => {
+    // Only a textarea measures itself; other engines size their own input.
     const ta = ref.current;
-    if (!ta) return;
+    if (!ta || !isComposerTextarea(ta)) return;
     const prev = prevValueRef.current;
     prevValueRef.current = value;
 
@@ -171,19 +204,55 @@ export function useAutoGrowTextarea(
     const isAppend = prev !== "" && value.startsWith(prev);
     const testForHeightReduction = !isAppend;
 
-    measureTextarea(ta, maxRows, onGrowthRef.current, testForHeightReduction);
+    // A newly mounted textarea tests for reduction, so it drops the default rows height.
+    const isNewTextarea = ta !== measuredRef.current;
+    measuredRef.current = ta;
+    sizedBoxRef.current = measureTextarea(
+      ta,
+      maxRows,
+      onGrowthRef.current,
+      testForHeightReduction || isNewTextarea,
+    );
   }, [ref, value, maxRows]);
 
-  // Install one observer per element (not per keystroke — value isn't a dep)
-  // so the box recovers once layout settles after a 0-height mount.
-  // Setting height in measureTextarea converges (auto → fixed → same fixed),
-  // so the observer settles rather than looping. Guarded for environments (jsdom)
-  // without ResizeObserver.
+  // One observer per element, so a 0-height mount recovers once layout settles. Newly
+  // mounted textareas are measured at once; measureTextarea converges, so this settles.
+  // Guarded for environments (jsdom) without ResizeObserver.
+  const maxRowsRef = useRef(maxRows);
   useLayoutEffect(() => {
-    const ta = ref.current;
-    if (!ta || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => measureTextarea(ta, maxRows, onGrowthRef.current, true));
+    maxRowsRef.current = maxRows;
+  });
+  const observedRef = useRef<HTMLTextAreaElement | null>(null);
+  const observerRef = useRef<ResizeObserver | null>(null);
+  useLayoutEffect(() => {
+    const target = ref.current;
+    const ta = target && isComposerTextarea(target) ? target : null;
+    if (ta === observedRef.current) return;
+    observedRef.current = ta;
+    observerRef.current?.disconnect();
+    observerRef.current = null;
+    if (!ta) return;
+    if (ta !== measuredRef.current) {
+      measuredRef.current = ta;
+      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      // A report of the box the last measure sized (the first one after observe(), or
+      // the measure's own height write) would measure the same: skip its layouts.
+      // Observers run after layout, so reading the box here normally costs nothing.
+      if (boxKey(getComputedStyle(ta)) === sizedBoxRef.current) return;
+      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
+    });
     ro.observe(ta);
-    return () => ro.disconnect();
-  }, [ref, maxRows]);
+    observerRef.current = ro;
+  });
+  useLayoutEffect(
+    () => () => {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      observedRef.current = null;
+    },
+    [],
+  );
 }

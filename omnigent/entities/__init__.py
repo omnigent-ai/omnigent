@@ -36,6 +36,8 @@ from omnigent.entities.permission import (
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
+    SpacePermission,
+    WorkflowPermission,
 )
 from omnigent.entities.policy import Policy
 from omnigent.entities.project import Project
@@ -87,8 +89,10 @@ __all__ = [
     "SessionPermission",
     "SessionResourceView",
     "SlashCommandData",
+    "SpacePermission",
     "StoredFile",
     "TerminalCommandData",
+    "WorkflowPermission",
     "filter_resources_by_type",
     "get_resource_by_id",
     "parse_item_data",

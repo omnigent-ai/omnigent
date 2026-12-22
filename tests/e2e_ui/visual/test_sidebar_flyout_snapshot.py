@@ -66,7 +66,12 @@ _PINNED_TITLE = "Prototype the multi-model agent orchestration and routing layer
 
 
 def _row(
-    conv_id: str, title: str, *, updated_at: int, labels: dict[str, str] | None = None
+    conv_id: str,
+    title: str,
+    *,
+    updated_at: int,
+    labels: dict[str, str] | None = None,
+    project_id: str | None = None,
 ) -> dict:
     """One session-list row; ``permission_level`` null (owner) so it lands on the
     "My sessions" slice on the local (loopback) test server."""
@@ -77,6 +82,7 @@ def _row(
         "created_at": updated_at,
         "updated_at": updated_at,
         "labels": labels or {},
+        "project_id": project_id,
         "permission_level": None,
         "status": "idle",
         "pending_elicitations_count": 0,
@@ -93,13 +99,14 @@ _PINNED_AT_MS = str(_NOW_S * 1000)
 
 # One pinned, project-owned row: it carries the pin label (so it peels into the
 # always-expanded "Pinned" section and the `?pinned=true` query returns it) and
-# the project label (so hovering it opens the project flyout). It also appears
+# its project id (so hovering it opens the project flyout). It also appears
 # in its project's `?project=` list.
 _PINNED_ROW = _row(
     _PINNED_ID,
     _PINNED_TITLE,
     updated_at=_NOW_S - _HOUR,
-    labels={"omni_project": _PROJECT, _PINNED_LABEL_KEY: _PINNED_AT_MS},
+    labels={_PINNED_LABEL_KEY: _PINNED_AT_MS},
+    project_id="p_open",
 )
 _SESSIONS_BODY = {
     "object": "list",
@@ -118,8 +125,8 @@ _PROJECT_SESSIONS_BODY = {
     "has_more": False,
 }
 _PINNED_SESSIONS_BODY = _PROJECT_SESSIONS_BODY
-# One label-only project folder holding the pinned session.
-_PROJECTS_BODY = [{"id": None, "name": _PROJECT}]
+# One first-class project folder holding the pinned session.
+_PROJECTS_BODY = [{"id": "p_open", "name": _PROJECT}]
 
 
 @pytest.mark.visual

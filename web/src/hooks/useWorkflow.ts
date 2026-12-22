@@ -13,7 +13,10 @@ export interface WorkflowDetail extends SavedWorkflow {
   planning_session_id?: string | null;
   /** Epoch seconds of its last write. */
   updated_at?: number;
-  /** The planning chat's proposal the description was saved from, until written otherwise. */
+  /**
+   * The planning chat's proposal the description was saved from or kept over, until written
+   * otherwise.
+   */
   description_source?: string | null;
 }
 
@@ -26,6 +29,8 @@ export class WorkflowNotFoundError extends Error {
 }
 
 const RUNS_PAGE = 20;
+const RUNS_REFRESH_MS = 10_000;
+const IDLE_RUNS_REFRESH_MS = 60_000;
 
 function workflowPath(workflowId: string): string {
   return `/v1/workflows/${encodeURIComponent(workflowId)}`;
@@ -56,6 +61,8 @@ export function useWorkflow(workflowId: string) {
 function sendWorkflow(path: string, method: string, body: object): Promise<Response> {
   return authenticatedFetch(path, {
     method,
+    // Creating a draft retries a rate-limited refusal; edits keep failing visibly.
+    retryRateLimited: method === "POST" && path === "/v1/workflows",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -187,6 +194,26 @@ interface RunsPage {
   nextCursor: string | null;
 }
 
+function hasActiveWorkflowRun(run: WorkflowRun): boolean {
+  // Historical runs can belong to busy sessions; older servers omit is_current.
+  return (
+    run.sessionStatus === "running" ||
+    run.backgroundWorkRunning === true ||
+    run.sandboxLaunching === true ||
+    (run.isCurrent && run.progress.needsInput > 0) ||
+    run.descendantRunsActive === true ||
+    (run.descendantRuns?.some(hasActiveWorkflowRun) ?? false)
+  );
+}
+
+function runsRefreshInterval(pages: RunsPage[] | undefined, parent?: WorkflowRun): number {
+  return pages === undefined ||
+    (parent !== undefined && hasActiveWorkflowRun(parent)) ||
+    pages.some((page) => page.runs.some(hasActiveWorkflowRun))
+    ? RUNS_REFRESH_MS
+    : IDLE_RUNS_REFRESH_MS;
+}
+
 interface RawRun {
   id: string;
   plan_graph_revision?: string | number | null;
@@ -196,6 +223,7 @@ interface RawRun {
   is_current?: boolean;
   session_status: WorkflowRun["sessionStatus"];
   background_work_running?: boolean;
+  sandbox_launching?: boolean;
   archived: boolean;
   progress: {
     total: number;
@@ -209,6 +237,7 @@ interface RawRun {
   workflow_id?: string;
   workflow_name?: string | null;
   started_by?: { session_id: string; title: string } | null;
+  automation?: { id: string; name: string } | null;
   descendant_runs?: RawRun[];
   descendant_run_count?: number;
   descendant_runs_cursor?: string | null;
@@ -226,6 +255,7 @@ function toWorkflowRun(run: RawRun): WorkflowRun {
     isCurrent: run.is_current === true,
     sessionStatus: run.session_status,
     backgroundWorkRunning: run.background_work_running ?? false,
+    sandboxLaunching: run.sandbox_launching ?? false,
     archived: run.archived,
     progress: {
       total: run.progress.total,
@@ -239,6 +269,7 @@ function toWorkflowRun(run: RawRun): WorkflowRun {
     startedBy: run.started_by
       ? { sessionId: run.started_by.session_id, title: run.started_by.title }
       : undefined,
+    automation: run.automation ? { id: run.automation.id, name: run.automation.name } : undefined,
     workflowName: run.workflow_name,
     descendantRuns: (run.descendant_runs ?? []).map(toWorkflowRun),
     descendantRunCount: run.descendant_run_count,
@@ -276,9 +307,9 @@ export function useWorkflowRuns(workflowId: string, sessionId?: string) {
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled: workflowId !== "",
-    staleTime: 10_000,
-    // Other sessions and automations can start runs while this page stays open.
-    refetchInterval: 10_000,
+    staleTime: RUNS_REFRESH_MS,
+    // Keep discovering out-of-band runs without polling settled histories at the active rate.
+    refetchInterval: (query) => runsRefreshInterval(query.state.data?.pages),
   });
 }
 
@@ -302,8 +333,8 @@ export function useWorkflowRunDescendants(workflowId: string, run: WorkflowRun, 
     initialPageParam: cursor,
     getNextPageParam: (page) => page.nextCursor,
     enabled: enabled && cursor !== null,
-    staleTime: 10_000,
-    // Loaded pages keep up with their runs, as the first page does.
-    refetchInterval: 10_000,
+    staleTime: RUNS_REFRESH_MS,
+    // The parent also reports activity beyond the loaded descendant pages.
+    refetchInterval: (query) => runsRefreshInterval(query.state.data?.pages, run),
   });
 }
