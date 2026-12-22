@@ -22,6 +22,7 @@ from omnigent.db.db_models import (
     SqlPreference,
     SqlProject,
     SqlProjectShare,
+    SqlSessionPermission,
     SqlUser,
     current_workspace_id,
 )
@@ -40,7 +41,13 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_LOCAL,
+    UnifiedAuthProvider,
+)
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
@@ -1182,10 +1189,32 @@ def test_bounded_session_reads_restore_the_default_policy(db_uri: str, owner_sta
                     finally:
                         delivery.close()
                 raise RuntimeError("End operation")
+        # Past the bounded read's grant limit, only the default read still answers.
+        # The readers sort before the owner, so only ranking picks the owner's grant.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(
+                sa.insert(SqlSessionPermission),
+                [
+                    {
+                        "workspace_id": current_workspace_id(),
+                        "conversation_id": root.id,
+                        "user_id": f"a-reader-{i:03}@example.test",
+                        "level": LEVEL_READ,
+                    }
+                    for i in range(100)
+                ],
+            )
+        assert conversations.get_session_owner_bounded(root.id).complete is False
+        if owner_state != "deleted-owner":
+            assert conversations.get_session_owner(root.id) == OWNER
         with recorded_statements(db_uri) as statements:
             complete = factory.session_conversation(child.id)
             assert complete is not None and complete.labels["unrelated"] == "full read"
             assert factory.owner_of_session(complete) == expected_owner
-        assert any("ORDER BY session_permissions.level DESC" in query for query in statements)
+        # Only the default read takes each grantee's account generation.
+        assert any(
+            "FROM session_permissions" in query and "users.account_generation" in query
+            for query in statements
+        )
     finally:
         factory.close()

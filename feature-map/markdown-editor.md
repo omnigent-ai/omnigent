@@ -194,10 +194,13 @@ These runs do not cover every Markdown shape or establish the limits for every m
   caret mapping are covered by component tests
   (`MarkdownRichTextViewer.integration.test.tsx`,
   `MonacoCodeEditor.autosave.test.tsx`, `TipTapEditorHelpers.test.ts`).
-- `commenter`, `review`:
+- `commenter`, `review`: no browser run opens Markdown as a Commenter.
   `tests/e2e_ui/collaboration/test_comment_permission_level.py::test_commenter_can_review_but_not_drive_the_agent`
   comments as a Commenter, then edits and deletes only that comment, on a code
-  file. The Markdown viewer applies the same edit and comment permission checks.
+  file. For Markdown, `web/src/shell/MarkdownCommentPlugin.test.tsx` offers Add
+  comment on a selection only when the viewer can comment. Manually open a
+  Markdown file as a Commenter: it stays read-only and never saves, and selected
+  text takes a comment that you can then edit and delete.
 - `files`, `review`:
   `tests/e2e_ui/comments/test_markdown_editor_comments.py::test_markdown_rich_text_editor_add_comment`
   submits a comment and checks its stored anchor. The heading variant is
