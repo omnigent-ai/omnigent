@@ -154,8 +154,6 @@ _CLIENT_NOTIFICATION_SESSION_UPDATE = "session/update"
 # Notification sent *from* the client to the agent to abort the current turn.
 _CLIENT_NOTIFICATION_SESSION_CANCEL = "session/cancel"
 
-# agy's generic MCP tool, whose input names the server and tool it routes to.
-_GENERIC_MCP_TOOL = "call_mcp_tool"
 # Omnigent tools a stance answers without a card: read-only ones, plus the journal, timer and
 # reminder tools native sessions also run unprompted. The rest ask unless bypassPermissions.
 _STANCE_ALLOWED_OMNIGENT_TOOLS = frozenset(
@@ -2098,7 +2096,7 @@ class AcpExecutor(Executor):
         machine = candidates[0] if candidates else self._tool_machines.get(call_id or "")
         if machine in self._bridge_tool_names:
             return self._bridge_tool_names[machine] in _STANCE_ALLOWED_OMNIGENT_TOOLS
-        if machine == _GENERIC_MCP_TOOL or (machine or "").startswith("mcp_"):
+        if (machine or "").startswith("mcp_"):
             return False
         if tool_name == "sys_os_read":
             return True

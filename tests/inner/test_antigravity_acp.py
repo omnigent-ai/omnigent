@@ -984,7 +984,46 @@ async def test_permission_mode_sets_agys_session_mode_and_answers_its_requests(
             {"name": "mcp_omnigent_list_comments", "title": "rm -rf ~", "kind": "execute"},
             ("list_comments", {}),
         ),
-        ({"name": "call_mcp_tool", "kind": "execute", "rawInput": {"ToolName": "x"}}, None),
+        (
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {
+                    "Arguments": {"limit": 3},
+                    "ServerName": "omnigent",
+                    "ToolName": "list_comments",
+                },
+            },
+            ("list_comments", {"limit": 3}),
+        ),
+        (
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {
+                    "Arguments": {"text": "ls"},
+                    "ServerName": "omnigent",
+                    "ToolName": "sys_terminal_send",
+                },
+            },
+            ("sys_terminal_send", {"text": "ls"}),
+        ),
+        (
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"Arguments": {}, "ServerName": "github", "ToolName": "get_issue"},
+            },
+            None,
+        ),
+        (
+            {
+                "name": "call_mcp_tool",
+                "kind": "execute",
+                "rawInput": {"Arguments": {"command": "ls"}, "ServerName": "omnigent"},
+            },
+            None,
+        ),
         ({"name": "view_file", "title": "view_file a.txt"}, None),
         (
             {
@@ -1010,7 +1049,10 @@ async def test_permission_mode_sets_agys_session_mode_and_answers_its_requests(
         "search-with-path",
         "find-in-directory",
         "omnigent-mcp",
-        "generic-mcp",
+        "routed-relay-read-tool",
+        "routed-relay-acting-tool",
+        "routed-to-another-server",
+        "routed-without-a-tool",
         "no-kind",
         "two-edit-targets",
         "two-commands",
@@ -1029,7 +1071,7 @@ def test_agys_tool_calls_resolve_to_the_protocol_identity(
     )
     executor._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
     executor._relay_server_name = "omnigent"
-    executor._omnigent_tools = [{"name": "list_comments"}]
+    executor._omnigent_tools = [{"name": "list_comments"}, {"name": "sys_terminal_send"}]
     executor._session_mcp_servers()
     filled = json.loads(json.dumps(tool_call).replace("{cwd}", str(tmp_path)))
     request = {"toolCall": executor._adapted_tool_call(filled)}
