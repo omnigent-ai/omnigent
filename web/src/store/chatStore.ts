@@ -251,6 +251,7 @@ import {
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 import {
   isClaudeAgentMessageContent,
+  isClaudeInjectedContextContent,
   isSystemUserContent,
   taskNotificationMarkerContent,
   withoutAttachedMarkers,
@@ -11531,9 +11532,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Hidden meta inputs stay hidden — except a background-task wake,
       // which `userContentFromEvent` re-labels as a system marker.
       if (event.isMeta === true && userContentFromEvent(event) === null) return;
+      const consumedContent = userContentFromEvent(event) ?? [];
+      // A drained web send still promotes its optimistic bubble.
       if (
-        !isHumanAuthoredInput(event) &&
-        isClaudeAgentMessageContent(userContentFromEvent(event) ?? [])
+        (!isHumanAuthoredInput(event) && isClaudeAgentMessageContent(consumedContent)) ||
+        (!event.clearedPendingId && isClaudeInjectedContextContent(consumedContent))
       ) {
         return;
       }

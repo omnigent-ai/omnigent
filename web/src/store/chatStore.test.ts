@@ -3251,6 +3251,34 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       );
     });
 
+    it.each([{}, { createdBy: "alice@example.com" }, { userAuthored: true }])(
+      "keeps Claude's injected instructions out of the transcript and queue: %j",
+      (authorship) => {
+        const pending = [
+          { tempId: "queued", content: [{ type: "input_text" as const, text: "Still queued" }] },
+        ];
+        useChatStore.setState({ blocks: [], pendingUserMessages: pending });
+        handleSessionEvent({
+          type: "session_input_consumed",
+          itemId: "msg_context",
+          itemType: "message",
+          ...authorship,
+          data: {
+            role: "user",
+            content: [
+              {
+                type: "input_text",
+                text: "<system-reminder>\nCodebase and user instructions are shown below.\n</system-reminder>",
+              },
+            ],
+            user_authored: "userAuthored" in authorship,
+          },
+        });
+        expect(useChatStore.getState().pendingUserMessages).toEqual(pending);
+        expect(useChatStore.getState().blocks).toEqual([]);
+      },
+    );
+
     it.each([false, true])(
       "keeps unrelated input queued with named acknowledgement = %s",
       (named) => {
