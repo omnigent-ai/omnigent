@@ -934,6 +934,8 @@ class FeatureFlags:
 DeploymentGate = bool | Callable[[], bool]
 HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
+
+
 CHROME_BROWSER_PROFILE_SETUP_GATE = "chrome_browser_profile_setup"
 
 

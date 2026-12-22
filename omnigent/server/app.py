@@ -2748,10 +2748,11 @@ def create_app(
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
     :param ticket_writes: Optional project-plane writer for agent ticket actions.
     :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
-    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
-        invoked in a worker thread per request and per host connection. The callable
-        should return promptly. Errors disable the deployment setting. GET/PUT use the
-        current gate, while connected hosts retain their connection's setting until
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate.
+        A callable runs in a worker thread per request and per capable host connection.
+        It must be thread-safe and holds a shared worker thread while it runs.
+        Errors disable the deployment setting. GET/PUT use the current gate, while
+        connected hosts retain their connection's setting until
         reconnecting; after a flip, the reported deployment setting and save restriction
         can differ from what a host applies.
     :param import_save_concurrency: Saves one local-session import runs at once, a value or
