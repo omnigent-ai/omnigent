@@ -44,6 +44,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { focusedBrowserView, supportsDesktopCommands } from "@/lib/nativeBridge";
 import {
   type DefaultWorkspaceTab,
@@ -196,6 +197,33 @@ export function WorkspaceTabTooltip({
         <span>{label}</span>
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+export const CLOSE_RIGHT_PANEL_LABEL = "Close right panel";
+
+/** The panel's top-right X. It may hide when narrow; the header toggle beside Share also closes. */
+export function WorkspacePanelCloseButton({
+  onClose,
+  className,
+}: {
+  onClose: () => void;
+  className?: string;
+}) {
+  return (
+    <WorkspaceTabTooltip label={CLOSE_RIGHT_PANEL_LABEL} shortcut={shortcutKeys("sidebar.right")}>
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label={CLOSE_RIGHT_PANEL_LABEL}
+        aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
+        onClick={onClose}
+        size="icon-xs"
+        className={cn("flex size-6 text-muted-foreground hover:text-foreground", className)}
+      >
+        <XIcon className="size-4" />
+      </Button>
+    </WorkspaceTabTooltip>
   );
 }
 
@@ -2969,6 +2997,7 @@ function WorkspacePanelImpl({
                 </Button>
               </WorkspaceTabTooltip>
             )}
+            {onHide && !spaceFullScreen && <WorkspacePanelCloseButton onClose={onHide} />}
           </div>
         </div>
         {/* Single content slot: an open shell or file tab, else the selected tab's view. */}

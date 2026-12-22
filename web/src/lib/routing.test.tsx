@@ -288,6 +288,9 @@ describe("local query replacement", () => {
           <button type="button" onClick={() => replaceSearch(new URLSearchParams({ o: "123" }))}>
             Consume prompt
           </button>
+          <button type="button" onClick={() => replaceSearch(location.search, { noted: true })}>
+            Note state
+          </button>
           <button type="button" onClick={() => navigate(-1)}>
             Back
           </button>
@@ -317,6 +320,13 @@ describe("local query replacement", () => {
       search: "?o=123",
       hash: "#composer",
       state: { context: "retained" },
+    });
+    // A given state replaces the entry's, again without host navigation.
+    fireEvent.click(screen.getByRole("button", { name: "Note state" }));
+    expect(JSON.parse(view.getByRole("status").textContent!)).toMatchObject({
+      search: "?o=123",
+      hash: "#composer",
+      state: { noted: true },
     });
     expect(hostNavigate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));

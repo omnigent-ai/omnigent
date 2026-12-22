@@ -502,26 +502,27 @@ describe("the panel's placement", () => {
   });
 });
 
-describe("the strip's Collapse right panel button", () => {
-  const collapse = () => screen.getByRole("button", { name: "Collapse right panel", hidden: true });
+describe("the strip's Close right panel button", () => {
+  const close = () => screen.getByRole("button", { name: "Close right panel", hidden: true });
 
-  it("shows the collapse-right icon, stays in a narrow strip and hides the sidebar", () => {
+  // The header's toggle beside Share collapses the panel; the corner holds a distinct X.
+  it("closes the sidebar from an X after Full screen, not a Collapse", () => {
     const onHide = vi.fn();
     renderPanels([{ conversationId: "conv_a", open: true, onHide }]);
-    expect(collapse().querySelector(".lucide-panel-right-close")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-x")).toBeNull();
-    // The header hides its own toggle while this sidebar is open, so this one never folds away.
-    expect(collapse().className).not.toContain("@max-[240px]/rail:hidden");
-    fireEvent.click(collapse());
+    expect(close().querySelector(".lucide-x")).not.toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Collapse right panel", hidden: true }),
+    ).not.toBeInTheDocument();
+    // The X's tooltip wrapper sits in the strip's trailing controls, which end Full screen, X.
+    const controls = within(close().parentElement!.parentElement!).getAllByRole("button", {
+      hidden: true,
+    });
+    expect(controls.slice(-2)).toEqual([
+      screen.getByRole("button", { name: "Full screen", hidden: true }),
+      close(),
+    ]);
+    fireEvent.click(close());
     expect(onHide).toHaveBeenCalledTimes(1);
-  });
-
-  it("without the wide strip, keeps its X and leaves a narrow strip to the header's toggle", () => {
-    wideStrip.layout = false;
-    renderPanels([{ conversationId: "conv_a", open: true, onHide: vi.fn() }]);
-    expect(collapse().querySelector(".lucide-x")).not.toBeNull();
-    expect(collapse().querySelector(".lucide-panel-right-close")).toBeNull();
-    expect(collapse().className).toContain("@max-[240px]/rail:hidden");
   });
 });
 
@@ -715,6 +716,42 @@ describe("a changed file's own Diffs tab", () => {
 });
 
 describe("WorkspaceTabsPanel diff links", () => {
+  it("opens a review's comment selection in the file tab, at its lines", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const request = {
+      id: "selection-1",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
+    );
+    expect(placeViews.latest.get("files:src/app.ts")?.position).toEqual({ line: 1 });
+  });
+
+  it("does not offer review comments to a read-only viewer", async () => {
+    const sessionId = "s-review-comment-read-only";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_READ }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")).toBeDefined());
+    expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeUndefined();
+  });
+
   it("opens a diff link's cited lines in the review, replacing an earlier citation", async () => {
     const sessionId = "s-diff-link";
     renderPanels([{ conversationId: sessionId }]);

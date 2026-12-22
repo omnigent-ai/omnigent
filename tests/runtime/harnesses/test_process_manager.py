@@ -349,6 +349,37 @@ async def _ping_health(client) -> None:  # type: ignore[no-untyped-def]
     assert response.json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize(
+    ("mode", "preapproved"),
+    [(None, True), ("bypassPermissions", True), ("plan", False), ("unknown", False)],
+)
+async def test_registered_sdk_mode_uses_the_spawn_environment(
+    manager: HarnessProcessManager,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+    preapproved: bool,
+) -> None:
+    # The lightweight worker exercises the real launcher without starting a model session.
+    monkeypatch.setitem(_HARNESS_MODULES, "claude-sdk", _TEST_HARNESS_MODULE)
+    key = "HARNESS_CLAUDE_SDK_PERMISSION_MODE"
+    monkeypatch.delenv(key, raising=False)
+    if mode == "plan":
+        monkeypatch.setenv(key, mode)
+    await manager.start()
+    try:
+        env = {key: mode} if mode and mode != "plan" else {}
+        client = await manager.get_client("conv_sdk", "claude-sdk", env=env)
+        monkeypatch.setenv(key, "default" if preapproved else "auto")
+        assert manager.claude_sdk_preapproved("conv_sdk", client) is preapproved
+        await manager.release("conv_sdk")
+        assert not manager.claude_sdk_preapproved("conv_sdk", client)
+        replacement = await manager.get_client("conv_sdk", "claude-sdk", env={key: "auto"})
+        assert manager.claude_sdk_preapproved("conv_sdk", replacement)
+        assert not manager.claude_sdk_preapproved("conv_sdk", client)
+    finally:
+        await manager.shutdown()
+
+
 @pytest.mark.parametrize("removed_directory", [None, "instance", "root"])
 async def test_get_client_spawns_and_serves(
     manager: HarnessProcessManager,

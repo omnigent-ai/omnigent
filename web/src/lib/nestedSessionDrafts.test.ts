@@ -55,10 +55,10 @@ describe("nested draft sidebar rows", () => {
       pinned_at: "50",
     });
     expect(withNestedSessionDrafts([row], drafts(client))[1].family?.pinned).toBe(false);
-    const projectSource = { ...row, labels: { omni_project: "Old project" } };
+    const projectSource = { ...row, project_id: "project", labels: {} };
     const optimistic = { ...row, id: "temp:nested", labels: {}, project_id: undefined };
     expect(withNestedSessionDrafts([projectSource, optimistic], drafts(client))[1]).toMatchObject({
-      labels: { omni_project: "Old project" },
+      labels: {},
       project_id: "project",
     });
     updateNestedSessionDraft(client, "temp:nested");
@@ -74,7 +74,7 @@ describe("nested draft sidebar rows", () => {
     updateNestedSessionDraft(client, "temp:nested", "created");
     expect(
       withNestedSessionDrafts([projectSource, { ...optimistic, id: "created" }], drafts(client))[1],
-    ).toMatchObject({ labels: { omni_project: "Old project" }, project_id: "project" });
+    ).toMatchObject({ labels: {}, project_id: "project" });
     const pushed = {
       ...row,
       id: "created",
@@ -86,7 +86,7 @@ describe("nested draft sidebar rows", () => {
       project_id: null,
     };
     const rows = withNestedSessionDrafts(
-      [{ ...row, labels: { omni_project: "Old project" } }, { ...row, id: "temp:nested" }, pushed],
+      [{ ...row, project_id: "project", labels: {} }, { ...row, id: "temp:nested" }, pushed],
       drafts(client),
     );
     expect(rows.map((item) => item.id)).toEqual(["parent", "created"]);
