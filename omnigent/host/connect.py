@@ -1010,6 +1010,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Non-secret switches for runner downloads, read by the runner: "0"
+        # turns off the policy mask check, "1" restores path-based opens.
+        "OMNIGENT_DOWNLOAD_MASK_CHECK",
+        "OMNIGENT_DOWNLOAD_PATH_OPEN",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
