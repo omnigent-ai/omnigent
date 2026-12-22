@@ -19,7 +19,7 @@ import {
   CodeBlockContent,
 } from "@/components/ai-elements/code-block";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -28,7 +28,7 @@ import { cn } from "@/lib/utils";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
-import { terminalSurfaceStyle } from "@/lib/terminalPalette";
+import { terminalSurfaceProps } from "@/lib/terminalPalette";
 import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { iconForTool } from "@/lib/toolIcon";
 import { mcpServerDisplayName } from "@/lib/mcpServerName";
@@ -51,7 +51,16 @@ import {
   toolErrorMessage,
 } from "@/lib/toolValue";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
-import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import { absoluteWorkspacePath } from "@/lib/composerContext";
+import {
+  useChatLinkWorkspacePaths,
+  useFileViewer,
+  useWorkspacePaths,
+} from "@/shell/FileViewerContext";
+import {
+  FilePathContextMenu,
+  useOutputFilePathMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
 import {
   DIFF_TONE_CLASS,
   CodePanel,
@@ -185,11 +194,13 @@ export function ToolCard({
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
   const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  const outputPathMenu = useOutputFilePathMenu();
   return (
     <Collapsible
       defaultOpen={false}
       onOpenChange={handleOpenChange}
       className="group not-prose w-full"
+      onContextMenu={outputPathMenu.onContextMenu}
     >
       <ToolTriggerRow
         title={title}
@@ -211,6 +222,7 @@ export function ToolCard({
           <DefaultToolBody call={call} duration={displayDuration} view={view} />
         </CollapsibleContent>
       )}
+      {outputPathMenu.menu}
     </Collapsible>
   );
 }
@@ -225,7 +237,8 @@ function DefaultToolBody({ call, duration, view }: ToolCardBodyProps) {
   if (shellCall === null || view?.Body !== undefined) {
     return <GenericToolBody call={call} duration={duration} view={view} />;
   }
-  const { cwd } = call.args;
+  const cwd =
+    typeof call.args.cwd === "string" && call.args.cwd.length > 0 ? call.args.cwd : call.args.Cwd;
   return (
     <ShellTerminalPanel
       command={shellCall.command}
@@ -650,9 +663,10 @@ function ToolTitleBody({
   displayPath: string | null;
   onBodyClick?: () => void;
 }) {
+  // Copies against the pending root too, like a chat link, while the environment loads.
+  const { root } = useChatLinkWorkspacePaths();
   if (title.isShellCommand === true) return <ShellCommandLine command={title.body} />;
-  if (!onBodyClick) return displayPath ?? title.body;
-  return (
+  const body = onBodyClick ? (
     // Use <span role="link"> instead of <button> to avoid nesting
     // interactive elements — CollapsibleTrigger already renders as
     // a <button>, and nested buttons are invalid HTML.
@@ -674,6 +688,20 @@ function ToolTitleBody({
     >
       <span className="mobile-app:truncate">{displayPath ?? title.body}</span>
     </span>
+  ) : (
+    <span>{displayPath ?? title.body}</span>
+  );
+  if (title.filePath === undefined) return body;
+  return (
+    <FilePathContextMenu
+      copyPath={
+        displayPath === null
+          ? title.filePath
+          : (absoluteWorkspacePath(displayPath, root) ?? displayPath)
+      }
+    >
+      {body}
+    </FilePathContextMenu>
   );
 }
 
@@ -724,7 +752,7 @@ function ShellTerminalPanel({
   const wrap = useCodeBlockWordWrap();
   const [showRaw, setShowRaw] = useState(false);
   const inputJson = useMemo(() => JSON.stringify(args, null, 2), [args]);
-  const terminalIsDark = useTerminalIsDark();
+  const { isDark: terminalIsDark, colors: terminalColors } = useTerminalSurfaceColors();
   const appIsDark = useResolvedThemeMode() === "dark";
   // The terminal theme setting can pin the scheme the app is not in; repaint
   // just this block then, and otherwise keep the app's own palette.
@@ -762,7 +790,9 @@ function ShellTerminalPanel({
         data-testid="shell-tool-terminal"
         data-terminal-theme={terminalIsDark ? "dark" : "light"}
         className="@container/shell"
-        style={pinnedScheme === undefined ? undefined : terminalSurfaceStyle(terminalIsDark)}
+        {...(pinnedScheme === undefined
+          ? {}
+          : terminalSurfaceProps(terminalColors, terminalIsDark))}
       >
         {cwd !== null && (
           // On a narrow card the folder takes its own line and the actions wrap below

@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from anyio._backends._asyncio import CancelScope
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
@@ -1237,6 +1238,56 @@ async def test_forwarder_backs_off_external_session_id_mirror_after_transient_fa
     assert 2 <= len(patch_times) <= 5, patch_times
     gaps = [later - earlier for earlier, later in itertools.pairwise(patch_times)]
     assert min(gaps) >= 0.25, gaps
+
+
+@pytest.mark.asyncio
+async def test_forwarder_stops_when_connect_races_with_external_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful TCP connection must not consume the forwarder's cancellation."""
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "SessionStart", "session_id": "claude-sid-cancel"},
+    )
+    server, thread, base_url, _ = _start_failing_patch_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_cancel",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0,
+        )
+    )
+    original_cancel = CancelScope.cancel
+    injected = False
+
+    def cancel(scope: CancelScope, *args: Any, **kwargs: Any) -> None:
+        nonlocal injected
+        original_cancel(scope, *args, **kwargs)
+        if not injected and scope._host_task is task and asyncio.current_task() is not task:
+            # AnyIO cancels the parent after a connection succeeds. Cancel it
+            # again before it resumes, so both requests share one exception.
+            injected = True
+            task.cancel()
+
+    monkeypatch.setattr(CancelScope, "cancel", cancel)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=1)
+        assert injected, "The connection did not reach its cancellation scope"
+        assert task in done, "The forwarder ignored its pending cancellation"
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
 
 
 @pytest.mark.asyncio

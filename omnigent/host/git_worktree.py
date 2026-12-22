@@ -13,9 +13,12 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+
+from omnigent.host.workspace_git.runner import is_object_name
 
 _logger = logging.getLogger(__name__)
 
@@ -112,7 +115,9 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
-def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+def _exec_git(
+    args: list[str], *, cwd: str, timeout: float, extra_env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Spawn one git command, killing it after ``timeout`` seconds.
 
     :param args: Git argv *after* ``git``, e.g. ``["rev-parse", "--show-toplevel"]``.
@@ -127,7 +132,7 @@ def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.Comple
         cwd=cwd,
         # Keep failure diagnostics stable for repository classification, and
         # fail a credential prompt at once instead of holding the create budget.
-        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"},
+        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -141,6 +146,7 @@ def _run_git(
     *,
     cwd: str,
     timeout: float | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command, returning the completed process.
 
@@ -166,7 +172,9 @@ def _run_git(
         if remaining < bound:
             bound, cut_by_deadline = remaining, True
     try:
-        return _exec_git(args, cwd=cwd, timeout=bound)
+        if extra_env is None:
+            return _exec_git(args, cwd=cwd, timeout=bound)
+        return _exec_git(args, cwd=cwd, timeout=bound, extra_env=extra_env)
     except FileNotFoundError as exc:
         raise WorktreeError("git is not installed on the host") from exc
     except subprocess.TimeoutExpired as exc:
@@ -307,12 +315,25 @@ class WorktreeInfo:
 
 def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, int]:
     """Return checked-out commit timestamps with one bounded local git call."""
-    unique_heads = list(dict.fromkeys(head for head in heads if head is not None))
+    unique_heads = list(
+        dict.fromkeys(head for head in heads if head is not None and is_object_name(head))
+    )
     if not unique_heads:
         return {}
     result = _run_git(
-        ["log", "--no-walk=unsorted", "--format=%H%x00%ct", *unique_heads, "--"],
+        [
+            "-c",
+            "protocol.allow=never",
+            "log",
+            "--no-walk=unsorted",
+            "--no-show-signature",
+            "--format=%H%x00%ct",
+            "--end-of-options",
+            *unique_heads,
+            "--",
+        ],
         cwd=repo_root,
+        extra_env={"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
     )
     if result.returncode != 0:
         return {}

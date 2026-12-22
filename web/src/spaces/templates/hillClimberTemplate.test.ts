@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   HILL_CLIMBER_CLIMBS_COLLECTION,
   HILL_CLIMBER_CLIMB_SCHEMA,
+  HILL_CLIMBER_GUIDE,
   HILL_CLIMBER_HTML,
   HILL_CLIMBER_REVISION,
   HILL_CLIMBER_TASK_SCHEMA,
@@ -119,6 +120,8 @@ function startClimber({
   ) => Promise<{ actionId: string }>;
 } = {}) {
   const { listeners, writes, pages, failing, collection: rawCollection } = recordingCollections();
+  /** Reads of the target that fail next, to exercise the confirming read. */
+  const failingReads = { count: 0 };
   const deletions: { collection: string; id: string }[] = [];
   const deleteOptions: (WriteOptions | undefined)[] = [];
   const deleted = new Set<string>();
@@ -148,7 +151,13 @@ function startClimber({
         replaceHook
           ? replaceHook(name, id, value, checkedReplace, options)
           : checkedReplace(id, value, options),
-      get: (id: string) => (deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id)),
+      get: (id: string) => {
+        if (name === "climbs" && failingReads.count > 0) {
+          failingReads.count -= 1;
+          return Promise.reject(new Error("read failed"));
+        }
+        return deleted.has(name + "/" + id) ? Promise.resolve(null) : inner.get(id);
+      },
       delete: async (id: string, options?: WriteOptions) => {
         deleteOptions.push(options);
         await checkVersion(id, options);
@@ -175,11 +184,15 @@ function startClimber({
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
     starts: 0,
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: {
@@ -197,7 +210,10 @@ function startClimber({
     sessions: {
       canList: true,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[]) => void,
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
         onError: (error: Error) => void,
       ) => {
         pendingInput.starts += 1;
@@ -210,6 +226,20 @@ function startClimber({
       showPendingInput: (sessionId: string, options: { anchor: Element }) => {
         pendingInput.shown.push({ sessionId, anchor: options.anchor });
         return Promise.resolve({ answered: true });
+      },
+      pendingInputChip: (
+        sessionId: string,
+        options?: { label?: string; onClose?: (r: { answered: boolean }) => void },
+      ) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.setAttribute("data-omnigent-pending-input-chip", "");
+        chip.textContent = options?.label ?? "Needs response";
+        chip.addEventListener("click", () => {
+          pendingInput.shown.push({ sessionId, anchor: chip });
+          options?.onClose?.({ answered: true });
+        });
+        return chip;
       },
     },
     agent: {
@@ -275,6 +305,9 @@ function startClimber({
         .filter((action) => watchOptions.at(-1)?.actionIds?.includes(action.id)),
     });
   return {
+    failReads: (count: number) => {
+      failingReads.count = count;
+    },
     load,
     writes,
     requests,
@@ -535,6 +568,8 @@ describe("hill climber template", () => {
       expect(plan).toBeDefined();
       expect(plan?.open).toBe(false);
       expect(plan?.contains(card())).toBe(false);
+      // The collapsed plan takes the plan card's heading style, as the open plan does.
+      expect(plan?.classList.contains("plan-card")).toBe(true);
       expect(card()?.nextElementSibling?.contains(plan ?? null)).toBe(true);
       expect(card()?.querySelector("button")).toBeNull();
     },
@@ -557,7 +592,9 @@ describe("hill climber template", () => {
     const { load, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: { ...PLANNED, stage } } });
-    await waitFor(() => expect(document.querySelector(".stepper")).not.toBeNull());
+    await waitFor(() => expect(document.querySelector("h2")?.textContent).toBe(PLANNED.title));
+    // The setup steps show until the climb starts.
+    expect(document.querySelector(".stepper") !== null).toBe(stage === "planned");
     expect(document.querySelector('section[aria-label="Conversation"]')).toBeNull();
   });
 
@@ -1963,6 +2000,15 @@ describe("hill climber template", () => {
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
 
     await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    // Clicking the SDK-provided Needs approval chip opens the session's answer UI directly.
+    const chip = byId("needs-t1").querySelector<HTMLButtonElement>(
+      "button[data-omnigent-pending-input-chip]",
+    );
+    expect(chip?.textContent).toBe("Needs approval");
+    chip?.click();
+    expect(pendingInput.shown).toEqual([{ sessionId: "w1", anchor: chip }]);
+    pendingInput.shown.length = 0;
+
     // Seeing which sessions wait starts on a click, where Omnigent asks the viewer.
     expect(pendingInput.starts).toBe(0);
     expect(button("Answer")).toBeUndefined();
@@ -1984,7 +2030,7 @@ describe("hill climber template", () => {
     expect(writes).toEqual([]);
   });
 
-  it("points to the task's session when Omnigent reports nothing waiting there", async () => {
+  it("shows an answered request as answered, once its session no longer waits", async () => {
     const { load, pendingInput, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
@@ -1993,13 +2039,105 @@ describe("hill climber template", () => {
     pendingInput.report(["w1"]);
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
 
-    // Answered elsewhere, or its runner ended: the report drops the session.
+    // Answered in the session: the report drops the session and names it as answered. The agent
+    // has not rewritten the task yet, so the space says so instead of asking again.
+    pendingInput.report([], ["w1"]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    expect(document.getElementById("needs-t1")).toBeNull();
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+    expect(button("Answer")).toBeUndefined();
+  });
+
+  it("counts a running task whose session asks, and answers it in that session", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    // t2 keeps the panel, and its Show what to answer button, on the page.
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "running", session_id: "w1" },
+        t2: { ...WAITING_TASK, title: "Ask about the target", status: "needs_input" },
+      },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report(["w1"]);
+    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
+    expect(document.body.textContent).toContain("Waiting on you (2)");
+    // Answered in the session; the agent has not touched the running record.
+    pendingInput.report([], ["w1"]);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+  });
+
+  it("keeps the task's own record in charge until Omnigent has reported its waiting sessions", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    // Omnigent has not reported yet, so an empty list says nothing about the session.
+    expect(pendingInput.starts).toBe(1);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    expect(button("Answer")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
+  });
+
+  it("shows the answered label only until the task's record changes", async () => {
+    const { load, pendingInput, collection, listeners, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report(["w1"]);
+    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
+    pendingInput.report([], ["w1"]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    // The agent rewrites the task: its record now says what it does next.
+    await collection("tasks").replace("t1", {
+      ...WAITING_TASK,
+      session_id: "w1",
+      status: "running",
+      ask: undefined,
+    });
+    const rewritten = await collection("tasks").get("t1");
+    listeners.tasks?.({ status: "live", items: [rewritten], nextCursor: null } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).not.toContain("Answered · the agent is continuing"),
+    );
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+  });
+
+  it("keeps a waiting task visible via its record when its session was never observed waiting in the sidebar report", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "needs_input", session_id: "unloaded-session" },
+      },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    // An empty sidebar report does not drop an unobserved session or claim it was answered.
     pendingInput.report([]);
-    await waitFor(() => expect(document.getElementById("answer-t1")).toBeNull());
-    expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer");
-    expect([...byId("needs-t1").querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-      "Open session",
-    ]);
+    await waitFor(() =>
+      expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer"),
+    );
+    expect(document.body.textContent).toContain("Waiting on you (1)");
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
+    expect(document.getElementById("answer-t1")).toBeNull();
+    expect(
+      [...byId("needs-t1").querySelectorAll("button")].some(
+        (b) => b.textContent === "Open session",
+      ),
+    ).toBe(true);
   });
 
   it("answers in each session once the viewer does not let the space see their sessions", async () => {
@@ -2047,6 +2185,245 @@ describe("hill climber template", () => {
       "Also watch the error rate",
     );
     expect(writes).toHaveLength(0);
+  });
+});
+
+describe("hill climber failed actions", () => {
+  const EVALUATING = { title: PLANNED.title, stage: "evaluating", source: "suggested" };
+  const FAILED_EVALUATION = {
+    id: "a-eval",
+    action: "evaluate_climb",
+    status: "failed",
+    summary: "The benchmark script was not found.",
+    params: { climb_id: "c1" },
+    requestedAt: "2026-12-02T10:00:00Z",
+  };
+
+  it("says why an interrupted action stopped in words, and shows no text for other reasons", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    const interrupted = (reason: string) =>
+      page.actionWatches[0].listener({
+        status: "live",
+        items: [{ ...FAILED_EVALUATION, status: "interrupted", reason, summary: null }],
+      } as never);
+    interrupted("not_started");
+    await waitFor(() => expect(document.body.textContent).toContain("Didn't start"));
+    // The same action, only its reason changes: the page shows the new reason.
+    interrupted("runner_offline");
+    await waitFor(() => expect(document.body.textContent).toContain("Lost its session's host"));
+    expect(document.body.textContent).not.toContain("Didn't start");
+    // A reason outside the list, or an inherited property name, shows no text of its own.
+    interrupted("some_unlisted_reason");
+    await waitFor(() => expect(document.body.textContent).toContain("Ended: interrupted"));
+    expect(document.body.textContent).not.toContain("unlisted");
+    interrupted("constructor");
+    await waitFor(() => expect(document.body.textContent).not.toContain("Lost its session's host"));
+    expect(document.body.textContent).toContain("Ended: interrupted");
+    expect(document.body.textContent).not.toContain("function");
+  });
+
+  it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The benchmark script was not found."),
+    );
+    expect(document.body.textContent).toContain("Ended: failed");
+    // The page confirms the stop with a fresh read of the target before it offers recovery.
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    expect(document.body.textContent).not.toContain("The agent is evaluating");
+    // Another editor may be evaluating the same target: the page does not offer deletion here.
+    expect(button("Pick a different target")).toBeUndefined();
+    expect(page.deletions).toEqual([]);
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a saved verdict instead of offering retry when the action finishes before the target updates", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    // The verdict is saved, but this page has not received the record yet.
+    await page.collection("climbs").replace("c1", PLANNED);
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...FAILED_EVALUATION, status: "done", summary: "Plan drafted." }],
+    } as never);
+    await waitFor(() => expect(button("Go: start climbing")).toBeDefined());
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("did not finish");
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("hides recovery when a newer evaluation starts, and offers it again only once that one is confirmed", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    const newer = {
+      id: "a-eval-2",
+      action: "evaluate_climb",
+      params: { climb_id: "c1" },
+      requestedAt: "2026-12-02T10:05:00Z",
+    };
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...newer, status: "running" }],
+    } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeUndefined());
+    expect(document.body.textContent).toContain("Checking the metric");
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...newer, status: "done", summary: "No verdict." }],
+    } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined(), { timeout: 4000 });
+  });
+
+  it("keeps recovery unavailable until the confirming read succeeds", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.failReads(1);
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The benchmark script was not found."),
+    );
+    expect(button("Evaluate again")).toBeUndefined();
+    // The page retries the read on its own, and offers recovery once it succeeds.
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined(), { timeout: 4000 });
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("Evaluate again asks for a fresh evaluation of the same target", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    page.actionWatches[0].listener({ status: "live", items: [FAILED_EVALUATION] } as never);
+    await waitFor(() => expect(button("Evaluate again")).toBeDefined());
+    typeInto("#ctx-eval", "Use the staging bench");
+    button("Evaluate again")?.click();
+    await waitFor(() => expect(page.requests).toHaveLength(1));
+    expect(page.requests[0].action).toBe("evaluate_climb");
+    expect(page.requests[0].params).toMatchObject({
+      climb_id: "c1",
+      context: "Use the staging bench",
+    });
+  });
+
+  it("waits for the evaluation's status before offering retry or discard", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    // Progress has not loaded yet: the evaluation may still be running elsewhere.
+    await waitFor(() => expect(document.body.textContent).toContain("The agent is evaluating"));
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(button("Pick a different target")).toBeUndefined();
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [{ ...FAILED_EVALUATION, status: "running" }],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Checking the metric"));
+    expect(button("Evaluate again")).toBeUndefined();
+    expect(button("Pick a different target")).toBeUndefined();
+    expect(page.requests).toHaveLength(0);
+  });
+
+  it("shows a failed revision on the plan after a reload, and the plan stays ready for Go", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: PLANNED } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-rev",
+          action: "revise_plan",
+          status: "failed",
+          summary: "The revised plan could not be saved.",
+          params: { climb_id: "c1", feedback: "Shorter" },
+        },
+      ],
+    } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("The revised plan could not be saved."),
+    );
+    expect(button("Go: start climbing")?.disabled).toBe(false);
+  });
+
+  it("shows a failed pause in the climbing view", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: CLIMBING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+        },
+      ],
+    } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Pausing failed: the loop did not stop."),
+    );
+    expect(button("Pause")?.disabled).toBe(false);
+  });
+
+  it("drops a failed pause once a later request succeeds", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: CLIMBING } });
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:01:00Z",
+        },
+      ],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).toContain("Pausing failed"));
+    page.actionWatches[0].listener({
+      status: "live",
+      items: [
+        {
+          id: "a-ctl",
+          action: "control_climb",
+          status: "failed",
+          summary: "Pausing failed: the loop did not stop.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:01:00Z",
+        },
+        {
+          id: "a-ctl-2",
+          action: "control_climb",
+          status: "done",
+          summary: "Paused.",
+          params: { command: "pause" },
+          requestedAt: "2026-12-03T10:02:00Z",
+        },
+      ],
+    } as never);
+    await waitFor(() => expect(document.body.textContent).not.toContain("Pausing failed"));
+  });
+
+  it("tells the agent what to leave behind when an evaluation, revision or start fails", () => {
+    const guide = HILL_CLIMBER_GUIDE;
+    expect(guide).toContain("## When an action fails");
+    expect(guide).toMatch(/evaluate_climb`: restore the stage it had before/);
+    expect(guide).toMatch(/revise_plan`: leave the plan and its revision unchanged/);
+    expect(guide).toMatch(/start_climb`: if the loop was not started, leave stage `planned`/);
   });
 });
 
@@ -2167,7 +2544,9 @@ describe("hill climber revision", () => {
     expect(action("start_climb")).toMatch(/owner_space_id[^.]*this space/i);
     expect(action("control_climb")).toMatch(/owner_space_id[^.]*differs[^.]*adopt/i);
     expect(guide).toMatch(/owner_space_id[^.]*differs[^.]*copied/i);
-    expect(guide).toMatch(/clear `stall_timer_id` without calling sys_timer_cancel/i);
+    expect(guide).toMatch(
+      /omit `stall_timer_id` from the record without calling sys_timer_cancel/i,
+    );
     expect(guide).toMatch(/never message the source's loop/i);
     expect(guide).toMatch(
       /repair copied tasks with `if_version`[^.]*clear their source `session_id`/i,
@@ -2243,6 +2622,129 @@ describe("hill climber revision", () => {
         collection: HILL_CLIMBER_CLIMBS_COLLECTION,
         max: 1,
       }),
+    );
+  });
+});
+
+describe("hill climber page order and counts", () => {
+  it.each([
+    ["the climbing view", CLIMBING],
+    ["the plan step", PLANNED],
+  ])("tries the person's own idea before the agent's proposals in %s", async (_stage, climb) => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: climb },
+      hypotheses: {
+        h1: { climb_id: "c1", title: "Agent first", status: "proposed", source: "agent", order: 1 },
+        h2: {
+          climb_id: "c1",
+          title: "Agent second",
+          status: "proposed",
+          source: "agent",
+          order: 2,
+        },
+        h4: { climb_id: "c1", title: "Agent queued", status: "queued", source: "agent", order: 3 },
+        h3: {
+          climb_id: "c1",
+          title: "Your idea",
+          status: "proposed",
+          source: "user",
+          order: 1700000000000,
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-omnigent-ref="hypotheses/h3"]')).not.toBeNull(),
+    );
+    const upNext = [...document.querySelectorAll('[data-omnigent-ref^="hypotheses/"]')].map(
+      (element) => element.getAttribute("data-omnigent-ref"),
+    );
+    expect(upNext).toEqual(["hypotheses/h3", "hypotheses/h4", "hypotheses/h1", "hypotheses/h2"]);
+  });
+
+  it("counts open suggestions only and lists saved ones apart", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      suggestions: {
+        g1: { ...SUGGESTION, status: "open" },
+        g2: { ...SUGGESTION, title: "Restored suggestion", status: "saved" },
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Saved · 1"));
+    expect(document.body.textContent).toContain("Suggestions · 1");
+    expect(document.querySelector('[data-omnigent-ref="suggestions/g2"]')).not.toBeNull();
+  });
+
+  it("lists saved suggestions apart from open ones once a target exists", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: PLANNED },
+      suggestions: { g2: { ...SUGGESTION, title: "Restored suggestion", status: "saved" } },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Saved (1)"));
+    expect(document.body.textContent).toContain("Other suggestions from the scan (0)");
+    expect(document.body.textContent).toContain("Restored suggestion");
+  });
+
+  it("drops the setup steps and the scan's suggestions once the climb runs", async () => {
+    const { load, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, suggestions: { g1: SUGGESTION } });
+    await waitFor(() => expect(button("Pause")).toBeDefined());
+    expect(document.querySelector(".stepper")).toBeNull();
+    expect(document.body.textContent).not.toContain("Other suggestions from the scan");
+  });
+});
+
+describe("hill climber plan step ideas", () => {
+  it("shows the proposed ideas before Go, and adds the person's idea there", async () => {
+    const { load, writes, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: PLANNED },
+      hypotheses: {
+        h1: {
+          climb_id: "c1",
+          title: "Batch run lookups",
+          status: "proposed",
+          source: "agent",
+          order: 1,
+        },
+        h2: { climb_id: "c1", title: "Index runs", status: "proposed", source: "agent", order: 2 },
+      },
+    });
+
+    await waitFor(() => expect(document.body.textContent).toContain("Batch run lookups"));
+    expect(document.body.textContent).toContain("Index runs");
+    expect(button("Go: start climbing")).toBeDefined();
+    expect(document.querySelector('[data-omnigent-ref="hypotheses/h1"]')).not.toBeNull();
+
+    typeInto("#hyp-new", "Stream the JSON instead");
+    button("Add")?.click();
+    await waitFor(() =>
+      expect(writes.filter((write) => write.collection === "hypotheses")).toHaveLength(1),
+    );
+    expect(writes.find((write) => write.collection === "hypotheses")).toMatchObject({
+      op: "create",
+      value: {
+        climb_id: "c1",
+        title: "Stream the JSON instead",
+        status: "proposed",
+        source: "user",
+      },
+    });
+    await waitFor(() => expect(document.body.textContent).toContain("Stream the JSON instead"));
+    expect(document.querySelector("#hyp-new")).toHaveProperty("value", "");
+  });
+
+  it("keeps the person's ideas when the plan is revised, and says so in the revision action", () => {
+    const revise = HILL_CLIMBER_REVISION.actions?.find((action) => action.name === "revise_plan");
+    expect(revise?.description).toMatch(/keeping every `user` idea/);
+    expect(HILL_CLIMBER_GUIDE).toMatch(
+      /3\. `planned`: the page shows the plan with the proposed hypotheses/,
     );
   });
 });

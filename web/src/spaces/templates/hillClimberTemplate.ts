@@ -265,6 +265,8 @@ pre { background: var(--surface-2); padding: 8px; border-radius: 6px; overflow: 
 pre code { background: none; padding: 0; }
 .topbar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--border); }
 .topbar .spacer { flex: 1; }
+.topbar h1, .needs-pill { white-space: nowrap; }
+@media (max-width: 640px) { .topbar { flex-wrap: wrap; } }
 .crumb { color: var(--text-2); font-size: 13px; max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conn { font-size: 12px; color: var(--muted); }
 main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
@@ -297,7 +299,7 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .sugg.tried { opacity: 0.85; }
 .group-title { margin: 22px 0 10px; font-size: 13px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em; }
 .stepper { display: flex; gap: 0; margin: 12px 0 16px; }
-.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--text-2); font-size: 13px; }
 .step.done { border-color: var(--accent); color: var(--text-2); }
 .step.current { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .step.failed { border-color: var(--crit); color: var(--crit-ink); font-weight: 600; }
@@ -317,7 +319,8 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; }
 .md > *:last-child { margin-bottom: 0; }
 .md ul, .md ol { margin: 0 0 8px; padding-left: 20px; }
-.md h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
+/* Plan headings, from markdown and from labels, share the markdown heading style. */
+.md h4, .plan-card h4 { text-transform: none; letter-spacing: 0; font-size: 14px; color: var(--text); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 14px; }
 .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; }
 .tile .label { font-size: 12px; color: var(--muted); }
@@ -613,7 +616,7 @@ const PAGE_SCRIPT = `
     }, { intervalMs: POLL_INTERVAL_MS[name], limit: 100, walkEveryMs: WALK_EVERY_MS, walkDelayMs: index * WALK_STAGGER_MS });
   });
 
-  const { act, openAction, lastTracked, reconcileUnresolved } = createActionTools({
+  const { act, openAction, lastTracked, latestAction, reconcileUnresolved } = createActionTools({
     client, actions, tracked, recent, busy, unresolved, unresolvedTargets, unresolvedRequests, errs, scheduleRender,
     isDisabled: () => ui.demo || ui.preview, hideProgress: () => ui.demo, isProtected: (key) => ["eval", "rev", "go"].includes(key), blockedKey: "reset", openStatuses: OPEN,
     retryBlockedReason: preStartRetryBlock,
@@ -646,7 +649,8 @@ const PAGE_SCRIPT = `
     const original = binding || (errs.get(key) && errs.get(key).binding);
     if (original && !samePreStartBinding(key, original, c)) return "This request belongs to a different target or plan.";
     if (c && unresolvedTargets.has(key) && unresolvedTargets.get(key) !== c.id) return "This request belongs to a different target.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+    if (key === "eval" && c && c.value.stage === "evaluating" && !evaluationStopped(c)) return "The evaluation is still running, or its status is not known yet.";
     const evaluationRecovery = key === "eval" && unresolved.has(key) && c && c.value.stage === "planned";
     if (!c || (!allowed.includes(c.value.stage) && !evaluationRecovery)) return "The climb has moved past this step.";
     const names = { eval: "evaluate_climb", rev: "revise_plan", go: "start_climb" };
@@ -759,7 +763,7 @@ const PAGE_SCRIPT = `
     }
     const ok = a.status === "done";
     return h("div", { class: "stack" },
-      h("div", { class: "row small-text " + (ok ? "sub" : "error") }, ok ? "✓ Finished" : "Ended: " + a.status.replace(/_/g, " ")),
+      h("div", { class: "row small-text " + (ok ? "sub" : "error") }, ok ? "✓ Finished" : actionEndedText(a)),
       a.summary ? md(a.summary, "small-text") : null);
   }
   function detailsBox(id, title, body, cls) {
@@ -780,7 +784,7 @@ const PAGE_SCRIPT = `
   const primaryOf = (c) => { const all = mine("series", c); return all.find((s) => s.value.role === "primary") || all[0] || null; };
   // A waiting task's session asks the person; Answer shows that session's own question there.
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
-  const waiting = (t) => NEEDS.includes(t.value.status);
+  const waiting = (t) => pendingInput.taskWaits(t, NEEDS.includes(t.value.status));
   const waitingTasks = (c) => mine("tasks", c).filter(waiting).sort((a, b) => NEEDS.indexOf(a.value.status) - NEEDS.indexOf(b.value.status));
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs: (task, title) => refAttrs("tasks", task, title), badge, TASK, NEEDS, md, errLine,
     getTasks: (c) => mine("tasks", c), getRelated: (t) => t.value.hypothesis_id && store.hypotheses.get(t.value.hypothesis_id),
@@ -948,15 +952,19 @@ const PAGE_SCRIPT = `
     });
   }
   function suggestionsSection() {
+    // Saved suggestions are restored from a discarded target; the guide does not count them as open.
     const all = [...store.suggestions.values()];
-    const open = all.filter((s) => ["open", "saved"].includes(s.value.status || "open")).sort(byCreated);
+    const open = all.filter((s) => (s.value.status || "open") === "open").sort(byCreated);
     const tried = all.filter((s) => s.value.status === "not_feasible").sort(byCreated);
     const picked = all.filter((s) => s.value.status === "picked").sort(byCreated);
+    const saved = all.filter((s) => s.value.status === "saved").sort(byCreated);
     const dismissed = all.filter((s) => s.value.status === "dismissed").length;
-    if (!open.length && !tried.length && !picked.length) return dismissed ? h("p", { class: "muted small-text", style: "margin-top:14px" }, dismissed + " dismissed suggestion" + (dismissed === 1 ? "" : "s") + ". Scan again for more.") : null;
+    if (!open.length && !tried.length && !picked.length && !saved.length) return dismissed ? h("p", { class: "muted small-text", style: "margin-top:14px" }, dismissed + " dismissed suggestion" + (dismissed === 1 ? "" : "s") + ". Scan again for more.") : null;
     return [
-      h("div", { class: "group-title" }, "Suggestions · " + (open.length + tried.length + picked.length)),
-      h("div", { class: "sugg-list" }, open.concat(tried, picked).map(suggestionCard)),
+      open.length || tried.length || picked.length ? h("div", { class: "group-title" }, "Suggestions · " + (open.length + tried.length + picked.length)) : null,
+      open.length || tried.length || picked.length ? h("div", { class: "sugg-list" }, open.concat(tried, picked).map(suggestionCard)) : null,
+      saved.length ? h("div", { class: "group-title" }, "Saved · " + saved.length) : null,
+      saved.length ? h("div", { class: "sugg-list" }, saved.map(suggestionCard)) : null,
     ];
   }
   async function hasClimb() {
@@ -999,12 +1007,16 @@ const PAGE_SCRIPT = `
   }
   function otherSuggestions() {
     if (ui.demo) return null;
-    const rest = [...store.suggestions.values()].filter((s) => ["open", "saved"].includes(s.value.status || "open")).sort(byCreated);
-    if (!rest.length) return null;
+    const all = [...store.suggestions.values()];
+    const rest = all.filter((s) => (s.value.status || "open") === "open").sort(byCreated);
+    const saved = all.filter((s) => s.value.status === "saved").sort(byCreated);
+    if (!rest.length && !saved.length) return null;
+    const listed = (items) => items.map((s) => h("div", Object.assign({ class: "item" }, refAttrs("suggestions", s, s.value.title)),
+      h("div", { class: "t" }, s.value.title), s.value.description ? inlineMd(s.value.description, "sub small-text") : null));
     return h("div", { style: "margin-top:14px" }, detailsBox("others", "Other suggestions from the scan (" + rest.length + ")", [
       h("p", { class: "sub small-text" }, "This Hill climber works on one target. To climb one of these, create another Hill climber from the template and enter it there as your own target."),
-      rest.map((s) => h("div", Object.assign({ class: "item" }, refAttrs("suggestions", s, s.value.title)),
-        h("div", { class: "t" }, s.value.title), s.value.description ? inlineMd(s.value.description, "sub small-text") : null)),
+      listed(rest),
+      saved.length ? [h("h4", {}, "Saved (" + saved.length + ")"), listed(saved)] : null,
     ]));
   }
 
@@ -1019,9 +1031,9 @@ const PAGE_SCRIPT = `
           v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null),
         h("h2", { style: "margin-top:6px" }, v.title),
         v.description ? md(v.description, "sub") : null),
-      stepper(v.stage),
+      climbing ? null : stepper(v.stage),
       climbing ? renderClimbing(c) : renderPre(c),
-      otherSuggestions(),
+      climbing ? null : otherSuggestions(),
     ];
   }
   function evidenceCard(v) {
@@ -1115,12 +1127,43 @@ const PAGE_SCRIPT = `
       }
     });
   }
+  // An action's target: the one climb record, or none recorded in its request.
+  const forClimb = (c) => (a) => !a.params || !a.params.climb_id || a.params.climb_id === c.id;
+  // Stopped only when this page's newest evaluation has finished AND a read of the target started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
+  function evaluationStopped(c) {
+    const last = latestAction(["evaluate_climb"], forClimb(c));
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = c.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.climbs.get(c.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("climbs", fresh); }
+        scheduleRender();
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
+    }
+    return stopChecks.get(key) === "stopped";
+  }
+  // A completed evaluation without a verdict can be requested again.
+  function evaluationStalledCard(c) {
+    const ctxId = "ctx-eval";
+    const again = () => act("eval", "evaluate_climb", (drafts[ctxId] || "").trim() ? { climb_id: c.id, context: drafts[ctxId].trim() } : { climb_id: c.id }, undefined, undefined, false, preStartBinding("eval", c));
+    return h("div", { class: "card stack attn-soft" },
+      h("h3", {}, "The evaluation did not finish"),
+      h("p", { class: "sub small-text" }, "No check is running, and this target has no verdict yet. Evaluate again, with anything the agent missed."),
+      field(ctxId, { multiline: true, rows: 2, placeholder: "Anything it should know? Dashboards, commands, constraints (optional)", "data-omnigent-requires": "action" }),
+      h("div", { class: "row" },
+        h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: again }, busy.has("eval") ? "Requesting…" : "Evaluate again")),
+      errLine("reset"));
+  }
   function renderPre(c) {
     const v = c.value, out = [];
     const working = workingAction();
-    const last = lastTracked("evaluate_climb", "revise_plan", "start_climb");
+    // The newest outcome, from the ledger too, so a failure stays visible after a reload.
+    const last = latestAction(["evaluate_climb", "revise_plan", "start_climb"], forClimb(c));
     if (working) out.push(h("div", { class: "card" }, actionStatus(working[0], { open: working[1] })));
-    else if (v.stage === "evaluating") out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     else if (last && last.status !== "done") out.push(h("div", { class: "card" }, actionStatus(last)));
     out.push(errLine("eval"), errLine("rev"), errLine("go"));
     const needs = waitingTasks(c);
@@ -1137,6 +1180,11 @@ const PAGE_SCRIPT = `
           h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: busy.has("eval") || busy.has("reset") || unresolved.size > 0, onclick: go }, busy.has("eval") ? "Requesting…" : "Evaluate feasibility"),
           changeTargetControl(c)),
         errLine("reset")));
+    }
+    // A receipt that is still unresolved may mean the agent is evaluating, so only a settled stop is stalled.
+    if (v.stage === "evaluating" && !working) {
+      if (!unresolved.size && !busy.has("eval") && evaluationStopped(c)) out.push(evaluationStalledCard(c));
+      else out.push(h("div", { class: "card row sub" }, h("span", { class: "spinner" }), "The agent is evaluating this target…"));
     }
     out.push(evidenceCard(v));
 
@@ -1157,9 +1205,10 @@ const PAGE_SCRIPT = `
         if (text) params.note = text;
         await act("go", "start_climb", params, undefined, () => addFeedback(c, text || "Go", "go", fbId), false, preStartBinding("go", c));
       };
-      out.push(h("div", { class: "card" + (working ? "" : " attn-soft attn-target") },
+      out.push(h("div", { class: "card plan-card" + (working ? "" : " attn-soft attn-target") },
         h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : "")), working || unresolved.size ? null : badge("Waiting for your go", "warn")),
         planBody(v),
+        planIdeas(c),
         h("h4", {}, "Your call"),
         field(fbId, { multiline: true, rows: 3, placeholder: "Feedback on the plan: change the target value, budget, environment, hypotheses… (or leave empty and press Go)", "data-omnigent-requires": "action" }),
         h("div", { class: "row", style: "margin-top:8px" },
@@ -1204,8 +1253,10 @@ const PAGE_SCRIPT = `
       ? confirm("Stop the climb and wrap up?", "Stop", () => control("stop"), ctlBusy)
       : h("button", { type: "button", class: "danger", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => { ui.confirm = "stop"; scheduleRender(); } }, "Stop"));
     if (v.stage === "done") buttons.push(h("button", { type: "button", "data-omnigent-requires": "action", disabled: ctlBusy, onclick: () => control("resume") }, "Climb further"));
+    // A failed pause, resume, start or hypothesis request stays visible until a later one succeeds.
+    const outcome = ctl || start ? null : latestAction(["control_climb", "start_climb", "suggest_hypotheses"], forClimb(c));
     out.push(h("div", { class: "row", style: "margin-bottom:12px" }, buttons,
-      ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : null,
+      ctl || start ? actionStatus(ctl || start, { open: ctl ? "Updating the climb…" : "Setting up the climb…" }) : outcome && outcome.status !== "done" ? actionStatus(outcome) : null,
       v.status_note ? h("span", { class: "sub small-text" }, v.status_note) : null));
     out.push(errLine("ctl"), errLine("fb"), errLine("eval"), errLine("rev"), errLine("go"));
     if (copied) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the climb here."));
@@ -1223,7 +1274,7 @@ const PAGE_SCRIPT = `
     out.push(h("div", { class: "grid2" }, hypothesesCard(c, sugg), tasksCard(c)));
     out.push(conversationCard(h, ui.open, scheduleRender, rel, c.id, c.value.feedback, true));
     out.push(h("div", { style: (v.feedback || []).length ? "" : "margin-top:14px" },
-      detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)]),
+      detailsBox("plan", "Plan" + (v.plan && v.plan.revision ? " · revision " + v.plan.revision : ""), [planBody(v)], "card plan-card"),
       feasibilityCard(v, true), evidenceCard(v)));
     return out;
   }
@@ -1377,22 +1428,29 @@ const PAGE_SCRIPT = `
   let lastW = 0;
   if (typeof ResizeObserver === "function") new ResizeObserver(() => { const w = document.getElementById("main").clientWidth; if (Math.abs(w - lastW) > 4) { lastW = w; drawCharts(); } }).observe(document.getElementById("main"));
 
-  function hypothesesCard(c, sugg) {
-    const list = mine("hypotheses", c);
-    const ord = (a, b) => (a.value.order || 0) - (b.value.order || 0);
-    const testing = list.filter((x) => x.value.status === "testing").sort(ord);
-    const next = list.filter((x) => x.value.status === "queued" || x.value.status === "proposed").sort((a, b) => (a.value.status === b.value.status ? ord(a, b) : a.value.status === "queued" ? -1 : 1));
-    const done = list.filter((x) => ["won", "lost", "inconclusive", "dropped"].includes(x.value.status)).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-    const st = stats(c);
-    const row = (x) => {
+  // One idea in the list. The plan step and the climbing view draw ideas the same way.
+  function hypothesisRow(c) {
+    const unit = stats(c).unit;
+    return (x) => {
       const v = x.value, sx = HYP[v.status] || [v.status, ""];
       return h("div", Object.assign({ class: "item" }, refAttrs("hypotheses", x, v.title)),
         h("div", { class: "row" }, badge(sx[0], sx[1]), h("span", { class: "t" }, v.title), v.source === "user" ? h("span", { class: "muted small-text" }, "· yours") : null,
-          isNum(v.delta) ? h("span", { class: "small-text", style: "margin-left:auto;font-variant-numeric:tabular-nums" }, (v.delta > 0 ? "+" : "") + fmt(v.delta, st.unit)) : null),
+          isNum(v.delta) ? h("span", { class: "small-text", style: "margin-left:auto;font-variant-numeric:tabular-nums" }, (v.delta > 0 ? "+" : "") + fmt(v.delta, unit)) : null),
         v.rationale ? h("div", { class: "sub small-text" }, v.rationale) : null,
         v.expected ? h("div", { class: "muted small-text" }, "Expected: " + v.expected) : null,
         v.result ? h("div", { class: "small-text", style: "margin-top:2px" }, "Result: " + v.result) : null);
     };
+  }
+  // Ideas not yet run. The person's own ideas come first: the guide says to try them early unless clearly worse.
+  function upNextIdeas(c) {
+    const ord = (a, b) => (a.value.order || 0) - (b.value.order || 0);
+    const yoursFirst = (x) => (x.value.source === "user" ? 0 : 1);
+    const queuedFirst = (x) => (x.value.status === "queued" ? 0 : 1);
+    return mine("hypotheses", c).filter((x) => x.value.status === "queued" || x.value.status === "proposed")
+      .sort((a, b) => yoursFirst(a) - yoursFirst(b) || queuedFirst(a) - queuedFirst(b) || ord(a, b));
+  }
+  // The person's own idea field, shared by the plan step and the climbing view. Add saves it as a user idea.
+  function ideaComposer(c) {
     const createKey = "hyp:" + c.id;
     const add = () => {
       if (pendingCreates[createKey]) return;
@@ -1408,17 +1466,38 @@ const PAGE_SCRIPT = `
         if ((drafts["hyp-new"] || "").trim() === pending.value.title) drafts["hyp-new"] = "";
       });
     };
+    return [
+      h("div", { class: "row", style: "margin-top:8px;flex-wrap:nowrap" },
+        field("hyp-new", { placeholder: "Your idea to try next", maxlength: 300, "data-omnigent-requires": "write", onEnter: add }),
+        h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("hyp") || !!pendingCreates[createKey], onclick: add }, busy.has("hyp") ? "Adding…" : "Add")),
+      errLine("hyp"),
+    ];
+  }
+  function hypothesesCard(c, sugg) {
+    const list = mine("hypotheses", c);
+    const ord = (a, b) => (a.value.order || 0) - (b.value.order || 0);
+    const testing = list.filter((x) => x.value.status === "testing").sort(ord);
+    const next = upNextIdeas(c);
+    const done = list.filter((x) => ["won", "lost", "inconclusive", "dropped"].includes(x.value.status)).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+    const row = hypothesisRow(c);
     return h("div", { class: "card" },
       h("div", { class: "row", style: "justify-content:space-between" }, h("h3", { style: "margin:0" }, "Hypotheses"),
         h("button", { type: "button", class: "small", "data-omnigent-requires": "action", disabled: !!sugg || busy.has("sugg"), onclick: () => act("sugg", "suggest_hypotheses", {}) }, sugg ? "Thinking…" : "Suggest more")),
       sugg ? actionStatus(sugg, { open: "Coming up with more ideas…" }) : null, errLine("sugg"),
       testing.length ? [h("h4", {}, "Testing now"), testing.map(row)] : null,
       [h("h4", {}, "Up next"), next.length ? next.map(row) : h("p", { class: "muted small-text" }, "Nothing queued.")],
-      h("div", { class: "row", style: "margin-top:8px;flex-wrap:nowrap" },
-        field("hyp-new", { placeholder: "Your idea to try next", maxlength: 300, "data-omnigent-requires": "write", onEnter: add }),
-        h("button", { type: "button", "data-omnigent-requires": "write", disabled: busy.has("hyp") || !!pendingCreates[createKey], onclick: add }, busy.has("hyp") ? "Adding…" : "Add")),
-      errLine("hyp"),
+      ideaComposer(c),
       done.length ? [h("h4", {}, "Results"), done.map(row)] : null);
+  }
+  // The plan step shows the proposed ideas and the idea field, so the person can add one before Go.
+  function planIdeas(c) {
+    const next = upNextIdeas(c);
+    const row = hypothesisRow(c);
+    return [
+      h("h4", {}, "Hypotheses to try"),
+      next.length ? next.map(row) : h("p", { class: "muted small-text" }, "The agent has not proposed any ideas yet."),
+      ideaComposer(c),
+    ];
   }
 
   setInterval(scheduleRender, 60000); // keep "x minutes ago" fresh
@@ -1451,16 +1530,24 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "Before Go, while stage is `new`, `evaluating`, `planned` or `not_feasible` and no owner is recorded, the receiving space session handles the climb's actions without an owner or loop. `start_climb` conditionally sets `climbing`, `owner_session_id` and `owner_space_id`. Once `owner_session_id` is set, only that session can control the climb. Check `sys_session_get_info` and ownership; if missing or different, or the loop belongs to another session, refuse without starting a loop, doing its work or cancelling timers. Only the owner may replace its own ended loop.",
   "",
-  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; clear `stall_timer_id` without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked`, with `ask` saying this space's session asks whether to drive it from this space or leave it to the original climb (skip here). Ask every waiting task's question again in this space's session and point its `session_id` there. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, clear the timer ID, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. A `done` copy can be resumed too.",
+  "If `owner_space_id` is set and differs from this space's ID, this climb was copied. Before handling an action, adopt it: never message the source's loop; omit `stall_timer_id` from the record without calling sys_timer_cancel (it belongs to the source). First repair copied tasks with `if_version`: clear their source `session_id`; move `running` tasks to `todo` with a note. A `ship` task waiting on a pull request or rollout becomes `blocked`, with `ask` saying this space's session asks whether to drive it from this space or leave it to the original climb (skip here). Ask every waiting task's question again in this space's session and point its `session_id` there. Then set `owner_session_id` to this session and `owner_space_id` to this space using `if_version`, omit the timer ID from the record, and if it was `climbing`, set `paused` with agent `feedback` and `status_note` that it was copied and Resume continues here. Re-read on conflict; if another session claimed it, stop. In the same space, a non-owner must still refuse. Missing `owner_space_id` alone is not proof of a copy. Re-read the task after adoption. Resume starts this space's loop and timer; Pause or Stop need no source loop. A `done` copy can be resumed too.",
   "",
   "## Flow",
   "",
   '1. No `climbs` record yet: the page asks what should get better. `scan_sessions` fills `suggestions`; the person picks one ("Climb this") or names their own target. Either way the page creates the single `climbs` record (stage `new`) and requests `evaluate_climb`.',
   "2. `evaluate_climb`: stage `evaluating`, then `planned` or `not_feasible`.",
-  "3. `planned`: the person sends feedback (`revise_plan`) or says go (`start_climb`).",
+  "3. `planned`: the page shows the plan with the proposed hypotheses. The person can add their own ideas there, send feedback (`revise_plan`) or say go (`start_climb`).",
   "4. `climbing`, `paused` and `done`, changed through `control_climb`.",
   "",
   'Before go, the person can discard the target ("Pick a different target"). The page deletes the `climbs` record, which deletes its hypotheses, tasks and series, and sets the picked suggestion back to `saved` (or `not_feasible` if the evaluation said so). Any action still about the old target is moot: report it done with a plain summary.',
+  "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason and leave the climb in a state the page can act on. A stopped evaluation then offers Evaluate again.",
+  "",
+  "- `evaluate_climb`: restore the stage it had before (`new`, or `not_feasible` for a re-evaluation) and set `status_note` to the reason.",
+  "- `revise_plan`: leave the plan and its revision unchanged; the feedback stays in the conversation.",
+  "- `start_climb`: if the loop was not started, leave stage `planned` and omit the owner fields you wrote. If it runs, keep `climbing` and set `status_note` to what failed.",
   "",
   "## Evaluating the target",
   "",
@@ -1479,7 +1566,7 @@ export const HILL_CLIMBER_GUIDE = [
   "",
   "- `climbs`: at most one record (rule `one_climb`); this is the climb. `metric`, `feasibility` and `plan` as above; `feedback` (the conversation: kinds feedback, go and context from the person, agent from you; keep at most 50 and drop oldest entries or shorten the newest as needed to fit the entire serialized UTF-8 record within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata), `evidence` (sessions that motivated it), `status_note` (a one-line live status shown next to the controls), `owner_session_id` and `owner_space_id` (the owning session and its space), `stall_timer_id` (the stall check's timer; see Checking for stalls).",
   "- `suggestions`: candidate targets from `scan_sessions` (title, description, evidence, draft metric). Set `status` explicitly: `open`, `picked`, `dismissed`, `not_feasible` (picked then discarded as not climbable), or `saved` (not counted as open). Keep each record within 26,624 UTF-8 bytes for the guard. At most 30 open and 100 total; before scanning, delete the oldest dismissed records as needed, retaining the rest for deduplication.",
-  "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page: try those early unless clearly worse, and say why if you drop one.",
+  "- `hypotheses`: ideas to try. Status proposed, queued, testing, then won, lost, inconclusive or dropped. `delta` is the change in the primary metric's units caused by the change (negative is good when lower is better). Source `user` means the person added it on the page, during planning or while climbing: try those early unless clearly worse, and say why if you drop one. Before go, the plan step lists the `proposed` ideas beside the plan.",
   "- `tasks`: concrete work items. Status todo, running, needs_approval, needs_input, blocked, done, failed or skipped. Keep each task within 26,624 UTF-8 bytes, leaving room for the rule guard; shorten old details or result text as needed. A `blocked` task's session asks the person how to unblock it (see Waiting on the person). Link one to its hypothesis with `hypothesis_id` where it applies, and set `session_id` to the session doing the work so the person can open it. A task of kind `ship` carries one kept change from its pull request to a measured rollout (see Shipping a win).",
   "- `series`: metric time series: exactly one with `role` `primary` (the climbed metric) and optional `guardrail` ones (metrics that must not regress). `points` are the runs in order: `{at, value, label, hypothesis_id, env, note}`, where `label` says what was tried and `env` where it ran (local, staging, prod). The page draws the primary series as a best-so-far line and guardrails as plain lines.",
   "",
@@ -1539,6 +1626,7 @@ export const HILL_CLIMBER_GUIDE = [
   "- Write ISO 8601 UTC timestamps in `at` and `updated_at`.",
   "- Read a record right before replacing it, and retry on a conflict.",
   "- `series.points` holds at most 200 runs and the whole serialized UTF-8 series record must fit within 26,624 bytes, leaving room in the 30,720-byte rule guard for operation metadata and reference updates. Before each write, thin the oldest runs that were not a new best, keeping the baseline; if needed thin old bests too, then shorten point notes or labels. Never discard the baseline or newest point.",
+  "- The store refuses a record over 32,768 bytes (`value exceeds 32768 bytes`). A write under rules must also fit the 30,720-byte rule guard, or it fails with `This change is too large for a collection with rules`. On either error, shorten feedback, notes or labels and retry.",
   '- The page\'s "See an example climb" view and the template preview show made-up data kept in the page; they never write records.',
   "- Write for a reader: short, specific summaries, and no internal IDs in them.",
 ].join("\n");
@@ -1674,8 +1762,8 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "Check each supplied binding; if both are missing, behave as before. Apply the revision via " +
         "sys_space_records using `if_version` (SDK `ifVersion`); on conflict re-read and re-check the binding " +
         "before retrying. " +
-        "Revise `plan` (increment its revision), and `metric`, `feasibility` and the proposed `hypotheses` " +
-        "as needed. Keep stage `planned`, or set `not_feasible` with reasons if the feedback shows it cannot " +
+        "Revise `plan` (increment its revision), and `metric`, `feasibility` and the agent's `proposed` `hypotheses` " +
+        "as needed, keeping every `user` idea (including ones the person added before go). Keep stage `planned`, or set `not_feasible` with reasons if the feedback shows it cannot " +
         "be done. Append a `feedback` entry of kind `agent` that says briefly what changed. Do not start " +
         "climbing. Summary: what changed. Ignore params.request_id; it identifies the request.",
       params: {
@@ -1743,8 +1831,8 @@ export const HILL_CLIMBER_REVISION: CreateSpaceRevisionRequest = {
         "the old one ended); for a `done` climb this means climbing further with the remaining or new " +
         "hypotheses. `stop`: stop the local loop if any, mark open tasks `skipped`, set stage `done`, and write " +
         "`status_note` with the final result (the best result against the baseline, the winning " +
-        "changes, and any pull request or rollout still in flight). Pause and stop cancel the stall check's timer (sys_timer_cancel) and clear " +
-        '`stall_timer_id`; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +
+        "changes, and any pull request or rollout still in flight). Pause and stop cancel the stall check's timer (sys_timer_cancel) and omit " +
+        '`stall_timer_id` from the record; resume sets it again, as the guide\'s "Checking for stalls" section says. ' +
         "Summary: the new state.",
       params: {
         type: "object",
