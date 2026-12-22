@@ -255,10 +255,9 @@ export function TicketCard({
         "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
         related && "border-muted-foreground/50 bg-muted/30",
         cancelled && "bg-muted/40 text-muted-foreground",
+        selected && "border-muted-foreground/50 bg-muted ring-1 ring-muted-foreground/20",
         needsYou &&
-          !selected &&
           "border-brand-accent/60! bg-brand-accent/5! ring-1 ring-brand-accent/15 focus-visible:border-primary/60! focus-visible:bg-primary/5!",
-        selected && "border-primary ring-1 ring-primary/20",
         dragging && "opacity-40",
       )}
     >
@@ -390,7 +389,9 @@ function AskAttentionMark({
             data-testid={needsYou ? "factory-card-needs-you" : "factory-card-waiting"}
             className={cn(
               "inline-flex max-w-full items-center gap-1.5 self-start rounded-md px-2 py-1 text-xs font-medium",
-              needsYou ? "bg-brand-accent/15 text-brand-accent" : "bg-muted text-muted-foreground",
+              needsYou
+                ? "bg-brand-accent/15 text-brand-accent"
+                : "bg-brand-accent/[0.06] text-foreground dark:bg-brand-accent/10",
             )}
           >
             <HandIcon aria-hidden className="size-3.5 shrink-0" />

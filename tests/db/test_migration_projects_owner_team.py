@@ -188,6 +188,8 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
     engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     table = SqlProject.__table__
+    # Later migrations sit above this one, so step down to it first.
+    _migrate_on_one_connection(engine, _REVISION, downgrade=True)
     with engine.begin() as connection:
         connection.execute(table.insert(), {**_PROJECT, "user_id": "alice"})
         connection.execute(table.update().values(owner_team="platform"))

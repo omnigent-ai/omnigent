@@ -316,8 +316,13 @@ def delete_unused_host_in_session(session: Session, row: SqlHost) -> Host | None
     return delete_host_in_session(session, row)
 
 
-def host_has_bindings_in_session(session: Session, row: SqlHost) -> bool:
-    """Check session and retained-task bindings while holding the host lock."""
+def host_has_bindings_in_session(
+    session: Session, row: SqlHost, *, except_conversation_id: str | None = None
+) -> bool:
+    """Check session and retained-task bindings while holding the host lock.
+
+    :param except_conversation_id: A session to ignore, e.g. the one being retired.
+    """
     from omnigent.db.enum_codecs import encode_scheduled_task_state
 
     # Current reads see admissions committed after a MySQL REPEATABLE READ snapshot.
@@ -336,14 +341,14 @@ def host_has_bindings_in_session(session: Session, row: SqlHost) -> bool:
         )
         if task is not None and task.state != encode_scheduled_task_state("deleted"):
             return True
+    bound_filters = [
+        SqlConversationMetadata.workspace_id == current_workspace_id(),
+        SqlConversationMetadata.host_id == row.host_id,
+    ]
+    if except_conversation_id is not None:
+        bound_filters.append(SqlConversationMetadata.id != except_conversation_id)
     bound = session.scalar(
-        select(SqlConversationMetadata.id)
-        .where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == row.host_id,
-        )
-        .limit(1)
-        .with_for_update()
+        select(SqlConversationMetadata.id).where(*bound_filters).limit(1).with_for_update()
     )
     return bound is not None
 
@@ -1058,6 +1063,20 @@ class HostStore:
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
+
+    def get_hosts(self, host_ids: set[str]) -> dict[str, Host]:
+        """Fetch the requested non-deleted hosts in the current workspace."""
+        if not host_ids:
+            return {}
+        with self._session("load_hosts") as session:
+            rows = session.scalars(
+                select(SqlHost).where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id.in_(host_ids),
+                    SqlHost.deleted_at.is_(None),
+                )
+            )
+            return {row.host_id: _row_to_host(row) for row in rows}
 
     def get_host(self, host_id: str, *, include_deleted: bool = False) -> Host | None:
         """

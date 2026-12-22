@@ -1,3 +1,5 @@
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
+import { useRevealChromeBrowserOnMacChrome } from "./useRevealChromeBrowserOnMacChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -169,7 +171,7 @@ import {
   nativeCodingAgentForSubagentWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
-import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
+import { isFactoryRoleSession, readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
@@ -187,9 +189,14 @@ import {
 import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
+import { FactoryLeadPortrait } from "@/projectHome/FactorySessionIdentity";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
-import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import {
+  PROJECT_ID_PARAM,
+  projectHomePath,
+  projectNameFromHomePath,
+} from "@/projectHome/projectHomeNavigation";
 import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
@@ -454,41 +461,43 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? (optimisticConversationTitle ?? UNTITLED_CONVERSATION_LABEL)
       : null) ||
     (isChildSession || activeSession?.id === conversationId ? UNTITLED_CONVERSATION_LABEL : null);
+  const hasRoleIdentity = !isChildSession && isFactoryRoleSession(activeSession);
   const hasLeadIdentity =
-    !isChildSession &&
+    hasRoleIdentity &&
     apiRoleId(activeSession?.labels?.["omnigent.project_identity_id"] ?? "") === LEAD_IDENTITY_ID;
-  const leadRole = useFactorySessionRole({
+  const sessionRole = useFactorySessionRole({
     sessionId:
-      !isChildSession &&
+      hasRoleIdentity &&
       activeSession != null &&
       activeSession.id === conversationId &&
-      (!breadcrumbConv || breadcrumbConv.project_id === activeSession.projectId) &&
-      hasLeadIdentity
+      (!breadcrumbConv || breadcrumbConv.project_id === activeSession.projectId)
         ? activeSession.id
         : null,
     projectId: activeSession?.projectId,
     labels: activeSession?.labels,
+    cacheOnly: !hasLeadIdentity,
   });
-  const leadProjectId = leadRole?.id === LEAD_IDENTITY_ID ? activeSession?.projectId : null;
-  const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : leadProjectId;
+  const roleProjectId = sessionRole ? activeSession?.projectId : null;
+  const leadProjectId = sessionRole?.id === LEAD_IDENTITY_ID ? activeSession?.projectId : null;
+  const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : roleProjectId;
   const headerProjectSummary =
     headerProjectId != null ? projectSummaries?.find((p) => p.id === headerProjectId) : undefined;
   const sharedProject = useQuery({
-    queryKey: projectByIdKey(leadProjectId),
-    queryFn: () => getProject(leadProjectId!),
+    queryKey: projectByIdKey(roleProjectId),
+    queryFn: () => getProject(roleProjectId!),
     enabled: !!leadProjectId && !headerProjectSummary,
     staleTime: 30_000,
     retry: false,
   });
   const sharedFactoryProject =
-    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === leadProjectId
+    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === roleProjectId
       ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
       : undefined;
-  const factoryProject = leadProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
+  const factoryProject = roleProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
   const headerProjectName =
     factoryProject?.name ??
     headerProjectSummary?.name ??
-    (hasLeadIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
+    (hasRoleIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
     null;
   const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
   const headerTitleLinkTo =
@@ -567,7 +576,11 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
-    showProjectName: factoryProject != null,
+    leadName: factoryProject && sessionRole?.is_lead ? sessionRole.name : undefined,
+    projectLinkTo:
+      factoryProject && roleProjectId
+        ? projectHomePath(factoryProject.name, roleProjectId)
+        : undefined,
     projectReadOnly: hasFixedFactoryProject(activeSession) || hasFixedFactoryProject(activeConv),
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
@@ -1173,6 +1186,7 @@ function AppShellImpl() {
     agentTerminal,
     openTerminals,
     environmentQuery,
+    pendingWorkspaceRoot,
     showFilesPanel,
     changedCount,
     changedFiles,
@@ -1181,6 +1195,7 @@ function AppShellImpl() {
     sessionId: serverConversationId,
     permissionLevel: activeSession?.permissionLevel ?? activeConv?.permission_level ?? null,
     shareWorkspaceFiles: activeSession?.shareWorkspaceFiles,
+    workspace: activeSession?.workspace,
     terminalFirst,
     terminalPending,
   });
@@ -2678,14 +2693,23 @@ function AppShellImpl() {
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
+      // The relay says where it runs; an embedded run shows through the fallback below.
+      if (routedByRelay(evt)) return;
       // The agent navigates its current tab (browser_tabs).
+      surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
+    });
+    // A routed action the embedded browser runs (a "Don't Allow", say) shows here.
+    const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
+      if (action !== "navigate") return;
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
     return () => {
       unsubscribeLink();
       unsubscribeAction();
+      unsubscribeFallback();
     };
   }, [conversationId, handleRightRailTabChange, setRightPanelOpenAnimated, revealTabsSidebar]);
+  useRevealChromeBrowserOnMacChrome(conversationId);
   // An agent opening or selecting a tab (browser_tabs) surfaces the pane.
   useRevealBrowserOnAgentTabs(conversationId, (request) => {
     if (tabsModeRef.current) {
@@ -3345,6 +3369,7 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      pendingWorkspaceRoot,
       sandboxResumable: activeSession?.hostResumable ?? false,
       sessionHostId: activeSession?.hostId ?? null,
     }),
@@ -3361,6 +3386,7 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      pendingWorkspaceRoot,
       activeSession?.hostResumable,
       activeSession?.hostId,
     ],
@@ -3847,7 +3873,16 @@ function AppShellImpl() {
                     conversationTitle={header.conversationTitle}
                     projectName={header.projectName}
                     projectIcon={header.projectIcon}
-                    showProjectName={header.showProjectName}
+                    projectLinkTo={header.projectLinkTo}
+                    leadPortrait={
+                      header.leadName && (
+                        <FactoryLeadPortrait
+                          name={header.leadName}
+                          agentName={header.activeSession?.agentName}
+                          harness={header.activeSession?.harness}
+                        />
+                      )
+                    }
                     projectReadOnly={header.projectReadOnly}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={

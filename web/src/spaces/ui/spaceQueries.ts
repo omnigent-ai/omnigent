@@ -148,6 +148,14 @@ export function useSpace(spaceId: string | null, { watch = false }: { watch?: bo
   });
 }
 
+/** The space, from the cache when it has it, else read from the server. */
+export function ensureSpace(queryClient: QueryClient, spaceId: string): Promise<Space> {
+  return queryClient.ensureQueryData({
+    queryKey: spaceKey(spaceId),
+    queryFn: ({ signal }) => getSpace(spaceId, signal),
+  });
+}
+
 /** The viewer's shelf, while spaces are on. */
 export function useSpaceShelf() {
   const enabled = useSpacesEnabled();

@@ -1,5 +1,7 @@
 """OS-tool write policies gate codex apply_patch and ACP fs writes like the other file tools."""
 
+import json
+
 import pytest
 
 from omnigent.native.native_policy_hook import hook_payload_to_evaluation_request
@@ -261,6 +263,25 @@ def test_codex_hook_cwd_and_patch_text_survive_the_policy_route() -> None:
     request = hook_payload_to_evaluation_request("PreToolUse", {**payload, "tool_input": outside})
     assert request is not None
     assert _result(worktree_guard()(_through_the_server(request), {})) == "DENY"
+
+
+@pytest.mark.parametrize("shape", ["command", "changes"])
+def test_large_json_patch_arguments_survive_the_policy_route(shape: str) -> None:
+    content = "x" * (64 * 1024 + 1)
+    arguments = (
+        {"command": f"*** Begin Patch\n*** Add File: {_CWD}/a.py\n+{content}\n*** End Patch\n"}
+        if shape == "command"
+        else {"changes": [{"path": f"{_CWD}/a.py", "content": content}]}
+    )
+    encoded = json.dumps(arguments)
+    assert len(encoded) > 64 * 1024
+    # The Codex hook receives the tool input as the JSON string it was encoded into.
+    payload = {"hook_event_name": "PreToolUse", "cwd": _CWD, "tool_name": "apply_patch"}
+    request = hook_payload_to_evaluation_request("PreToolUse", {**payload, "tool_input": encoded})
+    assert request is not None
+    event = _through_the_server(request)
+    assert event["data"]["arguments"] == arguments
+    assert _result(worktree_guard()(event, {})) == "ALLOW"
 
 
 def test_acp_write_cwd_survives_the_policy_route() -> None:
