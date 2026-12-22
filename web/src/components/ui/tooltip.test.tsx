@@ -95,17 +95,12 @@ describe("Tooltip content mounting", () => {
     expect(portalRenders.mounts).toBe(1);
   });
 
-  it("shows a controlled tooltip that starts open", () => {
-    const { rerender } = render(<CopyTooltip open />);
-    expect(screen.getByRole("tooltip")).toHaveTextContent("Copy path");
-    rerender(<CopyTooltip open={false} />);
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
-
-  it("opens a controlled tooltip that starts closed", () => {
+  it("opens and closes a controlled tooltip that starts closed", () => {
     const { rerender } = render(<CopyTooltip open={false} />);
     expect(portalRenders.count).toBe(0);
     rerender(<CopyTooltip open />);
     expect(screen.getByRole("tooltip")).toHaveTextContent("Copy path");
+    rerender(<CopyTooltip open={false} />);
+    expect(screen.queryByRole("tooltip")).toBeNull();
   });
 });

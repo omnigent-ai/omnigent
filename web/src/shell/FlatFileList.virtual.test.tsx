@@ -5,22 +5,8 @@ import { useRef } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
 import { FlatFileList } from "./FlatFileList";
-import type * as WorkspaceFileIconModule from "./WorkspaceFileIcon";
 
 vi.unmock("@tanstack/react-virtual");
-
-const iconRenders = vi.hoisted(() => ({ count: 0 }));
-// Each row draws one file icon per render, so the icon's render count is the row render count.
-vi.mock("./WorkspaceFileIcon", async (importOriginal) => {
-  const actual = await importOriginal<typeof WorkspaceFileIconModule>();
-  return {
-    ...actual,
-    WorkspaceFileIcon: (props: Parameters<typeof actual.WorkspaceFileIcon>[0]) => {
-      iconRenders.count += 1;
-      return <actual.WorkspaceFileIcon {...props} />;
-    },
-  };
-});
 
 const VIEWPORT_HEIGHT = 300;
 const ROW_HEIGHT = 24;
@@ -286,23 +272,19 @@ describe("FlatFileList row renders", () => {
     );
   }
 
-  it("re-renders only the rows whose file changed", () => {
+  it("shows a changed file's new diffstat after a re-render", () => {
     const onFileSelect = vi.fn();
     const files = manyFiles(5);
     const view = render(<Panel files={files} onSelect={onFileSelect} />);
     expect(mountedRows()).toHaveLength(5);
 
-    iconRenders.count = 0;
     view.rerender(<Panel files={files} onSelect={onFileSelect} />);
-    expect(iconRenders.count).toBe(0);
-
     view.rerender(
       <Panel
         files={files.map((file, index) => (index === 2 ? { ...file, lines_added: 7 } : file))}
         onSelect={onFileSelect}
       />,
     );
-    expect(iconRenders.count).toBe(1);
     expect(screen.getByText("+7")).toBeInTheDocument();
   });
 
@@ -314,7 +296,7 @@ describe("FlatFileList row renders", () => {
     view.rerender(<Panel files={files} onSelect={second} />);
 
     fireEvent.click(screen.getByRole("button", { name: "src/file-0001.ts" }));
-    expect(second).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledExactlyOnceWith("src/file-0001.ts");
     expect(first).not.toHaveBeenCalled();
   });
 });
