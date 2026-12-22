@@ -25,7 +25,6 @@ export function ComposerTray({
       className="composer-subagent-surface mx-3 -mb-4 flex items-center gap-1.5 rounded-t-2xl px-4 pb-5.5 pt-1.5 text-sm text-brand-accent"
     >
       {icon}
-      {/* truncate so a long line never wraps the tray to two rows */}
       <span className="min-w-0 truncate" title={title}>
         {children}
       </span>

@@ -1,6 +1,6 @@
 // Guards when a Lead's newest reply leaves a question open for the owner.
 import { describe, expect, it } from "vitest";
-import type { AnyBlock, BlockContext } from "./blocks";
+import { type AnyBlock, type BlockContext, LIVE_ITEM_PREFIX } from "./blocks";
 import { newestReplyFactoryFences, openFactoryQuestion } from "./factoryReply";
 
 const ctx: BlockContext = {
@@ -37,6 +37,16 @@ describe("openFactoryQuestion", () => {
       kind: "question",
       question: "Who is it for?",
       suggestion: "Owners",
+    });
+  });
+
+  it("waits for a native reply's posted message, not its live preview", () => {
+    const at = (itemId: string) => ({ ctx: { ...ctx, itemId } });
+    const preview = text(ask("Who is it for?"), at(`${LIVE_ITEM_PREFIX}m1`));
+    expect(openFactoryQuestion([user("Go"), preview, marker("response_end")], 0)).toBeNull();
+    const posted = text(ask("Who is it for?"), at("m1"));
+    expect(openFactoryQuestion([user("Go"), posted, marker("response_end")], 0)).toMatchObject({
+      question: "Who is it for?",
     });
   });
 

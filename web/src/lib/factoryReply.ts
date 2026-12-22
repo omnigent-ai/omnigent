@@ -1,6 +1,6 @@
 // The Factory blocks (`factoryFences.ts`) in a chat's newest assistant reply, for surfaces
 // beside the transcript, such as the composer's question tray.
-import type { AnyBlock, TextDone } from "@/lib/blocks";
+import { type AnyBlock, LIVE_ITEM_PREFIX, type TextDone } from "@/lib/blocks";
 import { type FactoryFence, parseFactoryFence, type QuestionFence } from "@/lib/factoryFences";
 import { scanCodeFences } from "@/lib/markdownFences";
 
@@ -31,13 +31,19 @@ function textFences(block: TextDone): ReplyFactoryFences {
   return parsed;
 }
 
-/** The last block that isn't a turn marker, when it's finished text, or `null`. */
+/**
+ * The last block that isn't a turn marker, when it's finished text, or `null`. A native
+ * harness's live preview isn't finished until its message posts and replaces it.
+ */
 function endingText(blocks: readonly AnyBlock[]): TextDone | null {
   for (let index = blocks.length - 1; index >= 0; index--) {
     const block = blocks[index]!;
     if (TURN_MARKERS.has(block.type)) continue;
     const finished =
-      block.type === "text_done" && block.interrupted !== true && block.previewInterrupted !== true;
+      block.type === "text_done" &&
+      block.interrupted !== true &&
+      block.previewInterrupted !== true &&
+      block.ctx.itemId?.startsWith(LIVE_ITEM_PREFIX) !== true;
     return finished ? block : null;
   }
   return null;
