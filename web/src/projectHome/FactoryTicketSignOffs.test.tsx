@@ -13,6 +13,7 @@ import {
   type TicketSignOffSubmission,
   type TicketSignOffs,
 } from "@/lib/factoryApi";
+import { refreshApprovalDecisions } from "./useTicketActivityPush";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 
 const requirement = {
@@ -248,6 +249,8 @@ it("shows each approval once and withdraws the owner's decision with the current
             ...requirement,
             key,
             name: "Legal",
+            approvers: { roles: ["manager"], members: ["alex@example.com"] },
+            approved_by: recorded ? "alex@example.com" : undefined,
             required: false,
             applies: true,
             recorded,
@@ -258,6 +261,8 @@ it("shows each approval once and withdraws the owner's decision with the current
     ];
   });
   fireEvent.click(await screen.findByRole("button", { name: "Approve Legal" }));
+  expect(screen.getByText("Approvers · Managers, @alex@example.com")).toBeVisible();
+  expect(await screen.findByText("Approved by alex@example.com")).toBeVisible();
   expect(screen.getAllByText("Risk approval")).toHaveLength(1);
   fireEvent.click(await screen.findByRole("button", { name: "Withdraw Legal" }));
   expect(await screen.findByText("Approval withdrawn.")).toBeVisible();
@@ -265,4 +270,65 @@ it("shows each approval once and withdraws the owner's decision with the current
     { key, snapshot: "0".repeat(64) },
     { key, snapshot: "1".repeat(64), withdraw: true },
   ]);
+});
+
+it("requires the full reviewed commit for a delegated technical approval", async () => {
+  const writes: unknown[] = [];
+  const row = {
+    ...approval,
+    name: "Technical review",
+    key: "approved",
+    scope: "commit",
+    approvers: { roles: ["editor"], members: [] },
+    recorded: false,
+  };
+  setup((method, body) => {
+    if (method === "POST") writes.push(body);
+    return [200, { ...initial, approvals: [row], pending: [row] }];
+  });
+  const button = await screen.findByRole("button", { name: "Approve Technical review" });
+  expect(button).toBeDisabled();
+  const sha = "b".repeat(40);
+  fireEvent.change(screen.getByLabelText("Technical review commit SHA"), {
+    target: { value: sha },
+  });
+  fireEvent.click(button);
+  await screen.findByText("Sign-off recorded.");
+  expect(writes).toEqual([{ key: "approved", sha, snapshot: initial.snapshot }]);
+});
+
+it("drops a recorded decision on a membership update at the same ticket position", async () => {
+  let release!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let membership = "before";
+  const { client, requests } = setup(async (): Promise<[number, unknown]> => {
+    if (membership === "before") {
+      await delayed;
+      return [200, initial];
+    }
+    const recorded = membership === "first";
+    const row = {
+      ...approval,
+      approvers: { roles: ["editor"], members: [] },
+      recorded,
+      approved_by: recorded ? "sam" : undefined,
+      action: null,
+      eligible: false,
+    };
+    return [200, { ...initial, membership, approvals: [row], pending: recorded ? [] : [row] }];
+  });
+  expect(requests).toEqual(["GET"]);
+  membership = "first";
+  refreshApprovalDecisions(client, "project", membership);
+  expect(await screen.findByText("Approved by sam")).toBeVisible();
+  release();
+  refreshApprovalDecisions(client, "project", membership);
+  expect(requests).toHaveLength(2);
+  membership = "second";
+  refreshApprovalDecisions(client, "project", membership);
+  expect(await screen.findByText(/Pending/)).toBeVisible();
+  expect(screen.queryByText("Approved by sam")).toBeNull();
+  expect(requests).toEqual(["GET", "GET", "GET"]);
 });

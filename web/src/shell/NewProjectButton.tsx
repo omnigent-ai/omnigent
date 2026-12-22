@@ -38,7 +38,11 @@ import {
   FactorySetupError,
   useCreateFactoryProject,
 } from "@/hooks/useCreateFactoryProject";
-import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
+import {
+  checkHostDirectory,
+  useCloneHostRepository,
+  useCreateHostDirectory,
+} from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
 import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -55,6 +59,10 @@ import {
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
 import type { Project } from "@/lib/projectsApi";
 import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
+import {
+  readLastProjectWorkspace,
+  writeLastProjectWorkspace,
+} from "@/lib/projectWorkspacePreferences";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
   deriveRepoName,
@@ -111,7 +119,11 @@ function isSinglePathComponent(name: string): boolean {
   );
 }
 
-export function friendlyDirectoryError(error: unknown): string {
+/** *otherFolder* says how to pick another folder where this one can't be made. */
+export function friendlyDirectoryError(
+  error: unknown,
+  otherFolder = "Uncheck the box to choose another location.",
+): string {
   const message = error instanceof Error ? error.message.toLowerCase() : "";
   if (message.includes("already exists")) {
     return "That folder already exists. Choose a different folder.";
@@ -135,12 +147,16 @@ export function friendlyDirectoryError(error: unknown): string {
     message.includes("parent is a file") ||
     message.includes("path must")
   ) {
-    return "That folder can’t be created. Uncheck the box to choose another location.";
+    return `That folder can’t be created. ${otherFolder}`;
   }
   return "The folder couldn’t be created. Check the host and try again.";
 }
 
-export function friendlyProjectError(error: unknown): string {
+/** *fallback* is the copy for a failure with no specific advice. */
+export function friendlyProjectError(
+  error: unknown,
+  fallback = "The project couldn’t be created. Try again.",
+): string {
   const originalMessage = error instanceof Error ? error.message : "";
   const message = originalMessage.toLowerCase();
   if (message.includes("already exists")) {
@@ -161,7 +177,7 @@ export function friendlyProjectError(error: unknown): string {
   }
   const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
   if (runtimeGuidance) return runtimeGuidance;
-  return "The project couldn’t be created. Try again.";
+  return fallback;
 }
 
 function friendlyCloneError(error: unknown): string {
@@ -244,6 +260,10 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runOnPicked = useRef(false);
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
+  const rememberedWorkspaces = useRef(new Map<string, Promise<string | null>>());
+  const workspaceEdit = useRef(0);
+  // The remembered folder set automatically, so turning Factory off can take it back.
+  const preselectedWorkspace = useRef<WorkspaceSelection | null>(null);
   const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
@@ -315,9 +335,11 @@ export const NewProjectButton = memo(function NewProjectButton({
   const catalogMode =
     factoryAvailable && factoryEnabled && runsOnSandbox && repositoryCatalog.length > 0;
   const selectedRepository = repositories[0];
+  const draftRepositoryUrl = (selectedRepository?.url ?? pendingRepoUrl).trim();
   const catalogRepository = repositoryCatalog.find((repo) =>
-    isSandboxRepoInCatalog(selectedRepository?.url ?? "", [repo]),
+    isSandboxRepoInCatalog(draftRepositoryUrl, [repo]),
   );
+  const unsupportedRepository = catalogMode && draftRepositoryUrl !== "" && !catalogRepository;
   const repoUrl = repositoryMode
     ? (catalogMode
         ? (catalogRepository?.url ?? "")
@@ -349,6 +371,41 @@ export const NewProjectButton = memo(function NewProjectButton({
       setRunOn(hostId);
     }
   }, [runOn, hostId, open]);
+
+  useEffect(() => {
+    // Only replaces the Factory project-named default; plain projects stay folder-free.
+    if (!open || !workingDirectoryRequired || hostTarget === null) return;
+    let checked = rememberedWorkspaces.current.get(hostTarget);
+    if (!checked) {
+      const path = readLastProjectWorkspace(hostTarget);
+      checked = path
+        ? checkHostDirectory(hostTarget, path).then((error) => (error === null ? path : null))
+        : Promise.resolve(null);
+      rememberedWorkspaces.current.set(hostTarget, checked);
+    }
+    let current = true;
+    const edit = workspaceEdit.current;
+    void checked.then((path) => {
+      if (!current || path === null || edit !== workspaceEdit.current) return;
+      // Built outside the updater: StrictMode may run an updater twice.
+      const preselected = { hostId: hostTarget, path };
+      preselectedWorkspace.current = preselected;
+      setWorkspace((selected) => selected ?? preselected);
+      setWorkingDirectoryOpen(true);
+    });
+    return () => {
+      current = false;
+    };
+  }, [open, workingDirectoryRequired, hostTarget]);
+
+  useEffect(() => {
+    // A plain project saves no folder unless the user picks one.
+    if (workingDirectoryRequired || preselectedWorkspace.current === null) return;
+    const preselected = preselectedWorkspace.current;
+    preselectedWorkspace.current = null;
+    setWorkspace((selected) => (selected === preselected ? null : selected));
+    setWorkingDirectoryOpen(false);
+  }, [workingDirectoryRequired]);
 
   useEffect(
     () => () => {
@@ -414,11 +471,12 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
     const trimmed = name.trim();
     if (trimmed === "") return;
+    workspaceEdit.current += 1;
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
-    // Label-only legacy projects (no id) can be promoted to a project of the same name.
-    if (projects.some((project) => project.id !== null && project.name === trimmed)) {
+    // Existing project names must be unique before repository setup starts.
+    if (projects.some((project) => project.name === trimmed)) {
       setSubmitError("A project with this name already exists. Use a different name.");
       return;
     }
@@ -427,10 +485,16 @@ export const NewProjectButton = memo(function NewProjectButton({
     const destination = (destinationOverride ?? destinationDefault).trim();
     const locking = repositoryMode && url !== "";
     if (repositoryMode) {
+      if (unsupportedRepository) {
+        setSubmitError(
+          `${sandboxOptionLabel(effectiveProvider)} can't open this repository. Pick one above, or choose your own laptop or devbox.`,
+        );
+        return;
+      }
       if (!catalogMode && selectedRepository && pendingRepoUrl.trim() !== "") {
         setSubmitError(
           sandboxRepoProblem(pendingRepoUrl, "")?.message ??
-            "Finish or clear the repository URL before creating the project.",
+            "Add or clear the repository URL before creating the project.",
         );
         return;
       }
@@ -459,6 +523,9 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
 
     let selectedWorkspace = folderMode ? workspace : null;
+    // Captured now: a folder filled in from memory isn't a new pick to remember.
+    const workspacePicked =
+      selectedWorkspace !== null && selectedWorkspace !== preselectedWorkspace.current;
     if (folderMode && createWorkspaceFolder) {
       if (!workingDirectoryRequired && !isSinglePathComponent(trimmed)) {
         setSubmitError("Use a project name without slashes or dot segments to create a folder.");
@@ -550,6 +617,17 @@ export const NewProjectButton = memo(function NewProjectButton({
         {
           isCurrent,
           onCreated: (project, factory) => {
+            // Remember a Factory project's picked folder, not one made for its name.
+            if (
+              factory &&
+              workingDirectoryRequired &&
+              !createWorkspaceFolder &&
+              workspacePicked &&
+              selectedWorkspace &&
+              config.workspace
+            ) {
+              writeLastProjectWorkspace(selectedWorkspace.hostId, selectedWorkspace.path);
+            }
             if (factory) setFactoryProject(project);
           },
         },
@@ -584,6 +662,9 @@ export const NewProjectButton = memo(function NewProjectButton({
     )
       return;
     submissionGeneration.current += 1;
+    rememberedWorkspaces.current.clear();
+    preselectedWorkspace.current = null;
+    workspaceEdit.current += 1;
     setName("");
     setFactoryEnabledChoice(null);
     setFactoryProject(null);
@@ -831,10 +912,12 @@ export const NewProjectButton = memo(function NewProjectButton({
             <div className="flex flex-col gap-2" data-testid="new-project-repository">
               {catalogMode ? (
                 <Select
-                  value={repoUrl || NO_RUN_ON_TARGET}
+                  value={repoUrl || draftRepositoryUrl || NO_RUN_ON_TARGET}
                   disabled={configurationDisabled}
                   onValueChange={(value) => {
                     setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
+                    setPendingRepoUrl("");
+                    setPendingRepoBranch("");
                     setSubmitError(null);
                   }}
                 >
@@ -846,6 +929,11 @@ export const NewProjectButton = memo(function NewProjectButton({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value={NO_RUN_ON_TARGET}>Provider default</SelectItem>
+                    {unsupportedRepository && (
+                      <SelectItem value={draftRepositoryUrl} disabled>
+                        {draftRepositoryUrl}
+                      </SelectItem>
+                    )}
                     {repositoryCatalog.map((repo) => (
                       <SelectItem key={repo.url} value={repo.url}>
                         {repo.name}
@@ -964,6 +1052,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     id="new-project-create-workspace"
                     checked={createWorkspaceFolder}
                     onCheckedChange={(checked) => {
+                      workspaceEdit.current += 1;
                       setCreateWorkspaceFolder(checked === true);
                       setSubmitError(null);
                       setRuntimeIssue(null);
@@ -1000,6 +1089,8 @@ export const NewProjectButton = memo(function NewProjectButton({
                   initialPath={workspace?.path}
                   onConfirm={(path) => {
                     if (hostTarget !== null) {
+                      workspaceEdit.current += 1;
+                      preselectedWorkspace.current = null;
                       setWorkspace({ hostId: hostTarget, path });
                       setRuntimeIssue(null);
                     }

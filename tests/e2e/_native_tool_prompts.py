@@ -278,12 +278,9 @@ def _unprompted_plan(
             {"tasks": [{"title": "Check", "task": "Check the tools"}]},
             ('"router_on": true',),
         ),
-        ("sys_terminal_list", {}, (f'"terminal": "{fixtures.terminal}"',)),
-        (
-            "sys_terminal_read",
-            {"terminal": fixtures.terminal, "session": "main"},
-            (f'"terminal": "{fixtures.terminal}:main"', '"screen": '),
-        ),
+        # The harness's own terminal is runner-owned: the list omits it (checked below), and
+        # reading it is refused as an error, which the unit tests cover.
+        ("sys_terminal_list", {}, ('"result": [',)),
         (
             "sys_user_inbox_post",
             {
@@ -352,6 +349,9 @@ def assert_unprompted_ran(run: ToolRun, mode: str) -> None:
         unescaped = result.replace('\\"', '"')
         for field_text in expected[name, json.dumps(args, sort_keys=True)]:
             assert field_text in unescaped, (mode, name, field_text, result)
+        if name == "sys_terminal_list":
+            harness_entry = f'"terminal": "{run.extra["fixtures"].terminal}"'
+            assert harness_entry not in unescaped, (mode, name, result)
     assert run.extra["state"] == {
         "comment_addressed": True,
         "trigger_mutes_other": True,
