@@ -230,3 +230,83 @@ async def test_forwarder_posts_raw_todos_on_todo_write(tmp_path: Path) -> None:
 
     # The raw list is forwarded verbatim — no accumulation or transformation.
     assert data["todos"] == raw_todos
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_reads", [0, 1])
+async def test_forwarder_keeps_tasks_after_restart(tmp_path: Path, failed_reads: int) -> None:
+    """
+    A restarted forwarder updates the session's saved task list.
+
+    It used to start with an empty list, so an update to an older task was
+    dropped and the next new task replaced all earlier ones.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    saved: list[dict[str, Any]] = []
+    reads = 0
+
+    def snapshot() -> tuple[int, dict[str, Any]]:
+        nonlocal reads
+        reads += 1
+        return (503, {}) if saved and reads <= failed_reads else (200, {"todos": saved})
+
+    server, thread, base_url = _start_recording_server(get_response=snapshot)
+
+    async def run_until_posted(posts: int) -> list[dict[str, Any]]:
+        task = asyncio.create_task(
+            forward_claude_transcript_to_session(
+                base_url=base_url,
+                headers={},
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                start_at_end=False,
+                poll_interval_s=0.01,
+            )
+        )
+        try:
+            for _ in range(posts):
+                data = await _drain_todos_request(server)
+            # Let the hook cursor land, so the next run starts behind these events.
+            await asyncio.sleep(0.2)
+            return data["todos"]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    def record_task(event: dict[str, Any]) -> None:
+        record_hook_event(bridge_dir, {"session_id": "claude-session", **event})
+
+    try:
+        _record_session_start(bridge_dir, transcript_path)
+        for task_id, subject in (("1", "Write tests"), ("2", "Update docs")):
+            record_task(
+                {"hook_event_name": "TaskCreated", "task_id": task_id, "task_subject": subject}
+            )
+        saved = await run_until_posted(2)
+        reads = 0
+
+        record_task(
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "TaskUpdate",
+                "tool_input": {"taskId": "1", "status": "completed"},
+            }
+        )
+        record_task(
+            {"hook_event_name": "TaskCreated", "task_id": "3", "task_subject": "Open the PR"}
+        )
+        todos = await run_until_posted(2)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert [(todo["id"], todo["content"], todo["status"]) for todo in todos] == [
+        ("1", "Write tests", "completed"),
+        ("2", "Update docs", "pending"),
+        ("3", "Open the PR", "pending"),
+    ]
