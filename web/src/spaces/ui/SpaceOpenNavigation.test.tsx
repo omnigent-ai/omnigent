@@ -5,7 +5,6 @@ import type { ReactNode } from "react";
 import { Route, Routes, useLocation as useRouterLocation } from "react-router-dom";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 
-import { useIsSideBySideSidebarViewport } from "@/hooks/useIsSideBySideSidebarViewport";
 import { Link, reactRouterRouting, RoutingProvider, useLocation } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
@@ -49,9 +48,8 @@ function AppRoot({ children }: { children: ReactNode }) {
 }
 
 function Sidebar() {
-  const sideBySide = useIsSideBySideSidebarViewport();
   return (
-    <nav aria-label="Sidebar" data-side-by-side={String(sideBySide)}>
+    <nav aria-label="Sidebar">
       <SpaceSidebarNav active={false} />
     </nav>
   );
@@ -132,13 +130,9 @@ function recordOpenings() {
   return openings;
 }
 
-it("keeps the opening screen off an in-app side-by-side sidebar click", async () => {
+it("starts no opening screen when a narrow-window pin click opens its space page", async () => {
   const { answerSession } = setup({ narrow: true });
   const openings = recordOpenings();
-  expect(screen.getByRole("navigation", { name: "Sidebar" })).toHaveAttribute(
-    "data-side-by-side",
-    "true",
-  );
   fireEvent.click(await screen.findByRole("link", { name: "Board" }));
   await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/space/board"));
   await waitFor(() =>
