@@ -95,6 +95,7 @@ from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
     host_absent_error,
     resolve_host_launch,
+    resolve_host_liveness_window_s,
     resolve_launch_timeout_s,
 )
 from omnigent.server.routes._workspace_validation import (
@@ -1064,9 +1065,10 @@ def create_hosts_router(
         now = now_epoch()
         # Liveness freshness window: a deployment can configure it
         # (create_app(host_liveness_ttl_s=...)); falls back to the module
-        # default when unset.
-        _ttl_fn = getattr(request.app.state, "host_liveness_ttl_s", None)
-        ttl_s = int(_ttl_fn()) if _ttl_fn is not None else None
+        # default when unset or invalid.
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:
@@ -1151,8 +1153,9 @@ def create_hosts_router(
         # replicas, gated on the liveness freshness window — see
         # list_hosts above for the full rationale (incl. the deployment-
         # configurable window).
-        _ttl_fn = getattr(request.app.state, "host_liveness_ttl_s", None)
-        ttl_s = int(_ttl_fn()) if _ttl_fn is not None else None
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {

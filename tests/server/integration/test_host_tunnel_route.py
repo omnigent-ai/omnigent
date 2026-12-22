@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import contextlib
+import itertools
 import json
 import logging
 import math
+import selectors
 import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import anyio
 import pytest
@@ -68,8 +71,6 @@ from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore, host_is_l
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
-
-pytestmark = pytest.mark.asyncio
 
 _HOST_ID = "1444b179a19322377dcc75cf7fcd1bd2"
 _TUNNEL_PATH = f"/v1/hosts/{_HOST_ID}/tunnel"
@@ -310,7 +311,7 @@ async def _wait_updated_at_at_least(
 
 @pytest.mark.parametrize(
     ("hooked_cadence_s", "window_s", "fixed_window_s"),
-    [(None, None, None), (120.0, 1.0, None), (120.0, 360.0, 1.5)],
+    [(None, None, None), (120.0, 1.0, None), (120.0, 360.0, 0.75)],
     ids=["pings", "hooked-120s-cadence", "hooked-120s-cadence-wide-window"],
 )
 async def test_host_tunnel_ping_loop_persists_heartbeat(
@@ -346,15 +347,15 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     A configured window wider than the fixed one doesn't stretch that wait:
     managed-host recovery and the other fixed-window checks would read the host
     as offline. The writer's gap stays capped at the fixed window minus one
-    default ping, scaled here to 1.5 s - 1 s, against a 360 s configured window.
+    default ping, scaled here to 0.75 s - 0.25 s, against a 360 s configured window.
     """
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
-    if hooked_cadence_s is None:
-        monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
+    # The default interval also spaces the writes (the write cap), so the hooked
+    # cases scale it below their half-second gap.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02 if hooked_cadence_s is None else 0.25)
     if fixed_window_s is not None:
         monkeypatch.setattr(tunnel_mod, "HOST_LIVENESS_TTL_S", fixed_window_s)
-        monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 1.0)
     # Never trip the ping-timeout path so the only writer of updated_at
     # during the test is the heartbeat (not set_offline).
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
@@ -700,25 +701,265 @@ def test_heartbeat_max_gap_is_half_the_window_capped_inside_the_fixed_window(
     assert host_heartbeat_max_gap_s(_ttl_state(ttl), ping_s) == expected
 
 
-def test_heartbeat_writer_keeps_rows_inside_the_fixed_window_at_any_setting() -> None:
-    """The longest a connected host's row goes unwritten stays under the fixed 90 s.
+class _VirtualSelector(selectors.DefaultSelector):
+    """Jumps the clock to the loop's next timer instead of blocking until it fires."""
 
-    That fixed window, not the configured one, is what managed-host recovery,
-    the reaper and the other ``host_is_live(host)`` callers apply. The writer
-    persists on every ping, and also once the gap passes when one is armed.
+    def __init__(self) -> None:
+        super().__init__()
+        self.now = 0.0
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        assert timeout is not None, "the replay went idle with no timer armed"
+        self.now += timeout
+        return super().select(0)
+
+
+class _VirtualTimeLoop(asyncio.SelectorEventLoop):
+    """An event loop on virtual time, so hours of pings replay in milliseconds."""
+
+    def __init__(self) -> None:
+        self._virtual_selector = _VirtualSelector()
+        super().__init__(self._virtual_selector)
+
+    def time(self) -> float:
+        return self._virtual_selector.now
+
+
+def _replay_heartbeat_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    ping_times_s: list[float],
+    *,
+    max_gap_s: float | None,
+    until_s: float,
+    fail: bool = False,
+    write_s: dict[int, float] | None = None,
+) -> list[float]:
+    """Run the real heartbeat writer on virtual time and return when it wrote.
+
+    Each ping requests a write at its time (seconds after connect), as the ping
+    loop does after each sleep. Writes are instant and recorded at their virtual
+    start, so the result shows the writer's own scheduling: its waits, its gap
+    timer and the write cap. With ``fail``, every write is recorded and then raises.
+    ``write_s`` maps a write's index to how long it runs instead.
+    """
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+
+    async def run_inline(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        duration_s = (write_s or {}).get(len(writes), 0.0)
+        result = func(*args, **kwargs)
+        await asyncio.sleep(duration_s)
+        return result
+
+    # Writes run inline, so no worker thread races the virtual clock.
+    monkeypatch.setattr(asyncio, "to_thread", run_inline)
+    loop = _VirtualTimeLoop()
+    writes: list[float] = []
+
+    def heartbeat(_host_id: str) -> None:
+        writes.append(loop.time())
+        if fail:
+            raise RuntimeError("store unavailable")
+
+    store = SimpleNamespace(heartbeat=heartbeat)
+
+    async def replay() -> None:
+        requested = asyncio.Event()
+        writer = asyncio.create_task(
+            tunnel_mod._heartbeat_loop(
+                requested,
+                host_id=_HOST_ID,
+                host_store=cast(HostStore, store),
+                max_gap_s=lambda: max_gap_s,
+            )
+        )
+
+        async def ping() -> None:
+            for at_s in ping_times_s:
+                await asyncio.sleep(at_s - loop.time())
+                requested.set()
+
+        pinger = asyncio.create_task(ping())
+        await asyncio.sleep(until_s)
+        writer.cancel()
+        pinger.cancel()
+        await asyncio.gather(writer, pinger, return_exceptions=True)
+
+    try:
+        loop.run_until_complete(replay())
+    finally:
+        loop.close()
+    return writes
+
+
+def _replay_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    ping_s: float,
+    window_s: float | None,
+    *,
+    phase_s: float,
+    hours: float,
+) -> tuple[list[float], list[float]]:
+    """Replay pings every ``ping_s`` against a configured window; return pings and writes."""
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+
+    until_s = hours * 3600.0
+    ttl = None if window_s is None else (lambda: window_s)
+    gap_s = tunnel_mod.host_heartbeat_max_gap_s(_ttl_state(ttl), ping_s)
+    pings = [k * ping_s + phase_s for k in range(1, int(until_s / ping_s))]
+    return pings, _replay_heartbeat_writes(monkeypatch, pings, max_gap_s=gap_s, until_s=until_s)
+
+
+@pytest.mark.parametrize(
+    ("ping_s", "window_s", "writes_per_hour", "longest_unwritten_s"),
+    [
+        # The defaults: no timer, one write per ping, as before.
+        (30.0, None, 120, 30.0),
+        # 60 s pings with a 180 s window: still no timer and one write per ping.
+        (60.0, 180.0, 60, 60.0),
+        # Pings slower than half the window: the timer writes in between.
+        (120.0, None, 90, 45.0),
+        (120.0, 360.0, 60, 60.0),
+        # A timed write shortly before a ping: the cap holds the ping's write.
+        (50.0, None, 108, 45.0),
+        # Hooked pings under 30 s: the cap keeps one write per 30 s.
+        (10.0, None, 120, 30.0),
+        (5.0, None, 120, 30.0),
+        # A window under twice the interval can't be kept within half of it.
+        (30.0, 10.0, 120, 30.0),
+    ],
+    ids=["30-90", "60-180", "120-90", "120-360", "50-90", "10-90", "5-90", "30-10"],
+)
+def test_heartbeat_writer_replays_each_setting_under_the_write_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    ping_s: float,
+    window_s: float | None,
+    writes_per_hour: int,
+    longest_unwritten_s: float,
+) -> None:
+    """Writes per hour and the longest a row goes unwritten, replayed for each setting.
+
+    No setting writes more often than the default's one per 30 s. With a window of
+    at least twice that, a connected host's row stays within half of it, and always
+    inside the fixed 90 s window the other liveness checks use.
+    """
+    from omnigent.server.routes.host_tunnel import PING_INTERVAL_S
+
+    # The first ping comes a second after its interval, so none ties with a timed write.
+    _, writes = _replay_setting(monkeypatch, ping_s, window_s, phase_s=1.0, hours=3)
+
+    assert sum(3600.0 <= at_s < 7200.0 for at_s in writes) == writes_per_hour
+    assert max(b - a for a, b in itertools.pairwise(writes)) == pytest.approx(longest_unwritten_s)
+    assert longest_unwritten_s < HOST_LIVENESS_TTL_S
+    configured_s = window_s or HOST_LIVENESS_TTL_S
+    kept_within_half = longest_unwritten_s <= configured_s / 2
+    assert kept_within_half is (configured_s >= 2 * PING_INTERVAL_S)
+
+
+@pytest.mark.parametrize(
+    "offsets_s",
+    [
+        [0.0],
+        # Alternately early and late: 29.5 s, then 30.5 s apart.
+        [-0.25, 0.25],
+        [-2.5, 2.5],
+        # Nine pings 29.5 s apart in a row, 4.5 s early by the last, then on time.
+        [-0.5 * k for k in range(1, 10)] + [0.0] * 9,
+    ],
+    ids=["on-time", "29.5-and-30.5-apart", "25-and-35-apart", "nine-29.5-apart-in-a-row"],
+)
+def test_heartbeat_writer_writes_each_default_ping_at_once_under_jitter(
+    monkeypatch: pytest.MonkeyPatch, offsets_s: list[float]
+) -> None:
+    """At the default cadence the cap never holds a write, however the pings jitter.
+
+    A held or merged write would leave the row unwritten for up to a minute.
     """
     from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, host_heartbeat_max_gap_s
 
-    for ping_s in (1.0, 30.0, 59.0, 60.0, 61.0, 90.0, 120.0, 600.0):
-        for window_s in (None, 1, 60, 90, 180, 360, 3600):
-            ttl = None if window_s is None else (lambda w=window_s: w)
-            gap_s = host_heartbeat_max_gap_s(_ttl_state(ttl), ping_s)
-            longest_unwritten_s = ping_s if gap_s is None else gap_s
-            setting = f"{ping_s} s pings, window {window_s}"
-            # One default ping interval is left for the write itself.
-            assert longest_unwritten_s <= HOST_LIVENESS_TTL_S - PING_INTERVAL_S, setting
-            # The configured window's readers stay correct too.
-            assert longest_unwritten_s <= (window_s or HOST_LIVENESS_TTL_S) / 2, setting
+    pings = [k * PING_INTERVAL_S + offsets_s[k % len(offsets_s)] for k in range(1, 241)]
+    writes = _replay_heartbeat_writes(
+        monkeypatch,
+        pings,
+        max_gap_s=host_heartbeat_max_gap_s(SimpleNamespace(), PING_INTERVAL_S),
+        until_s=pings[-1] + 1.0,
+    )
+    assert writes == pytest.approx(pings)
+
+
+def test_heartbeat_write_cap_bounds_writes_and_serves_every_ping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """At any cadence, window or phase, writes stay under one per interval.
+
+    Writes are at least 25 s apart and any n intervals hold at most n + 1 of them.
+    Every ping is served by a write within one interval, and a connected host's row
+    stays inside the fixed window minus one interval.
+    """
+    from omnigent.server.routes.host_tunnel import (
+        _HEARTBEAT_WRITE_EARLY_SHARE,
+        PING_INTERVAL_S,
+    )
+
+    min_spacing_s = PING_INTERVAL_S * (1 - _HEARTBEAT_WRITE_EARLY_SHARE)
+    for ping_s in (1.0, 10.0, 29.5, 30.0, 50.0, 59.0, 61.0, 120.0, 600.0):
+        for window_s in (None, 10.0, 60.0, 180.0, 3600.0):
+            for phase_s in (0.0, 4.9):
+                setting = f"{ping_s} s pings, window {window_s}, phase {phase_s}"
+                pings, writes = _replay_setting(
+                    monkeypatch, ping_s, window_s, phase_s=phase_s, hours=2
+                )
+                spacings = [b - a for a, b in itertools.pairwise(writes)]
+                assert min(spacings) >= min_spacing_s - 1e-6, setting
+                for n in (1, 2, 10, 100):
+                    assert all(
+                        later - earlier > n * PING_INTERVAL_S
+                        for earlier, later in zip(writes, writes[n + 1 :], strict=False)
+                    ), (setting, n)
+                assert max(spacings) <= HOST_LIVENESS_TTL_S - PING_INTERVAL_S + 1e-6, setting
+                for at_s in pings:
+                    if at_s > writes[-1]:
+                        break
+                    served = writes[bisect.bisect_left(writes, at_s - 1e-9)]
+                    assert served - at_s <= PING_INTERVAL_S + 1e-6, (setting, at_s)
+
+
+def test_heartbeat_write_cap_spaces_failed_writes_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the store fails, 5 s pings still try the write once per interval."""
+    from omnigent.server.routes.host_tunnel import PING_INTERVAL_S
+
+    pings = [5.0 * k for k in range(1, 120)]
+    attempts = _replay_heartbeat_writes(
+        monkeypatch, pings, max_gap_s=None, until_s=590.0, fail=True
+    )
+    # The first retry may start up to 5 s ahead of its slot; the rest keep to them.
+    assert attempts == pytest.approx([5.0] + [PING_INTERVAL_S * k for k in range(1, 20)])
+
+
+def test_heartbeat_write_cap_shares_a_held_write_with_pings_made_during_the_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ping that comes while a write is held shares it instead of queueing another."""
+    # The ping at 11 s is held until 26 s; the one at 21 s comes during that hold.
+    writes = _replay_heartbeat_writes(
+        monkeypatch, [1.0, 11.0, 21.0], max_gap_s=None, until_s=200.0
+    )
+    assert writes == pytest.approx([1.0, 26.0])
+
+
+def test_heartbeat_write_cap_keeps_one_write_per_default_ping_after_a_slow_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a write runs past the next ping, default pings still write once each.
+
+    The late write moves the cap's slots, so later writes run 5 s after their pings
+    here, still 30 s apart.
+    """
+    pings = [30.0 * k for k in range(1, 21)]
+    # The write at 30 s runs 40 s, so the ping at 60 s writes when it ends.
+    writes = _replay_heartbeat_writes(
+        monkeypatch, pings, max_gap_s=None, until_s=pings[-1] + 30.0, write_s={0: 40.0}
+    )
+    assert writes == pytest.approx([30.0, 70.0] + [at_s + 5.0 for at_s in pings[2:]])
 
 
 @pytest.mark.parametrize(
@@ -729,13 +970,17 @@ def test_heartbeat_writer_keeps_rows_inside_the_fixed_window_at_any_setting() ->
 async def test_heartbeat_writer_writes_once_per_ping_until_the_window_narrows_live(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, ping_s: float, window_s: float
 ) -> None:
-    """With pings inside half the window, each ping writes once and nothing else does.
+    """With pings inside half the window, each ping writes the row once and nothing else does.
 
     A window narrowed below the cadence takes effect at the writer's next wait,
-    without a reconnect: the writer then also persists without a ping.
+    without a reconnect: the writer then also persists without a ping. Setting the
+    window back turns that off again on the same connection.
     """
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
+    # The cap spaces writes by the default interval; shrink it so requests made
+    # back to back here each write at once.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
     window = [window_s]
     state = _ttl_state(lambda: window[0])
     gaps: list[float | None] = []
@@ -744,34 +989,72 @@ async def test_heartbeat_writer_writes_once_per_ping_until_the_window_narrows_li
         gaps.append(tunnel_mod.host_heartbeat_max_gap_s(state, ping_s))
         return gaps[-1]
 
+    store = HostStore(db_uri)
+    store.upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
+    engine = get_or_create_engine(db_uri)
+
+    def age_row() -> None:
+        with Session(engine) as session:
+            session.execute(
+                update(SqlHost)
+                .where(SqlHost.host_id == _HOST_ID)
+                .values(updated_at=now_epoch() - 10_000)
+            )
+            session.commit()
+
+    def row_is_live() -> bool:
+        host = store.get_host(_HOST_ID)
+        return host is not None and host_is_live(host)
+
     requested = asyncio.Event()
     writes: asyncio.Queue[str] = asyncio.Queue()
     loop = asyncio.get_running_loop()
-    store = HostStore(db_uri)
-    monkeypatch.setattr(
-        store, "heartbeat", lambda host_id: loop.call_soon_threadsafe(writes.put_nowait, host_id)
-    )
+    real_heartbeat = store.heartbeat
+
+    def heartbeat(host_id: str) -> None:
+        real_heartbeat(host_id)
+        loop.call_soon_threadsafe(writes.put_nowait, host_id)
+
+    monkeypatch.setattr(store, "heartbeat", heartbeat)
     task = asyncio.create_task(
         tunnel_mod._heartbeat_loop(
             requested, host_id=_HOST_ID, host_store=store, max_gap_s=max_gap_s
         )
     )
+
+    async def ping_writes_the_row() -> None:
+        age_row()
+        assert not row_is_live()
+        requested.set()
+        assert await asyncio.wait_for(writes.get(), timeout=budget(1.0)) == _HOST_ID
+        assert row_is_live()
+
     try:
         for _ in range(3):
-            requested.set()
-            assert await asyncio.wait_for(writes.get(), timeout=budget(1.0)) == _HOST_ID
+            await ping_writes_the_row()
         # Back in its wait after the third write, with no timer armed.
         await poll_until_async(lambda: len(gaps) == 4, timeout_s=budget(1.0))
         assert gaps == [None] * 4
         assert writes.empty()
 
         window[0] = 1.0
-        requested.set()
-        assert await asyncio.wait_for(writes.get(), timeout=budget(1.0)) == _HOST_ID
+        await ping_writes_the_row()
         # No ping now: the writer persists once half the new window passes.
+        age_row()
         assert await asyncio.wait_for(writes.get(), timeout=budget(2.0)) == _HOST_ID
+        assert row_is_live()
         assert not requested.is_set()
         assert gaps[4] == 0.5
+
+        window[0] = window_s
+        # A wait armed before the change may still end in one timed write.
+        await poll_until_async(lambda: gaps[-1] is None, timeout_s=budget(2.0))
+        while not writes.empty():
+            writes.get_nowait()
+        # Several of the narrowed window's gaps pass with no write.
+        await asyncio.sleep(1.5)
+        assert writes.empty()
+        await ping_writes_the_row()
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -2214,6 +2497,9 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
     """Routine heartbeats skip renewal, and a failed renewal remains due."""
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
+    # The write cap spaces writes by the default interval; shrink it so these
+    # back-to-back requests each write at once.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
     clock = 100.0
     monkeypatch.setattr(tunnel_mod, "monotonic", lambda: clock)
     monkeypatch.setattr(tunnel_mod, "now_epoch", lambda: int(clock))

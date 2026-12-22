@@ -2906,7 +2906,9 @@ def create_app(
         that isn't on this replica, and the session-import offline message. A
         float freezes it at boot; a zero-arg ``Callable`` is evaluated on each
         use. ``None`` (default) keeps the module default
-        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`). Every other
+        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`), as does a
+        callable that raises or returns a value that isn't positive after
+        ``int()``: each reader logs a warning and uses the default. Every other
         host liveness check, managed-host recovery included, keeps the fixed
         ``HOST_LIVENESS_TTL_S``. The host tunnel's heartbeat writer keeps a
         connected host's row younger than that fixed window

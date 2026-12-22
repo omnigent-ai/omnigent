@@ -123,6 +123,7 @@ from omnigent.server.host_registry import (
     deliver_workspace_reply,
     update_harness_accounts,
 )
+from omnigent.server.routes._host_launch import resolve_host_liveness_window_s
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
 from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostNameConflictError, HostStore
 
@@ -152,7 +153,9 @@ def host_ping_interval_s(app_state: object) -> float:
     in over that many pings. When the interval is longer than the heartbeat writer's
     gap (:func:`host_heartbeat_max_gap_s`), the durable heartbeat also persists on its
     own, so a connected host's row stays younger than ``HOST_LIVENESS_TTL_S`` at any
-    cadence and every liveness check keeps reading the host as live.
+    cadence and every liveness check keeps reading the host as live. A shorter
+    interval adds no database writes: the writer still persists at most once per
+    ``PING_INTERVAL_S`` (:class:`_HeartbeatWriteCap`).
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The interval in seconds, e.g. ``30.0``.
@@ -175,25 +178,17 @@ def host_liveness_window_s(app_state: object) -> int:
     """The host-liveness window, from the optional ``host_liveness_ttl_s`` hook.
 
     The same window the host list and the offline check apply
-    (``create_app(host_liveness_ttl_s=...)``), read live. A hook that raises, or
-    returns a value that is not positive after ``int()``, falls back to
-    ``HOST_LIVENESS_TTL_S`` here, so a bad hook can't stop the heartbeat writer.
+    (``create_app(host_liveness_ttl_s=...)``), read live through the same
+    validation (:func:`~omnigent.server.routes._host_launch.resolve_host_liveness_window_s`):
+    a hook that raises, or returns a value that is not positive after ``int()``,
+    falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook can't stop the heartbeat
+    writer.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :returns: The window in seconds, e.g. ``90``.
     """
-    ttl_fn = getattr(app_state, "host_liveness_ttl_s", None)
-    if ttl_fn is None:
-        return HOST_LIVENESS_TTL_S
-    try:
-        ttl_s = int(ttl_fn())
-    except Exception:  # A deployment hook must not stop the heartbeat writer.
-        _logger.warning("host_liveness_ttl_s raised; using the default", exc_info=True)
-        return HOST_LIVENESS_TTL_S
-    if ttl_s <= 0:
-        _logger.warning("host_liveness_ttl_s returned %r; using the default", ttl_s)
-        return HOST_LIVENESS_TTL_S
-    return ttl_s
+    ttl_s = resolve_host_liveness_window_s(getattr(app_state, "host_liveness_ttl_s", None))
+    return HOST_LIVENESS_TTL_S if ttl_s is None else ttl_s
 
 
 def host_heartbeat_max_gap_s(app_state: object, ping_interval_s: float) -> float | None:
@@ -207,7 +202,12 @@ def host_heartbeat_max_gap_s(app_state: object, ping_interval_s: float) -> float
     fixed window, with one default interval left for the write itself, however wide
     the configured window is. When pings are further apart than the gap, the writer
     also persists once the gap passes without a request. Otherwise every ping comes
-    first and the writer waits for it, so writes stay one per ping.
+    first and the writer waits for it, so writes stay one per ping, or one per
+    ``PING_INTERVAL_S`` when pings are closer together (:class:`_HeartbeatWriteCap`).
+    That cap also holds the writes the gap triggers, so a row can go up to
+    ``PING_INTERVAL_S`` unwritten. A configured window shorter than twice that
+    can't be kept within half the window, and one no longer than it reads a
+    connected host as offline between writes; configure at least twice the interval.
 
     :param app_state: The app's ``state``, e.g. ``ws.app.state``.
     :param ping_interval_s: The cadence the ping loop is using, e.g. ``30.0``.
@@ -219,6 +219,57 @@ def host_heartbeat_max_gap_s(app_state: object, ping_interval_s: float) -> float
 
 
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
+# How far ahead of its slot a heartbeat write may start, as a share of
+# PING_INTERVAL_S: 5 s at the default 30 s, so a ping that comes a little early
+# still writes at once.
+_HEARTBEAT_WRITE_EARLY_SHARE = 1 / 6
+
+
+class _HeartbeatWriteCap:
+    """Hold a connection's heartbeat writes to one per ``PING_INTERVAL_S``.
+
+    Each write books the next slot one ``PING_INTERVAL_S`` after its own slot, or
+    after its start when it ran late. A write may start up to
+    ``_HEARTBEAT_WRITE_EARLY_SHARE`` of the interval before its slot, so pings that
+    arrive alternately a little early and a little late each write as they come.
+    A request that comes earlier waits for that point, and requests made while it
+    waits share its write. At the default 30 s, writes are therefore at least 25 s
+    apart, any n intervals hold at most n + 1 of them, and the long-run rate is at
+    most one per interval. No request is dropped: a held write runs within one
+    interval of the previous write's start. A write that starts late, because the
+    one before it was still running, moves the slots with it: later pings at the
+    same cadence may then each wait, up to the interval less the early share, but
+    still write once each.
+
+    ``PING_INTERVAL_S`` is read on each call. Times come from the event loop's
+    clock, the one ``asyncio.sleep`` uses.
+    """
+
+    def __init__(self) -> None:
+        """Start with no write booked, so the first write runs at once."""
+        self._next_slot: float | None = None
+
+    def hold_s(self, now: float) -> float:
+        """How long a write requested at ``now`` must wait.
+
+        :param now: The event loop's time, e.g. ``1000.0``.
+        :returns: Seconds to wait, e.g. ``0.0`` when the write may run now.
+        """
+        if self._next_slot is None:
+            return 0.0
+        early_s = PING_INTERVAL_S * _HEARTBEAT_WRITE_EARLY_SHARE
+        return max(0.0, self._next_slot - early_s - now)
+
+    def book(self, started_at: float) -> None:
+        """Book the slot of a write starting now.
+
+        :param started_at: The event loop's time as the write starts, e.g.
+            ``1029.5``.
+        """
+        slot = started_at if self._next_slot is None else max(self._next_slot, started_at)
+        self._next_slot = slot + PING_INTERVAL_S
+
+
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
 _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
@@ -1767,12 +1818,18 @@ async def _heartbeat_loop(
     Writes when a ping requests it. ``max_gap_s`` is read before each wait; when it
     returns a number, the writer also persists once that long passes without a
     request (see :func:`host_heartbeat_max_gap_s`), so the row stays fresh while
-    the tunnel is up. ``None`` waits for the next request.
+    the tunnel is up. ``None`` waits for the next request. Whatever the cadence,
+    the connection writes at most once per ``PING_INTERVAL_S``
+    (:class:`_HeartbeatWriteCap`). At the default 30 s pings, no write waits unless
+    a slow write ran more than 5 s past the next ping; later writes then run up to
+    25 s after their pings, still once per ping and 30 s apart.
     """
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
     heartbeat_cancelled = threading.Event()
+    write_cap = _HeartbeatWriteCap()
+    loop = asyncio.get_running_loop()
     while True:
         gap_s = max_gap_s() if max_gap_s is not None else None
         if gap_s is None:
@@ -1780,7 +1837,12 @@ async def _heartbeat_loop(
         else:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(requested.wait(), timeout=gap_s)
+        if (hold_s := write_cap.hold_s(loop.time())) > 0:
+            await asyncio.sleep(hold_s)
+        # Cleared after the hold, so requests made during it share this write.
         requested.clear()
+        # A failed write keeps its slot too, so retries stay under the cap.
+        write_cap.book(loop.time())
         started_at = time.monotonic()
         renewal_started_at = monotonic()
         renewal_ttl_s = token_ttl_s if renewal_started_at >= next_token_renewal_at else None

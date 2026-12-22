@@ -63,12 +63,18 @@ class HostLivenessTest(ImportPatchTestCase):
         assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.CONFLICT
 
     def test_live_host_on_another_replica_still_wrong_replica(self) -> None:
-        self.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
-        self.setattr(_host_launch, "_host_liveness_ttl_resolver", lambda: 180.0)
+        # Stored 120 s ago: live under the configured 180 s window, so a sharded
+        # replica without the host's tunnel re-addresses the client.
+        _host_launch.configure_host_sharding(True)
+        self.addCleanup(_host_launch.configure_host_sharding, False)
+        _host_launch.configure_host_liveness_ttl(lambda: 180.0)
+        self.addCleanup(_host_launch.configure_host_liveness_ttl, None)
 
         async def scenario() -> None:
             app = imports_app(
-                self.new_store(), host_registry=HostRegistry(), host=host_record(age_s=120)
+                self.new_store(),
+                host_registry=HostRegistry(),
+                host_store=self.stores.host_store(age_s=120),
             )
             async with client(app) as http:
                 response = await http.post("/v1/imports/local/stream", json=_stream_body())
@@ -88,15 +94,19 @@ class HostLivenessTest(ImportPatchTestCase):
             (120, 180.0, "isn't connected right now"),
         ]:
             with self.subTest(age_s=age_s, window_s=window_s):
-                resolver = None if window_s is None else (lambda w=window_s: w)
-                with mock.patch.object(_host_launch, "_host_liveness_ttl_resolver", resolver):
+                _host_launch.configure_host_liveness_ttl(
+                    None if window_s is None else (lambda w=window_s: w)
+                )
+                try:
                     asyncio.run(self._offline_scenario(age_s, expected))
+                finally:
+                    _host_launch.configure_host_liveness_ttl(None)
 
     async def _offline_scenario(self, age_s: int, expected: str) -> None:
         app = imports_app(
             self.new_store(),
             host_registry=HostRegistry(),
-            host=host_record(name="studio-mac", age_s=age_s),
+            host_store=self.stores.host_store(name="studio-mac", age_s=age_s),
         )
         async with client(app) as http:
             response = await http.post("/v1/imports/local/stream", json=_stream_body())

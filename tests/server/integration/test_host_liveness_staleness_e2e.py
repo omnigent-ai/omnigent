@@ -30,7 +30,8 @@ anti-flap direction: a host seen within the window still reads
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+import math
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -249,7 +250,7 @@ async def test_recently_seen_host_reads_host_online(
 
 @pytest.mark.parametrize(
     ("ttl", "expected_window_s", "expected_status"),
-    [(None, None, "offline"), (180, 180, "online"), (lambda: 180.0, 180, "online")],
+    [(None, None, "offline"), (180, 180, "online"), ("callable", 180, "online")],
     ids=["default", "scalar", "callable"],
 )
 async def test_hosts_list_and_get_apply_the_configured_window(
@@ -257,28 +258,43 @@ async def test_hosts_list_and_get_apply_the_configured_window(
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    ttl: float | Callable[[], float] | None,
+    ttl: int | str | None,
     expected_window_s: int | None,
     expected_status: str,
 ) -> None:
     """A host last seen 120 s ago is offline under the 90 s default and online under a
     configured 180 s window, in both the host list and the host read.
+
+    A callable window is read on each request, so a change applies without a
+    restart, and a value that isn't a positive number falls back to the default
+    rather than failing the request.
     """
+    window_s: list[float] = [180.0]
+    hook = (lambda: window_s[0]) if ttl == "callable" else ttl
     monkeypatch.setattr(_host_launch, "_host_liveness_ttl_resolver", None)
-    app = _host_aware_app(db_uri, tmp_path, host_liveness_ttl_s=ttl)
+    app = _host_aware_app(db_uri, tmp_path, host_liveness_ttl_s=hook)
     assert _host_launch.host_liveness_ttl_s() == expected_window_s
     HostStore(db_uri).upsert_on_connect(
         host_id=_HOST_ID, name="alice-laptop", user_id=RESERVED_USER_LOCAL
     )
     _age_host_last_seen(db_uri, _HOST_ID, 120)
 
-    async with _client(app) as client:
+    async def statuses(client: httpx.AsyncClient) -> tuple[list[str], str]:
         listed = await client.get("/v1/hosts")
         got = await client.get(f"/v1/hosts/{_HOST_ID}")
-    assert listed.status_code == 200, listed.text
-    assert [h["status"] for h in listed.json()["hosts"]] == [expected_status]
-    assert got.status_code == 200, got.text
-    assert got.json()["status"] == expected_status
+        assert listed.status_code == 200, listed.text
+        assert got.status_code == 200, got.text
+        return [h["status"] for h in listed.json()["hosts"]], got.json()["status"]
+
+    async with _client(app) as client:
+        assert await statuses(client) == ([expected_status], expected_status)
+        if ttl == "callable":
+            window_s[0] = 90.0
+            assert await statuses(client) == (["offline"], "offline")
+            window_s[0] = 150.0
+            assert await statuses(client) == (["online"], "online")
+            window_s[0] = math.nan
+            assert await statuses(client) == (["offline"], "offline")
 
 
 async def test_create_app_without_a_window_clears_the_last_one(
