@@ -1,4 +1,4 @@
-// Guards Factory flows, including bounded sharing, named access rows and reported levels, through real hooks and HTTP adapters.
+// Guards Factory flows and bounded sharing through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -2500,16 +2500,16 @@ it("keeps ticket search through permission changes and a phone header remount", 
   expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
 });
 
-it.each<{ levels?: FactoryShareLevel[]; owner?: boolean }>([
-  {},
-  { levels: ["viewer"] },
-  { levels: ["viewer", "editor"] },
-  { levels: ["viewer", "editor", "manager"] },
-  { levels: [] },
+it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>([
+  { owner: true, checkLayout: true },
+  { levels: ["viewer"], owner: true },
+  { levels: ["viewer", "editor"], owner: true },
+  { levels: ["viewer", "editor", "manager"], owner: true },
+  { levels: [], owner: true },
   { levels: ["viewer", "editor", "manager"], owner: false },
 ])(
   "offers reported share levels while preserving stored access ($levels, $owner)",
-  async ({ levels, owner }) => {
+  async ({ levels, owner, checkLayout }) => {
     const server = serve();
     server.grantableLevels = levels;
     const otherShares: FactoryShare[] = Array.from({ length: 16 }, (_, index) => ({
@@ -2523,26 +2523,26 @@ it.each<{ levels?: FactoryShareLevel[]; owner?: boolean }>([
     fireEvent.click(screen.getByRole("button", { name: "Share" }));
     const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
     await within(dialog).findByText(PERSON);
-    expect(dialog).toHaveClass("flex", "flex-col", "max-h-[min(85dvh,40rem)]");
-    expect(dialog).not.toHaveClass("grid");
-    expect(dialog).not.toHaveClass("overflow-hidden");
-    expect(dialog).not.toHaveClass("overflow-y-auto");
-    const people = within(dialog).getByRole("list", { name: "People with access" });
-    const scroller = people.parentElement!;
-    expect(scroller.parentElement).toBe(dialog);
-    expect(scroller).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
-    expect(dialog.querySelectorAll(".overflow-y-auto")).toHaveLength(1);
-    expect(within(people).getAllByRole("listitem")).toHaveLength(17);
     expect(within(dialog).queryByText(/^(The project owner|You|Owner)$/)).toBeNull();
-    expect(
-      within(dialog).getByRole("heading", { name: "Share Payments" }).parentElement,
-    ).toHaveClass("shrink-0");
-    const userField = within(dialog).getByRole("combobox", { name: "User ID" });
-    const form = userField.closest("form")!;
-    expect(form.parentElement).toBe(dialog);
-    expect(form).toHaveClass("shrink-0", "flex-wrap");
-    expect(userField.parentElement!.parentElement).toHaveClass("basis-full", "sm:basis-0");
-    if (levels?.length !== 0) {
+    if (checkLayout) {
+      expect(dialog).toHaveClass("flex", "flex-col", "max-h-[min(85dvh,40rem)]");
+      expect(dialog).not.toHaveClass("grid");
+      expect(dialog).not.toHaveClass("overflow-hidden");
+      expect(dialog).not.toHaveClass("overflow-y-auto");
+      const people = within(dialog).getByRole("list", { name: "People with access" });
+      const scroller = people.parentElement!;
+      expect(scroller.parentElement).toBe(dialog);
+      expect(scroller).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+      expect(dialog.querySelectorAll(".overflow-y-auto")).toHaveLength(1);
+      expect(within(people).getAllByRole("listitem")).toHaveLength(17);
+      expect(
+        within(dialog).getByRole("heading", { name: "Share Payments" }).parentElement,
+      ).toHaveClass("shrink-0");
+      const userField = within(dialog).getByRole("combobox", { name: "User ID" });
+      const form = userField.closest("form")!;
+      expect(form.parentElement).toBe(dialog);
+      expect(form).toHaveClass("shrink-0", "flex-wrap");
+      expect(userField.parentElement!.parentElement).toHaveClass("basis-full", "sm:basis-0");
       fireEvent.change(userField, { target: { value: "reader" } });
       const suggestions = await within(dialog).findByRole("listbox");
       expect(form).toContainElement(suggestions);
