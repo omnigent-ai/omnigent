@@ -246,9 +246,9 @@ the header menu), and each place is a separate entry point.
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the spend control in the project title row on desktop
-  and the board controls row on phones is marked **Beta** and shows the last seven
-  UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the **Total spend** control in the project title row on
+  desktop and the board controls row on phones shows the last seven UTC days of
+  spend; its popover heading is marked **Beta**. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -936,7 +936,7 @@ browser.
   them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
-  When available, select the spend control marked **Beta** to open its seven-day
+  When available, select **Total spend** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
