@@ -28,10 +28,15 @@ import asyncio
 import httpx
 import pytest
 
-from omnigent.runtime import pending_elicitations, session_stream
+from omnigent.runtime import pending_elicitations
 from omnigent.runtime.policies.builder import invalidate_default_policy_specs_cache
+from tests.budgets import Deadline
+from tests.server.helpers import (
+    SessionStreamCollector,
+    create_test_agent,
+    start_session_stream_collector,
+)
 from tests.server.helpers import create_session_for_agent as _create_session
-from tests.server.helpers import create_test_agent
 from tests.server.helpers import policy_tool_call_request as _tool_call_request
 
 pytestmark = pytest.mark.asyncio
@@ -93,7 +98,7 @@ async def _attach_global_ask_policy(client: httpx.AsyncClient) -> str:
 
 
 async def _drain_elicitation_id(
-    session_id: str,
+    collector: SessionStreamCollector,
     *,
     timeout_s: float = 5.0,
 ) -> str:
@@ -101,17 +106,17 @@ async def _drain_elicitation_id(
     Block on the session SSE stream until a
     ``response.elicitation_request`` arrives; return its id.
 
-    :param session_id: Session to subscribe to.
-    :param timeout_s: Max seconds to wait before failing the test.
+    :param collector: Already-subscribed session stream.
+    :param timeout_s: Unscaled budget for the whole wait.
     :returns: The published ``elicitation_id``.
     """
-    async with asyncio.timeout(timeout_s):
-        async for event in session_stream.subscribe(session_id):
-            if event.get("type") == "response.elicitation_request":
-                eid = event.get("elicitation_id")
-                assert isinstance(eid, str) and eid, f"missing id: {event!r}"
-                return eid
-    raise AssertionError("subscribe loop ended without an elicitation event")
+    deadline = Deadline(timeout_s)
+    while True:
+        event = await collector.next_event(timeout=deadline.remaining())
+        if event.get("type") == "response.elicitation_request":
+            eid = event.get("elicitation_id")
+            assert isinstance(eid, str) and eid, f"missing id: {event!r}"
+            return eid
 
 
 # ── Tests ───────────────────────────────────────────────────
@@ -139,11 +144,9 @@ async def test_ask_policy_approve_flow(
     else:
         await _attach_ask_policy(client, session_id)
 
-    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    collector = await start_session_stream_collector(session_id)
     evaluate = None
     try:
-        await asyncio.sleep(0.05)
-
         # The evaluate POST parks until the verdict arrives.
         evaluate = asyncio.create_task(
             client.post(
@@ -153,7 +156,7 @@ async def test_ask_policy_approve_flow(
         )
 
         # Learn the elicitation id from the stream.
-        elicitation_id = await drain
+        elicitation_id = await _drain_elicitation_id(collector)
 
         # Verify the session snapshot shows a pending elicitation.
         snapshot = await client.get(f"/v1/sessions/{session_id}")
@@ -176,10 +179,10 @@ async def test_ask_policy_approve_flow(
         assert resp.status_code == 200, resp.text
         assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
     finally:
-        for task in [drain, evaluate]:
-            if task is not None and not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+        if evaluate is not None and not evaluate.done():
+            evaluate.cancel()
+            await asyncio.gather(evaluate, return_exceptions=True)
+        await collector.stop()
         pending_elicitations.reset_for_tests()
         if scope == "global":
             invalidate_default_policy_specs_cache()
@@ -201,11 +204,9 @@ async def test_ask_policy_refuse_flow(
     session_id = await _create_session(client, agent["id"])
     await _attach_ask_policy(client, session_id)
 
-    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    collector = await start_session_stream_collector(session_id)
     evaluate = None
     try:
-        await asyncio.sleep(0.05)
-
         evaluate = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/policies/evaluate",
@@ -213,7 +214,7 @@ async def test_ask_policy_refuse_flow(
             )
         )
 
-        elicitation_id = await drain
+        elicitation_id = await _drain_elicitation_id(collector)
 
         # Refuse.
         verdict = await client.post(
@@ -228,8 +229,8 @@ async def test_ask_policy_refuse_flow(
         body = resp.json()
         assert body["result"] == "POLICY_ACTION_DENY"
     finally:
-        for task in [drain, evaluate]:
-            if task is not None and not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+        if evaluate is not None and not evaluate.done():
+            evaluate.cancel()
+            await asyncio.gather(evaluate, return_exceptions=True)
+        await collector.stop()
         pending_elicitations.reset_for_tests()

@@ -31,6 +31,7 @@ import http.client
 import os
 import secrets
 import socket
+import ssl
 import stat
 import subprocess
 import threading
@@ -46,7 +47,12 @@ from omnigent.inner.datamodel import (
     CredentialSourceSpec,
     DatabricksProxySpec,
 )
-from omnigent.inner.sandbox import SandboxPolicy, protect_credential_source
+from omnigent.inner.sandbox import (
+    SandboxPolicy,
+    protect_credential_source,
+    protect_rotating_credential_source,
+    protect_trust_anchor_source,
+)
 
 # Prefix on every minted placeholder. The proxy uses it to recognise a
 # value as one of *its* synthetic credentials (so it can reject a
@@ -183,6 +189,196 @@ class MaterializedFile:
 
 
 @dataclass
+class MtlsIdentityRule:
+    """Host+port-scoped parent-held mTLS client certificate rule."""
+
+    host: str
+    port: int
+    context_provider: MtlsContextProvider
+    allowed_cidrs: tuple[str, ...] = ()
+    enforce_destination_policy: bool = False
+
+    def get_ssl_context(
+        self,
+        *,
+        alpn_h2: bool = False,
+        fallback_ca_cadata: str | None = None,
+    ) -> ssl.SSLContext:
+        """Return an upstream :class:`ssl.SSLContext` with live cert reload."""
+        return self.context_provider.get_ssl_context(
+            alpn_h2=alpn_h2,
+            fallback_ca_cadata=fallback_ca_cadata,
+        )
+
+
+class MtlsContextProvider:
+    """Build and hot-reload upstream mTLS :class:`ssl.SSLContext` instances.
+
+    Reloads ``cert_file`` / ``key_file`` / ``ca_file`` whenever any file's
+    ``(resolved_path, mtime_ns, inode, size)`` changes so rotating short-lived
+    developer certificates stay valid across long sessions. Fails closed on
+    missing, unreadable, or mismatched PEM files.
+    """
+
+    def __init__(
+        self,
+        cert_file: str,
+        *,
+        key_file: str | None = None,
+        ca_file: str | None = None,
+        sandbox: SandboxPolicy | None = None,
+        cwd: Path | None = None,
+    ) -> None:
+        self._cert_raw = cert_file
+        self._key_raw = key_file
+        self._ca_raw = ca_file
+        self._sandbox = sandbox
+        self._cwd = (cwd or Path.cwd()).resolve()
+        self._lock = threading.Lock()
+        self._fingerprint: tuple[object, ...] | None = None
+        self._http1_ctx: ssl.SSLContext | None = None
+        self._h2_ctx: ssl.SSLContext | None = None
+        self._cert_boundary: Path | None = None
+        self._key_boundary: Path | None = None
+        # Validate and load eagerly so bad paths or mismatched PEMs fail at startup.
+        self._reload_locked(fallback_ca_cadata=None, startup=True)
+
+    def _resolve_protected_paths(self) -> tuple[Path, Path | None, Path | None]:
+        if self._sandbox is not None and self._sandbox.active:
+            cert_path, cert_boundary = protect_rotating_credential_source(
+                CredentialSourceSpec(kind="file", path=self._cert_raw),
+                self._sandbox,
+                cwd=self._cwd,
+            )
+            if self._cert_boundary is None:
+                self._cert_boundary = cert_boundary
+            elif not cert_path.is_relative_to(self._cert_boundary):
+                raise ValueError("mTLS cert_file rotated outside its protected boundary")
+            key_path: Path | None = None
+            if self._key_raw is not None:
+                key_path, key_boundary = protect_rotating_credential_source(
+                    CredentialSourceSpec(kind="file", path=self._key_raw),
+                    self._sandbox,
+                    cwd=self._cwd,
+                )
+                if self._key_boundary is None:
+                    self._key_boundary = key_boundary
+                elif not key_path.is_relative_to(self._key_boundary):
+                    raise ValueError("mTLS key_file rotated outside its protected boundary")
+            ca_path = (
+                protect_trust_anchor_source(self._ca_raw, self._sandbox)
+                if self._ca_raw is not None
+                else None
+            )
+            return cert_path, key_path, ca_path
+        cert_path = Path(self._cert_raw).expanduser().resolve()
+        key_path = (
+            Path(self._key_raw).expanduser().resolve() if self._key_raw is not None else None
+        )
+        ca_path = Path(self._ca_raw).expanduser().resolve() if self._ca_raw is not None else None
+        return cert_path, key_path, ca_path
+
+    @staticmethod
+    def _stat_file(path: Path, label: str) -> tuple[str, int, int, int]:
+        try:
+            st = path.stat()
+        except OSError as exc:
+            raise ValueError(f"mTLS {label} is unreadable: {path}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"mTLS {label} is not a regular file: {path}")
+        return (str(path), st.st_mtime_ns, st.st_ino, st.st_size)
+
+    def _compute_fingerprint(
+        self,
+        cert_path: Path,
+        key_path: Path | None,
+        ca_path: Path | None,
+        fallback_ca_cadata: str | None,
+    ) -> tuple[object, ...]:
+        parts: list[object] = [
+            self._stat_file(cert_path, "cert_file"),
+            self._stat_file(key_path, "key_file") if key_path is not None else None,
+            self._stat_file(ca_path, "ca_file") if ca_path is not None else None,
+            id(fallback_ca_cadata) if fallback_ca_cadata is not None else None,
+        ]
+        return tuple(parts)
+
+    @staticmethod
+    def _reject_encrypted_key() -> str:
+        raise ValueError("encrypted mTLS private keys are not supported")
+
+    @staticmethod
+    def _build_ssl_context(
+        *,
+        cafile: str | None,
+        cadata: str | None,
+        cert_path: Path,
+        key_path: Path | None,
+        alpn_protocols: list[str] | None = None,
+    ) -> ssl.SSLContext:
+        ctx = ssl.create_default_context(cafile=cafile, cadata=cadata)
+        ctx.load_cert_chain(
+            certfile=str(cert_path),
+            keyfile=str(key_path) if key_path is not None else None,
+            password=MtlsContextProvider._reject_encrypted_key,
+        )
+        if alpn_protocols is not None:
+            ctx.set_alpn_protocols(alpn_protocols)
+        return ctx
+
+    def _reload_locked(
+        self,
+        *,
+        fallback_ca_cadata: str | None,
+        startup: bool,
+    ) -> None:
+        try:
+            cert_path, key_path, ca_path = self._resolve_protected_paths()
+            fingerprint = self._compute_fingerprint(
+                cert_path, key_path, ca_path, fallback_ca_cadata
+            )
+            if fingerprint == self._fingerprint and self._http1_ctx is not None:
+                return
+            cafile = str(ca_path) if ca_path is not None else None
+            cadata = None if ca_path is not None else fallback_ca_cadata
+            http1_ctx = self._build_ssl_context(
+                cafile=cafile, cadata=cadata, cert_path=cert_path, key_path=key_path
+            )
+            # Offer both h2 and http/1.1 upstream so HTTP/1.1-only TLS servers can
+            # still negotiate cleanly when a dual-protocol client uses h2 to the proxy.
+            h2_ctx = self._build_ssl_context(
+                cafile=cafile,
+                cadata=cadata,
+                cert_path=cert_path,
+                key_path=key_path,
+                alpn_protocols=["h2", "http/1.1"],
+            )
+            self._http1_ctx = http1_ctx
+            self._h2_ctx = h2_ctx
+            self._fingerprint = fingerprint
+        except (OSError, ssl.SSLError, ValueError) as exc:
+            self._http1_ctx = None
+            self._h2_ctx = None
+            self._fingerprint = None
+            if startup:
+                raise ValueError(f"failed to load mTLS client certificate: {exc}") from exc
+            raise CredentialSourceUnavailable("mTLS credential source unavailable") from exc
+
+    def get_ssl_context(
+        self,
+        *,
+        alpn_h2: bool = False,
+        fallback_ca_cadata: str | None = None,
+    ) -> ssl.SSLContext:
+        """Return the active upstream :class:`ssl.SSLContext`, reloading on change."""
+        with self._lock:
+            self._reload_locked(fallback_ca_cadata=fallback_ca_cadata, startup=False)
+            ctx = self._h2_ctx if alpn_h2 else self._http1_ctx
+            assert ctx is not None
+            return ctx
+
+
+@dataclass
 class CredentialProxyRuntime:
     """Prepared parent-side assets for one helper process.
 
@@ -195,11 +391,14 @@ class CredentialProxyRuntime:
         proxy enforces.
     :param sandbox_files: Placeholder-only files the parent materializes
         into the sandbox scratch dir (e.g. a ``.databrickscfg``).
+    :param mtls_identities: Host+port-scoped parent-held mTLS client
+        certificate rules enforced by the egress proxy.
     """
 
     helper_env_updates: dict[str, str] = field(default_factory=dict)
     rewrites: list[CredentialRewriteRule] = field(default_factory=list)
     sandbox_files: list[MaterializedFile] = field(default_factory=list)
+    mtls_identities: list[MtlsIdentityRule] = field(default_factory=list)
 
 
 def prepare_credential_proxy_runtime(
@@ -292,6 +491,27 @@ def prepare_credential_proxy_runtime(
                 inject_on_missing=not locked_gateway,
                 https_only=locked_gateway,
                 required_tls_port=443 if locked_gateway else None,
+            )
+        )
+    for mtls_entry in spec.mtls:
+        if mtls_entry.cert_file is None:
+            raise ValueError(
+                f"credential_proxy mTLS identity {mtls_entry.identity!r} was not resolved"
+            )
+        mtls_provider = MtlsContextProvider(
+            mtls_entry.cert_file,
+            key_file=mtls_entry.key_file,
+            ca_file=mtls_entry.ca_file,
+            sandbox=sandbox,
+            cwd=cwd,
+        )
+        runtime.mtls_identities.append(
+            MtlsIdentityRule(
+                host=mtls_entry.host.lower(),
+                port=mtls_entry.port,
+                context_provider=mtls_provider,
+                allowed_cidrs=mtls_entry.allowed_cidrs,
+                enforce_destination_policy=mtls_entry.enforce_destination_policy,
             )
         )
     return runtime
@@ -644,6 +864,8 @@ __all__ = [
     "CredentialSourceUnavailable",
     "DatabricksProfileTokenProvider",
     "MaterializedFile",
+    "MtlsContextProvider",
+    "MtlsIdentityRule",
     "RefreshingSecretProvider",
     "prepare_credential_proxy_runtime",
 ]

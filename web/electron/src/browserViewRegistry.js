@@ -24,6 +24,7 @@ const {
   isAgentNavigationAllowed,
   isDirectOnly,
   isLocalhostSubdomain,
+  isLoopbackName,
   isProxyAddress,
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
@@ -39,6 +40,20 @@ const {
 
 // Each view is a separate renderer process; the cap bounds memory per window.
 const DEFAULT_CAP = 20;
+
+// Sent on agent requests to loopback names, the only internal hosts an agent view can reach,
+// so a single-user Omnigent server refuses them even behind another local port such as a dev
+// proxy. Public sites never see it.
+const AGENT_BROWSER_MARKER_HEADER = "X-Omnigent-Agent-Browser";
+
+/** Whether `url` names a loopback host; an unparsable URL counts as one, so it gets the marker. */
+function isLoopbackRequestUrl(url) {
+  try {
+    return isLoopbackName(new URL(url).hostname);
+  } catch {
+    return true;
+  }
+}
 
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
@@ -307,10 +322,11 @@ function createBrowserViewRegistry({
   }
 
   // Right-click menu for the child view — the shell window's own menu covers
-  // only the shell webContents, so without one a pane link can be neither
-  // opened externally nor copied. "Open Link in Browser" is user-chosen, so
-  // shell.openExternal is safe here (unlike the page-initiated path above).
-  // Items are plain data; the host (main.js) builds the actual Electron Menu.
+  // only the shell webContents, so without one a pane link or image can be
+  // neither opened externally nor copied. "Open Link in Browser" is
+  // user-chosen, so shell.openExternal is safe here (unlike the page-initiated
+  // path above). Items are plain data; the host (main.js) builds the actual
+  // Electron Menu.
   function attachViewContextMenu(entry) {
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
@@ -329,6 +345,10 @@ function createBrowserViewRegistry({
           label: "Copy Link Address",
           click: () => copyTextToClipboard(params.linkURL),
         });
+      }
+      if (params.mediaType === "image" && params.hasImageContents) {
+        if (items.length > 0) items.push({ type: "separator" });
+        items.push({ label: "Copy Image", click: () => wc.copyImageAt(params.x, params.y) });
       }
       if (typeof params.selectionText === "string" && params.selectionText.trim() !== "") {
         if (items.length > 0) items.push({ type: "separator" });
@@ -589,11 +609,13 @@ function createBrowserViewRegistry({
 
   // Cache hits can omit the connected IP, so guarded HTTP requests bypass
   // cache reads with no-cache while preserving the page's existing directives.
-  function agentRequestHeaders({ webContentsId, requestHeaders }, partition) {
+  // Requests to loopback names also carry the agent-browser marker.
+  function agentRequestHeaders({ webContentsId, requestHeaders, url }, partition) {
     if (!requestPolicyFor(webContentsId, partition)) return {};
     const headers = {};
     const directives = new Map(); // lowercased → as sent, keeping e.g. no-store
     for (const [name, value] of Object.entries(requestHeaders ?? {})) {
+      if (name.toLowerCase() === AGENT_BROWSER_MARKER_HEADER.toLowerCase()) continue;
       if (name.toLowerCase() !== "cache-control") {
         headers[name] = value;
         continue;
@@ -606,7 +628,9 @@ function createBrowserViewRegistry({
       }
     }
     if (!directives.has("no-cache")) directives.set("no-cache", "no-cache");
-    return { requestHeaders: { ...headers, "Cache-Control": [...directives.values()].join(", ") } };
+    headers["Cache-Control"] = [...directives.values()].join(", ");
+    if (isLoopbackRequestUrl(url)) headers[AGENT_BROWSER_MARKER_HEADER] = "1";
+    return { requestHeaders: headers };
   }
 
   // Chromium pins `*.localhost` to loopback, so only a proxy could send it

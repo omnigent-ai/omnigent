@@ -7,13 +7,16 @@ plain values, not a request, so background paths can call them too.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
+    LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
@@ -21,6 +24,8 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
+
+_logger = logging.getLogger(__name__)
 
 # Levels a read-only sharing mode allows. Downstream deployments may patch this to add levels.
 READ_ONLY_MODE_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
@@ -146,3 +151,82 @@ def require_public_grant_allowed(state: Any, *, level: int) -> None:
             f"Public access is limited to {ceiling.value} (level {ceiling.level})",
             code=ErrorCode.INVALID_INPUT,
         )
+
+
+def _is_public_grantee(user_id: str) -> bool:
+    """Whether *user_id* names the public grantee, ignoring case and outer space."""
+    return user_id.strip().casefold() == RESERVED_USER_PUBLIC
+
+
+def drop_disallowed_continuation_grants(
+    state: Any,
+    grants: dict[str, int],
+    *,
+    load_workspace: Callable[[], str | None],
+) -> dict[str, int]:
+    """Return the *grants* a continuation may keep under the current sharing policy.
+
+    Each non-owner grant passes the checks a new share does: the sharing mode and,
+    for ``__public__`` (including case/whitespace variants), the public switch and
+    ceiling. A grant a check refuses is dropped rather than failing the continuation.
+    The owner's grant is kept so the continuation stays owned. Policy callables and
+    *load_workspace* are read at most once per continuation.
+
+    :param state: ``app.state``, which carries the live policy callables.
+    :param grants: The source session's grants, as grantee to level.
+    :param load_workspace: Returns the session's working directory, or ``None`` when unknown.
+    :returns: The grants to copy, in their original order.
+    """
+    if not any(level != LEVEL_OWNER for level in grants.values()):
+        return dict(grants)
+
+    mode = _sharing_mode(state)
+    workspace = load_workspace() if mode == SharingMode.RESTRICTED_READ_ONLY else None
+    has_public = any(
+        _is_public_grantee(grantee) and level != LEVEL_OWNER for grantee, level in grants.items()
+    )
+    need_public = has_public and mode != SharingMode.OFF
+    public_enabled = getattr(state, "public_sharing", lambda: True)() if need_public else True
+    public_ceiling = (
+        getattr(state, "public_sharing_max_level", lambda: PublicSharingMaxLevel.READ)()
+        if need_public and public_enabled
+        else PublicSharingMaxLevel.READ
+    )
+    snapshot = SimpleNamespace(
+        sharing_mode=lambda: mode,
+        public_sharing=lambda: public_enabled,
+        public_sharing_max_level=lambda: public_ceiling,
+    )
+
+    kept: dict[str, int] = {}
+    for grantee, level in grants.items():
+        if level != LEVEL_OWNER:
+            try:
+                _require_continuation_grant_allowed(
+                    snapshot,
+                    grantee=grantee,
+                    level=level,
+                    load_workspace=lambda: workspace,
+                )
+            except OmnigentError as exc:
+                _logger.info(
+                    "Dropped a level-%s grant copying onto a continuation: %s",
+                    level,
+                    exc.message,
+                )
+                continue
+        kept[grantee] = level
+    return kept
+
+
+def _require_continuation_grant_allowed(
+    state: Any,
+    *,
+    grantee: str,
+    level: int,
+    load_workspace: Callable[[], str | None],
+) -> None:
+    """Raise unless a new grant of *level* to *grantee* passes the session share route's checks."""
+    require_sharing_mode_allows_grant(state, level=level, load_workspace=load_workspace)
+    if _is_public_grantee(grantee):
+        require_public_grant_allowed(state, level=level)
