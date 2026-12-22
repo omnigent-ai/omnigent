@@ -220,7 +220,7 @@ it("offers only Factory readers, marks saved plain readers and saves the full li
     ],
   );
   fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
-  expect(screen.getAllByText(/not a Factory project, has no Lead/)).toHaveLength(1);
+  expect(screen.getAllByText(/not a Factory project, has no Lead/i)).toHaveLength(1);
   fireEvent.pointerDown(screen.getByRole("combobox", { name: "Add a project" }), {
     button: 0,
     pointerType: "mouse",

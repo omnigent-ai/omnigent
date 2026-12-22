@@ -1,4 +1,3 @@
-# Project summary responses include Factory eligibility without changing folder membership.
 """Regression tests: sessions shared into a project stay on "Shared with me".
 
 Projects are a "My sessions"-only sidebar surface — filing a session into a

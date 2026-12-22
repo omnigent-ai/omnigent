@@ -702,6 +702,8 @@ class SqlAlchemyFactorySettingsStore:
             if isinstance(proposed, list) and proposed:
                 added = set(proposed) - set(settings.get("board_readers") or [])
                 if added:
+                    # Only the caller's own projects are checked: another owner's can't be
+                    # inspected here, and the read side grants a plain project nothing.
                     readers = session.scalars(
                         select(SqlProject).where(
                             SqlProject.workspace_id == current_workspace_id(),
@@ -712,7 +714,7 @@ class SqlAlchemyFactorySettingsStore:
                     for reader in readers:
                         if not factory_enabled(decode_config(reader.config)):
                             raise _invalid(
-                                f"{reader.id} isn't a Factory project, "
+                                f"{reader.name} isn't a Factory project, "
                                 "so it has no Lead to read this board"
                             )
             if settings.get(FILES_DELETING):

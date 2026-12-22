@@ -91,10 +91,12 @@ export function FactoryBoardReadersField({
           <li key={id} className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate" title={name(id)}>
               {name(id)}
-              {projects.find((project) => project.id === id)?.factory_enabled === false && (
-                <span className="text-muted-foreground"> — not a Factory project, has no Lead</span>
-              )}
             </span>
+            {projects.find((project) => project.id === id)?.factory_enabled === false && (
+              <span className="shrink-0 text-muted-foreground">
+                Not a Factory project, has no Lead
+              </span>
+            )}
             <Button
               size="sm"
               variant="ghost"

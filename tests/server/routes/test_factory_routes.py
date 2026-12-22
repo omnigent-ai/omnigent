@@ -926,11 +926,12 @@ async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
     project = await _project(client, db_uri)
     reader = await _project(client, db_uri, opted_in=False)
     url = f"/v1/projects/{project}/factory/settings"
+    reader_name = (await client.get(f"/v1/projects/{reader}", headers=AS_ALICE)).json()["name"]
     refused = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
     assert refused.status_code == 400, refused.text
     assert refused.json()["error"]["code"] == "invalid_input"
     assert refused.json()["error"]["message"] == (
-        f"{reader} isn't a Factory project, so it has no Lead to read this board"
+        f"{reader_name} isn't a Factory project, so it has no Lead to read this board"
     )
     settings = app.state.factory.settings
     settings.update(reader, actor_user_id=ALICE, changes={"enabled": True})

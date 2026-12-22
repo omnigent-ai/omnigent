@@ -1,4 +1,3 @@
-# Project summary responses include Factory eligibility without changing folder membership.
 """Tests for the projects CRUD routes (``/v1/projects``).
 
 The projects router is only mounted when ``create_app`` receives a
