@@ -248,6 +248,7 @@ from omnigent.server.routes._sessions.helpers import (
     _native_coding_agent_for_session,
     _owns_host_runner,
     _parse_background_tasks,
+    _persist_deferred_wake_not_run_notice,
     _persist_external_acp_subagent_start,
     _persist_external_assistant_message,
     _persist_external_codex_approval_mode_change,
@@ -293,6 +294,7 @@ from omnigent.server.routes._sessions.helpers import (
     _stop_superseded_loops,
     _stream_live_events,
     _wait_for_runner_client,
+    deferred_wake_actor_enforced,
     reconcile_orphaned_running_status,
     require_filesystem_attachment_runtime,
 )
@@ -463,6 +465,11 @@ def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
     if acknowledged:
         return _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
     return _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+
+
+# Wire values the runner sends for deferred wakes (see ``subagent_work``).
+_DEFERRED_WAKE_ORIGIN = "deferred_wake"
+_DEFERRED_WAKE_NOT_RUN_KEY = "actor_without_edit"
 
 
 def _is_batchable_external_item(event: SessionEventInput) -> bool:
@@ -914,7 +921,7 @@ async def _resume_codex_side_chat(
     if (
         conv.parent_conversation_id is not None
         and conv.runner_id is not None
-        and not is_session_closed(conv.labels, conv.title)
+        and not is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
     ):
         parent = await asyncio.to_thread(
             conversation_store.get_conversation, conv.parent_conversation_id
@@ -939,7 +946,7 @@ async def _resume_codex_side_chat(
         raise OmnigentError(
             "No runner is available to resume this side chat.", code=ErrorCode.RUNNER_UNAVAILABLE
         )
-    if not is_session_closed(conv.labels, conv.title):
+    if not is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
         return conv
     assert conv.parent_conversation_id is not None
     await _recover_retry_session(
@@ -993,12 +1000,12 @@ async def _resume_codex_side_chat(
             "This runner cannot resume side chats. Update the host and restart the session.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
-    if is_session_closed(conv.labels, conv.title):
-        if conv.title != title_without_closed_marker(conv.title):
+    if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
+        if conv.title != title_without_closed_marker(conv.title, conversation_id=conv.id):
             await asyncio.to_thread(
                 conversation_store.update_conversation,
                 conv.id,
-                title=title_without_closed_marker(conv.title),
+                title=title_without_closed_marker(conv.title, conversation_id=conv.id),
             )
         await asyncio.to_thread(conversation_store.delete_label, conv.id, CLOSED_LABEL_KEY)
         refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
@@ -1923,6 +1930,7 @@ def register_events_routes(
                 in (
                     _EXTERNAL_CONVERSATION_ITEM_TYPE,
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
+                    _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
                 ),
                 label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
                 acting_user_id=acting_user_id,
@@ -2106,6 +2114,69 @@ def register_events_routes(
             await _require_access_and_level(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+        created_by = factory_message_actor or _attribution_user(user_id)
+        body_created_by = _attribution_user(body.created_by)
+        # False when the author's access check already showed they own the tree, so the
+        # provenance check needn't read their grant. Only an owner skips it: ownership
+        # doesn't change, but a cached non-owner result may predate another replica's write.
+        author_foreign: bool | None = None
+        owner_checked = (
+            auth_provider is not None
+            and permission_store is not None
+            and body_created_by != RESERVED_USER_LOCAL
+        )
+        # The actor a runner names is also the REQUEST-phase policy actor. A deferred wake
+        # whose actor can no longer edit the session is recorded as a notice and starts no
+        # turn, instead of running as the session owner. Checked before the turn is marked
+        # in flight. Other runner events keep the runner's user.
+        _runner_actor_enforced = deferred_wake_actor_enforced()
+        _request_policy_user = user_id
+        if body_created_by is not None:
+            if not _has_runner_created_by_authority(request, conv):
+                raise OmnigentError(
+                    "created_by is reserved for runner-originated session events",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            try:
+                author_access = await _require_access_and_level(
+                    body_created_by,
+                    session_id,
+                    LEVEL_EDIT,
+                    permission_store,
+                    conversation_store,
+                )
+            except OmnigentError:
+                deferred_wake = (
+                    body.type == "message" and body.data.get("origin") == _DEFERRED_WAKE_ORIGIN
+                )
+                not_run = _runner_actor_enforced and deferred_wake
+                # Logged whatever the switch says, never with the actor's identity.
+                _logger.warning(
+                    "Runner-named actor lacks edit access on session=%s; event %s",
+                    session_id,
+                    "not run" if not_run else "attributed to the runner user",
+                    extra={
+                        "session_id": session_id,
+                        "event_type": body.type,
+                        "runner_actor_without_edit": True,
+                        "runner_actor_enforced": _runner_actor_enforced,
+                        "deferred_wake": deferred_wake,
+                    },
+                )
+                if not_run:
+                    await _persist_deferred_wake_not_run_notice(session_id, conversation_store)
+                    return {"queued": False, _DEFERRED_WAKE_NOT_RUN_KEY: True}
+            else:
+                created_by = body_created_by
+                if _runner_actor_enforced:
+                    _request_policy_user = body_created_by
+                if (
+                    owner_checked
+                    and conv.root_conversation_id == conv.id
+                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
+                ):
+                    # The grant read was on the root itself.
+                    author_foreign = False
         starts_turn = body.type in _TURN_STARTING_EVENT_TYPES or (
             body.type == _COMPACT_TYPE
             and await asyncio.to_thread(
@@ -2148,42 +2219,6 @@ def register_events_routes(
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
-        created_by = factory_message_actor or _attribution_user(user_id)
-        body_created_by = _attribution_user(body.created_by)
-        # False when the author's access check already showed they own the tree, so the
-        # provenance check needn't read their grant. Only an owner skips it: ownership
-        # doesn't change, but a cached non-owner result may predate another replica's write.
-        author_foreign: bool | None = None
-        owner_checked = (
-            auth_provider is not None
-            and permission_store is not None
-            and body_created_by != RESERVED_USER_LOCAL
-        )
-        if body_created_by is not None:
-            if not _has_runner_created_by_authority(request, conv):
-                raise OmnigentError(
-                    "created_by is reserved for runner-originated session events",
-                    code=ErrorCode.FORBIDDEN,
-                )
-            try:
-                author_access = await _require_access_and_level(
-                    body_created_by,
-                    session_id,
-                    LEVEL_EDIT,
-                    permission_store,
-                    conversation_store,
-                )
-            except OmnigentError:
-                pass
-            else:
-                created_by = body_created_by
-                if (
-                    owner_checked
-                    and conv.root_conversation_id == conv.id
-                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
-                ):
-                    # The grant read was on the root itself.
-                    author_foreign = False
         if starts_turn:
             await _mark_foreign_mac_chrome_input(
                 request,
@@ -2534,13 +2569,13 @@ def register_events_routes(
         # path is active, then return the deny verdict. On ALLOW,
         # fall through to the normal persist/forward path.
         _policy_body = body  # may be replaced by OUTPUT deny
-        _actor = _build_actor(user_id)
+        _actor = _build_actor(_request_policy_user)
         # A closed sub-agent session (sys_session_close) rejects new user
         # input — the orchestrator must spawn a fresh session to continue.
         if (
             body.type == "message"
             and body.data.get("role") == "user"
-            and is_session_closed(conv.labels, conv.title)
+            and is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         ):
             raise OmnigentError(
                 "Session is closed. Start a new sub-agent session to continue.",
@@ -2823,7 +2858,19 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+        codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
+        runner_client = None
+        resolved_early = False
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
+            if body.type == _INTERRUPT_TYPE and not codex_child:
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    conversation=conv,
+                    for_control=True,
+                    raise_wrong_replica=True,
+                )
+                resolved_early = True
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv)
@@ -2835,12 +2882,13 @@ def register_events_routes(
             and _is_codex_native_subagent(conv)
             and is_side_chat_child(conv.labels)
         )
-        if stop_codex_side_chat and is_session_closed(conv.labels, conv.title):
+        if stop_codex_side_chat and is_session_closed(
+            conv.labels, conv.title, conversation_id=conv.id
+        ):
             return {"queued": False}
         if body.type == _INTERRUPT_TYPE or stop_codex_side_chat:
             target_session_id = session_id
             interrupt_payload: dict[str, Any] = {"type": "interrupt"}
-            codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
             response_id = None
             queued_pending_ids: list[str] = []
             # The turn this Stop targets, named on ``session.interrupted`` so a
@@ -2893,11 +2941,12 @@ def register_events_routes(
                 # Captured before the forward: by the time the runner answers, a
                 # newer turn may own the session's active response id.
                 stopped_turn_id = _session_active_response_cache.get(session_id)
-            runner_client = await _get_runner_client(
-                target_session_id,
-                runner_router,
-                for_control=True,
-            )
+            if not resolved_early:
+                runner_client = await _get_runner_client(
+                    target_session_id,
+                    runner_router,
+                    for_control=True,
+                )
             interrupt_delivered = False
             interrupt_refused = False
             if runner_client is not None:
@@ -3168,7 +3217,13 @@ def register_events_routes(
             # to the runner for runner-side (policy) elicitations.
             # The dedicated URL endpoint (``.../elicitations/{eid}/
             # resolve``) routes through the same helper.
-            await _resolve_elicitation(session_id, body.data, runner_router, conversation_store)
+            await _resolve_elicitation(
+                session_id,
+                body.data,
+                runner_router,
+                conversation_store,
+                resolved_by=created_by,
+            )
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(

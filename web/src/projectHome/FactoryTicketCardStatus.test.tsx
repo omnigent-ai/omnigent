@@ -38,7 +38,7 @@ function cardWith(stall: TicketCardStatus["stall"]) {
 
 interface NetworkOptions {
   /** The project's router; the Lead unless a custom role is named here. */
-  router?: { id: string; name: string };
+  router?: { id: string; name: string; active_session_id?: string | null };
   /** Other roles in the project, listed before the router. */
   others?: { id: string; name: string }[];
   /** Identities reads that fail before the first success. */
@@ -68,7 +68,7 @@ function stubNetwork({
         if (identityReads-- > 0 || (identitiesThenFail && identityReads < -1))
           return Response.json({ error: { message: "busy" } }, { status: 500 });
         return Response.json({
-          data: [...others, { id: router.id, name: router.name, router: true }],
+          data: [...others, { active_session_id: "session", ...router, router: true }],
           router_identity_id: router.id === LEAD_IDENTITY_ID ? null : router.id,
         });
       }
@@ -140,6 +140,16 @@ describe("ticket card stall note", () => {
       url: expect.stringContaining("/tickets/ticket-stuck/comments"),
       text: `@Lead\n${WAKE_TEXT}`,
     });
+  });
+
+  it("explains why a stalled ticket cannot wake a stopped Lead", async () => {
+    const comments = stubNetwork({
+      router: { id: LEAD_IDENTITY_ID, name: "Lead", active_session_id: null },
+    });
+    renderCard(cardWith({ idle_since: nowSeconds() - 21 * 3600, after_s: 1800 }));
+    expect(await screen.findByText("Lead has no active session")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
+    expect(comments).toHaveLength(0);
   });
 
   it("waits for a custom router's name, retries a failed identities read, and posts only then", async () => {

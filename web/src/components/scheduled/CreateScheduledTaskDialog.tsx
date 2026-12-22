@@ -159,7 +159,17 @@ import {
 } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
-import { nativeAgentHasModelSettings } from "@/lib/nativeCodingAgents";
+import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
+import {
+  nativeAgentHasModelSettings,
+  nativeCodingAgentForAvailableAgent,
+} from "@/lib/nativeCodingAgents";
+import {
+  workspaceTrustDisclosureCopy,
+  workspaceTrustFolderKey,
+  workspaceTrustPreAnswered,
+} from "@/lib/workspaceTrustDisclosure";
+import { WorkspaceTrustNotice } from "@/components/composer/WorkspaceTrustNotice";
 import {
   APPROVAL_SKIPPING_PERMISSION_MODES,
   NEW_AUTOMATION_PERMISSION_MODES,
@@ -1097,6 +1107,21 @@ function ScheduledTaskDialogContent({
     open,
   );
   const supportsModel = harnessSettings.supportsModel;
+  // Only harnesses whose workspace trust Omnigent answers at launch show the notice.
+  const workspaceTrustPreAnsweredHarnesses = useWorkspaceTrustPreAnsweredHarnesses(open);
+  const workspaceTrustAgentName =
+    harnessSettings.harness &&
+    workspaceTrustPreAnswered(harnessSettings.harness, workspaceTrustPreAnsweredHarnesses)
+      ? (nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName ?? harnessSettings.harness)
+      : null;
+  const workspaceTrustDisclosure = workspaceTrustAgentName
+    ? workspaceTrustDisclosureCopy(workspaceTrustAgentName)
+    : null;
+  // Same folder identity the new-session form keys its dismissal by. A new
+  // unpinned automation's folder is not known yet, so it offers no dismissal.
+  const workspaceTrustFolder = sandboxMode
+    ? workspaceTrustFolderKey({ repoUrls: [splitSandboxWorkspace(sandboxWorkspace).url] })
+    : workspaceTrustFolderKey({ hostId, folderPath: workspace });
   const supportsPermission = harnessSettings.permissions.length > 0;
   const approvalSkippingAccepted = acceptsApprovalSkippingModes(info);
   // A saved mode the server would refuse edits as the harness default, so saving sends null.
@@ -2728,6 +2753,18 @@ function ScheduledTaskDialogContent({
                       </div>
                     )}
 
+                    {workspaceTrustDisclosure && workspaceTrustAgentName && (
+                      <div className="min-w-0 sm:col-span-6">
+                        <WorkspaceTrustNotice
+                          layout="line"
+                          disclosure={workspaceTrustDisclosure}
+                          displayName={workspaceTrustAgentName}
+                          testId="task-workspace-trust"
+                          folderKey={workspaceTrustFolder}
+                        />
+                      </div>
+                    )}
+
                     <Collapsible
                       open={advancedOpen}
                       onOpenChange={setAdvancedOpen}
@@ -3024,54 +3061,64 @@ function ScheduledTaskDialogContent({
                               <span className="text-ui text-muted-foreground">
                                 {sandboxMode ? "Repository" : "Workspace"}
                               </span>
-                              {sandboxMode ? (
-                                <Select
-                                  value={sandboxWorkspace || PROVIDER_DEFAULT}
-                                  onValueChange={(value) =>
-                                    setWorkspace(value === PROVIDER_DEFAULT ? "" : value)
-                                  }
-                                  onOpenChange={handleSelectOpenChange}
-                                  componentId="tasks.scheduled.sandbox_repository"
-                                >
-                                  <SelectTrigger asChild hideIcon>
-                                    <ComposerHarnessTrigger
-                                      label="Repository"
-                                      model={workspaceSummary}
-                                      icon={<FolderOpenIcon className="size-4 shrink-0" />}
-                                      className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                      data-testid="task-sandbox-repository"
-                                    />
-                                  </SelectTrigger>
-                                  <SelectContent position="popper" align="end">
-                                    <SelectItem value={PROVIDER_DEFAULT}>
-                                      Provider default
-                                    </SelectItem>
-                                    {savedSandboxWorkspace &&
-                                      !sandboxRepoCatalog.some(
-                                        (repo) => repo.url === savedSandboxWorkspace,
-                                      ) && (
-                                        <SelectItem value={savedSandboxWorkspace}>
-                                          {savedSandboxWorkspace}
-                                        </SelectItem>
-                                      )}
-                                    {sandboxRepoCatalog.map((repo) => (
-                                      <SelectItem key={repo.url} value={repo.url}>
-                                        {repo.name}
+                              <span className="flex min-w-0 items-center gap-1">
+                                {sandboxMode ? (
+                                  <Select
+                                    value={sandboxWorkspace || PROVIDER_DEFAULT}
+                                    onValueChange={(value) =>
+                                      setWorkspace(value === PROVIDER_DEFAULT ? "" : value)
+                                    }
+                                    onOpenChange={handleSelectOpenChange}
+                                    componentId="tasks.scheduled.sandbox_repository"
+                                  >
+                                    <SelectTrigger asChild hideIcon>
+                                      <ComposerHarnessTrigger
+                                        label="Repository"
+                                        model={workspaceSummary}
+                                        icon={<FolderOpenIcon className="size-4 shrink-0" />}
+                                        className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                        data-testid="task-sandbox-repository"
+                                      />
+                                    </SelectTrigger>
+                                    <SelectContent position="popper" align="end">
+                                      <SelectItem value={PROVIDER_DEFAULT}>
+                                        Provider default
                                       </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
-                              ) : (
-                                <ComposerHarnessTrigger
-                                  label="Workspace"
-                                  model={workspaceSummary}
-                                  icon={<FolderOpenIcon className="size-4 shrink-0" />}
-                                  disabled={hostId === "" || workspaceHostOffline}
-                                  className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                  data-testid="task-workspace-trigger"
-                                  onClick={() => setWorkspaceBrowserOpen(true)}
-                                />
-                              )}
+                                      {savedSandboxWorkspace &&
+                                        !sandboxRepoCatalog.some(
+                                          (repo) => repo.url === savedSandboxWorkspace,
+                                        ) && (
+                                          <SelectItem value={savedSandboxWorkspace}>
+                                            {savedSandboxWorkspace}
+                                          </SelectItem>
+                                        )}
+                                      {sandboxRepoCatalog.map((repo) => (
+                                        <SelectItem key={repo.url} value={repo.url}>
+                                          {repo.name}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                ) : (
+                                  <ComposerHarnessTrigger
+                                    label="Workspace"
+                                    model={workspaceSummary}
+                                    icon={<FolderOpenIcon className="size-4 shrink-0" />}
+                                    disabled={hostId === "" || workspaceHostOffline}
+                                    className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                    data-testid="task-workspace-trigger"
+                                    onClick={() => setWorkspaceBrowserOpen(true)}
+                                  />
+                                )}
+                                {workspaceTrustDisclosure && workspaceTrustAgentName && (
+                                  <WorkspaceTrustNotice
+                                    disclosure={workspaceTrustDisclosure}
+                                    displayName={workspaceTrustAgentName}
+                                    testId="task-workspace-trust-field"
+                                    folderKey={workspaceTrustFolder}
+                                  />
+                                )}
+                              </span>
                             </div>
                           )}
 

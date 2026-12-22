@@ -162,13 +162,16 @@ def _settings_response(
 ) -> dict[str, Any]:
     """The settings response for *project*. Opening its seal may call the key service,
     so routes run this in a thread rather than on the event loop."""
-    return settings_view(
+    view = settings_view(
         factory.settings.snapshot(project),
         caller,
         factory.tickets.filter_groups,
         beta_available=factory.beta_ready(),
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
+    if caller.is_owner:
+        view["approval_delegation"] = factory.approval_delegation_enabled()
+    return view
 
 
 def gate(

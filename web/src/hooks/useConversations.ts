@@ -2756,6 +2756,8 @@ export function useAutomationsEnabled(): boolean {
 export interface ProjectSummary {
   id: string | null;
   name: string;
+  /** Whether the project's config enables Factory; absent from older servers. */
+  factory_enabled?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
