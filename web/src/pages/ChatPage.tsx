@@ -5008,6 +5008,8 @@ function ComposerImpl(
   );
   const suggested = useFactoryQuestionComposer({
     conversationId: conversationId ?? null,
+    // The session composer's text is its saved draft, so an equal draft is the owner's own.
+    composerKey: null,
     open: openQuestion,
     text: fullText,
     canFill:

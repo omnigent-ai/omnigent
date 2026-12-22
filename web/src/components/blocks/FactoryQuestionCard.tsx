@@ -6,7 +6,11 @@ import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { Button } from "@/components/ui/button";
 import { useSession } from "@/hooks/useSession";
 import type { QuestionFence } from "@/lib/factoryFences";
-import { FactoryReplyTextContext, useFactoryQuestionAnswer } from "@/lib/factoryQuestionAnswer";
+import {
+  type FactoryQuestionAnswer,
+  FactoryReplyTextContext,
+  useFactoryQuestionAnswer,
+} from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
@@ -26,8 +30,9 @@ export function FactoryQuestionCard({
   const isLead = useIsFactoryLeadSession(session);
   const answer = useFactoryQuestionAnswer(isLead ? sessionId : null);
   const replyText = useContext(FactoryReplyTextContext);
-  // Held after a click, so a second one can't send it again before the send shows.
-  const [used, setUsed] = useState(false);
+  // The offer a click sent, so a second click can't send it again; a failed send reopens the
+  // question with a new offer, which shows the button again.
+  const [usedOffer, setUsedOffer] = useState<FactoryQuestionAnswer | null>(null);
   const { suggestion } = fence;
   // Only the open question takes "Use this": its reply's text, and the block that reply ends on.
   const isOpen =
@@ -36,9 +41,9 @@ export function FactoryQuestionCard({
     answer.question === fence.question &&
     answer.suggestion === (suggestion ?? null);
   const sendSuggestion =
-    isOpen && suggestion !== undefined && !used
+    isOpen && suggestion !== undefined && usedOffer !== answer
       ? () => {
-          if (answer.send(suggestion)) setUsed(true);
+          if (answer.send(suggestion)) setUsedOffer(answer);
         }
       : undefined;
   return isLead ? (

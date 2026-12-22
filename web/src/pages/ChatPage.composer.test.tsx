@@ -10625,12 +10625,28 @@ describe("Composer Factory question tray", () => {
     expect(tray()).toBeVisible();
   });
 
-  it("doesn't fill the suggestion over a saved draft", () => {
-    setSessionDraft("conv_test", { text: "My own notes", files: [] });
+  it.each([
+    ["its own text", "My own notes"],
+    ["the suggestion's text", "Billing"],
+  ])("doesn't fill or take back a saved draft of %s", (_case, saved) => {
+    setSessionDraft("conv_test", { text: saved, files: [] });
     renderLead();
-    expect(textarea()).toHaveValue("My own notes");
+    expect(textarea()).toHaveValue(saved);
     expect(suggestionNote()).toBeNull();
     expect(tray()).toBeVisible();
+
+    // The question closes, and the composer remounts: the draft stays the owner's.
+    act(() =>
+      useChatStore.setState({
+        queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+      }),
+    );
+    expect(textarea()).toHaveValue(saved);
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue(saved);
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft("conv_test")?.text).toBe(saved);
   });
 
   it("takes back an unedited suggestion once the question is answered", () => {

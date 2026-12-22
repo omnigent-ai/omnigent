@@ -31,6 +31,9 @@ const FACTORY_FENCE_MARK = /factory-/i;
 
 // Turn markers, which show nothing the agent did after its text.
 const TURN_MARKERS = new Set<AnyBlock["type"]>(["response_start", "response_end"]);
+// A notice that the owner's message didn't send leaves the reply unanswered.
+const isPastReplyEnd = (block: AnyBlock) =>
+  TURN_MARKERS.has(block.type) || (block.type === "error" && block.unansweredSend !== undefined);
 
 // Parsed texts by content, so a re-created block or a rerender reuses its parse. The tray
 // reads one ending text per chat, so a few entries cover every open composer.
@@ -76,7 +79,7 @@ function textFences(block: TextDone): ReplyFactoryFences {
 function endingText(blocks: readonly AnyBlock[]): TextDone | null {
   for (let index = blocks.length - 1; index >= 0; index--) {
     const block = blocks[index]!;
-    if (TURN_MARKERS.has(block.type)) continue;
+    if (isPastReplyEnd(block)) continue;
     const finished =
       block.type === "text_done" &&
       block.interrupted !== true &&

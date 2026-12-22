@@ -25,6 +25,8 @@ export const FactoryReplyTextContext = createContext<string | null>(null);
 const useOfferedAnswers = create<Readonly<Record<string, FactoryQuestionAnswer>>>(() => ({}));
 // The question each chat's owner cleared or changed the pre-fill for, so it doesn't come back.
 const declinedPrefills = new Map<string, string>();
+// What each kept composer was pre-filled with, so a remount tells its own fill from the owner's text.
+const filledPrefills = new Map<string, Prefill>();
 
 /** The open question, or `null`; *waitingCount* counts the owner's sends not posted yet. */
 export function openFactoryQuestionOf(
@@ -60,6 +62,7 @@ interface Prefill {
  */
 export function useFactoryQuestionComposer({
   conversationId,
+  composerKey,
   open,
   text,
   canFill,
@@ -68,6 +71,8 @@ export function useFactoryQuestionComposer({
   send,
 }: {
   conversationId: string | null;
+  /** Names a composer whose text outlives it (a side chat's), or `null` for one whose doesn't. */
+  composerKey: string | null;
   open: OpenFactoryQuestion | null;
   /** The composer's whole text, quotes included. */
   text: string;
@@ -87,24 +92,31 @@ export function useFactoryQuestionComposer({
       // Switching chats restores that chat's own draft in place of this one.
       if (prefill.conversationId !== conversationId) setPrefill(null);
       else if (text !== prefill.text) {
+        if (composerKey !== null) filledPrefills.delete(composerKey);
         declinedPrefills.set(prefill.conversationId, prefill.key);
         setPrefill(null);
       } else if (prefill.key !== prefillKey) {
         // Answered, or a newer reply moved on: the unedited suggestion was never the owner's.
+        if (composerKey !== null) filledPrefills.delete(composerKey);
         fill("");
         setPrefill(null);
       }
       return;
     }
-    if (conversationId === null || prefillKey === null || suggestion === null) return;
-    if (!canFill || declinedPrefills.get(conversationId) === prefillKey) return;
-    // A composer that remounts over its unedited pre-fill (a side chat's tab) still shows it.
-    if (text !== suggestion) {
-      if (text.trim() !== "") return;
-      fill(suggestion);
+    if (conversationId === null || !canFill) return;
+    // Remounted over its own unedited pre-fill: take it up again, to keep or take back.
+    const filled = composerKey === null ? undefined : filledPrefills.get(composerKey);
+    if (filled?.conversationId === conversationId && filled.text === text) {
+      setPrefill(filled);
+      return;
     }
-    setPrefill({ conversationId, key: prefillKey, text: suggestion });
-  }, [prefill, conversationId, prefillKey, suggestion, text, canFill, fill]);
+    if (prefillKey === null || suggestion === null || text.trim() !== "") return;
+    if (declinedPrefills.get(conversationId) === prefillKey) return;
+    const next = { conversationId, key: prefillKey, text: suggestion };
+    if (composerKey !== null) filledPrefills.set(composerKey, next);
+    fill(suggestion);
+    setPrefill(next);
+  }, [prefill, conversationId, composerKey, prefillKey, suggestion, text, canFill, fill]);
 
   const sendRef = useRef(send);
   useEffect(() => {
@@ -130,8 +142,9 @@ export function useFactoryQuestionComposer({
   return prefill?.conversationId === conversationId && prefill.text === text;
 }
 
-/** Forgets every offer and declined pre-fill; for tests. */
+/** Forgets every offer and declined or kept pre-fill; for tests. */
 export function resetFactoryQuestionAnswers(): void {
   declinedPrefills.clear();
+  filledPrefills.clear();
   useOfferedAnswers.setState({}, true);
 }

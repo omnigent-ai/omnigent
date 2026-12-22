@@ -51,6 +51,17 @@ describe("openFactoryQuestion", () => {
     });
   });
 
+  it("stays open past a notice that the owner's answer didn't send, but not past another error", () => {
+    const failed = (extra: object) =>
+      ({ type: "error", ctx, message: "Network down", ...extra }) as AnyBlock;
+    const reply = [user("/setup-project"), text(ask("Who is it for?"))];
+    const unsent = failed({ unansweredSend: { stableId: "s1" } });
+    expect(openFactoryQuestion([...reply, unsent], 0)).toMatchObject({
+      question: "Who is it for?",
+    });
+    expect(openFactoryQuestion([...reply, failed({})], 0)).toBeNull();
+  });
+
   it("waits for a native reply's posted message, not its live preview", () => {
     const at = (itemId: string) => ({ ctx: { ...ctx, itemId } });
     const preview = text(ask("Who is it for?"), at(`${LIVE_ITEM_PREFIX}m1`));

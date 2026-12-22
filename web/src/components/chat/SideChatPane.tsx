@@ -1673,9 +1673,11 @@ function SideChatComposer({
     !pending && agentId !== null && !settingsSavePending() && deliver(answer, agentId);
   const suggested = useFactoryQuestionComposer({
     conversationId: pending ? null : childId,
+    composerKey,
     open: openQuestion,
     text: serializeReplyDraft({ quotes, text }),
-    canFill: files.length === 0 && quotes.length === 0 && reviewComments.length === 0,
+    // A grid cell's composer is its session's draft, so a pre-fill there would save as one.
+    canFill: !gridCell && files.length === 0 && quotes.length === 0 && reviewComments.length === 0,
     canAnswer: !pending,
     fill: setText,
     send: answerQuestion,

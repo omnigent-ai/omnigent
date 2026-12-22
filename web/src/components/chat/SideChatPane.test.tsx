@@ -4171,7 +4171,7 @@ describe("side-chat Factory question tray", () => {
   const tray = () => screen.queryByTestId("composer-factory-question-tray");
   const composerCard = () => document.querySelector("[data-composer-card]");
 
-  function renderLead({ factory = true, identity = "orchestrator" } = {}) {
+  function renderLead({ factory = true, identity = "orchestrator", grid = false } = {}) {
     mockSession.labels = identity ? { "omnigent.project_identity_id": identity } : {};
     const entry = conversationRegistry.acquire(childId);
     entry.setState({
@@ -4181,7 +4181,11 @@ describe("side-chat Factory question tray", () => {
     });
     renderPane(
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
-        <SideChatPane childId={childId} />
+        {grid ? (
+          <SideChatPane childId={childId} fullSession gridComposer={{}} />
+        ) : (
+          <SideChatPane childId={childId} />
+        )}
       </CapabilitiesProvider>,
     );
     return entry;
@@ -4237,19 +4241,71 @@ describe("side-chat Factory question tray", () => {
     expect(input()).toHaveValue("");
   });
 
-  it("leaves a draft alone, and Use this sends exactly the suggestion beside it", async () => {
+  it("keeps its own pre-fill's mark when remounted, and still takes it back", () => {
+    const entry = renderLead();
+    expect(input()).toHaveValue("The billing service");
+    cleanup();
+    renderLead();
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
+    const answered = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", "Done.")];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(input()).toHaveValue("");
+  });
+
+  it("doesn't mark or take back the owner's own text that matches the suggestion", () => {
+    useChatStore
+      .getState()
+      .updateSideChatComposer(childId, (current) => ({ ...current, text: "The billing service" }));
+    const entry = renderLead();
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeNull();
+    const answered = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", "Done.")];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(input()).toHaveValue("The billing service");
+  });
+
+  it("doesn't pre-fill a grid cell, whose composer is the session's draft", () => {
+    renderHook(() => useSharedSessionDraft(childId));
+    renderLead({ grid: true });
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(input()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft(childId)).toBeUndefined();
+
+    // Remounted, the cell still restores no draft and fills nothing.
+    cleanup();
+    renderHook(() => useSharedSessionDraft(childId));
+    renderLead({ grid: true });
+    expect(input()).toHaveValue("");
+    expect(getSessionDraft(childId)).toBeUndefined();
+  });
+
+  it("leaves a draft alone, and Use this sends exactly the suggestion beside it, again after a failure", async () => {
     useChatStore
       .getState()
       .updateSideChatComposer(childId, (current) => ({ ...current, text: "My own notes" }));
     useChatStore.setState({ send: initialStoreState.send });
-    const post = vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
+    const post = vi
+      .spyOn(sessionsApi, "postEvent")
+      .mockRejectedValueOnce(new Error("Network down"))
+      .mockResolvedValue({ queued: true });
     const entry = renderLead();
     expect(input()).toHaveValue("My own notes");
     expect(suggestionNote()).toBeNull();
 
+    // A failed send reopens the question, so "Use this" can send it again.
     fireEvent.click(useThis()!);
     await waitFor(() => expect(post).toHaveBeenCalledOnce());
-    expect(sentTexts(post)).toEqual(["The billing service"]);
+    await waitFor(() => expect(useThis()).toBeVisible());
+    expect(input()).toHaveValue("My own notes");
+    fireEvent.click(useThis()!);
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect(sentTexts(post)).toEqual(["The billing service", "The billing service"]);
     expect(entry.getState().pendingUserMessages).toHaveLength(1);
     expect(input()).toHaveValue("My own notes");
     expect(useThis()).toBeNull();

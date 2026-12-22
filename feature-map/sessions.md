@@ -1024,7 +1024,11 @@ browser.
   line) shows as a question card (`web/src/components/blocks/FactoryQuestionCard.test.tsx`).
   While the newest reply ends on one, the main and side-chat composers get an accent
   outline and a "The Lead asked a question" tray, which clears on send or when a newer
-  reply ends without one (`web/src/lib/factoryReply.test.ts`).
+  reply ends without one (`web/src/lib/factoryReply.test.ts`). An empty composer, but
+  not a grid cell's, is pre-filled with the suggested answer, muted until edited; it is
+  taken back if the question closes unedited. The open question's card has **Use this**,
+  which sends the suggestion and leaves any draft alone, and comes back if the send fails
+  (`web/src/components/chat/SideChatPane.test.tsx`, `web/src/pages/ChatPage.composer.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
