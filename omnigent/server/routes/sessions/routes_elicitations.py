@@ -221,7 +221,7 @@ def register_elicitations_routes(
                 )
             family = (child, parent)
         if not child_questions_enabled():
-            return disable_child_question(body)
+            return await disable_child_question(body)
         return await answer_child_question(
             caller, body, conversation_store, runner_router, family=family
         )

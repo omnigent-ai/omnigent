@@ -30,6 +30,7 @@ record omissions rather than treating unselected checks as passed.
 | `mcp` | P1 | A configured, supported Omnigent MCP connection can call a harmless tool and show its result. |
 | `user-resources` | P1 | Supported user skills, extensions, prompts and packages remain available after launch/resume; relative paths, disabled resources and owner context controls retain their meaning. In sandboxed Claude SDK, inline skill commands run under the same filesystem and network restrictions as Bash. |
 | `interactive-input` | P1 | Supported questions and editor dialogs preserve literal/empty answers, settle cancellation, and allow a later turn to complete. |
+| `parent-questions` | P1 | With the live default-off `child_questions_to_parent` flag, Claude SDK, Claude native and Codex native deliver `child_question` to the direct parent. `sys_session_answer_question` answers within 60 seconds or passes up; expiry and interrupted delivery preserve human fallback. |
 
 ## How to get to it (user POV)
 

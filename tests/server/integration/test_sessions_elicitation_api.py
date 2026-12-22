@@ -274,7 +274,9 @@ async def test_child_question_answer_requires_authenticated_direct_parent(
             conversation_reads = [sql for sql in statements if "FROM conversations" in sql]
             label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
             assert len(conversation_reads) <= 3, conversation_reads
-            assert label_reads and all('"key" IN' in sql for sql in label_reads), label_reads
+            assert label_reads and all(
+                "key IN" in sql.translate(str.maketrans("", "", '"`[]')) for sql in label_reads
+            ), label_reads
         assert response.status_code == status, response.text
         pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
         if status != 200:

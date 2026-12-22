@@ -184,6 +184,10 @@ implements them separately, so a fix for one harness does not reach the others.
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
   ask in chat text.
+- `parent-questions`: the live default-off `child_questions_to_parent` flag lets
+  Claude native and Codex native children send `child_question` for a direct
+  parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
+  shares this flow; pass-up, expiry or failed delivery preserves the human card.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare

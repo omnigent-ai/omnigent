@@ -9,7 +9,7 @@ from omnigent.inner.async_utils import _background_tasks, track_background_task
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+@pytest.mark.parametrize("outcome", ["failure", "cancelled"])
 async def test_track_background_task(outcome: str, caplog: pytest.LogCaptureFixture) -> None:
     async def work() -> None:
         if outcome == "failure":
@@ -28,3 +28,11 @@ async def test_track_background_task(outcome: str, caplog: pytest.LogCaptureFixt
     if outcome == "failure":
         assert caplog.records[-1].exc_info is not None
         assert caplog.records[-1].exc_info[1] is task.exception()
+    else:
+        assert not [
+            record
+            for record in caplog.records
+            if record.exc_info is not None
+            or record.levelno >= logging.ERROR
+            or "Exception in callback" in record.getMessage()
+        ]

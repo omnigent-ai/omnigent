@@ -3303,9 +3303,15 @@ async def _resolve_native_delivery(
     elicitation_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore | None,
+    *,
+    pending_event: dict[str, Any] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
-    entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    entry = (
+        (session_id, pending_event)
+        if pending_event is not None
+        else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    )
     if entry is None:
         return False
     event = entry[1]
@@ -3359,7 +3365,17 @@ async def _resolve_native_delivery(
             "native_delivery": {**delivery, "state": "sending", "action": result.action},
         },
     }
-    session_stream.publish(session_id, waiting)
+    if pending_event is None:
+        session_stream.publish(session_id, waiting)
+    else:
+        from omnigent.server.child_questions import question_publication_condition
+
+        await to_thread_joined(
+            session_stream.publish,
+            session_id,
+            waiting,
+            pending_condition=question_publication_condition(session_id, elicitation_id),
+        )
     if conversation_store is not None:
         await asyncio.to_thread(
             _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
@@ -3437,8 +3453,12 @@ async def _resolve_elicitation(
         cancel_child_question_registrations,
         cancel_child_question_tasks,
         claim_question_resolution,
+        pending_child_question,
+        question_publication_condition,
     )
 
+    question_event = pending_child_question(session_id, elicitation_id)
+    publication_condition = question_publication_condition(session_id, elicitation_id)
     resolution_claim = claim_question_resolution(session_id, elicitation_id, question_claim, data)
     if resolution_claim is False:
         return
@@ -3452,7 +3472,11 @@ async def _resolve_elicitation(
             and isinstance(content, dict)
             and content.get("remember") is True
         ):
-            pending_entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            pending_entry = (
+                (session_id, question_event)
+                if question_event is not None
+                else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            )
             request_params = pending_entry[1].get("params") if pending_entry is not None else None
             if not isinstance(request_params, dict):
                 if "request_fingerprint" in content:
@@ -3487,7 +3511,7 @@ async def _resolve_elicitation(
                         code=ErrorCode.INVALID_INPUT,
                     )
         if isinstance(elicitation_id, str) and await _resolve_native_delivery(
-            session_id, elicitation_id, data, conversation_store
+            session_id, elicitation_id, data, conversation_store, pending_event=question_event
         ):
             return
         # Claude's hook IDs are unique per prompt. A late duplicate must not
@@ -3560,8 +3584,10 @@ async def _resolve_elicitation(
                 # tombstone with the question's params: a later, different
                 # question that reuses this id must not inherit the verdict.
                 gap_fingerprint: str | None = None
-                pending_entry = pending_elicitations.lookup(
-                    elicitation_id, conversation_id=session_id
+                pending_entry = (
+                    (session_id, question_event)
+                    if question_event is not None
+                    else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
                 )
                 if pending_entry is not None:
                     try:
@@ -3598,7 +3624,18 @@ async def _resolve_elicitation(
         # The verdict rides along so the parent-side resolution notice
         # states how the gate was answered instead of a bare "resolved".
         if isinstance(elicitation_id, str) and elicitation_id:
-            _publish_elicitation_resolved(session_id, elicitation_id, action=data.get("action"))
+            if question_event is None:
+                _publish_elicitation_resolved(
+                    session_id, elicitation_id, action=data.get("action")
+                )
+            else:
+                await to_thread_joined(
+                    _publish_elicitation_resolved,
+                    session_id,
+                    elicitation_id,
+                    action=data.get("action"),
+                    pending_condition=publication_condition,
+                )
             if conversation_store is not None:
                 await asyncio.to_thread(
                     _publish_elicitation_resolved_to_ancestors,
@@ -13976,27 +14013,20 @@ def configure_subagent_block_notifier(
         loop=loop,
     )
 
-    def _observe(conversation_id: str, event: dict[str, Any]) -> None:
-        from omnigent.server.child_questions import finish_child_question
+    from omnigent.server.child_questions import child_question_observer
 
-        if event.get("type") == "response.elicitation_resolved":
-            try:
-                current_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                current_loop = None
-            if current_loop is loop:
-                finish_child_question(conversation_id, event)
-            else:
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(finish_child_question, conversation_id, event)
+    observe_question = child_question_observer()
+
+    def _observe(conversation_id: str, event: dict[str, Any]) -> None:
+        observe_question(conversation_id, event)
         notifier.observe(conversation_id, event)
         session_triggers.observe_elicitation(conversation_id, event)
 
-    _pending_elicitations.set_elicitation_observer(_observe)
+    previous_observer = _pending_elicitations.set_elicitation_observer(_observe)
 
     def _uninstall() -> None:
         """Remove the observer and cancel any outstanding wake futures."""
-        _pending_elicitations.set_elicitation_observer(None)
+        _pending_elicitations.set_elicitation_observer(previous_observer)
         notifier.close()
 
     return _uninstall

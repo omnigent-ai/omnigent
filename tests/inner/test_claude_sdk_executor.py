@@ -10075,8 +10075,10 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
         await executor.close()
 
 
-@pytest.mark.parametrize("failed_delivery", [False, True])
-async def test_parent_answer_reaches_sdk_question_hook(db_uri: str, failed_delivery: bool) -> None:
+@pytest.mark.parametrize("failed_delivery", [False, True, "exception", "cancelled"])
+async def test_parent_answer_reaches_sdk_question_hook(
+    db_uri: str, failed_delivery: bool | str
+) -> None:
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -10087,8 +10089,16 @@ async def test_parent_answer_reaches_sdk_question_hook(db_uri: str, failed_deliv
     adapter = ExecutorAdapter(executor_factory=lambda: executor)
     child_app = adapter.build()
     assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
+    answer_gate = asyncio.Event() if failed_delivery == "cancelled" else None
     async with question_family(
-        db_uri, "claude-sdk", child_app=child_app, answer_statuses=[503] if failed_delivery else []
+        db_uri,
+        "claude-sdk",
+        child_app=child_app,
+        answer_statuses=[503] if failed_delivery is True else [],
+        answer_gate=answer_gate,
+        answer_errors=[RuntimeError("Runner forward failed")]
+        if failed_delivery == "exception"
+        else [],
     ) as family:
         child_app.state.conversation_id = family.child_id
         queue = asyncio.Queue()
@@ -10110,9 +10120,23 @@ async def test_parent_answer_reaches_sdk_question_hook(db_uri: str, failed_deliv
         try:
             event = await asyncio.wait_for(queue.get(), 3)
             await family.offer(event.model_dump(), "claude-sdk")
-            assert await family.answer() == (
-                {"error": "delivery_failed"} if failed_delivery else {"status": "answered"}
-            )
+            if failed_delivery == "exception":
+                with pytest.raises(RuntimeError, match="Runner forward failed"):
+                    await family.answer()
+            elif answer_gate is not None:
+                answering = asyncio.create_task(family.answer())
+                try:
+                    await asyncio.wait_for(family.answer_started.wait(), 3)
+                    answering.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await answering
+                finally:
+                    answer_gate.set()
+                    await asyncio.gather(answering, return_exceptions=True)
+            else:
+                assert await family.answer() == (
+                    {"error": "delivery_failed"} if failed_delivery else {"status": "answered"}
+                )
             if failed_delivery:
                 from omnigent.runtime import pending_elicitations
 

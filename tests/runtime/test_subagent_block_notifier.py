@@ -1548,8 +1548,105 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
 
 
 @pytest.mark.asyncio
+async def test_replaced_question_is_not_republished_by_assignment_worker(db_uri: str) -> None:
+    import threading
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.child_questions import register_child_question
+    from omnigent.server.routes._sessions.helpers import _publish_elicitation_request_to_ancestors
+    from tests._helpers.child_questions import question_event, question_family
+
+    entered, release = threading.Event(), threading.Event()
+
+    class HeldParams(dict[str, Any]):
+        def pop(self, key: str, default: Any = None) -> Any:
+            if key == "assigned_parent":
+                entered.set()
+                assert release.wait(5), "The test must release the assignment worker"
+            return super().pop(key, default)
+
+    async with question_family(db_uri, "claude-native") as family:
+        original = question_event("claude-native", "Color?", ["Blue"])
+        original["params"] = HeldParams(original["params"])
+        session_stream.publish(family.child_id, original)
+        registration = asyncio.create_task(
+            register_child_question(family.child_id, original, "claude-native", family.store, None)
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            replacement = question_event("claude-native", "Shape?", ["Circle"])
+            session_stream.publish(family.child_id, replacement)
+        finally:
+            release.set()
+            await asyncio.wait_for(registration, 5)
+        await asyncio.to_thread(
+            _publish_elicitation_request_to_ancestors,
+            family.store,
+            family.child_id,
+            replacement,
+        )
+        assert family.deliveries == []
+        for session_id in (family.child_id, family.parent_id):
+            pending = pending_elicitations.lookup("question", conversation_id=session_id)
+            assert pending is not None and pending[1]["params"]["message"] == "Shape?"
+
+
+@pytest.mark.asyncio
+async def test_child_question_registry_access_stays_off_loop(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.child_questions import register_child_question
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+
+    owner_thread = threading.get_ident()
+    acquisitions: dict[str, list[int]] = {name: [] for name in ("register", "parent", "human")}
+    phase: str | None = None
+    original_lock = pending_elicitations._lock
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            original_lock.acquire()
+            if phase is not None:
+                acquisitions[phase].append(threading.get_ident())
+
+        def __exit__(self, *args: Any) -> None:
+            original_lock.release()
+
+    async with question_family(db_uri, "claude-native") as family:
+        monkeypatch.setattr(pending_elicitations, "_lock", ObservedLock())
+        event = question_event("claude-native", "Color?", ["Blue"])
+        await asyncio.to_thread(session_stream.publish, family.child_id, event)
+        phase = "register"
+        await register_child_question(family.child_id, event, "claude-native", family.store, None)
+        phase = "parent"
+        assert await family.answer() == {"status": "answered"}
+        phase = None
+        await family.offer(event, "claude-native")
+        phase = "human"
+        await _resolve_elicitation(
+            family.child_id,
+            {"elicitation_id": "question", "action": "accept", "content": {"Color?": "Green"}},
+            None,
+            family.store,
+        )
+        phase = None
+        assert all(acquisitions.values()), acquisitions
+        assert all(owner_thread not in threads for threads in acquisitions.values()), acquisitions
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+
+
+@pytest.mark.asyncio
 async def test_child_question_flag_off_adds_no_work(db_uri: str) -> None:
-    from omnigent.server.child_questions import register_child_question, schedule_child_question
+    from omnigent.runtime import session_stream
+    from omnigent.server.child_questions import (
+        pending_child_question,
+        register_child_question,
+        schedule_child_question,
+    )
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
     from tests._helpers.child_questions import question_event, question_family
     from tests._helpers.statements import recorded_statements
@@ -1570,6 +1667,12 @@ async def test_child_question_flag_off_adds_no_work(db_uri: str) -> None:
         assert statements == []
         assert family.deliveries == []
         assert asyncio.all_tasks() == tasks
+        family.flags[0] = True
+        await family.offer(event, "codex-native")
+        family.flags[0] = False
+        session_stream.publish(family.child_id, {**event, "elicitation_id": "other"})
+        assert pending_child_question(family.child_id, "other") is None
+        assert pending_child_question(family.child_id, "question") is not None
 
 
 @pytest.mark.asyncio
@@ -1649,6 +1752,7 @@ def test_only_trusted_question_ingress_is_parent_answerable(
 
 
 def test_parent_assignment_preserves_repark_fingerprint() -> None:
+    from omnigent.server.child_questions import _fingerprint
     from omnigent.server.routes._sessions.orchestration import (
         _harness_elicitation_request_fingerprint,
     )
@@ -1665,3 +1769,17 @@ def test_parent_assignment_preserves_repark_fingerprint() -> None:
     assert _harness_elicitation_request_fingerprint(
         original
     ) == _harness_elicitation_request_fingerprint(assigned)
+    params = {"message": "Preference?", "context": "x" * 15000}
+    fingerprint = _fingerprint(params)
+    assert fingerprint is not None
+    assert (
+        _fingerprint(
+            {
+                **params,
+                "assigned_parent": "parent",
+                "parent_deadline": 60.0,
+                "parent_pass_up_reason": "x" * 2000,
+            }
+        )
+        == fingerprint
+    )

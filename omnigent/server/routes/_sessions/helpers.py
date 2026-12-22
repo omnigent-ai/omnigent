@@ -4263,6 +4263,8 @@ def _publish_elicitation_resolved(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
 ) -> None:
     """
     Universal "approval done" signal — single publish drives both
@@ -4293,7 +4295,10 @@ def _publish_elicitation_resolved(
         payload["action"] = action
     elif reason in _VALID_ELICITATION_RESOLVED_REASONS:
         payload["reason"] = reason
-    session_stream.publish(session_id, payload)
+    if pending_condition is None:
+        session_stream.publish(session_id, payload)
+    else:
+        session_stream.publish(session_id, payload, pending_condition=pending_condition)
 
 
 # switch for attributing deferred runner wakes to

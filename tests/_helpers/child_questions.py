@@ -99,6 +99,7 @@ async def question_family(
     bound_agent_id: str | None = None,
     delivery_cancelled: asyncio.Event | None = None,
     delivery_cancel_gate: asyncio.Event | None = None,
+    answer_errors: list[BaseException] | None = None,
 ) -> AsyncIterator[QuestionFamily]:
     """Supply caller-selected harnesses, real routes and a recording runner peer."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -133,6 +134,10 @@ async def question_family(
         feature_flags._serving_feature_flags,
         get_server_runner_router(),
     )
+    saved_observations = child_questions._question_observations
+    child_questions.start_child_question_registrations()
+    owned_observer = child_questions.child_question_observer()
+    previous_observer = pending_elicitations.set_elicitation_observer(owned_observer)
     child_client = (
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=child_app), base_url="http://example.com"
@@ -168,6 +173,8 @@ async def question_family(
             )
         answer_deliveries.append(payload)
         answer_started.set()
+        if answer_errors:
+            raise answer_errors.pop(0)
         if answer_gate is not None:
             await answer_gate.wait()
         if child_client is not None:
@@ -218,7 +225,12 @@ async def question_family(
                 ) = saved[:3]
                 set_server_runner_router(prior_router)
                 child_questions._handoffs.clear()
+                active_observer = pending_elicitations.set_elicitation_observer(None)
                 pending_elicitations.reset_for_tests()
+                pending_elicitations.set_elicitation_observer(
+                    previous_observer if active_observer is owned_observer else active_observer
+                )
+                child_questions._question_observations = saved_observations
                 reset_for_tests()
                 if child_client:
                     await child_client.aclose()

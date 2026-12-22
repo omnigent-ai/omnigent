@@ -7,12 +7,13 @@ handoffs fall back to that card; there is no durable handoff or expiry timer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
 import secrets
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from weakref import WeakSet
@@ -21,10 +22,12 @@ import httpx
 from cachetools import LRUCache
 from pydantic import ValidationError
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import harness_capabilities
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.async_utils import track_background_task
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
@@ -35,6 +38,7 @@ from omnigent.tools._elicitation_schema import validate_content_against_schema
 
 PARENT_QUESTION_WINDOW_S = 60.0
 QUESTION_PAYLOAD_MAX_BYTES = 16000
+QUESTION_JSON_NODE_LIMIT = 512
 QUESTION_COUNT_LIMIT = 32
 QUESTION_OPTION_LIMIT = 32
 QUESTION_FAMILY_READ_TIMEOUT_S = 5.0
@@ -52,7 +56,6 @@ class _Handoff:
     source: str
     state: str = "active"
     reason: str | None = None
-    request_params: dict[str, Any] | None = None
 
 
 _handoffs: WorkspaceScopedCache[tuple[str, str], _Handoff] = WorkspaceScopedCache(
@@ -62,11 +65,14 @@ _registration_tasks: WorkspaceScopedCache[tuple[str, str], set[asyncio.Task[None
     WorkspaceScopedCache(dict)
 )
 _stopping_registration_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
+_question_observations: _QuestionObservations | None = None
 
 
 def start_child_question_registrations() -> None:
     """Allow a serving lifespan to own new registrations on its event loop."""
     _stopping_registration_loops.discard(asyncio.get_running_loop())
+    global _question_observations
+    _question_observations = _QuestionObservations(asyncio.get_running_loop())
 
 
 async def cancel_child_question_tasks(tasks: Iterable[asyncio.Task[None]]) -> None:
@@ -168,7 +174,7 @@ def _question_schema(params: dict[str, Any], source: str | None) -> dict[str, An
 
 
 def _within_json_budget(value: object) -> bool:
-    remaining_nodes = 512
+    remaining_nodes = QUESTION_JSON_NODE_LIMIT
     remaining_chars = QUESTION_PAYLOAD_MAX_BYTES
     pending = [(value, 0)]
     while pending:
@@ -217,15 +223,17 @@ def _within_json_budget(value: object) -> bool:
 
 
 def _bounded_json(params: dict[str, Any], *, exclude_assignment: bool = False) -> str | None:
-    if not _within_json_budget(params):
-        return None
     value = params
     if exclude_assignment:
+        if len(params) > QUESTION_JSON_NODE_LIMIT:
+            return None
         value = {
             key: item
             for key, item in params.items()
             if key not in ("assigned_parent", "parent_deadline", "parent_pass_up_reason")
         }
+    if not _within_json_budget(value):
+        return None
     canonical = json.dumps(
         value,
         sort_keys=True,
@@ -235,44 +243,128 @@ def _bounded_json(params: dict[str, Any], *, exclude_assignment: bool = False) -
 
 
 def _fingerprint(params: dict[str, Any]) -> str | None:
+    payload = params.get("ask_user_question")
+    questions = payload.get("questions") if isinstance(payload, dict) else None
+    if isinstance(questions, list):
+        if len(questions) > QUESTION_COUNT_LIMIT:
+            return None
+        for question in questions:
+            options = question.get("options") if isinstance(question, dict) else None
+            if isinstance(options, list) and len(options) > QUESTION_OPTION_LIMIT:
+                return None
     return _bounded_json(params, exclude_assignment=True)
 
 
-def _matches_question(session_id: str, elicitation_id: str, handoff: _Handoff) -> bool:
-    expected = handoff.request_params
+class _QuestionObservations:
+    """Bounded pending snapshots, read and changed only on the serving loop."""
 
-    def matches(event: dict[str, Any]) -> bool:
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.pending: LRUCache[tuple[int, str, str], tuple[int, bool, str | None]] = LRUCache(
+            maxsize=4096
+        )
+        self.observed_keys: frozenset[tuple[int, str, str]] = frozenset()
+
+    def observe(self, session_id: str, event: dict[str, Any]) -> None:
+        event_type = event.get("type")
+        if event_type not in ("response.elicitation_request", "response.elicitation_resolved"):
+            return
+        elicitation_id = event.get("elicitation_id")
+        if not isinstance(elicitation_id, str):
+            return
+        key = (current_workspace_id(), session_id, elicitation_id)
+        # Workers read an immutable key snapshot; only existing journeys survive disable.
+        if not child_questions_enabled() and key not in self.observed_keys:
+            return
         params = event.get("params")
-        if expected is None or not isinstance(params, dict) or len(params) > len(expected) + 3:
-            return False
-        matched = 0
-        for key, value in params.items():
-            if key in ("assigned_parent", "parent_deadline", "parent_pass_up_reason"):
-                continue
-            if key not in expected:
-                return False
-            comparisons = [(value, expected[key])]
-            while comparisons:
-                current, original = comparisons.pop()
-                if type(current) is not type(original):
-                    return False
-                if isinstance(original, dict):
-                    if len(current) != len(original) or current.keys() != original.keys():
-                        return False
-                    comparisons.extend((current[name], item) for name, item in original.items())
-                elif isinstance(original, list):
-                    if len(current) != len(original):
-                        return False
-                    comparisons.extend(zip(current, original, strict=True))
-                elif isinstance(original, float):
-                    if repr(current) != repr(original):
-                        return False
-                elif current != original:
-                    return False
-            matched += 1
-        return matched == len(expected)
+        pending = event_type == "response.elicitation_request"
+        fingerprint = _fingerprint(params) if pending and isinstance(params, dict) else None
+        update = (pending_elicitations.observer_revision(), pending, fingerprint)
+        resolution = None if pending else event
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is self.loop:
+            self._apply(key, update, resolution)
+        else:
+            with contextlib.suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self._apply, key, update, resolution)
 
-    return pending_elicitations.matches(session_id, elicitation_id, matches)
+    def _apply(
+        self,
+        key: tuple[int, str, str],
+        update: tuple[int, bool, str | None],
+        resolution: dict[str, Any] | None,
+    ) -> None:
+        previous = self.pending.get(key)
+        if previous is not None and previous[0] > update[0]:
+            return
+        self.pending[key] = update
+        if previous is None:
+            self.observed_keys = frozenset(self.pending)
+        if resolution is not None:
+            finish_child_question(key[1], resolution)
+
+    def get(self, session_id: str, elicitation_id: str) -> tuple[int, bool, str | None] | None:
+        if asyncio.get_running_loop() is not self.loop:
+            return None
+        return self.pending.get((current_workspace_id(), session_id, elicitation_id))
+
+
+def child_question_observer() -> Callable[[str, dict[str, Any]], None]:
+    """Use the same registry observer in serving lifespans and in-process transports."""
+    global _question_observations
+    loop = asyncio.get_running_loop()
+    if _question_observations is None or _question_observations.loop is not loop:
+        _question_observations = _QuestionObservations(loop)
+    return _question_observations.observe
+
+
+def pending_child_question(session_id: str, elicitation_id: str) -> dict[str, Any] | None:
+    """Read a bounded question snapshot without the registry's worker-shared lock."""
+    observed = (
+        _question_observations.get(session_id, elicitation_id)
+        if _question_observations is not None
+        else None
+    )
+    if observed is None or not observed[1] or observed[2] is None:
+        return None
+    return {
+        "type": "response.elicitation_request",
+        "elicitation_id": elicitation_id,
+        "method": "elicitation/create",
+        "params": json.loads(observed[2]),
+    }
+
+
+def _matches_question(session_id: str, elicitation_id: str, handoff: _Handoff) -> bool:
+    observed = (
+        _question_observations.get(session_id, elicitation_id)
+        if _question_observations is not None
+        else None
+    )
+    return observed is not None and observed[1] and observed[2] == handoff.fingerprint
+
+
+def question_publication_condition(
+    session_id: str, elicitation_id: str
+) -> Callable[[dict[str, Any] | None], bool]:
+    """Capture the original fingerprint before yielding to a publication worker."""
+    observed = (
+        _question_observations.get(session_id, elicitation_id)
+        if _question_observations is not None
+        else None
+    )
+    expected = observed[2] if observed is not None and observed[1] else None
+
+    def matches(current: dict[str, Any] | None) -> bool:
+        params = current.get("params") if current is not None else None
+        return (
+            expected is not None and isinstance(params, dict) and _fingerprint(params) == expected
+        )
+
+    return matches
 
 
 def _transition(handoff: _Handoff, action: str) -> str | None:
@@ -303,10 +395,16 @@ def claim_question_resolution(
 ) -> bool | str:
     """Let the shared resolver accept only the winning human or parent verdict."""
     handoff = _handoffs.get((session_id, elicitation_id))
+    observed = (
+        _question_observations.get(session_id, elicitation_id)
+        if _question_observations is not None
+        else None
+    )
     if (
         handoff is not None
         and handoff.state in ("answered", "human")
-        and not pending_elicitations.matches(session_id, elicitation_id, lambda _event: True)
+        and observed is not None
+        and not observed[1]
     ):
         return False
     if handoff is not None and not _matches_question(session_id, elicitation_id, handoff):
@@ -347,33 +445,69 @@ def finish_child_question(
             _handoffs.pop((session_id, elicitation_id), None)
 
 
-def _publish_assignment(session_id: str, elicitation_id: str, handoff: _Handoff) -> None:
-    from omnigent.server.routes._sessions.helpers import _targeted_elicitation_event
-
+async def _publish_assignment(session_id: str, elicitation_id: str, handoff: _Handoff) -> None:
     if _handoffs.get((session_id, elicitation_id)) is not handoff:
         return
     if not _matches_question(session_id, elicitation_id, handoff):
         return
-    found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-    if found is None:
-        return
-    event = found[1]
-    params = event["params"]
-    params.pop("assigned_parent", None)
-    params.pop("parent_deadline", None)
-    params.pop("parent_pass_up_reason", None)
+    assignment: dict[str, Any] = {}
     if handoff.state == "active":
-        params.update(assigned_parent=handoff.parent_id, parent_deadline=handoff.deadline)
+        assignment.update(assigned_parent=handoff.parent_id, parent_deadline=handoff.deadline)
     elif handoff.state == "passed_up" and handoff.reason:
-        params["parent_pass_up_reason"] = handoff.reason
-    session_stream.publish(session_id, event)
-    for ancestor_id in handoff.ancestor_ids:
-        session_stream.publish(
-            ancestor_id, _targeted_elicitation_event(event, target_session_id=session_id)
+        assignment["parent_pass_up_reason"] = handoff.reason
+    await to_thread_joined(
+        _publish_assignment_on_worker,
+        session_id,
+        elicitation_id,
+        handoff.fingerprint,
+        handoff.ancestor_ids,
+        assignment,
+    )
+
+
+def _publish_assignment_on_worker(
+    session_id: str,
+    elicitation_id: str,
+    fingerprint: str,
+    ancestor_ids: tuple[str, ...],
+    assignment: dict[str, Any],
+) -> None:
+    from omnigent.server.routes._sessions.helpers import (
+        _ancestor_elicitation_mirror_lock,
+        _targeted_elicitation_event,
+    )
+
+    def matches(current: dict[str, Any] | None) -> bool:
+        current_params = current.get("params") if current is not None else None
+        return isinstance(current_params, dict) and _fingerprint(current_params) == fingerprint
+
+    with _ancestor_elicitation_mirror_lock:
+        found = pending_elicitations.lookup(
+            elicitation_id, conversation_id=session_id, condition=matches
         )
+        if found is None:
+            return
+        event = found[1]
+        params = event["params"]
+        for key in ("assigned_parent", "parent_deadline", "parent_pass_up_reason"):
+            params.pop(key, None)
+        params.update(assignment)
+        accepted = False
+
+        def current_question(current: dict[str, Any] | None) -> bool:
+            nonlocal accepted
+            accepted = matches(current)
+            return accepted
+
+        session_stream.publish(session_id, event, pending_condition=current_question)
+        if accepted:
+            for ancestor_id in ancestor_ids:
+                session_stream.publish(
+                    ancestor_id, _targeted_elicitation_event(event, target_session_id=session_id)
+                )
 
 
-def disable_child_question(arguments: dict[str, Any]) -> dict[str, str]:
+async def disable_child_question(arguments: dict[str, Any]) -> dict[str, str]:
     """Release a disabled handoff without authorizing or resolving an answer."""
     child_id = arguments.get("conversation_id")
     elicitation_id = arguments.get("elicitation_id")
@@ -382,7 +516,7 @@ def disable_child_question(arguments: dict[str, Any]) -> dict[str, str]:
         if handoff is not None and handoff.state == "active":
             handoff.state = "disabled"
         if handoff is not None:
-            _publish_assignment(child_id, elicitation_id, handoff)
+            await _publish_assignment(child_id, elicitation_id, handoff)
     return {"error": "disabled"}
 
 
@@ -470,7 +604,7 @@ async def register_child_question(
     if repark is not None:
         _transition(repark, "check")
     if repark is not None:
-        _publish_assignment(session_id, elicitation_id, repark)
+        await _publish_assignment(session_id, elicitation_id, repark)
         return
     questions = params["ask_user_question"]["questions"]
     from omnigent.server.routes._sessions.helpers import _resolve_harness
@@ -558,12 +692,17 @@ async def register_child_question(
         schema,
         tuple(ancestor_ids or (parent.id,)),
         source=source,
-        request_params=json.loads(fingerprint),
     )
     if not _matches_question(session_id, elicitation_id, handoff):
         return
     _handoffs[(session_id, elicitation_id)] = handoff
-    _publish_assignment(session_id, elicitation_id, handoff)
+    await _publish_assignment(session_id, elicitation_id, handoff)
+    if (
+        _handoffs.get((session_id, elicitation_id)) is not handoff
+        or handoff.state != "active"
+        or not _matches_question(session_id, elicitation_id, handoff)
+    ):
+        return
     payload = {
         "type": "child_question",
         **child_questions_turn_flag(),
@@ -591,7 +730,7 @@ async def register_child_question(
         elif handoff.state == "active":
             _transition(handoff, "check")
         if handoff.state != "active":
-            _publish_assignment(session_id, elicitation_id, handoff)
+            await _publish_assignment(session_id, elicitation_id, handoff)
 
 
 async def answer_child_question(
@@ -620,7 +759,7 @@ async def answer_child_question(
         return {"error": "stale"}
     failure = _transition(handoff, "check")
     if failure is not None:
-        _publish_assignment(child_id, elicitation_id, handoff)
+        await _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure}
     child, caller = (
         family
@@ -659,35 +798,45 @@ async def answer_child_question(
     if failure is None and action == "pass_up":
         handoff.reason = reason
     if failure is not None or action == "pass_up":
-        _publish_assignment(child_id, elicitation_id, handoff)
+        await _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure} if failure else {"status": "passed_up"}
-    from omnigent.server.routes._sessions.helpers import _forward_approval_to_runner
-    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    try:
+        from omnigent.server.routes._sessions.helpers import _forward_approval_to_runner
+        from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
 
-    verdict = {"elicitation_id": elicitation_id, "action": "accept", "content": content}
-    runner_forwarded = False
-    # Runner-held questions need confirmed delivery before consuming their human card.
-    if handoff.source == "claude-sdk":
-        try:
-            runner_forwarded = await _forward_approval_to_runner(
-                child_id, verdict, runner_router, conversation=child
-            )
-        except OmnigentError:
-            runner_forwarded = False
-        if not runner_forwarded:
-            if _handoffs.get((child_id, elicitation_id)) is handoff:
-                handoff.state = "unavailable"
-                _publish_assignment(child_id, elicitation_id, handoff)
-            return {"error": "delivery_failed"}
+        verdict = {"elicitation_id": elicitation_id, "action": "accept", "content": content}
+        runner_forwarded = False
+        # Runner-held questions need confirmed delivery before consuming their human card.
+        if handoff.source == "claude-sdk":
+            try:
+                runner_forwarded = await _forward_approval_to_runner(
+                    child_id, verdict, runner_router, conversation=child
+                )
+            except OmnigentError:
+                runner_forwarded = False
+            if not runner_forwarded:
+                if _handoffs.get((child_id, elicitation_id)) is handoff:
+                    handoff.state = "unavailable"
+                    await _publish_assignment(child_id, elicitation_id, handoff)
+                return {"error": "delivery_failed"}
 
-    await _resolve_elicitation(
-        child_id,
-        verdict,
-        runner_router,
-        store,
-        question_claim=handoff.generation,
-        question_ancestor_ids=handoff.ancestor_ids,
-        conversation=child,
-        runner_forwarded=runner_forwarded,
-    )
-    return {"status": "answered"}
+        await _resolve_elicitation(
+            child_id,
+            verdict,
+            runner_router,
+            store,
+            question_claim=handoff.generation,
+            question_ancestor_ids=handoff.ancestor_ids,
+            conversation=child,
+            runner_forwarded=runner_forwarded,
+        )
+        return {"status": "answered"}
+    except BaseException:
+        if _handoffs.get((child_id, elicitation_id)) is handoff and handoff.state in (
+            "answering",
+            "answered",
+        ):
+            handoff.state = "unavailable"
+            with contextlib.suppress(BaseException):
+                await _publish_assignment(child_id, elicitation_id, handoff)
+        raise
