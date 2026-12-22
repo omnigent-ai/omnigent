@@ -1836,6 +1836,10 @@ def _patch_spawn_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :param tmp_path: The test's tmp dir standing in for ``$HOME``.
     """
     monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    # Keep the parent from binding real loopback ports: with the listener handoff
+    # on, the spawn binds the port it was given, so the fake ports these tests
+    # assert on (6767, 9111) would be replaced by whatever the OS hands out.
+    monkeypatch.setattr(local_server, "listen_fd_handoff_enabled", lambda: False)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "local_server.sig")
     monkeypatch.setattr(
