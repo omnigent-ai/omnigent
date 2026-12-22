@@ -41,8 +41,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -339,6 +341,8 @@ import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
+  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
   type DefaultWorkspaceTab,
@@ -833,7 +837,12 @@ function WorkspacePanelDefaultControl() {
 /** Pinned pages and the first tab for sessions without a remembered selection. */
 function WorkspaceTabsControl() {
   const [value, setValue] = useState(() => readDefaultWorkspaceTab());
-  const [pinned, setPinned] = useState(() => readPinnedWorkspaceTabs());
+  // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
+  const layout = useTabsSidebar() ? "tabs" : "classic";
+  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
+    readPinnedWorkspaceTabs(layout).join(","),
+  );
+  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
   const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
   const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
   const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
@@ -849,8 +858,7 @@ function WorkspaceTabsControl() {
     const next = defaultWorkspaceTabs.filter((item) =>
       item === tab ? checked : pinned.includes(item),
     );
-    setPinned(next);
-    writePinnedWorkspaceTabs(next);
+    writePinnedWorkspaceTabs(next, layout);
   };
   return (
     <div className="flex flex-col gap-4">
@@ -1360,6 +1368,7 @@ function FullWidthChatControl() {
 
 function AppearanceSection() {
   const { setTheme } = useTheme();
+  const workspaceTabsLayout = useTabsSidebar() ? "tabs" : "classic";
   const [resetKey, setResetKey] = useState(0);
   const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
   const [isImportDialogOpen, setIsImportDialogOpen] = useState(false);
@@ -1381,7 +1390,7 @@ function AppearanceSection() {
     writeWorkspacePanelDefault(WORKSPACE_PANEL_DEFAULT);
 
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
-    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    resetPinnedWorkspaceTabs(workspaceTabsLayout);
 
     writeHideUnconfiguredHarnesses(DEFAULT_HIDE_UNCONFIGURED_HARNESSES);
     writeFoldAssistantNarration(DEFAULT_FOLD_ASSISTANT_NARRATION);
@@ -1459,7 +1468,7 @@ function AppearanceSection() {
     setImportError(null);
     try {
       const imported = await readSettingsFile(file);
-      applyImportedSettings(imported);
+      applyImportedSettings(imported, workspaceTabsLayout);
 
       // Apply DOM side-effects so imported settings take effect immediately.
       // Note: web-theme is stored as plain string by next-themes, not JSON.
