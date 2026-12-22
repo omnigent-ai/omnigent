@@ -173,6 +173,7 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     def text(identity_id: str | None) -> str:
         found = provider.current_instructions(_session(project_id, identity_id))
         assert found is not None
+        assert ("omnigent_factory__stages_set" in found) == (identity_id == LEAD_IDENTITY_UUID)
         # Every guided session learns that discussion alone creates no structured ask.
         assert (
             "A comment or an @mention alone isn't an ask and shows no card or highlight."
@@ -224,22 +225,12 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     from omnigent.factory.work_rules import default_work_rules
 
     configured = default_work_rules().document()
-    configured["kinds"].append(
-        {
-            "id": "incident",
-            "name": "Incident",
-            "land": {"non_owner": {"allowed": True, "requires": ["approved", "owner-ok"]}},
-        }
-    )
+    configured["kinds"].append({"id": "incident", "name": "Incident"})
     lead_identity = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead_identity is not None
     for policy, marker in (
-        (
-            configured,
-            "`incident` — owner: requires approved; "
-            "other requesters: requires approved, owner-ok.",
-        ),
-        ({}, "Stored work_rules is invalid. Ask the owner to repair it; landing is blocked."),
+        (configured, "Configured kind IDs: incident"),
+        ({}, "Stored work_rules is invalid."),
     ):
         for identity in (lead_identity, triage, reviewer, None):
             guidance = for_session(identity, router_id=triage.id, settings={"work_rules": policy})

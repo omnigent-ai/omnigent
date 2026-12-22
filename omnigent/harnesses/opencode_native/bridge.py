@@ -111,6 +111,8 @@ function loadPolicyHeaders() {
   return null
 }
 const POLICY_HEADERS = loadPolicyHeaders()
+// Set when the runner provisioned no fallback bearer: every call must go through the relay.
+const REQUIRE_RELAY = process.env.OMNIGENT_POLICY_REQUIRE_RELAY === "1"
 const TIMEOUT_MS = 600000
 const DENY = "POLICY_ACTION_DENY"
 
@@ -130,6 +132,11 @@ async function evaluate(type, target, data) {
   // Unwired (no server/session) or any transport failure allows: fail open.
   if (!BASE || !SESSION) return { result: "ALLOW" }
   const relay = relayCredentials()
+  // An unauthenticated request's 401 would be read as ALLOW, so with no fallback
+  // bearer a missing relay denies.
+  if (!relay && REQUIRE_RELAY) {
+    return { result: DENY, reason: "policy relay unavailable" }
+  }
   // Without the relay, a provisioned but unreadable fallback credential must not
   // send an unauthenticated request: its 401 would be read as ALLOW.
   if (!relay && POLICY_HEADERS === null) {

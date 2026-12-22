@@ -1,9 +1,9 @@
 # Factory project Config
 
-Factory projects with explicit beta availability show Config beside Board and
-Summary. Board stays the default. Config reads existing settings and bounded
-identity/share pages. Only project owners can edit work rules inline under
-**Ticket kinds** and **Approvals**.
+Factory projects with explicit beta availability show Config beside Board.
+Board stays the default. Config reads existing settings and bounded
+identity/share pages. Owners and Managers can edit **Ticket kinds**.
+Only project owners can edit **Approvals**.
 
 ## Sub-features
 
@@ -11,18 +11,17 @@ identity/share pages. Only project owners can edit work rules inline under
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
-  select Mandate. There is no Project tools tab. This key is independent of
-  Summary's `section`. View and section links push normal browser history and
-  preserve unrelated query parameters.
+  select Mandate. There is no Project tools tab. View and section links push
+  normal browser history and preserve unrelated query parameters. Old
+  `tab=summary` links show Board.
   Ticket search in the board controls row leaves Config for Board, removes `tab`,
   and keeps the other URL parameters, including an open ticket and chat.
-- `mounted-state`: Board and Summary stay mounted; Config contents mount on the first
+- `mounted-state`: Board stays mounted; Config contents mount on the first
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
-  chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
+  chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
-  instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
-  start guidance and landing profiles. Approvals shows approval rules. Agent teams shows reviewers and routing.
+  instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
   scrolling list of people and their permission levels. Load more access requests
   the next page of up to 100 people; Share opens the existing sharing dialog;
@@ -42,6 +41,10 @@ identity/share pages. Only project owners can edit work rules inline under
   Agent & model, Team shows the effective harness and permission mode when
   available. The owner can pick a supported mode, inherit the default, or
   remove an unsupported mode with **Remove permission_mode**.
+  On pi-native, this picker and Project settings' **Default permission mode**
+  offer only **Ask before Pi’s changes** (Omnigent's `ask` mode), and only when
+  `/v1/harnesses` declares Pi's `factory_role_modes` entry. An older server
+  declares none, so they offer no Pi mode and a Pi role doesn't start there.
   Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most
@@ -61,18 +64,39 @@ identity/share pages. Only project owners can edit work rules inline under
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Config opens Share from Ownership & access. Agent teams shows the routing
-  summary above the team editor.
+  owner-only here, including the sandbox **Repository** editor. Config opens Share
+  from Ownership & access. Agent teams shows the routing summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
-- In **Config → Approvals → Approval rules**, the owner can edit, disable
-  or remove any approval and add custom ones. All filters within a condition
-  must match. Alternatives are combined with OR. Empty rules require nothing.
+- In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
+  Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, a requester
+  and label filters. Match a label by name or include its exact value. Suggestions
+  come from recent tickets. Older servers offer **Risk** in place of **Labels**.
+  Sign-offs, `needs-human` and `waiting` are reserved.
+  A ticket must meet every filter in a group, with any
+  selected kind. **+ Add OR group** adds another way to match. No filters
+  means all tickets. Choose whether to ask before starting or before completing.
+  Existing optional rules stay optional until you choose a timing. **Save** writes one change and
+  **Cancel** discards it. **Delete** requires confirmation and retains history.
+  Owners can preview the software development template when no approvals are configured.
+  Select approvals to see which ticket kinds **Apply template** will create. Existing
+  kinds and their instructions are preserved. Previously paused approvals stay paused
+  until the owner explicitly chooses **Save and activate**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Conditions follow current ticket labels. A filter never changes who can edit
+  a label. If edits make a rule stop matching, its decision stays recorded and
+  applies again when the ticket matches, unless the decision is withdrawn or reset.
+  With built-in sharing, owners select **Approvers** by role or named Editor or Manager.
+  Remove a selection with its ×. Any selected
+  person can sign. Commit rules require the full reviewed SHA. The signer or owner
+  can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
+  rule and membership changes reset all configured decisions. Unconfigured custom
+  approvals remain owner-only.
   Landing guidance does not block Done or confer permission to merge.
-- Only owners can add kinds by name, edit a kind inline or remove a custom kind after clearing its approval references. Previously saved filing restrictions
-  and blocked landing profiles remain protected.
+- Owners and Managers can add kinds by name, edit a kind inline or choose **Delete**
+  after clearing its approval references. When **Ticket kinds** is empty, preview the
+  software development template to add selected kinds with suggested start guidance.
+  Guidance is editable after import. Applying the template leaves approvals unchanged.
 - `refusals`: An identities 401/403/404 hides cached Config values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -85,9 +109,10 @@ identity/share pages. Only project owners can edit work rules inline under
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Config. Choose a section in Config's
-navigation, or use Copy URL in Ownership & access to share that section. A role's
-**Edit** on the Lead's team card in chat opens that role in Agent teams.
-Under **Ticket kinds**, owners can choose **Edit** on a row or **Add kind**. Switch views with an
+navigation, or use Copy URL in Ownership & access to share that section. A row of
+the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
+with **Back** above the content returning to that chat (its tooltip names it), in any Config section.
+Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
@@ -97,6 +122,8 @@ Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while B
 the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
+the prompt closes if the Home space changes meanwhile.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
@@ -151,6 +178,6 @@ Configured landing profiles do not resolve a particular ticket's current sign-of
 policy. Missing fields are not empty policy. Board readers are owner-only and
 shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
-`spaces` are enabled) sits beside Board, Summary and Config and clears `tab=home`
+`spaces` are enabled) sits beside Board and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside Config.
+and ownership transfer remain outside Config.
