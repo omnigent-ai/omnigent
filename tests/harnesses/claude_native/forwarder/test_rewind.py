@@ -86,6 +86,7 @@ class _Server:
         *,
         refuse_transfer: bool = False,
         lose_transfer_response: bool = False,
+        continuations: bool | None = True,
         items_before: list[dict[str, Any]] | None = None,
         items: list[dict[str, Any]] | None = None,
     ) -> None:
@@ -93,6 +94,8 @@ class _Server:
         self.refuse_transfer = refuse_transfer
         # The transfer happens but its response never arrives.
         self.lose_transfer_response = lose_transfer_response
+        # What ``GET /v1/info`` says about continuation forks; ``None`` is a server without it.
+        self.continuations = continuations
         # Answer to "the items just before the first rewound-away prompt"; ``None`` is unknown.
         self.items_before = items_before
         # Every item of the session, for a cut inside history a cold resume rebuilt.
@@ -113,6 +116,11 @@ class _Server:
                     "labels": {BRIDGE_ID_LABEL_KEY: "bridge_shared"},
                 },
             )
+        if request.method == "GET" and path == "/v1/info":
+            info: dict[str, Any] = {}
+            if self.continuations is not None:
+                info["session_fork_continuation"] = self.continuations
+            return httpx.Response(200, json=info)
         if request.method == "GET" and path == "/v1/sessions/conv_old/items":
             if "after" in request.url.params:
                 if self.items_before is None:
@@ -268,6 +276,8 @@ async def test_rewind_before_the_first_prompt_continues_in_a_fresh_session(
             return httpx.Response(
                 200, json={"id": "conv_old", "agent_id": "ag_claude", "runner_id": "runner_one"}
             )
+        if request.method == "GET" and request.url.path == "/v1/info":
+            return httpx.Response(200, json={"session_fork_continuation": True})
         if request.method == "GET":
             return httpx.Response(404, json={})
         if request.method == "POST" and request.url.path == "/v1/sessions":
@@ -729,3 +739,32 @@ def test_hooks_cutoff_is_taken_before_the_transcript_snapshot(
     # The Stop is past the cutoff, so it waits for the poll that also sees the reply.
     assert cutoff == len("one\n")
     assert end == transcript.stat().st_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuations", [False, None], ids=["flag-off", "older-server"])
+async def test_rewind_is_left_alone_when_the_server_takes_no_continuation_forks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, continuations: bool | None
+) -> None:
+    """
+    With the feature off, or on a server that predates it, nothing is forked or moved.
+
+    A terminal rewind then behaves as it did before: the chat stays on the old session.
+    The prompt that continues it is not offered again.
+    """
+    new_prompt = {
+        "type": "user",
+        "uuid": "p3",
+        "parentUuid": "t1",
+        "message": {"role": "user", "content": "second question, reworded"},
+    }
+    bridge_dir, _, _, state = _setup(tmp_path, monkeypatch, [new_prompt])
+    dedupe = forwarder._ForwardDedupeState()
+    server = _Server(continuations=continuations)
+
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+    assert await _rotate(server, bridge_dir, state, dedupe) is None
+
+    assert server.paths().count(("GET", "/v1/info")) == 1
+    assert not any(method != "GET" for method, _ in server.paths())
+    assert read_active_session_id(bridge_dir) != "conv_fork"

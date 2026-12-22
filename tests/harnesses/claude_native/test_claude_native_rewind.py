@@ -379,3 +379,44 @@ def test_restored_prompt_is_read_from_the_input_box() -> None:
 def test_empty_input_box_reads_as_an_empty_draft() -> None:
     """An empty box is a draft of nothing, not a missing box."""
     assert _composer_draft_from_pane(f"{_RULE}\n❯ \n{_RULE}\n  footer\n") == ""
+
+
+def test_a_parentless_prompt_after_history_is_a_rewind_to_an_empty_conversation(
+    tmp_path: Path,
+) -> None:
+    """Rewinding before the first prompt leaves the next prompt with no parent."""
+    path = tmp_path / "t.jsonl"
+    records = [*_three_turns(), _prompt("p4", None, "a fresh start")]
+    offsets = _write(path, records)
+
+    branched = find_branched_prompt(path, cursor=offsets[-1], end=_end(path), agent_name=_AGENT)
+
+    assert branched is not None
+    assert branched.offset == offsets[-1]
+    assert branched.point.kept_response_id is None
+    assert branched.point.parent_uuid is None
+    assert branched.point.abandoned is not None
+    assert branched.point.abandoned.uuid == "p1"
+
+
+def test_the_first_prompt_after_an_empty_rewind_is_exempt_once(tmp_path: Path) -> None:
+    """The parentless prompt that continues an empty rewind is not found a second time."""
+    path = tmp_path / "t.jsonl"
+    records = [*_three_turns(), _prompt("p4", None, "a fresh start")]
+    offsets = _write(path, records)
+    mark = RewindMark(parent_uuid=None, resume_offset=offsets[-1])
+
+    assert (
+        find_branched_prompt(
+            path, cursor=offsets[-1], end=_end(path), agent_name=_AGENT, mark=mark
+        )
+        is None
+    )
+
+
+def test_the_first_prompt_of_a_conversation_is_not_a_rewind(tmp_path: Path) -> None:
+    """With no history before it, a parentless prompt is just the start."""
+    path = tmp_path / "t.jsonl"
+    offsets = _write(path, [_prompt("p1", None, "first question")])
+
+    assert find_branched_prompt(path, cursor=offsets[0], end=_end(path), agent_name=_AGENT) is None

@@ -4726,6 +4726,26 @@ def _rebuilt_record_uuid(
     )
 
 
+async def _server_forks_continuations(client: httpx.AsyncClient) -> bool:
+    """
+    Ask the server, once per rewind, whether it takes a continuation fork.
+
+    :param client: Omnigent HTTP client.
+    :returns: ``True`` only when ``GET /v1/info`` says so; a server that predates it,
+        has the feature off, or cannot be read leaves the rewind unhandled.
+    """
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        enabled = resp.json().get("session_fork_continuation") is True
+    except (httpx.HTTPError, ValueError):
+        _logger.warning("Could not read /v1/info before a /rewind", exc_info=True)
+        return False
+    if not enabled:
+        _logger.info("This server does not take continuation forks; leaving a /rewind as it is")
+    return enabled
+
+
 async def _rotate_session_for_rewind(
     *,
     client: httpx.AsyncClient,
@@ -4753,6 +4773,10 @@ async def _rotate_session_for_rewind(
     dedupe.rewind_mark = RewindMark(point.parent_uuid, plan.resume_offset)
     if plan.from_dialog:
         dedupe.rewind_confirmed = None
+    if not await _server_forks_continuations(client):
+        # Off, or an older server: the rewind is left as it always was, with the chat
+        # on the old session.
+        return None
     new_session_id: str | None = None
     try:
         _, cutoff = await _rewind_cutoff_response_id(client, session_id=session_id, point=point)

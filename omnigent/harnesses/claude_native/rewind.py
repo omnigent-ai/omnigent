@@ -249,6 +249,23 @@ def _point_before(
     return RewindPoint(None, parent_uuid, abandoned)
 
 
+def _empty_point(path: Path, *, end: int, agent_name: str) -> RewindPoint:
+    """Where a conversation rewound to before its first prompt stands: nothing is kept."""
+    for record in _read_records(path, 0, end):
+        if _parent_uuid(record.entry) is None and (
+            human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name)
+        ):
+            _, items = _transcript_items_from_entry(
+                record.entry,
+                line_number=0,
+                record_offset=record.offset,
+                agent_name=agent_name,
+                current_response_id=None,
+            )
+            return RewindPoint(None, None, _abandoned_prompt(record, items))
+    return RewindPoint(None, None)
+
+
 def find_branched_prompt(
     path: Path,
     *,
@@ -320,11 +337,14 @@ def find_branched_prompt(
                 resume_prompt_seen = True
             if (
                 since_previous_prompt is not None
-                and parent is not None
-                and parent not in since_previous_prompt
+                and (parent is None or parent not in since_previous_prompt)
                 and not exempt
             ):
-                point = _point_before(path, parent, end=record.offset, agent_name=agent_name)
+                if parent is None:
+                    # A prompt with no parent after history opens the conversation anew.
+                    point = _empty_point(path, end=record.offset, agent_name=agent_name)
+                else:
+                    point = _point_before(path, parent, end=record.offset, agent_name=agent_name)
                 return None if point is None else BranchedPrompt(record.offset, point)
             since_previous_prompt = {uuid} if uuid else set()
     except OSError:

@@ -1345,8 +1345,12 @@ Request body matches `SessionForkRequest`:
     source is: the source's grants are copied before the fork is returned
     (public access only where the server's sharing policy still allows
     it) instead of applying the creation defaults. Only the source's
-    owner may ask (403 otherwise). A history of more than 20000 items to
-    copy is refused with 400 instead of being copied in part. Cannot be
+    owner may ask (403 otherwise). A history of more than 10000 items, or
+    a source with more than 100 grants, is refused with 400 instead of
+    being copied in part; a grant the sharing policy no longer allows for
+    the source's working directory (an unknown one counts as not allowed
+    under the restricted policy) is not copied. Refused with 400 unless
+    `GET /v1/info` reports `session_fork_continuation: true`. Cannot be
     combined with `side_chat`.
 
   side_chat (boolean, default false)

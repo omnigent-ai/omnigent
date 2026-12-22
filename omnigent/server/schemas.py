@@ -3230,8 +3230,10 @@ class SessionForkRequest(_SandboxProfileSelection):
         than starting a new one, as a rewind does. It is shared as the source is
         (the source's grants, and its public access only where still allowed)
         instead of with the creation defaults, and only the source's owner may ask.
-        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items is refused with
-        a 400 rather than copied in part. Mutually exclusive with ``side_chat``.
+        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items, or a source with more
+        than ``CONTINUATION_MAX_GRANTS`` grants, is refused with a 400 rather than copied in
+        part, and so is the field while ``GET /v1/info`` does not report
+        ``session_fork_continuation``. Mutually exclusive with ``side_chat``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**

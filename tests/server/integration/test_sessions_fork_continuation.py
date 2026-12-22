@@ -11,14 +11,16 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.routes.sessions import routes_core
-from omnigent.server.sharing_settings import DefaultPublicSessions
+from omnigent.server.sharing_settings import DefaultPublicSessions, SharingMode
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import all_session_ids
 from tests.server.integration._session_continuation import (
     _OWNER,
     _READER,
     _STRANGER,
+    bind_to_host,
     create_placed_session,
 )
 
@@ -27,6 +29,14 @@ pytestmark = pytest.mark.asyncio
 _OWNER_HEADERS = {"X-Forwarded-Email": _OWNER}
 _READER_HEADERS = {"X-Forwarded-Email": _READER}
 _STRANGER_HEADERS = {"X-Forwarded-Email": _STRANGER}
+
+
+@pytest.fixture(autouse=True)
+def _continuation_feature_on(auth_app: FastAPI) -> None:
+    """Every test but the gate's own runs with the feature on, as a deployment enables it."""
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "terminal_rewind_continuation"}
+    )
 
 
 async def _source(
@@ -184,3 +194,102 @@ async def test_store_counts_the_history_with_one_bounded_read(db_uri: str) -> No
     )
     cut = store.fork_conversation(source.id, up_to_response_id="resp_2", max_copied_items=3)
     assert len(store.list_items(cut.id).data) == 3
+
+
+async def test_continuation_fork_is_refused_while_the_feature_is_off(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Off, the field is refused before any grant or history is read, and nothing is created."""
+    auth_app.state.feature_flags = resolve_feature_flags({})
+    source_id, _ = await _source(auth_client, db_uri)
+    before = all_session_ids(db_uri)
+
+    refused = await auth_client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"up_to_response_id": "resp_1", "continuation": True},
+        headers=_OWNER_HEADERS,
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "not enabled" in refused.text
+    assert all_session_ids(db_uri) == before
+    info = await auth_client.get("/v1/info")
+    assert info.json()["session_fork_continuation"] is False
+
+
+async def test_info_reports_the_feature_when_it_is_on(auth_client: httpx.AsyncClient) -> None:
+    """A runner learns from ``/v1/info`` whether to send ``continuation`` at all."""
+    assert (await auth_client.get("/v1/info")).json()["session_fork_continuation"] is True
+
+
+async def test_continuation_fork_refuses_too_many_grants(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More grants than the cap is a 400 before the fork exists; none is dropped to fit."""
+    monkeypatch.setattr(routes_core, "CONTINUATION_MAX_GRANTS", 1)
+    source_id, _ = await _source(auth_client, db_uri)
+    await auth_client.put(
+        f"/v1/sessions/{source_id}/permissions",
+        json={"user_id": _READER, "level": LEVEL_READ},
+        headers=_OWNER_HEADERS,
+    )
+    before = all_session_ids(db_uri)
+
+    refused = await auth_client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"up_to_response_id": "resp_1", "continuation": True},
+        headers=_OWNER_HEADERS,
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "too many to copy" in refused.text
+    assert all_session_ids(db_uri) == before
+
+
+@pytest.mark.parametrize("placement", ["home-root", "unknown"])
+async def test_continuation_grants_follow_the_restricted_policy_for_the_source_placement(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    placement: str,
+) -> None:
+    """
+    A source in a root directory, or one whose directory is unknown, is not shared on.
+
+    The fork has no working directory until its terminal moves onto it, so the
+    grants are checked against the source's. Under the restricted policy neither a
+    public grant nor a reader's carries over, before or after the terminal is placed.
+    """
+    monkeypatch.setattr(
+        auth_app.state, "default_public_sessions", lambda: DefaultPublicSessions.ALL
+    )
+    source_id, store = await _source(auth_client, db_uri)
+    await auth_client.put(
+        f"/v1/sessions/{source_id}/permissions",
+        json={"user_id": _READER, "level": LEVEL_READ},
+        headers=_OWNER_HEADERS,
+    )
+    if placement == "home-root":
+        bind_to_host(store, source_id, "/")
+    monkeypatch.setattr(auth_app.state, "sharing_mode", lambda: SharingMode.RESTRICTED_READ_ONLY)
+
+    forked = await auth_client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"up_to_response_id": "resp_1", "continuation": True},
+        headers=_OWNER_HEADERS,
+    )
+
+    assert forked.status_code == 201, forked.text
+    fork_id = forked.json()["id"]
+
+    async def opens(headers: dict[str, str]) -> int:
+        return (await auth_client.get(f"/v1/sessions/{fork_id}", headers=headers)).status_code
+
+    assert await opens(_STRANGER_HEADERS) == 404
+    assert await opens(_READER_HEADERS) == 404
+    assert await opens(_OWNER_HEADERS) == 200
+    # The terminal's move puts the source's directory on the fork; its sharing is unchanged.
+    bind_to_host(store, fork_id, "/")
+    assert await opens(_STRANGER_HEADERS) == 404
+    assert await opens(_READER_HEADERS) == 404

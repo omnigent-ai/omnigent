@@ -244,7 +244,7 @@ SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
 
 # Most items a continuation fork (a rewind's destination) copies. Reading the history is
 # bounded by this, so a longer one is refused rather than materialized or cut short.
-FORK_CONTINUATION_MAX_ITEMS = 20_000
+FORK_CONTINUATION_MAX_ITEMS = 10_000
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.

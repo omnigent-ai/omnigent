@@ -122,6 +122,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
 
 
 class FeatureIntent(StrEnum):
@@ -895,6 +896,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
             "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_REWIND_CONTINUATION,
+        description=(
+            "Let Claude Code's own /rewind in a native terminal move the session to a fork "
+            "that continues it: the fork copies the source's grants (at most 100) and at "
+            "most 10000 history items; the runner asks /v1/info before it forks"
         ),
         owner="server",
         review_by_release="0.34.0",
