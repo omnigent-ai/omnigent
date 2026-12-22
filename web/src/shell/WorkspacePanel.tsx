@@ -2415,7 +2415,7 @@ function WorkspacePanelImpl({
         ]
       : []),
   ];
-  const selectSessionTool = (id: string) => {
+  const selectSessionTool = (id: string, menu?: MenuCloseHandOff) => {
     if (!sessionTools.some((tool) => tool.id === id && !tool.disabled)) return;
     if (id === "browser" && showBrowserTab) {
       const tabId = browsers.selected ?? browsers.tabs[0];
@@ -2453,7 +2453,7 @@ function WorkspacePanelImpl({
         );
         onRightRailTabChange("sidechat");
       } else {
-        onNewSideChat?.();
+        onNewSideChat?.(menu);
       }
     } else if (id === "subagents") {
       const previous = lastResources.current.subagent;

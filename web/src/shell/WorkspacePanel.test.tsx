@@ -44,6 +44,7 @@ import {
 } from "@/lib/workspaceTabPreferences";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { WorkspacePanel } from "./WorkspacePanel";
+import * as sideChatPane from "@/components/chat/SideChatPane";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import type * as CapabilitiesModule from "@/lib/capabilities";
 import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
@@ -57,6 +58,10 @@ import {
   openTool,
   resetDesignTools,
 } from "@/components/BrowserPane/designTools/core/designToolsStore";
+
+const actualSideChatPane = await vi.importActual<typeof sideChatPane>(
+  "@/components/chat/SideChatPane",
+);
 
 // The server info links read when they open; null leaves the cached value as it is.
 const cachedInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
@@ -2117,6 +2122,41 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // Focus is not restored to the "+" trigger on close — that focus return is
     // what re-opened its tooltip for a frame (the visible flash after launch).
     expect(screen.getByRole("button", { name: "Open new" })).not.toHaveFocus();
+  });
+
+  it("focuses a new side chat composer after More tools closes", async () => {
+    const previousHarness = useChatStore.getState().sessionHarness;
+    vi.spyOn(sideChatPane, "SideChatPane").mockImplementation(actualSideChatPane.SideChatPane);
+    useChatStore.setState({ sessionHarness: "openai-agents", sideChatComposers: {} });
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => {
+      useChatStore.setState({ sessionHarness: previousHarness, sideChatComposers: {} });
+      host.remove();
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    queryClient.setQueryData(["session", "conv_ws"], { id: "conv_ws", sideChatAllowed: true });
+    queryClient.setQueryData(["conversation", "conv_ws", "side_chats"], []);
+    const { rerender } = renderWorkspace({ toolStripHost: host, queryClient });
+    expect(readSessionWorkspaceState("conv_ws").openSideChats).toEqual([]);
+
+    const trigger = within(host).getByRole("button", { name: "More tools" });
+    await userEvent.click(trigger);
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Side chat" }));
+      rerender({ rightRailTab: "sidechat" });
+    });
+
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.getByRole("textbox")).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
   });
 
   it("replaces the previous side chat immediately and focuses the new one after menu close", async () => {
