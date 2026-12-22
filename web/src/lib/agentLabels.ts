@@ -135,15 +135,18 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
 // Every hook below shares one request + cache entry, each selecting its own
 // slice. ``enabled`` lets a caller that is itself disabled avoid provoking the
 // request (the agent picker keeps its catalog read in step with its own fetch).
-function useHarnessCatalog<T>(select: (c: HarnessCatalog) => T, fallback: T, enabled = true): T {
-  const { data } = useQuery({
+function useHarnessCatalogQuery<T>(select: (c: HarnessCatalog) => T, enabled: boolean) {
+  return useQuery({
     queryKey: ["harness-labels"],
     queryFn: fetchHarnessCatalog,
     staleTime: 30_000,
     enabled,
     select,
   });
-  return data ?? fallback;
+}
+
+function useHarnessCatalog<T>(select: (c: HarnessCatalog) => T, fallback: T, enabled = true): T {
+  return useHarnessCatalogQuery(select, enabled).data ?? fallback;
 }
 
 /**
@@ -252,10 +255,13 @@ const NO_FACTORY_ROLE_MODES: Readonly<Record<string, string>> = {};
 
 /**
  * Native harness → the default mode its Factory roles launch in, as the server
- * declares it. Empty until the catalog loads, and on a server that declares none.
+ * declares it; `undefined` while the catalog loads. Empty on a server that
+ * declares none, when the read fails, and when `enabled` is false.
  */
-export function useFactoryRoleModes(enabled = true): Readonly<Record<string, string>> {
-  return useHarnessCatalog((c) => c.factoryRoleModes, NO_FACTORY_ROLE_MODES, enabled);
+export function useFactoryRoleModes(enabled = true): Readonly<Record<string, string>> | undefined {
+  const { data, isError } = useHarnessCatalogQuery((c) => c.factoryRoleModes, enabled);
+  if (data !== undefined) return data;
+  return enabled && !isError ? undefined : NO_FACTORY_ROLE_MODES;
 }
 
 const NO_EFFORT_FAMILIES: Record<string, string> = {};

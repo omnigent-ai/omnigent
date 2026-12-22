@@ -1,3 +1,9 @@
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  createProject as apiCreateProject,
+  listProjects as apiListProjects,
+  projectAfterCreateConflict,
+} from "@/lib/projectsApi";
 import { ScheduleSelect as Select } from "./ScheduleSelect";
 import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
@@ -137,11 +143,7 @@ import {
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
 import { AgentHarnessPicker } from "@/shell/NewChatDialog";
 import { ProjectPicker, ProjectRowIcon } from "@/shell/ProjectPicker";
-import {
-  useProjects,
-  useResolveOrCreateProjectId,
-  useSetConversationMuted,
-} from "@/hooks/useConversations";
+import { useProjects, useSetConversationMuted } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
 import { usePolicyRegistry } from "@/hooks/usePolicies";
@@ -408,7 +410,7 @@ function ScheduledTaskDialogContent({
     isSuccess: projectsLoaded,
     isError: projectsFailed,
   } = useProjects({ enabled: open && projectsSupported });
-  const resolveProjectId = useResolveOrCreateProjectId();
+  const queryClient = useQueryClient();
   const worktreesSupported = info !== "loading" && info.scheduled_task_worktrees === true;
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
@@ -2112,7 +2114,18 @@ function ScheduledTaskDialogContent({
         effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
         pickedProjectId,
         savedProjectId,
-        resolveProjectId,
+        async (requestedName) => {
+          const existing =
+            projects.find((project) => project.name === requestedName) ??
+            (await apiListProjects()).find((project) => project.name === requestedName);
+          if (existing) return existing.id;
+          const created = await apiCreateProject(requestedName).catch((creationError: unknown) =>
+            projectAfterCreateConflict(requestedName, creationError),
+          );
+          setPickedProjectId(created.id);
+          void queryClient.invalidateQueries({ queryKey: ["projects"] });
+          return created.id;
+        },
       );
       if (editingTask) {
         // Continued-session edits omit launch settings, except to clear a stored mode
@@ -3205,6 +3218,10 @@ function ScheduledTaskDialogContent({
                                   )}
                                   <ProjectPicker
                                     currentProject={projectName || null}
+                                    onCreate={(next) => {
+                                      setProjectChoice(next);
+                                      setPickedProjectId(null);
+                                    }}
                                     onSelect={(next) => {
                                       setProjectChoice(next);
                                       setPickedProjectId(
@@ -3536,18 +3553,18 @@ function unresolvedProjectText(
 /**
  * The project field to send for a pick, and nothing when it is unchanged. An
  * existing project is sent by the id captured when it was picked; a typed name
- * is created (or found) first, as moving a session does.
+ * creates a first-class project before the task is saved.
  */
 async function projectChangeInput(
   choice: string | null,
   pickedId: string | null,
   savedProjectId: string | null,
-  resolveProjectId: (name: string) => Promise<string>,
+  projectIdForName: (name: string) => Promise<string>,
 ): Promise<{ projectId?: string | null }> {
   if (choice === null) return {};
   if (choice === "") return savedProjectId !== null ? { projectId: null } : {};
   if (pickedId !== null) return pickedId === savedProjectId ? {} : { projectId: pickedId };
-  return { projectId: await resolveProjectId(choice) };
+  return { projectId: await projectIdForName(choice) };
 }
 
 const TRIGGER_SCHEDULE_MODEL: ScheduleModel = {

@@ -1997,6 +1997,7 @@ def _build_session_response(
     agent_cache: AgentCache | None = None,
     agent: Agent | None = None,
     background_agents: list[BackgroundTaskInfo] | None = None,
+    waiting: bool = False,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
 ) -> SessionResponse:
     """
@@ -2020,6 +2021,8 @@ def _build_session_response(
     :param background_agents: Background agents a finished claude-native turn
         left running while its session waits on them (the snapshot *status*
         still reads ``"running"``). ``None`` otherwise.
+    :param waiting: Whether the session's turn has ended while it waits on
+        background work, though the snapshot *status* still reads ``"running"``.
     :param permission_level: The requesting user's numeric level
         on this session (1=read, 2=edit, 3=manage), or ``None``
         when permissions are disabled.
@@ -2139,6 +2142,7 @@ def _build_session_response(
         agent_name=agent_name,
         status=status,
         background_agents=background_agents or None,
+        waiting=waiting,
         background_task_count=background_task_count,
         background_tasks=background_tasks,
         created_at=conv.created_at,
@@ -18432,12 +18436,20 @@ async def _get_session_snapshot(
         if status == "running" and _session_status_cache.get(session_id) == "waiting"
         else None
     )
+    # Any turn parked on background work (sub-agents or workers it started) reads
+    # ``running`` the same way; ``waiting`` tells clients that know it the turn has ended.
+    cached_status = _session_status_cache.get(session_id)
+    waiting = (
+        status == "running"
+        and (conv.live_status if cached_status is None else cached_status) == "waiting"
+    )
     response = _build_session_response(
         conv,
         items,
         status,
         permission_level,
         background_agents=background_agents,
+        waiting=waiting,
         background_task_count=_session_background_task_count_cache.get(session_id),
         background_tasks=_session_background_tasks_cache.get(session_id),
         llm_model=llm_model,

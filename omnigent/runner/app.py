@@ -5041,6 +5041,13 @@ def create_runner_app(
         _interrupted_sessions.discard(session_id)
         await _native_runtime.teardown_codex_native_app_server(session_id)
         await _cancel_auto_forwarder_task(session_id)
+        # The qwen forwarder is gone, so its pending Stops can never be matched.
+        from omnigent.harnesses.qwen_native.bridge import (
+            bridge_dir_for_session_id as qwen_bridge_dir_for_session_id,
+        )
+        from omnigent.harnesses.qwen_native.bridge import clear_turn_interrupted
+
+        clear_turn_interrupted(qwen_bridge_dir_for_session_id(session_id))
         # Close any OpenCode server that no forwarder adopted.
         await _native_runtime.teardown_opencode_native_server(session_id)
 
