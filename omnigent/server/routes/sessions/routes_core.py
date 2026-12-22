@@ -353,6 +353,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
@@ -1065,6 +1066,7 @@ def register_core_routes(
         user_id: str | None,
         *,
         first: bool = True,
+        user_authored: bool,
     ) -> None:
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
@@ -1117,7 +1119,12 @@ def register_core_routes(
                 }
             )
         await startup.enqueue(
-            session_id, event, user_id=user_id, headers=request.headers, first=first
+            session_id,
+            event,
+            user_id=user_id,
+            headers=request.headers,
+            first=first,
+            user_authored=user_authored,
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)
@@ -2472,6 +2479,13 @@ def register_core_routes(
             the server.
         """
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
+        user_authored = (
+            role_session is None
+            and source is None
+            and launching_task is None
+            and running_task is None
+            and identity_source is None
+        )
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
         try:
@@ -2657,7 +2671,13 @@ def register_core_routes(
                         conversation_store=conversation_store,
                         policy_store=getattr(request.app.state, "policy_store", None),
                     )
-                await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+                await _accept_initial_input(
+                    request,
+                    resp.id,
+                    body.initial_input,
+                    user_id,
+                    user_authored=user_authored,
+                )
                 if (
                     role_session is None
                     and conv is not None
@@ -2711,7 +2731,12 @@ def register_core_routes(
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
-                request, taken.winner_id, body.initial_input, user_id, first=False
+                request,
+                taken.winner_id,
+                body.initial_input,
+                user_id,
+                first=False,
+                user_authored=user_authored,
             )
             if propagate_identity_race:
                 from omnigent.factory.runtime import IdentitySessionLive
@@ -3301,7 +3326,11 @@ def register_core_routes(
                             permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                         )
                 await _accept_initial_input(
-                    request, result.session_id, parsed_metadata.initial_input, user_id
+                    request,
+                    result.session_id,
+                    parsed_metadata.initial_input,
+                    user_id,
+                    user_authored=True,
                 )
             _announce_session_added(user_id, result.session_id)
             session_triggers.notify("session.created", result.session_id, occurrence="created")
@@ -5767,9 +5796,15 @@ def register_core_routes(
             and (model_override is not None or clear_model or effort is not None or clear_effort)
         ):
             assert conv is not None
-            if not await _runner_supports_side_chat_settings(
-                conv, conversation_store, getattr(request.app.state, "tunnel_registry", None)
-            ):
+            registry = getattr(request.app.state, "tunnel_registry", None)
+            parent = (
+                await asyncio.to_thread(
+                    conversation_store.get_conversation, conv.parent_conversation_id
+                )
+                if registry is not None and conv.parent_conversation_id
+                else None
+            )
+            if not _runner_supports_side_chat_settings(parent, registry):
                 raise OmnigentError(
                     "This runner cannot apply side-chat settings. Update the host and restart the session.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -6815,6 +6850,11 @@ def register_core_routes(
         if body.side_chat:
             extra_labels[SIDE_CHAT_LABEL_KEY] = "1"
             extra_labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
+            # The anchor for the parent's "N side chats" link, recorded only when the
+            # caller names a response. An unknown `up_to_response_id` is rejected by
+            # the fork itself, so it is recorded as given.
+            if body.up_to_response_id is not None:
+                extra_labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] = body.up_to_response_id
 
         # A managed fork's chosen sandbox host id is born with the row, as on a
         # create: the caller routes the fork by it until its host binds, so no

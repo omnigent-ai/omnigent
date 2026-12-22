@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
-import { CardStatusProvider } from "./FactoryTicketCardStatus";
+import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
 import type { ComponentProps } from "react";
 
@@ -38,7 +38,7 @@ function cardWith(stall: TicketCardStatus["stall"]) {
 
 interface NetworkOptions {
   /** The project's router; the Lead unless a custom role is named here. */
-  router?: { id: string; name: string };
+  router?: { id: string; name: string; active_session_id?: string | null };
   /** Other roles in the project, listed before the router. */
   others?: { id: string; name: string }[];
   /** Identities reads that fail before the first success. */
@@ -68,7 +68,7 @@ function stubNetwork({
         if (identityReads-- > 0 || (identitiesThenFail && identityReads < -1))
           return Response.json({ error: { message: "busy" } }, { status: 500 });
         return Response.json({
-          data: [...others, { id: router.id, name: router.name, router: true }],
+          data: [...others, { active_session_id: "session", ...router, router: true }],
           router_identity_id: router.id === LEAD_IDENTITY_ID ? null : router.id,
         });
       }
@@ -140,6 +140,16 @@ describe("ticket card stall note", () => {
       url: expect.stringContaining("/tickets/ticket-stuck/comments"),
       text: `@Lead\n${WAKE_TEXT}`,
     });
+  });
+
+  it("explains why a stalled ticket cannot wake a stopped Lead", async () => {
+    const comments = stubNetwork({
+      router: { id: LEAD_IDENTITY_ID, name: "Lead", active_session_id: null },
+    });
+    renderCard(cardWith({ idle_since: nowSeconds() - 21 * 3600, after_s: 1800 }));
+    expect(await screen.findByText("Lead has no active session")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
+    expect(comments).toHaveLength(0);
   });
 
   it("waits for a custom router's name, retries a failed identities read, and posts only then", async () => {
@@ -298,4 +308,28 @@ describe("ticket card stall note", () => {
     fireEvent.click(wake);
     expect(comments).toHaveLength(0);
   });
+});
+
+it("uses sign-off attention wording for a person wait with no responders", () => {
+  const status = {
+    ...cardWith(null).card_status!,
+    wait: {
+      kind: "person" as const,
+      reason: "risk-ok",
+      responders: [],
+      raised_at: nowSeconds(),
+      until: null,
+    },
+  };
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <CardStatusProvider projectId="project" enabled visible={false}>
+        <TicketCardStatusLine
+          status={status}
+          ask={{ reason: "risk-ok", responders: [], question: null }}
+        />
+      </CardStatusProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Sign-off needed$/);
 });

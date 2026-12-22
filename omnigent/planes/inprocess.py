@@ -19,24 +19,41 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation, Project
+from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import (
+    CommentReceipt,
+    IntakeReceipt,
     RoleSessionReply,
     RoleSessionRequest,
     SessionEventsRequest,
+    TicketCommentRequest,
+    TicketCreateRequest,
+    TicketIntakeRequest,
+    TicketReceipt,
+    TicketUpdateReceipt,
+    TicketUpdateRequest,
+    TicketWriteError,
+    TicketWriteErrorCode,
+    TicketWriteRequest,
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.server.mcp_identity import session_turn_user
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
-from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn, factory_input_saved
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
 )
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.stores.factory_delivery import FactoryDeliveryCollision
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 
@@ -62,6 +79,290 @@ _ROLE_CREATE_FIELDS = frozenset(
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
+
+
+class InProcessTicketWrites:
+    """Reload caller provenance and dispatch a ticket write once through existing actions."""
+
+    def __init__(self, runtime: "FactoryRuntime", *, app: Any | None = None) -> None:
+        self._runtime = runtime
+        self._app = app
+
+    async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError:
+        return await self._run(request, TicketReceipt)
+
+    async def update(self, request: TicketUpdateRequest) -> TicketUpdateReceipt | TicketWriteError:
+        return await self._run(request, TicketUpdateReceipt)
+
+    async def comment(self, request: TicketCommentRequest) -> CommentReceipt | TicketWriteError:
+        return await self._run(request, CommentReceipt)
+
+    async def intake(self, request: TicketIntakeRequest) -> IntakeReceipt | TicketWriteError:
+        return await self._run(request, IntakeReceipt)
+
+    @staticmethod
+    def _unknown() -> TicketWriteError:
+        return TicketWriteError(
+            code="outcome_unknown",
+            message="The write outcome is unknown; check the board before submitting again.",
+        )
+
+    async def _run[Receipt: (TicketReceipt, TicketUpdateReceipt, CommentReceipt, IntakeReceipt)](
+        self, request: TicketWriteRequest, receipt: type[Receipt]
+    ) -> Receipt | TicketWriteError:
+        def perform() -> Receipt | TicketWriteError:
+            return self._perform(request, receipt)
+
+        try:
+            return await to_thread_joined(perform)
+        except Exception:
+            # Dispatch may have committed even when its reply never reached this task.
+            _logger.exception("Ticket write dispatch failed")
+            return self._unknown()
+
+    def _source(
+        self,
+        request: TicketWriteRequest,
+        label_keys: tuple[str, ...],
+        *,
+        source_project: Project | None = None,
+    ) -> tuple[Conversation, int | None]:
+        from omnigent.factory.access import not_found
+        from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+        store = self._runtime.conversation_store
+        if store is None:
+            raise OmnigentError("Session caps are unavailable", code=ErrorCode.FORBIDDEN)
+        try:
+            source = store.get_conversation(request.actor.session_id, label_keys=label_keys)
+        except Exception as exc:
+            raise OmnigentError(
+                "The session's effective cap cannot be read", code=ErrorCode.FORBIDDEN
+            ) from exc
+        if source is None or source.archived:
+            # Refuse unavailable sessions uniformly so callers cannot probe session IDs.
+            raise OmnigentError("The source session is unavailable", code=ErrorCode.FORBIDDEN)
+        try:
+            owner = self._runtime.owner_of_session(source)
+            cap_owner = source_project.user_id if source_project is not None else owner
+            cap = effective_level_cap(
+                source.labels,
+                forwarded=self._app is not None and enabled(self._app, cap_owner),
+            )
+        except Exception as exc:
+            raise OmnigentError(
+                "The session's effective cap cannot be read", code=ErrorCode.FORBIDDEN
+            ) from exc
+        identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        if request.actor.agent_identity_id != identity_id:
+            raise OmnigentError("The session identity has changed", code=ErrorCode.FORBIDDEN)
+        source_project_id = (
+            request.source_project_id
+            if isinstance(request, TicketIntakeRequest)
+            else request.project_id
+        )
+        if source.project_id != source_project_id:
+            raise not_found()
+        return source, cap
+
+    def _perform[Receipt: (TicketReceipt, TicketUpdateReceipt, CommentReceipt, IntakeReceipt)](
+        self, request: TicketWriteRequest, receipt: type[Receipt]
+    ) -> Receipt | TicketWriteError:
+        from omnigent.factory import board_reads, intake, tickets
+        from omnigent.factory.access import agent_caller, not_found
+        from omnigent.factory.runtime import (
+            _ROLE_LINEAGE_MAX,
+            _TICKET_WRITE_CHANGES,
+            COORDINATION_LABEL_KEYS,
+            LIVE_IDENTITY_LABEL_KEYS,
+            collect_ticket_writes,
+        )
+        from omnigent.factory.tools import _ask_receipt, _write_receipt
+
+        if request.workspace_id != current_workspace_id():
+            return TicketWriteError(
+                code="resource_not_found", message="Project or ticket not found"
+            )
+        factory = self._runtime
+        label_keys = tuple(
+            sorted(
+                {
+                    *COORDINATION_LABEL_KEYS,
+                    *LIVE_IDENTITY_LABEL_KEYS,
+                    TURN_LEVEL_CAP_LABEL,
+                    FORWARDED_INPUT_CAP_LABEL,
+                    _TURN_ACTOR_LABEL,
+                    SIDE_CHAT_LABEL_KEY,
+                }
+            )
+        )
+        with (
+            workspace_scope(request.workspace_id),
+            factory.bounded_session_reads(label_keys),
+            ExitStack() as scope,
+        ):
+            changes = _TICKET_WRITE_CHANGES.get()
+            if changes is None:
+                changes = scope.enter_context(collect_ticket_writes())
+            previous_changes = len(changes)
+            try:
+                intake_projects: tuple[Project, Project] | None = None
+                if isinstance(request, TicketIntakeRequest):
+                    project = board_reads.core_project(factory, request.project_id)
+                    source_project = board_reads.core_project(factory, request.source_project_id)
+                    intake_projects = (source_project, project)
+                else:
+                    project = factory.project(request.project_id)
+                    if project is None or not factory.project_active(project):
+                        raise not_found()
+                source, cap = self._source(
+                    request,
+                    label_keys,
+                    source_project=intake_projects[0] if intake_projects is not None else None,
+                )
+                owner = factory.owner_of_session(source)
+                user_id = session_turn_user(source, owner)
+                if request.actor.user_id is not None and request.actor.user_id != user_id:
+                    from omnigent.server.auth import LEVEL_EDIT
+                    from omnigent.server.permissions import (
+                        check_session_access,
+                        project_session_access_scope,
+                    )
+                    from omnigent.server.session_orchestration import require_owned_session
+
+                    store = factory.conversation_store
+                    permissions = factory.permission_store
+                    if store is None or permissions is None:
+                        raise OmnigentError(
+                            "The session user has changed", code=ErrorCode.FORBIDDEN
+                        )
+                    if isinstance(request, TicketIntakeRequest) and request.ingress == "route":
+                        require_owned_session(
+                            source.id,
+                            request.actor.user_id,
+                            store,
+                            permissions,
+                            label_keys=label_keys,
+                            conversation_cache={source.id: source},
+                        )
+                    else:
+                        try:
+                            item = (
+                                store.get_item(
+                                    source.id, request.opener_item_id, reject_ambiguous=True
+                                )
+                                if request.opener_item_id
+                                else None
+                            )
+                        except Exception as exc:
+                            raise OmnigentError(
+                                "The session user has changed", code=ErrorCode.FORBIDDEN
+                            ) from exc
+                        if (
+                            item is None
+                            or item.type != "message"
+                            or not isinstance(item.data, MessageData)
+                            or item.data.role != "user"
+                            or not item.created_by
+                            or item.created_by != request.actor.user_id
+                        ):
+                            raise OmnigentError(
+                                "The session user has changed", code=ErrorCode.FORBIDDEN
+                            )
+                        with (
+                            factory.bounded_session_reads(
+                                label_keys,
+                                active_projects=() if intake_projects else (project,),
+                            ),
+                            project_session_access_scope(factory),
+                        ):
+                            allowed = check_session_access(
+                                request.actor.user_id,
+                                source.id,
+                                LEVEL_EDIT,
+                                permissions,
+                                store,
+                                conversation=source,
+                                label_keys=label_keys,
+                                max_ancestors=_ROLE_LINEAGE_MAX,
+                            )
+                        if not allowed:
+                            raise OmnigentError(
+                                "The session user has changed", code=ErrorCode.FORBIDDEN
+                            )
+                    user_id = request.actor.user_id
+                values = request.model_dump(
+                    exclude={"workspace_id", "project_id", "actor", "opener_item_id"}
+                )
+                if isinstance(request, TicketIntakeRequest):
+                    if cap is not None:
+                        raise OmnigentError(
+                            "Capped turns cannot file cross-project requests",
+                            code=ErrorCode.FORBIDDEN,
+                        )
+                    values.pop("source_project_id")
+                    values.pop("ingress")
+                    actor = {"run_as": user_id} if user_id else None
+                    result = intake.file_ticket(
+                        factory,
+                        source,
+                        actor,
+                        intake.FileTicket(project_id=request.project_id, **values),
+                        projects=intake_projects,
+                    )
+                else:
+                    caller = agent_caller(
+                        factory,
+                        project,
+                        source.id,
+                        user_id,
+                        cap,
+                        conversation=source,
+                        credential_owner=owner,
+                    )
+                    if isinstance(request, TicketCreateRequest):
+                        result = tickets.create_ticket(factory, caller, **values)
+                    else:
+                        ticket_id = values.pop("ticket_id")
+                        result = (
+                            tickets.update_ticket(factory, caller, ticket_id, **values)
+                            if isinstance(request, TicketUpdateRequest)
+                            else tickets.comment_on_ticket(factory, caller, ticket_id, **values)
+                        )
+                    written = _write_receipt(result)
+                    if isinstance(request, TicketUpdateRequest):
+                        written["ask"] = _ask_receipt(result)
+                    result = written
+                return receipt.model_validate(result)
+            except Exception as exc:
+                # Enrichment can fail with an ordinary refusal after publication.
+                if len(changes) > previous_changes or isinstance(exc, TimeoutError):
+                    return self._unknown()
+                limit_error = intake.ticket_write_limit_error(exc)
+                if limit_error is not None:
+                    code, message, retry_after = limit_error
+                    return TicketWriteError(code=code, message=message, retry_after=retry_after)
+                if isinstance(exc, ValidationError):
+                    return TicketWriteError(code="invalid", message="Invalid ticket write")
+                if isinstance(exc, OmnigentError):
+                    codes: dict[str, TicketWriteErrorCode] = {
+                        ErrorCode.NOT_FOUND: "resource_not_found",
+                        ErrorCode.FORBIDDEN: "refused",
+                        ErrorCode.INVALID_INPUT: "invalid",
+                        ErrorCode.CONFLICT: "conflict",
+                        ErrorCode.STORAGE_UNAVAILABLE: "storage_unavailable",
+                    }
+                    code = codes.get(exc.code)
+                    if code is not None:
+                        return TicketWriteError(
+                            code=code,
+                            message="Project or ticket not found"
+                            if code == "resource_not_found"
+                            and not isinstance(request, TicketIntakeRequest)
+                            else exc.message,
+                        )
+                _logger.exception("Ticket write outcome could not be established")
+                return self._unknown()
 
 
 def _dropped_note(count: int) -> str:
@@ -115,22 +416,35 @@ class InProcessTurnDelivery:
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return False
-        conv = await asyncio.to_thread(
-            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
-        )
-        if conv is None or conv.project_id != request.project_id:
+        if request.user_id is not None and len(request.user_id) > 128:
             return False
-        return await deliver_turn(
-            self._app,
-            self._inputs,
-            conv,
-            request.text,
-            user_id=request.user_id,
-            stable_id=request.stable_id,
-            automatic=request.automatic,
-            label_keys=request.label_keys,
-            delivery_claim=request.delivery_claim,
+        label_keys = tuple(sorted({CLOSED_LABEL_KEY, *(request.label_keys or ())}))
+        conv = await asyncio.to_thread(
+            self._inputs.conversations.get_conversation, session_id, label_keys=label_keys
         )
+        if conv is None:
+            return False
+        if conv.project_id != request.project_id:
+            return False
+        if conv.archived or is_session_closed(conv.labels, conv.title):
+            return await asyncio.to_thread(
+                factory_input_saved, self._inputs.conversations, session_id, request.stable_id
+            )
+        try:
+            return await deliver_turn(
+                self._app,
+                self._inputs,
+                conv,
+                request.text,
+                user_id=request.user_id,
+                stable_id=request.stable_id,
+                automatic=request.automatic,
+                label_keys=label_keys,
+                delivery_claim=request.delivery_claim,
+                factory_delivery=True,
+            )
+        except FactoryDeliveryCollision:
+            return True
 
     async def withdraw_forwards(
         self, session_id: str, workspace_id: int, project_id: str, binding_id: str

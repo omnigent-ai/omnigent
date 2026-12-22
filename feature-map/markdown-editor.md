@@ -51,7 +51,10 @@ and the recording protocol for comparing revisions.
   over SSH. "Not now" keeps reading through the server.
 - `chat-link`: follow a Markdown file link in a message; a line citation opens
   Source at that line, rather than the rich editor, and a range (`:12-18`,
-  `#L12-L18`) highlights every cited line. Right-clicking or long-pressing the
+  `#L12-L18`) highlights every cited line. While the host is down, a link a
+  listing already confirmed stays a link; an asleep sandbox's other recognized
+  paths, absolute ones included on a cold load, stay clickable in the text
+  colour until a listing confirms them. Right-clicking or long-pressing the
   link opens its menu. Where the window's file action host runs (the tabs
   sidebar), a path the resolver accepts gets the shared file actions: Open file
   at the cited line (only once the file is found), Copy path, Copy relative path,

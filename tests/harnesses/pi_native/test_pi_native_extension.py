@@ -1972,7 +1972,9 @@ def test_registers_omnigent_tools_and_execute_round_trips(tmp_path: Path) -> Non
     flat tool list (as the runner now writes). Asserts each tool is registered
     via ``pi.registerTool`` with its schema, and that calling a registered
     tool's ``execute`` POSTs a JSON-RPC ``tools/call`` to the Omnigent server's
-    ``/v1/sessions/{id}/mcp`` proxy and returns the tool output to Pi.
+    ``/v1/sessions/{id}/mcp`` proxy and returns the tool output to Pi. A Factory
+    tool goes to the runner relay's ``/tool`` route instead, and fails closed
+    without calling ``/mcp`` when the relay is missing.
     """
     node = shutil.which("node")
     if node is None:
@@ -2004,7 +2006,14 @@ fs.writeFileSync(
     sessionId: "conv_abc",
     inboxDir,
     authHeaders: { authorization: "Bearer test" },
+    relayUrl: "http://127.0.0.1:4321",
+    relayToken: "relay-test",
     tools: [
+      {
+        name: "_omnigent_factory__ticket_list",
+        description: "List the project's tickets",
+        parameters: { type: "object", properties: {} },
+      },
       {
         name: "sys_os_read",
         description: "Read a file from the OS environment",
@@ -2030,6 +2039,15 @@ process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
 const fetchCalls = [];
 global.fetch = async (url, request) => {
   fetchCalls.push({ url, request });
+  if (url.endsWith("/tool")) {
+    // The relay sends heartbeat newlines, then one MCP tool-result line.
+    const toolResult = { content: [{ type: "text", text: '{"tickets": []}' }] };
+    return {
+      ok: true,
+      status: 200,
+      async text() { return `\n\n${JSON.stringify(toolResult)}\n`; },
+    };
+  }
   // Mimic the Omnigent /mcp proxy success envelope.
   return {
     ok: true,
@@ -2095,6 +2113,33 @@ require(extensionPath)(pi);
   assert.equal(result.content[0].type, "text");
   assert.equal(result.content[0].text, "file contents here");
   assert.equal(result.isError, false);
+
+  // A Factory tool goes to the runner relay with its own token.
+  fetchCalls.length = 0;
+  const factoryTool = registered._omnigent_factory__ticket_list;
+  const factory = await factoryTool.execute("call-2", { stage: "open" });
+  assert.equal(fetchCalls.length, 1, JSON.stringify(fetchCalls));
+  assert.equal(fetchCalls[0].url, "http://127.0.0.1:4321/tool");
+  assert.equal(fetchCalls[0].request.headers.authorization, "Bearer relay-test");
+  assert.deepEqual(JSON.parse(fetchCalls[0].request.body), {
+    name: "_omnigent_factory__ticket_list",
+    arguments: { stage: "open" },
+  });
+  assert.deepEqual(factory, {
+    content: [{ type: "text", text: '{"tickets": []}' }],
+    isError: false,
+  });
+
+  // Without the relay, a Factory tool fails closed and never reaches /mcp.
+  const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  delete config.relayUrl;
+  delete config.relayToken;
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  fetchCalls.length = 0;
+  const noRelay = await factoryTool.execute("call-3", {});
+  assert.equal(fetchCalls.length, 0, JSON.stringify(fetchCalls));
+  assert.equal(noRelay.isError, true);
+  assert.match(noRelay.content[0].text, /tool relay is not available/);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -4885,7 +4930,9 @@ def test_idle_send_stays_a_follow_up() -> None:
     A user message polled while the agent is IDLE keeps follow-up delivery.
 
     With no active turn there is nothing to steer into; ``followUp`` starts
-    the next turn immediately, preserving initiating-message behavior.
+    the next turn immediately, preserving initiating-message behavior. Only a
+    leading ``/skill:`` command also asks Pi to expand it, multi-line brief
+    included; other text, slash commands included, stays literal.
     """
     node = shutil.which("node")
     if node is None:
@@ -4896,10 +4943,18 @@ def test_idle_send_stays_a_follow_up() -> None:
         + r"""
 (async () => {
   await handlers.session_start({}, { isIdle: () => true, abort() {} });
-  enqueue("start a new turn");
+  const literal = [
+    "start a new turn",
+    "Plain text naming /skill:setup-project",
+    "/compact keep it",
+    "$setup-project",
+  ];
+  const skill = "/skill:setup-project Triage escalations.\nAsk me for the repos.";
+  for (const content of [...literal, skill]) enqueue(content);
   await drain();
   assert.deepEqual(sends, [
-    { content: "start a new turn", options: { deliverAs: "followUp" } },
+    ...literal.map((content) => ({ content, options: { deliverAs: "followUp" } })),
+    { content: skill, options: { deliverAs: "followUp", expandPromptTemplates: true } },
   ]);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);

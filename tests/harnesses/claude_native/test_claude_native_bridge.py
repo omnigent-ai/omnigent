@@ -5137,7 +5137,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 
 
 # Omnigent tools Claude runs without its own prompt or auto-mode classifier: scheduled-task
-# changes get Omnigent's human review, and the rest are called unattended or only read or
+# changes get Omnigent's policy check, and the rest are called unattended or only read or
 # change the session's own work. Memory tools go through a hook instead.
 _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_session_compact",
@@ -6459,25 +6459,65 @@ def _rejection_pane(name: str, draft: str = "") -> str:
 """
 
 
+def _pasted_draft(pastes: list[bytes]) -> str:
+    """
+    Render the composer draft Claude Code shows for *pastes*, in order.
+
+    A paste with three or more line breaks, or a long one, collapses into a
+    ``[Pasted text #N +X lines]`` placeholder; any other shows as typed.
+
+    :param pastes: Paste payloads, e.g. ``[b"/setup-project ", b"a\\rb\\rc\\rd"]``.
+    :returns: The draft, e.g. ``"/setup-project [Pasted text #1 +3 lines]"``.
+    """
+    shown = []
+    collapsed = 0
+    for paste in pastes:
+        line_breaks = paste.count(b"\r")
+        if line_breaks >= 3 or len(paste) > 1_000:
+            collapsed += 1
+            shown.append(f"[Pasted text #{collapsed} +{line_breaks} lines]")
+        else:
+            shown.append(paste.decode().replace("\r", "\n  "))
+    return "".join(shown)
+
+
+def _submitted(timeline: list[tuple[str, str]]) -> list[str]:
+    """
+    Return what each Enter in *timeline* submitted, in order.
+
+    :param timeline: Events from :func:`_run_unknown_command_injection`.
+    :returns: The submitted texts, e.g. ``["/my-skill do it"]``.
+    """
+    return [text for event, text in timeline if event == "enter"]
+
+
 def _run_unknown_command_injection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     content: str,
     reject_name: str | None,
+    render_lag: int = 0,
+    unrendered: bytes | None = None,
+    timeline: list[tuple[str, str]] | None = None,
 ) -> list[bytes]:
     """
     Drive ``inject_user_message`` against a fake TUI, optionally rejecting.
 
-    The fake pane accepts the paste into the composer; on Enter it either
-    starts a turn silently (``reject_name=None`` — a recognized skill) or
-    prints the "Unknown command" rejection line the way Claude Code does
-    for a name it cannot resolve.
+    The fake pane shows each paste in the composer (see :func:`_pasted_draft`);
+    on Enter it either starts a turn silently (``reject_name=None`` — a
+    recognized skill) or prints the "Unknown command" rejection line the
+    way Claude Code does for a name it cannot resolve.
 
     :param tmp_path: Test temp dir for the bridge directory.
     :param monkeypatch: Pytest monkeypatch for subprocess + timeouts.
     :param content: User text to inject.
     :param reject_name: Command name the fake TUI rejects, or ``None``.
+    :param render_lag: Pane captures a paste stays unrendered for, e.g. ``3``.
+    :param unrendered: A paste payload that never shows, e.g. ``b"/my-skill "``.
+    :param timeline: Receives ``("load", payload)``, ``("shown", draft)``,
+        ``("clear", "")`` (of a box holding pastes) and ``("enter", submitted)``
+        events in order, when given.
     :returns: The byte payloads delivered via ``load-buffer``, in order.
     """
     bridge_dir = tmp_path / "bridge"
@@ -6494,7 +6534,8 @@ def _run_unknown_command_injection(
     )
 
     loaded_payloads: list[bytes] = []
-    tui: dict[str, Any] = {"pane": _composer_pane(), "submits": 0}
+    events = timeline if timeline is not None else []
+    tui: dict[str, Any] = {"pane": _composer_pane(), "submits": 0, "pastes": [], "lag": 0}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6506,13 +6547,27 @@ def _run_unknown_command_injection(
         """
         del kwargs
         if "capture-pane" in cmd:
+            if tui["lag"] > 0:
+                tui["lag"] -= 1
+                if tui["lag"] == 0:
+                    tui["pane"] = _composer_pane(_pasted_draft(tui["pastes"]))
+                    events.append(("shown", _pasted_draft(tui["pastes"])))
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
+            events.append(("load", loaded_payloads[-1].decode()))
         if "paste-buffer" in cmd:
-            tui["pane"] = _composer_pane("[Pasted text #1 +2 lines]")
+            tui["pastes"].append(loaded_payloads[-1])
+            tui["lag"] = 0 if loaded_payloads[-1] == unrendered else render_lag + 1
+        if cmd[-1] == _CLEAR_ONE_ROW_COMPOSER and tui["pastes"]:
+            events.append(("clear", ""))
+            tui["pastes"] = []
+            tui["pane"] = _composer_pane()
         if cmd[-1] == "Enter":
+            events.append(("enter", b"".join(tui["pastes"]).decode()))
             tui["submits"] += 1
+            tui["pastes"] = []
+            tui["lag"] = 0
             if reject_name is not None and tui["submits"] == 1:
                 tui["pane"] = _rejection_pane(reject_name)
             else:
@@ -6537,40 +6592,190 @@ def test_unknown_command_rejection_redelivers_escaped(
     the message again with the space escape so it reaches the model
     as plain user text.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
         content="/not-a-real-skill hello world",
         reject_name="not-a-real-skill",
+        timeline=timeline,
     )
-    assert len(payloads) == 2, (
-        f"Expected the rejected message to be pasted twice (raw, then escaped); "
-        f"got {len(payloads)} paste(s)."
-    )
-    assert payloads[0].startswith(b"/not-a-real-skill")
-    assert payloads[1].startswith(b" /not-a-real-skill hello world")
+    # The command and its arguments, then the whole message escaped in one paste.
+    assert payloads == [
+        b"/not-a-real-skill ",
+        b"hello world",
+        b" /not-a-real-skill hello world",
+    ]
+    assert _submitted(timeline) == [
+        "/not-a-real-skill hello world",
+        " /not-a-real-skill hello world",
+    ]
 
 
-def test_unknown_name_accepted_as_skill_is_not_redelivered(
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("/my-real-skill do the thing", [b"/my-real-skill ", b"do the thing"]),
+        # An argument found in the command's own name doesn't mark the draft as complete.
+        ("/my-real-skill e", [b"/my-real-skill ", b"e"]),
+        # A project brief after the command keeps every line, each break as the CR a paste carries.
+        (
+            "/setup-project Triage support escalations.\nAsk me for the repos.",
+            [b"/setup-project ", b"Triage support escalations.\rAsk me for the repos."],
+        ),
+        # Briefs that collapse into a placeholder, by their line breaks or their length.
+        (
+            "/setup-project Triage\nfile\nassign\nreport",
+            [b"/setup-project ", b"Triage\rfile\rassign\rreport"],
+        ),
+        ("/setup-project " + "x" * 2_000, [b"/setup-project ", b"x" * 2_000]),
+        # A brief on the line under the command still follows one space.
+        ("/setup-project\nTriage escalations.", [b"/setup-project ", b"Triage escalations."]),
+        # A last line found in the command's name doesn't mark the draft as complete either.
+        ("/setup-project fix it\nsetup-project", [b"/setup-project ", b"fix it\rsetup-project"]),
+    ],
+    ids=[
+        "short",
+        "letter-in-name",
+        "two-lines",
+        "many-lines",
+        "long-line",
+        "brief-below-command",
+        "last-line-in-name",
+    ],
+)
+def test_an_accepted_skill_runs_once_its_arguments_pasted_after_its_name(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: list[bytes],
 ) -> None:
     """
-    An unknown-to-the-bridge name Claude Code accepts runs exactly once.
+    A skill command runs once, with its arguments pasted after its ``/name `` renders.
 
-    A real skill invocation prints no rejection, so the watch must lapse
-    without a second paste — re-delivering would run the skill twice.
+    Pasted with the command, arguments that collapse into a placeholder take
+    it along as plain text, so the skill never runs. A real skill prints no
+    rejection, so the watch lapses without re-delivery, which would run it twice.
     """
+    timeline: list[tuple[str, str]] = []
     payloads = _run_unknown_command_injection(
         tmp_path,
         monkeypatch,
-        content="/my-real-skill do the thing",
+        content=content,
         reject_name=None,
+        render_lag=2,
+        timeline=timeline,
     )
-    assert len(payloads) == 1, (
-        f"Expected a single paste for an accepted skill; got {len(payloads)}."
+    assert payloads == pasted
+    # The arguments wait for the slow-rendering command, and Enter waits for both.
+    command, arguments = (paste.decode() for paste in pasted)
+    assert timeline == [
+        ("load", command),
+        ("shown", command),
+        ("load", arguments),
+        ("shown", _pasted_draft(pasted)),
+        ("enter", command + arguments),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("unrendered", "before_clear"),
+    [
+        (b"/setup-project ", [("load", "/setup-project ")]),
+        (
+            b"Triage escalations.",
+            [
+                ("load", "/setup-project "),
+                ("shown", "/setup-project "),
+                ("load", "Triage escalations."),
+            ],
+        ),
+    ],
+    ids=["command-never-shows", "arguments-never-show"],
+)
+def test_a_split_paste_that_never_shows_is_pasted_whole_after_the_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unrendered: bytes,
+    before_clear: list[tuple[str, str]],
+) -> None:
+    """
+    A ``/name `` or its arguments that never render end the wait with the paste budget.
+
+    An older Claude Code or a stalled redraw may not show them. The box is
+    cleared and the message pasted at once, as before the split, so the
+    arguments never land in a box that may not hold the command, and a box
+    holding only the command is never submitted without its arguments.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._PASTE_COMMIT_TIMEOUT_S", 0.3)
+    timeline: list[tuple[str, str]] = []
+    _run_unknown_command_injection(
+        tmp_path,
+        monkeypatch,
+        content="/setup-project Triage escalations.",
+        reject_name=None,
+        unrendered=unrendered,
+        timeline=timeline,
     )
-    assert payloads[0].startswith(b"/my-real-skill")
+    assert timeline == [
+        *before_clear,
+        ("clear", ""),
+        ("load", "/setup-project Triage escalations."),
+        ("shown", "/setup-project Triage escalations."),
+        ("enter", "/setup-project Triage escalations."),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "pasted"),
+    [
+        ("first\nsecond\nthird\nfourth", b"first\rsecond\rthird\rfourth"),
+        # Built-ins keep one paste: /model is allowed, /help is escaped to plain text.
+        ("/model claude-opus-5-5", b"/model claude-opus-5-5"),
+        ("/help me\nwith\nthis\nplease", b" /help me\rwith\rthis\rplease"),
+        # A skill with nothing after its name has nothing to collapse.
+        ("/my-real-skill", b"/my-real-skill"),
+    ],
+    ids=["plain-multiline", "allowed-built-in", "dropped-built-in", "skill-without-args"],
+)
+def test_plain_messages_and_built_ins_are_pasted_at_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    pasted: bytes,
+) -> None:
+    """Only a skill command with arguments is split; everything else is still one paste."""
+    timeline: list[tuple[str, str]] = []
+    payloads = _run_unknown_command_injection(
+        tmp_path,
+        monkeypatch,
+        content=content,
+        reject_name=None,
+        timeline=timeline,
+    )
+    assert payloads == [pasted]
+    assert _submitted(timeline) == [pasted.decode()]
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("/setup-project Triage\nescalations", ("/setup-project ", "Triage\nescalations")),
+        ("/setup-project\n\n  Triage", ("/setup-project ", "Triage")),
+        ("/setup-project", None),
+        ("/setup-project  \n", None),
+        # A control character alone is dropped from the paste, leaving no arguments.
+        ("/setup-project \x07", None),
+        ("/model claude-opus-5-5", None),
+        ("/help me", None),
+        # Claude Code reads a command after leading whitespace as plain text.
+        (" /setup-project Triage", None),
+        ("Triage /setup-project", None),
+    ],
+)
+def test_skill_command_paste_parts(text: str, parts: tuple[str, str] | None) -> None:
+    """Only a guessed skill command with arguments splits, at the whitespace after its name."""
+    assert claude_native_bridge._skill_command_paste_parts(text) == parts
 
 
 def test_plain_text_skips_the_rejection_watch(
@@ -6616,7 +6821,8 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
     stale = "● Unknown command: /my-skill\n"
 
     loaded_payloads: list[bytes] = []
-    tui = {"pane": stale + _composer_pane()}
+    submitted: list[bytes] = []
+    tui: dict[str, Any] = {"pane": stale + _composer_pane(), "draft": b""}
 
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """
@@ -6632,18 +6838,20 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
         if "load-buffer" in cmd:
             loaded_payloads.append(Path(cmd[-1]).read_bytes())
         if "paste-buffer" in cmd:
+            tui["draft"] += loaded_payloads[-1]
             tui["pane"] = stale + _composer_pane("[Pasted text #1 +2 lines]")
         if cmd[-1] == "Enter":
             # Accepted this time: the stale rejection stays, no new one.
+            submitted.append(tui["draft"])
+            tui["draft"] = b""
             tui["pane"] = stale + _composer_pane()
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
     inject_user_message(bridge_dir, content="/my-skill retry after typo fix")
-    assert len(loaded_payloads) == 1, (
-        f"A stale rejection must not trigger escaped re-delivery; "
-        f"got {len(loaded_payloads)} paste(s)."
-    )
+    # A stale rejection must not trigger an escaped re-delivery.
+    assert loaded_payloads == [b"/my-skill ", b"retry after typo fix"]
+    assert submitted == [b"/my-skill retry after typo fix"]
 
 
 def test_rejection_line_matching_ignores_message_echo() -> None:
@@ -11258,14 +11466,17 @@ def test_ensure_trusted_creates_config_when_missing(
     does not block on its TUI prompts.
     """
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridge"
+    )
     workspace = tmp_path / "worktrees" / "feature-x"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
+    added_dir = tmp_path / "bridge" / "session-a" / "agent-skills"
     added_dir.mkdir(parents=True)
     (tmp_path / "bridge-link").symlink_to(tmp_path / "bridge", target_is_directory=True)
 
     ensure_claude_workspace_trusted(
-        workspace, added_dirs=(tmp_path / "bridge-link" / "agent-skills",)
+        workspace, added_dirs=(tmp_path / "bridge-link" / "session-a" / "agent-skills",)
     )
 
     data = json.loads(config_path.read_text())
@@ -11282,8 +11493,49 @@ def test_ensure_trusted_creates_config_when_missing(
     # without this Claude shows "Do you trust the files in this folder?".
     assert data["projects"][str(workspace.resolve())]["hasTrustDialogAccepted"] is True
     # Without this Claude 2.1.326+ asks "Adding a new directory", and Escape exits.
-    assert data["projects"][str(added_dir.resolve())]["hasTrustDialogAccepted"] is True
-    assert str(tmp_path / "bridge-link" / "agent-skills") not in data["projects"]
+    # The overlay is trusted through the resolved bridge root.
+    bridge_root = (tmp_path / "bridge").resolve()
+    assert data["projects"][str(bridge_root)]["hasTrustDialogAccepted"] is True
+    assert str(added_dir.resolve()) not in data["projects"]
+    assert str(tmp_path / "bridge-link") not in data["projects"]
+
+
+def test_ensure_trusted_bridge_root_entry_serves_every_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A second session's overlay under the trusted bridge root writes nothing.
+
+    Without a per-session write there is no new entry for a concurrent rewrite
+    of the config to drop, and the config stops growing by one entry per session.
+    An added directory outside the bridge root keeps its own entry.
+    """
+    config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    first, second = (bridge_root / name / "agent-skills" for name in ("session-a", "session-b"))
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+
+    ensure_claude_workspace_trusted(workspace, added_dirs=(first,))
+    before = config_path.read_bytes()
+    ensure_claude_workspace_trusted(workspace, added_dirs=(second,))
+
+    assert config_path.read_bytes() == before
+    assert set(json.loads(before)["projects"]) == {
+        str(workspace.resolve()),
+        str(bridge_root.resolve()),
+    }
+
+    outside = tmp_path / "shared-skills"
+    outside.mkdir()
+    ensure_claude_workspace_trusted(workspace, added_dirs=(outside,))
+
+    projects = json.loads(config_path.read_text())["projects"]
+    assert projects[str(outside.resolve())]["hasTrustDialogAccepted"] is True
 
 
 def test_ensure_trusted_declines_auto_default_question_for_onboarded_user(
@@ -11395,9 +11647,11 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     no-op path (not merely that the values end up correct).
     """
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
     workspace = tmp_path / "worktrees" / "feature-z"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
+    added_dir = bridge_root / "session-a" / "agent-skills"
     added_dir.mkdir(parents=True)
     already = {
         "hasCompletedOnboarding": True,
@@ -11405,7 +11659,7 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
         "fullscreenUpsellSeenCount": 3,
         "projects": {
             str(workspace.resolve()): {"hasTrustDialogAccepted": True},
-            str(added_dir.resolve()): {"hasTrustDialogAccepted": True},
+            str(bridge_root.resolve()): {"hasTrustDialogAccepted": True},
         },
     }
     # Compact, no indentation — distinct from the helper's indent=2 output.
@@ -18108,9 +18362,10 @@ async def test_pi_extension_ui_relay_path_proxies_to_session_hook(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/hook/pi/extension-ui", "/policies/evaluate"])
 @pytest.mark.parametrize("extra_bytes", [False, True])
-async def test_pi_dialog_disconnect_cancels_upstream_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool
+async def test_parked_relay_request_disconnect_cancels_upstream_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_bytes: bool, path: str
 ) -> None:
     """Client EOF or pipelined bytes release the upstream wait without spinning."""
     started, cancelled = asyncio.Event(), asyncio.Event()
@@ -18133,7 +18388,7 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         body = json.dumps({"elicitation_id": "cancel-check", "request": {"method": "confirm"}})
         writer.write(
             (
-                "POST /hook/pi/extension-ui HTTP/1.1\r\n"
+                f"POST {path} HTTP/1.1\r\n"
                 f"Host: {url.netloc}\r\nAuthorization: Bearer {info['token']}\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n{body}"
             ).encode()
@@ -18150,6 +18405,52 @@ async def test_pi_dialog_disconnect_cancels_upstream_wait(
         writer.close()
         with suppress(ConnectionResetError):
             await writer.wait_closed()
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_keeps_a_waiting_hook_connected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native hook waiting quietly on ``/policies/evaluate`` still gets its verdict."""
+    from omnigent.native.native_policy_hook import (
+        post_evaluate_with_retry,
+        relay_policy_evaluate_url,
+    )
+
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class SlowClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def post(self, url, json):
+            self.calls += 1
+            # Several of the relay's disconnect checks pass while the card waits.
+            await asyncio.sleep(0.5)
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    policy_client = SlowClient()
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    info = json.loads((bridge_dir / claude_native_bridge._TOOL_RELAY_FILE).read_text())
+    try:
+        response, error = await asyncio.to_thread(
+            post_evaluate_with_retry,
+            relay_policy_evaluate_url(info["url"]),
+            {"Authorization": f"Bearer {info['token']}"},
+            _PRE_TOOL_USE_PAYLOAD,
+            15.0,
+            "evaluate-policy hook",
+        )
+        assert error is None
+        assert response is not None and response.json() == verdict
+        assert policy_client.calls == 1
+    finally:
         relay.close()
 
 
@@ -19416,11 +19717,11 @@ async def test_relay_mcp_cancellation_releases_pending_approval(
         terminate_process(proc, timeout_s=5)
 
 
-@pytest.mark.asyncio
-async def test_relay_keeps_high_descriptor_connections_alive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A valid connection above select's fd limit stays pending and completes."""
+def _serve_relay_on_high_descriptors(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Serve each relay connection on a descriptor above select's 1023 limit.
+
+    :returns: The descriptors served, appended as connections arrive.
+    """
     fcntl = pytest.importorskip("fcntl")
     resource = pytest.importorskip("resource")
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
@@ -19438,6 +19739,15 @@ async def test_relay_keeps_high_descriptor_connections_alive(
         return socket.socket(fileno=descriptor), address
 
     monkeypatch.setattr(ThreadingHTTPServer, "get_request", high_descriptor_request)
+    return descriptors
+
+
+@pytest.mark.asyncio
+async def test_relay_keeps_high_descriptor_connections_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid connection above select's fd limit stays pending and completes."""
+    descriptors = _serve_relay_on_high_descriptors(monkeypatch)
     started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def executor(name, arguments):
@@ -19472,6 +19782,44 @@ async def test_relay_keeps_high_descriptor_connections_alive(
     finally:
         release.set()
         await asyncio.wait_for(call, 2)
+        relay.close()
+
+
+@pytest.mark.asyncio
+async def test_policy_evaluate_relay_waits_on_a_high_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``/policies/evaluate`` wait above select's fd limit stays pending and completes."""
+    descriptors = _serve_relay_on_high_descriptors(monkeypatch)
+    started, release = asyncio.Event(), asyncio.Event()
+    verdict = {"result": "POLICY_ACTION_ALLOW"}
+    verdict_body = json.dumps(verdict).encode()
+
+    class HeldClient:
+        async def post(self, url, json):
+            started.set()
+            await release.wait()
+            return SimpleNamespace(
+                status_code=200,
+                content=verdict_body,
+                headers={"Content-Type": "application/json"},
+            )
+
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, HeldClient())
+    call = asyncio.create_task(
+        asyncio.to_thread(
+            _relay_request_raw, bridge_dir, "/policies/evaluate", {"elicitation_id": "held"}
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(call), 0.15)
+        assert descriptors and descriptors[0] >= 1024
+        release.set()
+        assert json.loads(await asyncio.wait_for(call, 5)) == verdict
+    finally:
+        release.set()
         relay.close()
 
 

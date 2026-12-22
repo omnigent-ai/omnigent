@@ -104,16 +104,14 @@ def test_handoffs_require_explicit_delivery_and_ticket_specific_uptake(text: str
         "omnigent_factory__ticket_link_session",
         "first concrete command or change",
         "receipt",
-        "uncertain delivery",
-        "unsuccessful or unconfirmed delivery",
-        "receipt timeout after submission",
-        "does not prove non-delivery",
-        "Require acknowledgement or history to establish uptake.",
+        "uncertain result",
+        "can deliver the handoff twice",
+        "read the session's history before you send again.",
     ):
         assert required in flat
     assert "does not dispatch work" in flat or "does not prove work started" in flat
     assert "acknowledge" in flat or "acknowledgement" in flat
-    assert "never automatically resend" in flat.lower()
+    assert "never starts a second" in flat.lower()
     assert "a failed id means delivery failed" not in flat
 
 
@@ -175,6 +173,12 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     def text(identity_id: str | None) -> str:
         found = provider.current_instructions(_session(project_id, identity_id))
         assert found is not None
+        assert ("omnigent_factory__stages_set" in found) == (identity_id == LEAD_IDENTITY_UUID)
+        # Every guided session learns that discussion alone creates no structured ask.
+        assert (
+            "A comment or an @mention alone isn't an ask and shows no card or highlight."
+            in _flat(found)
+        )
         return found
 
     # The guidance comes last, after the session's own identity block. Anything the
@@ -221,22 +225,12 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     from omnigent.factory.work_rules import default_work_rules
 
     configured = default_work_rules().document()
-    configured["kinds"].append(
-        {
-            "id": "incident",
-            "name": "Incident",
-            "land": {"non_owner": {"allowed": True, "requires": ["approved", "owner-ok"]}},
-        }
-    )
+    configured["kinds"].append({"id": "incident", "name": "Incident"})
     lead_identity = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead_identity is not None
     for policy, marker in (
-        (
-            configured,
-            "`incident` — owner: requires approved; "
-            "other requesters: requires approved, owner-ok.",
-        ),
-        ({}, "Stored work_rules is invalid. Ask the owner to repair it; landing is blocked."),
+        (configured, "Configured kind IDs: incident"),
+        ({}, "Stored work_rules is invalid."),
     ):
         for identity in (lead_identity, triage, reviewer, None):
             guidance = for_session(identity, router_id=triage.id, settings={"work_rules": policy})
@@ -333,7 +327,10 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
     for rule in (
         "`sys_space_list` before creating one",
         "`tickets.read`",
-        "Don't copy ticket data",
+        "don't copy ticket data",
+        "link it yourself with `omnigent_factory__home_space_set`",
+        "If the tool refuses",
+        "**Home space**",
     ):
         assert rule in offered, rule
 
@@ -348,6 +345,9 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     )
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
     assert "`project-overview`" in linked and "Keep it current" in linked
+    assert "only when the owner asks or you rebuild the page as a new Space" in linked
+    assert "Never delete it" in linked
+    assert "Keep both the page and its data current yourself" in linked
     assert OFFERED_TEXT not in linked
 
 
