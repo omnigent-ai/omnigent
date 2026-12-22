@@ -15,6 +15,7 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_journal_write_note",
     "sys_timer_set",
     "sys_timer_cancel",
+    "sys_watch_cancel",
     "sys_reminder_set",
     # Saved workflows (a save never replaces one), and a workflow's questions to the user.
     "sys_workflow_list",

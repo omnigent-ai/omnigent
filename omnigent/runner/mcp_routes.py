@@ -233,6 +233,13 @@ def register_mcp_routes(
             arguments = cast(_JsonObject, params.get("arguments") or {})
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
+            watch_approval_checked = params.get("watchApprovalChecked") is True
+            guarded_change = (
+                tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_create")
+                and "guardedTaskChange" in params
+            )
+            if guarded_change:
+                arguments = cast(_JsonObject, params["guardedTaskChange"])
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -369,7 +376,11 @@ def register_mcp_routes(
                     return request_compaction(target)
 
                 try:
+                    entry_inbox = _session_inboxes.get(session_id)
                     dispatch_workspace = await _session_runtime_cwd(session_id)
+                    live_inbox = _session_inboxes.get(session_id)
+                    if entry_inbox is not None and live_inbox is not entry_inbox:
+                        live_inbox = None
                     output = await execute_tool(
                         tool_name=tool_name,
                         arguments=_json.dumps(arguments),
@@ -384,7 +395,8 @@ def register_mcp_routes(
                         runner_workspace=dispatch_workspace,
                         local_tool_workdir=spec_workdir,
                         mcp_manager=None,
-                        session_inbox=_session_inboxes.get(session_id),
+                        session_inbox=live_inbox,
+                        session_inboxes=_session_inboxes,
                         session_async_tasks=_session_async_tasks.get(session_id),
                         harness_client=None,
                         publish_event=_publish_event,
@@ -392,6 +404,8 @@ def register_mcp_routes(
                         effective_harness=_session_harness_name(session_id),
                         wake_on_async_result=wake_on_async_result,
                         request_compaction=request_origin_compaction,
+                        watch_approval_checked=watch_approval_checked,
+                        guarded_task_change=guarded_change,
                         session_workspace=await _session_explicit_workspace(session_id),
                     )
                 except Exception as exc:

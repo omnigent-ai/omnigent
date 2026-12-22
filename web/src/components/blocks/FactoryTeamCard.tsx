@@ -1,3 +1,4 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // The "team is ready" card a Lead's `factory-team` block renders as. The block names roles by
 // id; their names, avatars, harnesses and state come from the project's current team.
 import { useQueries, useQuery } from "@tanstack/react-query";
@@ -6,7 +7,7 @@ import type { ReactNode } from "react";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { sessionQueryOptions } from "@/hooks/useSession";
-import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 import type { TeamFence } from "@/lib/factoryFences";
 import { Link } from "@/lib/routing";
 import { getSessionSlim } from "@/lib/sessionsApi";
@@ -80,8 +81,7 @@ export function FactoryTeamCardView({
   const ready = project !== null && project !== "loading" ? project : null;
   // The same roster query as the board and Team panel, so the card shows the current team.
   const team = useQuery({
-    queryKey: factoryKeys.identities(ready?.projectId ?? ""),
-    queryFn: () => listIdentities(ready!.projectId),
+    ...factoryIdentitiesOptions(ready?.projectId ?? ""),
     enabled: ready !== null,
   });
   const byId = new Map(team.data?.data.map((identity) => [identity.id, identity]));
