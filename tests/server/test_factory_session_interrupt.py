@@ -137,6 +137,17 @@ async def _answer_interrupt(
         await stream.aclose()
 
 
+def _assert_bounded_label_reads(statements: list[str]) -> None:
+    label_reads = [
+        " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+        for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql.lower()
+    ]
+    assert label_reads
+    for sql in label_reads:
+        assert "conversation_labels.key in (" in sql or "conversation_labels.key =" in sql, sql
+
+
 @pytest.mark.parametrize(
     "state",
     [
@@ -194,6 +205,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
     if remote:
         _with_tools(target_client, db_uri)
     plane_calls = []
+    receiver_statements: list[str] = []
     runner_hanging = asyncio.Event()
     if state in ("remote-timeout", "remote-runner-hangs"):
         monkeypatch.setattr(
@@ -206,7 +218,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
             await asyncio.Event().wait()
         if state == "remote-unsupported":
             return SimpleNamespace(result="unsupported")
-        return await target_app.state.turn_delivery.interrupt(request)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            reply = await target_app.state.turn_delivery.interrupt(request)
+        receiver_statements.extend(statements)
+        return reply
 
     if remote and state != "remote-default":
         app.state.turn_delivery = SimpleNamespace(
@@ -385,17 +400,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             assert refusal_message in error
                             if state in ("remote-read-denied", "remote-read-only"):
                                 assert error in local.text
-                            # Key filters bound label work even when a session has many labels.
-                            label_reads = [
-                                " ".join(sql.lower().split()).replace('"', "").replace("`", "")
-                                for sql in statements
-                                if sql.lstrip().upper().startswith("SELECT")
-                                and "conversation_labels" in sql
-                            ]
-                            assert label_reads
-                            assert all(
-                                "conversation_labels.key in (" in sql for sql in label_reads
-                            ), label_reads
+                            _assert_bounded_label_reads(statements)
                             response = await sender.post(
                                 "/v1/factory/mcp",
                                 headers={"X-Omnigent-Session-Id": source},
@@ -486,6 +491,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             )
                         assert "requested" in result.pop("note").lower()
                         assert len(plane_calls) == (1 if remote else 0)
+                        if remote:
+                            _assert_bounded_label_reads(receiver_statements)
                     else:
                         response = await target_client.post(
                             f"/v1/sessions/{target}/events",

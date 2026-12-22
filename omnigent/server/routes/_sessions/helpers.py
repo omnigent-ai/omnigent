@@ -6810,6 +6810,7 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    label_keys: tuple[str, ...] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -6823,6 +6824,7 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
+    :param label_keys: Labels for control routing, including ancestor lookups.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -6836,7 +6838,14 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
-            if conversation is None:
+            if for_control and label_keys is not None:
+                routed = await asyncio.to_thread(
+                    runner_router.client_for_session_control,
+                    session_id,
+                    conversation=conversation,
+                    label_keys=label_keys,
+                )
+            elif conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
                 routed = await asyncio.to_thread(resolve, session_id, conversation=conversation)

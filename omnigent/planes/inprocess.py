@@ -432,15 +432,10 @@ class InProcessTurnDelivery:
             or handler is None
         ):
             raise OmnigentError("Interrupt is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
-        if request.workspace_id != current_workspace_id() or not await asyncio.to_thread(
-            session_in_project,
-            self._inputs.conversations,
-            request.session_id,
-            request.project_id,
-        ):
+        if request.workspace_id != current_workspace_id():
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)
         conversation = await asyncio.to_thread(
-            self._inputs.conversations.get_conversation, request.session_id, label_keys=()
+            session_in_project, self._inputs.conversations, request.session_id, request.project_id
         )
         if conversation is None:
             raise OmnigentError("Session is not in this project", code=ErrorCode.FORBIDDEN)

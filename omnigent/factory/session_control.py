@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import Request
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.router_source import require_router_source
@@ -23,23 +24,27 @@ _logger = logging.getLogger(__name__)
 _CROSS_REPLICA_INTERRUPT_TIMEOUT_S = 10.0
 
 
-def session_in_project(sessions: ConversationStore, session_id: str, project_id: str) -> bool:
-    """Check a session's project through its bounded parent and side-chat ancestry."""
+def session_in_project(
+    sessions: ConversationStore, session_id: str, project_id: str
+) -> Conversation | None:
+    """Return the target if its bounded parent and side-chat ancestry confirms the project."""
+    target: Conversation | None = None
     current_id: str | None = session_id
     seen: set[str] = set()
     effective_project: str | None = None
     while current_id and current_id not in seen and len(seen) < 32:
         seen.add(current_id)
-        target = sessions.get_conversation(current_id, label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY,))
-        if target is None:
-            return False
-        effective_project = effective_project or target.project_id
+        current = sessions.get_conversation(current_id, label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY,))
+        if current is None:
+            return None
+        target = target or current
+        effective_project = effective_project or current.project_id
         current_id = (
-            target.parent_conversation_id
-            or target.side_chat_parent_id
-            or target.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+            current.parent_conversation_id
+            or current.side_chat_parent_id
+            or current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
         )
-    return not current_id and effective_project == project_id
+    return target if not current_id and effective_project == project_id else None
 
 
 async def interrupt_session(
@@ -63,7 +68,7 @@ async def interrupt_session(
         if sessions is None:
             raise refusal
         target_id = normalize_uuid(session_id)
-        if target_id is None or not session_in_project(sessions, target_id, project.id):
+        if target_id is None or session_in_project(sessions, target_id, project.id) is None:
             raise refusal
         return target_id, project.id, sessions
 

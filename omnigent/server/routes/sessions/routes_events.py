@@ -164,6 +164,7 @@ from omnigent.server.routes._sessions.common import (
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _ALLOWED_EVENT_TYPES,
     _APPROVAL_TYPE,
+    _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
     _CLEAR_TYPE,
     _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
     _COMPACT_TYPE,
@@ -1909,6 +1910,9 @@ def register_events_routes(
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
+        internal_interrupt = body.type == _INTERRUPT_TYPE and isinstance(
+            request, StartupInputContext
+        )
         if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
             user_id, conv = delta_authorization
             if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
@@ -1916,6 +1920,15 @@ def register_events_routes(
                     "session is not bound to this runner", code=ErrorCode.FORBIDDEN
                 )
         else:
+            label_keys: tuple[str, ...] | None = None
+            if body.type in _STREAM_DELTA_EVENT_TYPES:
+                label_keys = ()
+            elif internal_interrupt:
+                label_keys = (
+                    *ROUTING_LABEL_KEYS,
+                    _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
+                    _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+                )
             user_id, conv = await _authorized_conversation(
                 request,
                 session_id,
@@ -1924,7 +1937,7 @@ def register_events_routes(
                     _EXTERNAL_CONVERSATION_ITEM_TYPE,
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
                 ),
-                label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
+                label_keys=label_keys,
                 acting_user_id=acting_user_id,
             )
         if not scope_checked:
@@ -2895,11 +2908,18 @@ def register_events_routes(
                 stopped_turn_id = _session_active_response_cache.get(session_id)
             forward_completed = False
             try:
-                runner_client = await _get_runner_client(
-                    target_session_id,
-                    runner_router,
-                    for_control=True,
-                )
+                if internal_interrupt:
+                    runner_client = await _get_runner_client(
+                        target_session_id,
+                        runner_router,
+                        conversation=None if codex_child else conv,
+                        for_control=True,
+                        label_keys=ROUTING_LABEL_KEYS,
+                    )
+                else:
+                    runner_client = await _get_runner_client(
+                        target_session_id, runner_router, for_control=True
+                    )
                 interrupt_delivered = False
                 interrupt_refused = False
                 if runner_client is not None:
