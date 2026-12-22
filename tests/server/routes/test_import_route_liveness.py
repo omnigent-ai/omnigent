@@ -62,6 +62,32 @@ class HostLivenessTest(ImportPatchTestCase):
         assert _host_launch.host_liveness_ttl_s() is None
         assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.CONFLICT
 
+    def test_a_bad_liveness_hook_falls_back_to_the_default_window(self) -> None:
+        # The module reader validates the hook as the other readers do: one that
+        # raises, or returns NaN or a non-positive value, counts as unset. A host heard
+        # 120 s ago is then stale under the 90 s default, so the import answers 409.
+        def raising() -> float:
+            raise RuntimeError("hook failed")
+
+        host = host_record(age_s=120)
+        for name, hook in (
+            ("raises", raising),
+            ("nan", lambda: float("nan")),
+            ("zero", lambda: 0.0),
+        ):
+            with self.subTest(name):
+                _host_launch.configure_host_liveness_ttl(hook)
+                try:
+                    with self.assertLogs(_host_launch._logger, "WARNING"):
+                        assert _host_launch.host_liveness_ttl_s() is None
+                        assert (
+                            _host_launch.host_absent_error(host, sharded=True).code
+                            == ErrorCode.CONFLICT
+                        )
+                    asyncio.run(self._offline_scenario(120, "is offline (last seen 2 min ago)"))
+                finally:
+                    _host_launch.configure_host_liveness_ttl(None)
+
     def test_live_host_on_another_replica_still_wrong_replica(self) -> None:
         # Stored 120 s ago: live under the configured 180 s window, so a sharded
         # replica without the host's tunnel re-addresses the client.
