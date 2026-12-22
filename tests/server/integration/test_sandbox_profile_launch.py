@@ -3311,3 +3311,34 @@ async def test_factory_provider_launch_policy(
             assert all(
                 any(repo in command for command in running.commands) for repo in repositories
             )
+
+
+async def test_inherited_reference_restores_the_declaration_at_the_accepted_revision(env):
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+        update={"harnesses": ("claude-native",)}
+    )
+    saved = {k: v for k, v in env.profile.items() if k != "harnesses"}
+    inherited = env.catalog.inherit_snapshot(saved, _OWNER)
+    assert tuple(inherited["harnesses"]) == ("claude-native",)
+
+
+async def test_inherited_reference_stays_ungated_when_the_revision_changed(env, monkeypatch):
+    saved = {k: v for k, v in env.profile.items() if k != "harnesses"}
+    newer = _PROVIDER_PROFILE.model_copy(
+        update={"revision": "release/2026.11", "harnesses": ("claude-native",)}
+    ).model_dump(exclude_none=True) | {"provider": env.provider}
+    monkeypatch.setattr(env.catalog, "_provider_profiles", lambda *_a, **_k: [newer])
+    inherited = env.catalog.inherit_snapshot(saved, _OWNER)
+    assert "harnesses" not in inherited
+
+
+async def test_inherited_reference_survives_a_failed_provider_lookup(env, monkeypatch):
+    saved = {k: v for k, v in env.profile.items() if k != "harnesses"}
+
+    def unavailable(*_args, **_kwargs):
+        raise HTTPException(status_code=503, detail="Sandbox provider unavailable")
+
+    monkeypatch.setattr(env.catalog, "_provider_profiles", unavailable)
+    inherited = env.catalog.inherit_snapshot(saved, _OWNER)
+    assert inherited["id"] == _PROVIDER_PROFILE.id
+    assert "harnesses" not in inherited

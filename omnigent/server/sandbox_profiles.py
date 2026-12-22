@@ -272,10 +272,15 @@ class SandboxProfileCatalog:
             return inherited
         # Saved references drop the declaration, so restore it from the provider's current
         # listing, but only for the revision the session accepted.
+        try:
+            listing = self._provider_profiles(inherited["provider"], user_id) or []
+        except HTTPException:
+            # Without a listing the inherited session stays ungated, as before this check.
+            return inherited
         current = next(
             (
                 row
-                for row in self._provider_profiles(inherited["provider"], user_id) or []
+                for row in listing
                 if row["id"] == inherited["id"] and row["revision"] == inherited["revision"]
             ),
             None,
