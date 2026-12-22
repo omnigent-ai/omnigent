@@ -12879,9 +12879,9 @@ describe("Config contents", () => {
       select("Approvals");
       expect(within(rules).queryByText(/Router:/)).toBeNull();
       select("Ownership & access");
-      expect(within(rules).queryByText(/Board readers:/)?.textContent ?? null).toBe(
-        owner ? "Board readers: reader-project" : null,
-      );
+      const readers = within(rules).queryByRole("list", { name: "Board readers" });
+      if (owner) expect(readers).toHaveTextContent("reader-project");
+      else expect(readers).toBeNull();
       if (level >= LEVEL_MANAGE) {
         if (legacy)
           await within(rules).findByText("Shared access is not available on this server.");
