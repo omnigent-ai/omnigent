@@ -2775,10 +2775,11 @@ def create_app(
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
         ``app.state`` to ``False``, read on each call. Project deletion also uses
         the provider's grant cleanup, even while Factory access is off.
-    :param factory_sharing_allowed: Whether a project's owner may create new project shares
-        and Slack channel links, called with the owner's id on each create. ``None`` allows
-        every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
-        and links are not checked.
+    :param factory_sharing_allowed: Whether a project's owner may create Editor/Manager
+        shares and Slack channel links. Called with the owner's id on each create and when
+        listing a project's shares to report Editor/Manager grantability, so it must be cheap.
+        ``None`` allows every owner. A call that raises or doesn't return ``True`` refuses.
+        Existing access and links are not revalidated.
     :param factory_owner_scope: Owner context for Factory work; ``None`` uses account authority.
         Entered for each project on every notification page and at other per-call sites,
         so it must be cheap, work without a workspace request and accept a ``None`` owner.

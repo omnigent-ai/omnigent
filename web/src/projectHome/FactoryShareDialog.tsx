@@ -308,7 +308,7 @@ export function FactoryShareDialog({
         </form>
         {sharingUnavailable ? (
           <p className="text-sm text-muted-foreground" role="status">
-            Adding shared access is disabled by this project's sharing policy.
+            Sharing is turned off on this server.
           </p>
         ) : grantableLevels.length === 1 && grantableLevels[0] === "viewer" ? (
           <p className="text-sm text-muted-foreground">

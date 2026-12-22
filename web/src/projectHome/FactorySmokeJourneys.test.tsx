@@ -2521,7 +2521,7 @@ it.each<{ levels?: FactoryShareLevel[] }>([
     expect(selector).toBeDisabled();
     expect(within(dialog).getByRole("button", { name: "Share" })).toBeDisabled();
     expect(within(dialog).getByRole("status")).toHaveTextContent(
-      "Adding shared access is disabled by this project's sharing policy.",
+      "Sharing is turned off on this server.",
     );
   } else {
     fireEvent.click(selector);
