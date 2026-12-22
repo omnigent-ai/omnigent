@@ -1649,7 +1649,7 @@ function FileViewerBody({
     (selection) => {
       commentsInitializedRef.current = true;
       setCommentsOpen(true);
-      // A new selection would clear the unsent comment's text, so it stays, in the same view.
+      // Keep an unsent comment, and the view: a new selection would clear its text.
       if (pendingBodyRef.current.trim()) {
         toast.error(FINISH_COMMENT_FIRST);
         return;
