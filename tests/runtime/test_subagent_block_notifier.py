@@ -1314,6 +1314,8 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
         "unanswered",
         "overlapping",
         "resolved_during_forward",
+        "answering_cancelled",
+        "answering_replaced",
         "legacy_parent",
         "ancestor_failure",
         "worker_unanswered",
@@ -1386,6 +1388,28 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             "action": "accept",
             "content": {"Color?": "Green"},
         }
+        if outcome in ("answering_cancelled", "answering_replaced"):
+            from omnigent.runtime import session_stream
+            from omnigent.server.child_questions import _transition, claim_question_resolution
+
+            assert _transition(handoff, "answering") is None
+            session_stream.publish(family.child_id, _resolved_event("question", "accept"))
+            assert handoff.delivery_observed
+            if outcome == "answering_cancelled":
+                session_stream.publish(
+                    family.child_id, {**_resolved_event("question"), "reason": "unanswered"}
+                )
+            else:
+                await family.offer(
+                    question_event("claude-native", "Shape?", ["Circle"]), "claude-native"
+                )
+            assert (
+                claim_question_resolution(
+                    family.child_id, "question", handoff.generation, verdict, commit=False
+                )
+                is False
+            )
+            return
         if outcome == "rejected_claim_during_release":
             import threading
 
@@ -1638,7 +1662,7 @@ async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome
             try:
                 await asyncio.wait_for(family.answer_started.wait(), 3)
                 if outcome == "resolved_during_forward":
-                    session_stream.publish(family.child_id, _resolved_event("question", "accept"))
+                    session_stream.publish(family.child_id, _resolved_event("question"))
                     assert (family.child_id, "question") not in _handoffs
                 else:
                     from omnigent.errors import OmnigentError

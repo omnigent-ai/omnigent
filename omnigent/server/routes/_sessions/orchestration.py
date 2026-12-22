@@ -10005,7 +10005,11 @@ async def _forward_event_to_runner(
         return persisted
 
     # Run controls wait for routing and a fresh guard before entering replayable history.
-    persisted_items = await persist_input() if body.workflow_run_id is None else None
+    persisted_items = (
+        await persist_input()
+        if body.workflow_run_id is None and body.question_wake is None
+        else None
+    )
     await _seed_missing_title_from_user_message(
         conv,
         item,
@@ -10439,6 +10443,10 @@ async def _forward_event_to_runner(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
@@ -11025,6 +11033,10 @@ async def _dispatch_session_event_to_runner_impl(
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+    if body.question_wake is not None:
+        from omnigent.server.child_questions import require_child_question_wake
+
+        require_child_question_wake(session_id, body.question_wake)
     if body.type == "message":
         disconnect_outcome.note_user_turn(conv.id)
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
@@ -11332,6 +11344,10 @@ async def _dispatch_session_event_to_runner_impl(
                 )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+            if body.question_wake is not None:
+                from omnigent.server.child_questions import require_child_question_wake
+
+                require_child_question_wake(session_id, body.question_wake)
             accepted_attempt = await _forward_native_terminal_message(
                 runner_client,
                 session_id,

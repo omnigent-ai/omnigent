@@ -10075,7 +10075,9 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
         await executor.close()
 
 
-@pytest.mark.parametrize("failed_delivery", [False, True, "exception", "cancelled"])
+@pytest.mark.parametrize(
+    "failed_delivery", [False, True, "exception", "cancelled", "resolved_before_ack"]
+)
 async def test_parent_answer_reaches_sdk_question_hook(
     db_uri: str, failed_delivery: bool | str
 ) -> None:
@@ -10083,6 +10085,7 @@ async def test_parent_answer_reaches_sdk_question_hook(
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationRequestEvent, ElicitationResolvedEvent
     from tests._helpers.child_questions import question_family
     from tests._helpers.statements import is_write_statement, recorded_statements
 
@@ -10091,12 +10094,15 @@ async def test_parent_answer_reaches_sdk_question_hook(
     child_app = adapter.build()
     assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
     answer_gate = asyncio.Event()
+    answer_ack_gate = asyncio.Event()
+    delivery_failed = failed_delivery not in (False, "resolved_before_ack")
     async with question_family(
         db_uri,
         "claude-sdk",
         child_app=child_app,
         answer_statuses=[503] if failed_delivery is True else [],
         answer_gate=answer_gate,
+        answer_ack_gate=answer_ack_gate if failed_delivery == "resolved_before_ack" else None,
         answer_errors=[RuntimeError("Runner forward failed")]
         if failed_delivery == "exception"
         else [],
@@ -10120,6 +10126,7 @@ async def test_parent_answer_reaches_sdk_question_hook(
         )
         try:
             event = await asyncio.wait_for(queue.get(), 3)
+            assert isinstance(event, ElicitationRequestEvent)
             await family.offer(event.model_dump(), "claude-sdk")
             answering = asyncio.create_task(family.answer())
             try:
@@ -10148,13 +10155,29 @@ async def test_parent_answer_reaches_sdk_question_hook(
                         await answering
                 else:
                     answer_gate.set()
+                    if failed_delivery == "resolved_before_ack":
+                        from omnigent.runtime import session_stream
+
+                        resolution = await asyncio.wait_for(queue.get(), 3)
+                        assert isinstance(resolution, ElicitationResolvedEvent)
+                        session_stream.publish(family.child_id, resolution.model_dump())
+                        competing = await asyncio.wait_for(
+                            family.client.post(
+                                f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                                json={"action": "accept", "content": {"Color?": "Green"}},
+                            ),
+                            3,
+                        )
+                        assert competing.status_code == 409, competing.text
+                        answer_ack_gate.set()
                     assert await answering == (
-                        {"error": "delivery_failed"} if failed_delivery else {"status": "answered"}
+                        {"error": "delivery_failed"} if delivery_failed else {"status": "answered"}
                     )
             finally:
                 answer_gate.set()
+                answer_ack_gate.set()
                 await asyncio.gather(answering, return_exceptions=True)
-            if failed_delivery:
+            if delivery_failed:
                 from omnigent.runtime import pending_elicitations
 
                 assert not request.done()
@@ -10164,7 +10187,8 @@ async def test_parent_answer_reaches_sdk_question_hook(
                     )
                     assert pending is not None
                     assert (
-                        pending[1]["params"]["ask_user_question"] == event.params.ask_user_question
+                        pending[1]["params"]["ask_user_question"]
+                        == event.params.model_dump()["ask_user_question"]
                     )
                     assert "assigned_parent" not in pending[1]["params"]
                 family.flags[0] = False
@@ -10181,7 +10205,7 @@ async def test_parent_answer_reaches_sdk_question_hook(
                 assert response.json()["status"] == "resolved"
             result = await asyncio.wait_for(request, 3)
             assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {
-                "Color?": "Green" if failed_delivery else "Blue"
+                "Color?": "Green" if delivery_failed else "Blue"
             }
         finally:
             request.cancel()

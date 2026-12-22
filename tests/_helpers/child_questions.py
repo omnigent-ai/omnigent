@@ -99,6 +99,7 @@ async def question_family(
     delivery_gate: asyncio.Event | None = None,
     answer_statuses: list[int] | None = None,
     answer_gate: asyncio.Event | None = None,
+    answer_ack_gate: asyncio.Event | None = None,
     parent_answerable_questions: bool = True,
     bound_agent_id: str | None = None,
     delivery_cancelled: asyncio.Event | None = None,
@@ -201,9 +202,12 @@ async def question_family(
         if status != 200:
             return httpx.Response(status)
         if child_client is not None:
-            return await child_client.post(
+            response = await child_client.post(
                 request.url.path, json={"type": "approval", **payload["data"]}
             )
+            if answer_ack_gate is not None and len(answer_deliveries) == 1:
+                await answer_ack_gate.wait()
+            return response
         return httpx.Response(204)
 
     async with httpx.AsyncClient(

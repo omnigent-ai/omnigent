@@ -33,6 +33,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
+from omnigent.server.schemas import ChildQuestionWake
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _question_deliveries: LRUCache[tuple[str, str], bool] = LRUCache(maxsize=4096)
@@ -1464,6 +1465,7 @@ async def _post_subagent_wake(
     stable_id: str | None = None,
     deadline: float | None = None,
     eligible: Callable[[], bool] | None = None,
+    question_wake: ChildQuestionWake | None = None,
 ) -> WakeOutcome:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
@@ -1508,6 +1510,11 @@ async def _post_subagent_wake(
                         f"/v1/sessions/{parent_id}/events",
                         json={
                             "type": "message",
+                            **(
+                                {"question_wake": question_wake.model_dump()}
+                                if question_wake
+                                else {}
+                            ),
                             "data": {
                                 "role": "user",
                                 "stable_id": stable_id,
@@ -1569,6 +1576,17 @@ async def _post_subagent_wake(
                         return WakeOutcome.NOT_RUN
                     return WakeOutcome.DELIVERED
                 except (TimeoutError, httpx.HTTPError) as exc:
+                    if (
+                        question_wake is not None
+                        and isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 409
+                    ):
+                        try:
+                            error = exc.response.json().get("error")
+                        except (ValueError, AttributeError):
+                            error = None
+                        if isinstance(error, dict) and error.get("question_wake_not_run") is True:
+                            return WakeOutcome.INELIGIBLE
                     if (
                         attribution_created_by is not None
                         and isinstance(exc, httpx.HTTPStatusError)

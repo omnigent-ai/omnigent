@@ -36,7 +36,7 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
 )
 from omnigent.server.feature_flags import child_questions_to_parent_stamp
-from omnigent.server.schemas import ElicitationResult
+from omnigent.server.schemas import ChildQuestionWake, ElicitationResult
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.tools._elicitation_schema import validate_content_against_schema
 
@@ -60,6 +60,7 @@ class _Handoff:
     source: str
     state: str = "active"
     reason: str | None = None
+    delivery_observed: bool = False
 
 
 _handoffs: WorkspaceScopedCache[tuple[str, str], _Handoff] = WorkspaceScopedCache(
@@ -118,6 +119,27 @@ async def stop_child_question_registrations(
 def child_questions_enabled() -> bool:
     """Read the live gate without I/O, including when a tool revisits a handoff."""
     return child_questions_to_parent_stamp() is True
+
+
+def require_child_question_wake(parent_id: str, wake: ChildQuestionWake) -> None:
+    """Admit only the current, unexpired question while the live server gate is on."""
+    handoff = _handoffs.get((wake.conversation_id, wake.elicitation_id))
+    now = time.time()
+    if (
+        not child_questions_enabled()
+        or wake.expires_at <= now
+        or handoff is None
+        or handoff.parent_id != parent_id
+        or handoff.generation != wake.generation
+        or handoff.state != "active"
+        or handoff.deadline <= now
+        or not _matches_question(wake.conversation_id, wake.elicitation_id, handoff)
+    ):
+        raise OmnigentError(
+            "This child question no longer needs a parent wake.",
+            code=ErrorCode.CONFLICT,
+            fields={"question_wake_not_run": True},
+        )
 
 
 def child_questions_turn_flag() -> dict[str, bool]:
@@ -413,7 +435,18 @@ def claim_question_resolution(
         and not observed[1]
     ):
         return False
-    if handoff is not None and not _matches_question(session_id, elicitation_id, handoff):
+    accepted_delivery = (
+        handoff is not None
+        and handoff.state == "answering"
+        and handoff.delivery_observed
+        and observed is not None
+        and not observed[1]
+    )
+    if (
+        handoff is not None
+        and not accepted_delivery
+        and not _matches_question(session_id, elicitation_id, handoff)
+    ):
         _handoffs.pop((session_id, elicitation_id), None)
         handoff = None
     if handoff is None:
@@ -459,6 +492,14 @@ def finish_child_question(
         return
     handoff = _handoffs.get((session_id, elicitation_id))
     if handoff is not None:
+        if (
+            handoff.state == "answering"
+            and claim_complete is None
+            and event.get("action") == "accept"
+            and event.get("reason") is None
+        ):
+            handoff.delivery_observed = True
+            return
         if handoff.state in ("answered", "human") and claim_complete != handoff.generation:
             return
         if claim_complete is not None and handoff.generation != claim_complete:

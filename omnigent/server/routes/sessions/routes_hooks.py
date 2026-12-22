@@ -1835,12 +1835,21 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         codex_request = parse_codex_elicitation_request(payload)
+        elicitation_params = codex_request.params
+        if (
+            codex_request.method == "item/tool/requestUserInput"
+            and isinstance(codex_request.request_id, str)
+            and codex_request.request_id.startswith("plan_implementation:")
+        ):
+            elicitation_params = elicitation_params.model_copy(
+                update={"_meta": {"codex_approval_kind": "plan_implementation"}}
+            )
         from omnigent.server.routes import sessions as _sf
 
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
-            params=codex_request.params,
+            params=elicitation_params,
             question_source="codex-native"
             if codex_request.method == "item/tool/requestUserInput"
             else None,

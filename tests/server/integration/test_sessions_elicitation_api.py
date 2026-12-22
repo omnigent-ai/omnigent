@@ -199,6 +199,167 @@ async def test_server_shutdown_joins_question_registration(app: FastAPI, db_uri:
 
 
 @pytest.mark.parametrize(
+    "wake_state", ["disabled", "resolved", "expired", "admission_disabled", "legacy"]
+)
+async def test_question_wake_checks_live_server_admission(
+    client: httpx.AsyncClient, app: FastAPI, db_uri: str, wake_state: str
+) -> None:
+    import time
+
+    from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+    from omnigent.runner.subagent_work import WakeOutcome, _post_subagent_wake
+    from omnigent.runtime import (
+        _globals,
+        child_questions_stamp,
+        get_caps,
+        session_stream,
+        set_remote_child_questions_available,
+    )
+    from omnigent.server import feature_flags
+    from omnigent.server.schemas import ChildQuestionWake
+    from omnigent.spec import FunctionPolicySpec, FunctionRef
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.test_routing import _FakeWebSocket, _hello
+
+    agent = await create_test_agent(
+        client, "question-wake", executor={"type": "omnigent", "config": {"harness": "claude-sdk"}}
+    )
+    async with question_family(db_uri, "claude-sdk", bound_agent_id=agent["id"]) as family:
+        await family.offer(question_event("claude-sdk", "Color?", ["Blue"]), "claude-sdk")
+        handoff = _handoffs[(family.child_id, "question")]
+        identity = ChildQuestionWake(
+            conversation_id=family.child_id,
+            elicitation_id="question",
+            generation=handoff.generation,
+            expires_at=handoff.deadline,
+        )
+        turn_starts: list[dict] = []
+        attempts: list[dict] = []
+        responses: list[tuple[int, str]] = []
+        router = app.state.runner_router
+        parent = family.store.get_conversation(family.parent_id)
+        assert parent is not None
+        router._registry.register(
+            parent.runner_id,
+            _FakeWebSocket(),
+            _hello(harnesses=["claude-sdk"], capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS]),
+        )
+
+        async def runner_peer(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/stream"):
+                return httpx.Response(
+                    200,
+                    text='data: {"type":"session.heartbeat"}\n\ndata: [DONE]\n\n',
+                    headers={"Content-Type": "text/event-stream"},
+                )
+            payload = json.loads(request.content) if request.content else {}
+            if payload.get("type") == "message":
+                turn_starts.append(payload)
+            return httpx.Response(200, json={"queued": True})
+
+        async def server_peer(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            attempts.append(payload)
+            if len(attempts) == 1:
+                if wake_state in ("disabled", "legacy"):
+                    family.flags[0] = False
+                elif wake_state == "resolved":
+                    session_stream.publish(
+                        family.child_id,
+                        {"type": "response.elicitation_resolved", "elicitation_id": "question"},
+                    )
+                elif wake_state == "expired":
+                    handoff.deadline = time.time() - 1
+                return httpx.Response(429, headers={"Retry-After": "0.01"})
+            feature_flags.serve_feature_flags(
+                lambda: feature_flags.FeatureFlags(
+                    enabled_features=frozenset({feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT})
+                    if family.flags[0]
+                    else frozenset()
+                )
+            )
+            try:
+                response = await client.post(request.url.path, json=payload)
+                responses.append((response.status_code, response.text))
+                return response
+            finally:
+                feature_flags._serving_feature_flags = None
+
+        caps = get_caps()
+        original_policies = caps.default_policies
+        if wake_state == "admission_disabled":
+            caps.default_policies = [
+                FunctionPolicySpec(
+                    name="confirm_question_wake",
+                    on=None,
+                    function=FunctionRef(
+                        path="omnigent.policies.function.make_fixed_action_callable",
+                        arguments={"action": "ask", "on_phases": ["request"]},
+                    ),
+                )
+            ]
+        set_remote_child_questions_available(True)
+        feature_flags._serving_feature_flags = None
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(runner_peer), base_url="http://example.com"
+            ) as runner,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(server_peer), base_url="http://example.com"
+            ) as server,
+        ):
+            prior_runner = _globals._runner_client
+            _globals._runner_client = runner
+            router._clients[parent.runner_id] = runner
+            wake = asyncio.create_task(
+                _post_subagent_wake(
+                    server,
+                    family.parent_id,
+                    "A child question needs an answer.",
+                    eligible=child_questions_stamp,
+                    question_wake=None if wake_state == "legacy" else identity,
+                )
+            )
+            try:
+                if wake_state == "admission_disabled":
+                    await poll_until_async(
+                        lambda: (
+                            wake.done()
+                            or any(
+                                event.get("params", {}).get("phase") == "request"
+                                for event in pending_elicitations.snapshot_for(family.parent_id)
+                            )
+                        ),
+                        timeout_s=5,
+                    )
+                    [approval] = [
+                        event
+                        for event in pending_elicitations.snapshot_for(family.parent_id)
+                        if event.get("params", {}).get("phase") == "request"
+                    ]
+                    family.flags[0] = False
+                    response = await client.post(
+                        f"/v1/sessions/{family.parent_id}/elicitations/{approval['elicitation_id']}/resolve",
+                        json={"action": "accept"},
+                    )
+                    assert response.status_code == 202, response.text
+                outcome = await asyncio.wait_for(wake, 10)
+                assert child_questions_stamp() is True
+                if wake_state == "legacy":
+                    assert turn_starts and outcome is WakeOutcome.DELIVERED
+                else:
+                    assert turn_starts == []
+                    assert outcome is WakeOutcome.INELIGIBLE, responses
+                assert len(attempts) == 2
+            finally:
+                wake.cancel()
+                await asyncio.gather(wake, return_exceptions=True)
+                caps.default_policies = original_policies
+                _globals._runner_client = prior_runner
+                router._clients.pop(parent.runner_id, None)
+
+
+@pytest.mark.parametrize(
     "service_enabled,live_waiter,catalog",
     [
         (False, True, "registered"),

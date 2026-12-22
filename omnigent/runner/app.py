@@ -279,6 +279,7 @@ from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scop
 from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
     BackgroundSessionTitleResponse,
+    ChildQuestionWake,
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
@@ -1229,6 +1230,7 @@ class _InboxWakeDelivery:
     notice_key: str
     deadline: float | None = None
     eligible: Callable[[], bool] | None = None
+    question_wake: ChildQuestionWake | None = None
 
 
 def _taken_input_identities(body: Mapping[str, Any]) -> set[str]:
@@ -6555,11 +6557,30 @@ def create_runner_app(
                 stable_id=delivery.stable_id,
                 deadline=delivery.deadline,
                 eligible=delivery.eligible,
+                question_wake=delivery.question_wake,
             )
         # A delayed reply from an older episode must not clear its recovery wake.
         if _stranded_wake_kinds.get(parent_id) is not delivery:
             return
         if outcome is WakeOutcome.INELIGIBLE:
+            inbox = _session_inboxes.get(parent_id)
+            if delivery.question_wake is not None and inbox is not None:
+                items = [inbox.get_nowait() for _ in range(inbox.qsize())]
+                for item in items:
+                    if not (
+                        item.get("type") == "child_question"
+                        and item.get("generation") == delivery.question_wake.generation
+                        and item.get("conversation_id") == delivery.question_wake.conversation_id
+                        and item.get("elicitation_id") == delivery.question_wake.elicitation_id
+                    ):
+                        inbox.put_nowait(item)
+            question = _latest_child_questions.get(parent_id)
+            if (
+                delivery.question_wake is not None
+                and question is not None
+                and question["generation"] == delivery.question_wake.generation
+            ):
+                _latest_child_questions.pop(parent_id, None)
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.discard(parent_id)
             _stranded_wake_kinds.pop(parent_id, None)
@@ -6607,6 +6628,7 @@ def create_runner_app(
         is_rewake: bool = False,
         deadline: float | None = None,
         eligible: Callable[[], bool] | None = None,
+        question_wake: ChildQuestionWake | None = None,
     ) -> None:
         inbox = _session_inboxes.get(session_id)
         if inbox is None:
@@ -6639,6 +6661,7 @@ def create_runner_app(
                 notice_key=notice_key,
                 deadline=deadline,
                 eligible=eligible,
+                question_wake=question_wake,
             )
         _subagent_wake_pending.add(session_id)
         _stranded_wake_kinds[session_id] = delivery
@@ -6672,6 +6695,12 @@ def create_runner_app(
             is_rewake=is_rewake,
             deadline=question["parent_deadline"],
             eligible=child_questions_stamp,
+            question_wake=ChildQuestionWake(
+                conversation_id=question["conversation_id"],
+                elicitation_id=question["elicitation_id"],
+                generation=question["generation"],
+                expires_at=question["parent_deadline"],
+            ),
         )
 
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
