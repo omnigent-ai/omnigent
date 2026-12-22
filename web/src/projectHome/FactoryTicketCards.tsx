@@ -243,7 +243,6 @@ export function TicketCard({
   const statusContext = useCardStatus();
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
-  const hoverTitle = useCardHoverTitle(ticket.owner_id, ticket.card_status, !needsYou);
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -273,11 +272,12 @@ export function TicketCard({
         dragging && "opacity-40",
       )}
     >
-      <Link
+      <TicketCardLink
         {...linkProps}
-        ref={linkRef}
+        ticket={ticket}
+        activityMark={!needsYou}
+        linkRef={linkRef}
         to={projectTicketPanelSearch(ticket.id, searchParams)}
-        title={hoverTitle}
         aria-label={ticket.title}
         aria-describedby={describedBy}
         aria-current={selected ? "true" : undefined}
@@ -357,7 +357,6 @@ export function TicketCard({
                 "flex shrink-0 items-center gap-1 tabular-nums",
                 unread && "font-semibold text-brand-accent",
               )}
-              title={ticket.comment_count > 0 ? commentLabel : undefined}
             >
               {desktopPresentation ? (
                 <span className="relative inline-flex">
@@ -390,6 +389,21 @@ export function TicketCard({
       </span>
     </div>
   );
+}
+
+/** Only the link subscribes to the clock that ages its native hover summary. */
+function TicketCardLink({
+  ticket,
+  activityMark,
+  linkRef,
+  ...props
+}: Omit<ComponentProps<typeof Link>, "ref" | "title"> & {
+  ticket: Ticket;
+  activityMark: boolean;
+  linkRef: TicketCardProps["linkRef"];
+}) {
+  const title = useCardHoverTitle(ticket.owner_id, ticket.card_status, activityMark, ticket.ask);
+  return <Link {...props} ref={linkRef} title={title} />;
 }
 
 /** Card metadata uses only the list row; detail label controls remain independent. */

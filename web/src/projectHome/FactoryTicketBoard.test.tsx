@@ -12388,7 +12388,7 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
   expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
   expect(card).toHaveAttribute(
     "title",
-    "Owner: Lee Park\nAgents: Builder, Claude Code, Pat Lee, Untitled session",
+    "Owner: Lee Park\nAgents (6): Builder, Claude Code, Pat Lee, Untitled session and 2 more",
   );
   await userEvent.setup().hover(card);
   expect(recorded.some(({ path }) => path.includes("names=true"))).toBe(false);

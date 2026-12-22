@@ -166,49 +166,73 @@ describe("ticket card metadata", () => {
     },
   );
 
-  it.each([true, false])("summarizes row hover details with status enabled=%s", (enabled) => {
-    const ticket = cardWith(null);
-    const running = {
-      session_id: "worker",
-      name: "Builder",
-      state: "running",
-      last_update: null,
-      raised_ask: false,
-      can_respond: false,
-    };
-    renderCard(
-      {
-        ...ticket,
-        owner_id: "lee.park@example.test",
-        card_status: {
-          ...ticket.card_status!,
-          agents: [
-            running,
-            { ...running, session_id: "reviewer", name: "Reviewer", state: "idle" },
-            { ...running, session_id: "untitled", name: null, state: "idle", redacted: false },
-            { ...running, session_id: "private", name: null, state: "idle", redacted: true },
-          ],
-          agents_total: 4,
+  it.each([
+    [true, 4, false, "Agents (4): Builder, Reviewer, Untitled session and 1 more"],
+    [true, 6, false, "Agents (6): Builder, Reviewer, Untitled session and 3 more"],
+    [true, 6, true, "Agents (6+): Builder, Reviewer, Untitled session and 3+ more"],
+    [false, 4, false, ""],
+  ] as const)(
+    "summarizes row hover details with status enabled=%s, total=%s, capped=%s",
+    (enabled, total, capped, agents) => {
+      const ticket = cardWith(null);
+      const running = {
+        session_id: "worker",
+        name: "Builder",
+        state: "running",
+        last_update: null,
+        raised_ask: false,
+        can_respond: false,
+      };
+      renderCard(
+        {
+          ...ticket,
+          owner_id: "lee.park@example.test",
+          card_status: {
+            ...ticket.card_status!,
+            wait: {
+              kind: "sign_off",
+              reason: "product-ok",
+              until: null,
+              responders: [],
+              raised_at: null,
+            },
+            agents: [
+              running,
+              { ...running, session_id: "reviewer", name: "Reviewer", state: "idle" },
+              { ...running, session_id: "untitled", name: null, state: "idle", redacted: false },
+              { ...running, session_id: "private", name: null, state: "idle", redacted: true },
+            ],
+            agents_total: total,
+            agents_total_capped: capped,
+          },
         },
-      },
-      { enabled },
-    );
-    const link = screen.getByRole("link", { name: "Inbox filter by project" });
-    expect(link).toHaveAttribute(
-      "title",
-      enabled
-        ? "Owner: Lee Park\nBuilder · working\nAgents: Builder, Reviewer, Untitled session"
-        : "Owner: Lee Park",
-    );
-    expect(link.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
-  });
+        { enabled },
+      );
+      const link = screen.getByRole("link", { name: "Inbox filter by project" });
+      expect(link).toHaveAttribute(
+        "title",
+        enabled
+          ? `Owner: Lee Park\nBuilder · working\nWaiting on product approval\n${agents}`
+          : "Owner: Lee Park",
+      );
+      if (enabled)
+        expect(screen.getByTestId("factory-card-status-text")).not.toHaveAttribute("title");
+      expect(link.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
+    },
+  );
 
-  it("ages the native activity title with the existing status clock", () => {
+  it("ages the native title without rendering the rest of the card on clock ticks", () => {
     vi.useFakeTimers();
     try {
       const ticket = cardWith(null);
+      let cardTitleReads = 0;
       renderCard({
         ...ticket,
+        // Reading the title observes the card render without replacing any component.
+        get title() {
+          cardTitleReads++;
+          return ticket.title;
+        },
         card_status: {
           ...ticket.card_status!,
           receivedAt: Date.now(),
@@ -226,9 +250,14 @@ describe("ticket card metadata", () => {
         },
       });
       const link = screen.getByRole("link", { name: "Inbox filter by project" });
-      expect(link).toHaveAttribute("title", "Builder · working\nAgents: Builder");
-      act(() => vi.advanceTimersByTime(61_000));
-      expect(link).toHaveAttribute("title", "Session activity unknown\nAgents: Builder");
+      const initialTitleReads = cardTitleReads;
+      expect(initialTitleReads).toBeGreaterThan(0);
+      expect(link).toHaveAttribute("title", "Builder · working\nAgents (1): Builder");
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(cardTitleReads).toBe(initialTitleReads);
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(link).toHaveAttribute("title", "Session activity unknown\nAgents (1): Builder");
+      expect(cardTitleReads).toBe(initialTitleReads);
     } finally {
       vi.useRealTimers();
     }

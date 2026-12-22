@@ -175,7 +175,7 @@ export function TicketCardStatusLine({
         personWait && waitChip === "coarse" && "pointer-coarse:hidden",
       )}
     >
-      <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate" title={text}>
+      <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate">
         {text}
       </span>
     </span>
@@ -446,17 +446,34 @@ export function useCardHoverTitle(
   ownerId: string | null | undefined,
   status: TicketCardStatus | null | undefined,
   activityMark: boolean,
+  ask?: TicketAsk | null,
 ): string | undefined {
-  const { enabled } = useCardStatus();
+  const { enabled, viewerId } = useCardStatus();
   const now = useContext(CardStatusClock);
   const activity =
     enabled && status && activityMark ? activityLabel(cardActivity(status, now)) : null;
   const names = enabled ? status?.agents?.flatMap((agent) => sessionName(agent) ?? []) : undefined;
-  const lines = [
-    ownerId ? `Owner: ${personName(ownerId)}` : null,
-    activity,
-    names?.length ? `Agents: ${names.join(", ")}` : null,
-  ].filter(Boolean);
+  const total = status?.agents_total ?? names?.length ?? 0;
+  const capped = status?.agents_total_capped === true;
+  const remaining = Math.max(0, total - (names?.length ?? 0));
+  const more =
+    remaining > 0 ? ` and ${remaining}${capped ? "+" : ""} more` : capped ? " and more" : "";
+  const agents =
+    enabled && total > 0
+      ? `Agents (${total}${capped ? "+" : ""})${names?.length ? `: ${names.join(", ")}${more}` : ""}`
+      : null;
+  const wait =
+    enabled && status?.wait
+      ? waitText(
+          status.wait,
+          status.observed_at * 1000 + elapsedSinceReceipt(status, now),
+          viewerId,
+          ask,
+        )
+      : null;
+  const lines = [ownerId ? `Owner: ${personName(ownerId)}` : null, activity, wait, agents].filter(
+    Boolean,
+  );
   return lines.length ? lines.join("\n") : undefined;
 }
 
@@ -488,7 +505,7 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
   );
 }
 
-/** The card footer's linked agents, with names in its native title and accessible description. */
+/** The footer's linked agents, with names in the card link's title and description. */
 export function TicketCardAgents({
   status,
   activityMark = true,
