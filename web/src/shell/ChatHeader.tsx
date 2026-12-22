@@ -1,5 +1,5 @@
 import { createPortal } from "react-dom";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
   ArrowLeftIcon,
@@ -216,6 +216,8 @@ interface ChatHeaderProps {
   pageTitle?: ReactNode;
   /** Right-slot actions for a page with no conversation. */
   pageActions?: ReactNode;
+  /** The room the header leaves on its right for the inline workspace panel or tools column. */
+  workspacePanelOffset?: string;
   /** The bound agent (mcp_servers + policies) for the info popover. */
   boundAgent: Agent | undefined;
   /**
@@ -395,6 +397,7 @@ export function ChatHeader({
   titleLinkTo,
   pageTitle,
   pageActions,
+  workspacePanelOffset,
   boundAgent,
   wrapperLabel,
   canShare,
@@ -661,6 +664,11 @@ export function ChatHeader({
     );
   return (
     <header
+      style={
+        workspacePanelOffset === undefined
+          ? undefined
+          : ({ "--workspace-panel-offset": workspacePanelOffset } as CSSProperties)
+      }
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
