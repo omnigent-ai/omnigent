@@ -2875,10 +2875,11 @@ def register_events_routes(
         resolved_early = False
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
             if internal_interrupt and not codex_child:
-                # Check routing before cancelling inputs, then recheck in case the runner moved.
+                # Use the loaded target now and read it fresh after cancelling inputs.
                 runner_client = await _get_runner_client(
                     session_id,
                     runner_router,
+                    conversation=conv,
                     for_control=True,
                     label_keys=ROUTING_LABEL_KEYS,
                     raise_wrong_replica=True,

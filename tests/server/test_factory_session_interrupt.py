@@ -15,6 +15,7 @@ import pytest
 from fastapi import Request
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import NewConversationItem
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
@@ -28,9 +29,10 @@ from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_READ, SharingMode
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.sharing_settings import write_sharing_mode_override
 from omnigent.session_host import SessionRoutingTransport, set_session_host
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
@@ -219,21 +221,24 @@ async def test_lead_interrupt_matches_a_persons_stop(
     plane_calls = []
     receiver_statements: list[str] = []
     router_reads = [0]
-    receiver_reads = 0
-    disconnect_at = {"remote-unreachable": 2, "remote-lost-after-cancel": 3}.get(state)
 
     def observe_target(_conn, _cursor, sql, _params, context, _many):
-        nonlocal receiver_reads
+        # Drop the tunnel during authorization, after the receiver's initial route check.
+        if (
+            plane_calls
+            and state == "remote-unreachable"
+            and current_query_name() == "omnigent.permission_store.resolve_access"
+            and target in context.compiled_parameters[0].values()
+        ):
+            target_app.state.tunnel_registry.deregister(runner_id, retire=False)
+            return
         if "FOR UPDATE" in sql or not _conversation_point_reads([sql]):
             return
         if context.compiled_parameters[0].get("conversation_id") != target:
             return
         if not plane_calls:
             router_reads[-1] += 1
-            return
-        # After the snapshot, the receiver checks routing before and after cancellation.
-        receiver_reads += 1
-        if receiver_reads == disconnect_at:
+        elif state == "remote-lost-after-cancel" and target in _interrupt_fenced_sessions:
             target_app.state.tunnel_registry.deregister(runner_id, retire=False)
 
     runner_hanging = asyncio.Event()
@@ -400,9 +405,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     first=False,
                 )
                 if state in ("remote-read-denied", "remote-read-only"):
-                    app.state.factory_sharing_mode = target_app.state.factory_sharing_mode = (
-                        lambda: "off"
+                    monkeypatch.setenv(
+                        "OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-credentials")
                     )
+                    write_sharing_mode_override(SharingMode.OFF)
                     if state == "remote-read-only":
                         app.state.permission_store.grant(
                             HEADERS["X-Forwarded-Email"], target, LEVEL_READ
@@ -495,7 +501,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     client, proxy, spec, source, target, accept, before_answer
                                 )
                             if no_stop:
-                                if disconnect_at is not None or state in (
+                                if state in (
+                                    "remote-unreachable",
+                                    "remote-lost-after-cancel",
                                     "remote-send-failed",
                                     "remote-timeout",
                                     "remote-runner-hangs",
@@ -554,13 +562,13 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             # again for retry preflight and execution.
                             assert router_reads == [3, 6]
                             _assert_bounded_label_reads(receiver_statements)
-                            # Snapshot, two route checks and, for a child, two parent reads.
+                            # Snapshot, fresh route check and, for a child, two parent reads.
                             reads = [
                                 sql
                                 for sql in _conversation_point_reads(receiver_statements)
                                 if "FOR UPDATE" not in sql
                             ]
-                            assert len(reads) == (5 if state == "remote-inherited" else 3), reads
+                            assert len(reads) == (4 if state == "remote-inherited" else 2), reads
                     else:
                         if remote:
                             fences = set(_interrupt_fenced_sessions)
