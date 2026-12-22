@@ -1651,6 +1651,7 @@ def _build_session_list_item(
     pull_requests_synced: bool | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
+    viewer_read_state: tuple[int | None, bool, int | None] | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -1721,9 +1722,10 @@ def _build_session_list_item(
     # Per-viewer read tracking, embedded so the client hydrates the unread
     # dots straight from the list (no separate fetch). Built per-user here —
     # `user_id` is the requesting caller, never broadcast to other viewers.
-    viewer_last_seen, viewer_unread, viewer_read_state_revision = _read_state_entry(
-        user_id, conv.id
-    )
+    # The list page passes a snapshot taken on the loop so the three values agree.
+    if viewer_read_state is None:
+        viewer_read_state = _read_state_entry(user_id, conv.id)
+    viewer_last_seen, viewer_unread, viewer_read_state_revision = viewer_read_state
     return SessionListItem(
         id=conv.id,
         agent_id=conv.agent_id,

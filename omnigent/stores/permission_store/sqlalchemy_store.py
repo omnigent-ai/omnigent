@@ -1009,12 +1009,17 @@ class SqlAlchemyPermissionStore(PermissionStore):
         if not conversation_ids:
             return {}
         with self._session("list_permissions_for_sessions") as session:
-            # Convert to entities inside the session so ORM attributes are
-            # accessed while the session is still open (avoids DetachedInstanceError).
+            # Plain column rows, not ORM instances: a 1,000-session list page
+            # reads a grant per session, and ORM instances made several times
+            # as many objects for the garbage collector to track.
             entities = [
-                _to_entity(r)
-                for r in session.execute(
-                    select(SqlSessionPermission).where(
+                SessionPermission(user_id=grantee, conversation_id=conversation_id, level=level)
+                for grantee, conversation_id, level in session.execute(
+                    select(
+                        SqlSessionPermission.user_id,
+                        SqlSessionPermission.conversation_id,
+                        SqlSessionPermission.level,
+                    ).where(
                         SqlSessionPermission.workspace_id == current_workspace_id(),
                         SqlSessionPermission.conversation_id.in_(conversation_ids),
                         *(
@@ -1024,8 +1029,6 @@ class SqlAlchemyPermissionStore(PermissionStore):
                         ),
                     )
                 )
-                .scalars()
-                .all()
             ]
         result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
         for entity in entities:
