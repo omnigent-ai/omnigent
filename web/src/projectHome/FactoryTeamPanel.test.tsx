@@ -199,7 +199,7 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   });
   expect(getCurrentUserId()).toBe("viewer@example.test");
   expect(reviewer()).toBeVisible();
-  expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
+  expect(reviewer()).toHaveClass("pointer-coarse:pr-9");
   expect(reviewer()).not.toHaveClass("pointer-coarse:pr-16");
   expect(screen.getByText("No session").closest("button")).not.toHaveClass("pointer-coarse:pr-9");
   expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
@@ -263,6 +263,20 @@ it("reserves touch space for chat and pin overlays without reserving desktop wid
   expect(pin).toHaveAttribute("aria-pressed", "false");
   await userEvent.hover(pin);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
+
+  cleanup();
+  renderTeam(false);
+  const chatWithoutPin = screen.getByRole("link", { name: "Open Reviewer chat" });
+  expect(reviewer()).toHaveClass("w-full", "px-2", "pointer-coarse:pr-9");
+  expect(reviewer()).not.toHaveClass("pointer-coarse:pr-16", "pr-9", "pr-16");
+  expect(chatWithoutPin).toHaveClass("right-1", "pointer-coarse:opacity-100");
+  expect(chatWithoutPin).not.toHaveClass("right-8");
+  expect(chatWithoutPin.closest("li")).toBe(reviewer().closest("li"));
+  expect(screen.queryByRole("button", { name: "Pin Reviewer" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Lead" })).not.toHaveClass(
+    "pointer-coarse:pr-9",
+    "pointer-coarse:pr-16",
+  );
 });
 
 it("keeps focus on the same role pin after keyboard moves into and out of Pinned", async () => {

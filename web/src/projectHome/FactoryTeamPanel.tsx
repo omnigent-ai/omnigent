@@ -410,7 +410,9 @@ function TeamMemberRow({
     ROW_CLASS,
     ROW_ACTION_CLASS,
     "min-w-0 w-full",
-    hasPinAction && (sessionId ? "pointer-coarse:pr-16" : "pointer-coarse:pr-9"),
+    hasPinAction && sessionId
+      ? "pointer-coarse:pr-16"
+      : (hasPinAction || sessionId) && "pointer-coarse:pr-9",
   );
   const name = (
     <>
