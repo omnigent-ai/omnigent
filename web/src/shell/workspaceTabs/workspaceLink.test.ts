@@ -38,6 +38,10 @@ describe("parseWorkspaceLink / formatWorkspaceLink", () => {
       "omnigent://files?path=src/a.ts&select=0-5",
       { place: { kind: "files", path: "src/a.ts", select: { start: 0, end: 5 } } },
     ],
+    [
+      "omnigent://files?path=src/a.ts&select=0-5&select-id=r1",
+      { place: { kind: "files", path: "src/a.ts", select: { start: 0, end: 5, id: "r1" } } },
+    ],
     ["omnigent://changes", { place: { kind: "changes" } }],
     [
       "omnigent://changes?path=a.go&line=40&base=main&head=HEAD",
@@ -220,6 +224,7 @@ describe("parseWorkspaceLink / formatWorkspaceLink", () => {
     ["omnigent://files/abc", "doesn't take an ID"],
     ["omnigent://files?path=a.ts&select=5-5", "isn't a valid text selection"],
     ["omnigent://files?path=a.ts&select=-1-4", "isn't a valid text selection"],
+    ["omnigent://files?path=a.ts&select-id=r1", "needs a selection"],
     ["omnigent://new?app=files", "no app"],
     ["omnigent://web?url=file%3A%2F%2F%2Fetc%2Fpasswd", "Only http and https"],
     ["omnigent://teleport", "no workspace place"],

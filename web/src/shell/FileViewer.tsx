@@ -425,7 +425,13 @@ interface FileViewerProps {
   /** A comment whose thread opens with the file, as a `?comment=` link asks for. */
   linkedCommentId?: string;
   /** Text to start a comment on once the file loads; without its words, they're read there. */
-  initialSelection?: { start_index: number; end_index: number; anchor_content?: string };
+  initialSelection?: {
+    start_index: number;
+    end_index: number;
+    anchor_content?: string;
+    /** Each request to comment; asking again on the same text opens the box again. */
+    id?: string;
+  };
   agentId?: string | null;
   position?: FilePosition;
   open: boolean;
@@ -1640,7 +1646,8 @@ function FileViewerBody({
   // over a comment being written, whose text a new selection would clear.
   const appliedSelectionRef = useRef<string | undefined>(undefined);
   const selectionKey =
-    initialSelection && `${path}:${initialSelection.start_index}-${initialSelection.end_index}`;
+    initialSelection &&
+    `${path}:${initialSelection.start_index}-${initialSelection.end_index}:${initialSelection.id ?? ""}`;
   useEffect(() => {
     if (!initialSelection || appliedSelectionRef.current === selectionKey) return;
     if (!open || !fileQuery.data || fileQuery.isFetching || commentsQuery.isPending) return;

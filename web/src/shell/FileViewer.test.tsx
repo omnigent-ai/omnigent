@@ -764,6 +764,25 @@ describe("FileViewer comments panel open/close semantics", () => {
       expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
     });
 
+    it("opens the box again when the same text is asked for again", () => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      mockFile().mockReturnValue(loaded("hello world"));
+      const asked = (id: string) => ({
+        open: true,
+        initialSelection: { start_index: 0, end_index: 5, anchor_content: "hello", id },
+      });
+      const { rerender } = renderViewer(asked("first"));
+      fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      rerender(viewerTree(asked("first")));
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      rerender(viewerTree(asked("second")));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" }),
+      );
+    });
+
     it("keeps a comment being written when another selection arrives", () => {
       vi.mocked(toast.error).mockClear();
       useCommentsMock.mockReturnValue(makeCommentsQuery([]));

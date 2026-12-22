@@ -450,7 +450,12 @@ describe("FilesPageViewer", () => {
       options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
     );
     expect(onOpenComment).not.toHaveBeenCalled();
-    expect(onStartComment).toHaveBeenCalledWith({ start: 0, end: 5, anchor: "const" });
+    expect(onStartComment).toHaveBeenCalledWith({
+      start: 0,
+      end: 5,
+      anchor: "const",
+      id: expect.any(String),
+    });
     // The editor reports a click on a mark as the comment's range, without its ID.
     act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
     expect(onOpenComment).toHaveBeenCalledWith("open");

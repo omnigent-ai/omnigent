@@ -340,15 +340,22 @@ export function readWorkspaceTabsSession(sessionId: string): ReadSessionResult {
   return entry ? { status: "saved", state: entry.state } : { status: "missing" };
 }
 
+/** A selection to comment on belongs to its visit: neither it nor the words it holds is saved. */
+function withoutSelection<T extends { place: WorkspacePlace }>(item: T): T {
+  if (item.place.kind !== "files" || !item.place.select) return item;
+  const { select: _select, ...place } = item.place;
+  return { ...item, place };
+}
+
 /** One sidebar's state as it is saved; `parseSessionState` reads it back. */
 export function serializeSessionState(state: WorkspaceTabsSessionState): Record<string, unknown> {
   return {
     // An opaque tab is saved exactly as it was read.
-    tabs: state.tabs.map((tab) => ("unknown" in tab ? tab.unknown : tab)),
+    tabs: state.tabs.map((tab) => ("unknown" in tab ? tab.unknown : withoutSelection(tab))),
     selectedTabId: state.selectedTabId,
-    timeline: state.timeline,
+    timeline: state.timeline.map(withoutSelection),
     cursor: state.cursor,
-    closed: state.closed,
+    closed: state.closed.map((closed) => ({ ...closed, tab: withoutSelection(closed.tab) })),
     ...(state.tabSettings ? { tabSettings: state.tabSettings } : {}),
   };
 }

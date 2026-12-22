@@ -736,7 +736,11 @@ describe("WorkspaceTabsPanel diff links", () => {
     );
     await waitFor(() =>
       expect(session.store.selectedTab()).toMatchObject({
-        place: { kind: "files", path: "src/app.ts", select: { start: 0, end: 4, anchor: "code" } },
+        place: {
+          kind: "files",
+          path: "src/app.ts",
+          select: { start: 0, end: 4, anchor: "code", id: "selection-1" },
+        },
       }),
     );
   });

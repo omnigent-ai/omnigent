@@ -34,6 +34,7 @@ import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { randomUUID } from "@/lib/randomUUID";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
@@ -131,6 +132,7 @@ export function FilesPageViewer({
       start_index: select.start,
       end_index: select.end,
       anchor_content: select.anchor,
+      id: select.id,
     },
     conversationId,
     path,
@@ -347,7 +349,7 @@ function TextFile({
         if (clicked) onOpenComment?.(clicked.id);
         else {
           const { start_index: start, end_index: end, anchor_content: anchor } = selection;
-          onStartComment?.({ start, end, anchor });
+          onStartComment?.({ start, end, anchor, id: randomUUID() });
         }
       },
       canComment: onStartComment !== undefined,

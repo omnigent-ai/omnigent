@@ -82,6 +82,25 @@ describe("workspace tab storage", () => {
     expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state: withRoots });
   });
 
+  it("saves no selection to comment on, nor its words, in tabs, history or closed tabs", () => {
+    const select = { start: 0, end: 6, anchor: "secret", id: "r1" };
+    const selecting = { kind: "files", path: "a.ts", select } as const;
+    const withSelection: WorkspaceTabsSessionState = {
+      ...state,
+      tabs: [...state.tabs, { id: "d", place: selecting, openedBy: "user" }],
+      timeline: [...state.timeline, { tabId: "d", place: selecting }],
+      cursor: 2,
+      closed: [{ tab: { id: "e", place: selecting, openedBy: "user" }, index: 0 }],
+    };
+    expect(saveWorkspaceTabsSession("s1", withSelection)).toBe("saved");
+    const raw = window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY)!;
+    expect(raw).not.toContain("secret");
+    expect(raw).not.toContain('"select"');
+    expect(raw).toContain('"path":"a.ts"');
+    // The live state keeps it for this visit.
+    expect(withSelection.tabs.at(-1)).toMatchObject({ place: { select } });
+  });
+
   it("restores every Files tab as a Files tab", () => {
     const second = { id: "f2", place: { kind: "files", path: "b.ts" }, role: "files" } as const;
     const withTwo: WorkspaceTabsSessionState = {

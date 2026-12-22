@@ -1554,8 +1554,9 @@ function WorkspaceTabsPanelImpl({
               // The Changes review's Add comment opens its file at the selection, to comment on.
               onCommentOnFile={
                 isEditorLevel(permissionLevel)
-                  ? ({ path, start_index: start, end_index: end, anchor_content: anchor }) => {
-                      const file = { kind: "files", path, select: { start, end, anchor } } as const;
+                  ? ({ id, path, start_index: start, end_index: end, anchor_content: anchor }) => {
+                      const select = { start, end, anchor, id };
+                      const file = { kind: "files", path, select } as const;
                       void openWorkspaceLink(
                         conversationId,
                         { place: file },

@@ -20,6 +20,8 @@ export interface TextSelection {
   end: number;
   /** The selected words, which find the text again if the file has moved them. */
   anchor?: string;
+  /** Each request to comment, so asking again on the same text is a new step that opens the box. */
+  id?: string;
 }
 
 /** A comparison other than the session's own: `base` against `head`, or the working copy. */
