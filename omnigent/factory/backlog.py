@@ -43,7 +43,7 @@ class _Note:
     key: tuple[int, str]
     project_id: str | None
     text: str
-    ticket_ids: tuple[str, ...]
+    ticket_generations: dict[str, str]
     accepted_at: float = 0
     injected_at: float = 0
 
@@ -101,14 +101,14 @@ class RoleBacklog:
         key = (current_workspace_id(), conversation.id)
         if key in self.notes and 0 < self.notes[key].accepted_at > now - NOTE_COOLDOWN_SECONDS:
             return content
-        stalled = []
+        stalled: dict[str, str] = {}
         for ticket_key, stall in list(self.stalls.items()):
             if now - stall.observed_at >= OLDEST_WAIT_SECONDS:
                 del self.stalls[ticket_key]
             elif (
                 ticket_key[:2] == (key[0], conversation.project_id) and stall.session_id == key[1]
             ):
-                stalled.append(ticket_key[2])
+                stalled[ticket_key[2]] = stall.generation
         queued = [
             item for item in waiting if item.type == "message" and item.status == "in_progress"
         ]
@@ -126,7 +126,7 @@ class RoleBacklog:
             f"Factory catch-up: {len(queued)} waiting messages; oldest {int(age // 60)} min. "
             f"Stalled assigned tickets: {', '.join(stalled) or 'none'}.\n{RECOVERY_GUIDANCE}"
         )
-        attempt = _Note(uuid.uuid4().hex, key, conversation.project_id, note, tuple(stalled))
+        attempt = _Note(uuid.uuid4().hex, key, conversation.project_id, note, stalled)
         self.notes[key] = self.attempts[attempt.id] = attempt
         return [{**framework_text_notice_block(note), "context_id": attempt.id}, *content]
 
@@ -166,6 +166,6 @@ class RoleBacklog:
                 ticket_key[:2] == (note.key[0], note.project_id)
                 and stall.session_id == session_id
                 and not stall.noted_at
-                and ticket_key[2] in note.ticket_ids
+                and note.ticket_generations.get(ticket_key[2]) == stall.generation
             ):
                 stall.noted_at = note.injected_at

@@ -1870,6 +1870,7 @@ async def test_role_backlog_preserves_codex_control_commands(
     "scenario",
     [
         "behind-session",
+        "delayed-receipt",
         "sdk-blocked",
         "native-turn-failed",
         "healthy-session",
@@ -1894,7 +1895,7 @@ async def test_role_backlog_note_and_router_grace(
 
     from omnigent.db.db_models import current_workspace_id
     from omnigent.factory.assignees import identity_assignee
-    from omnigent.factory.board_scan import BoardScan
+    from omnigent.factory.board_scan import BoardScan, reminder_id
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.inner.native_attachments import framework_context_ids, framework_notices
     from omnigent.server.routes._sessions.common import _runner_relay_tasks
@@ -1968,9 +1969,11 @@ async def test_role_backlog_note_and_router_grace(
         assert scan_sql == []
     clock[0] += 1200  # The note lands well after the scanner's first role reminder.
     store.set_runner_id(session, "backlog-runner")
-    register_test_runner(
-        app, "backlog-runner", owner=ALICE, harnesses=["openai-agents", "claude-sdk"]
-    )
+    # The delayed receipt row drives acceptance explicitly, with no live runner.
+    if scenario != "delayed-receipt":
+        register_test_runner(
+            app, "backlog-runner", owner=ALICE, harnesses=["openai-agents", "claude-sdk"]
+        )
     received = []
     conversation = store.get_conversation(session)
     waiting = store.list_pending_inputs(session)
@@ -2074,6 +2077,40 @@ async def test_role_backlog_note_and_router_grace(
     monkeypatch.setattr(httpx.AsyncClient, "send", send)
     async with httpx.AsyncClient(base_url="http://runner") as runner_client:
         try:
+            if scenario == "delayed-receipt":
+                backlog = factory.backlog
+                stall_key = (current_workspace_id(), board.project, ticket["id"])
+                generation_a = backlog.stalls[stall_key].generation
+                attempt_a = framework_context_ids(preview)[0]
+                backlog.delivered(conversation, preview, context_injected=False)
+                clock[0] += 60
+                await board.request("POST", f"/{ticket['id']}/comments", text="Work resumed")
+                clock[0] += 1801
+                await scanner.maybe_scan(leased=False)
+                generation_b = backlog.stalls[stall_key].generation
+                assert generation_b != generation_a
+                content_b = await backlog.content(conversation, original, waiting, "openai-agents")
+                assert framework_context_ids(content_b)
+                attempt_b = framework_context_ids(content_b)[0]
+                clock[0] += 28 * 60
+                backlog.confirmed(session, attempt_a)
+                assert backlog.stalls[stall_key].noted_at == 0
+                clock[0] += 121
+                await scanner.maybe_scan(leased=False)
+                follow_up = reminder_id(
+                    current_workspace_id(),
+                    board.project,
+                    ticket["id"],
+                    generation_b,
+                    kind="stall-follow-up",
+                )
+                assert any(
+                    event.id == follow_up
+                    for event in factory.tickets.list_events(board.project, ticket["id"]).items
+                )
+                backlog.confirmed(session, attempt_b)
+                assert backlog.stalls[stall_key].noted_at == clock[0]
+                return
             if scenario.startswith("native-"):
                 conversation.harness_override = (
                     "claude-native" if scenario == "native-live" else "codex-native"
