@@ -113,7 +113,7 @@ export interface FactorySettings {
    */
   ticket_filter_groups?: string[];
   /**
-   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Most helper sessions a role is asked to run at once, from 1 to 1000; 10 until set.
    * Returned only for a project with Factory on, and omitted by older servers.
    */
   max_concurrent_helpers?: number;
