@@ -4664,6 +4664,8 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         # The default cadence keeps the flat 30 s.
         (30.0, [30.0], 29.0, False),
         (30.0, [30.0], 30.01, True),
+        # Faster pings don't shorten it: the wait never drops below 30 s.
+        (10.0, [10.0], 29.0, False),
     ],
     ids=[
         "60s-into-120s-pings",
@@ -4673,6 +4675,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         "cut-to-30s-one-interval-plus-epsilon-after-a-30s-ping",
         "default-just-under-30s",
         "default-one-30s-interval-plus-epsilon",
+        "10s-pings-keep-the-30s-floor",
     ],
 )
 async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
