@@ -327,12 +327,19 @@ class ImportCliStaleHostHintTest(ImportCliTestCase):
         assert suppresses_recovery_hint(self._raised("--session", "no-such-session"))
 
     def test_host_tunnel_failures_keep_the_hint(self) -> None:
-        for status, code in [(409, ImportErrorCode.HOST_OFFLINE), (401, None)]:
-            with self.subTest(status=status):
-                self.replies[_IDS[0]] = _response(
-                    status, {"error": {"message": "no", "import_code": code}}
-                )
-                assert not suppresses_recovery_hint(self._raised("--session", _IDS[0]))
+        self.replies[_IDS[0]] = _response(
+            409, {"error": {"message": "no", "import_code": ImportErrorCode.HOST_OFFLINE}}
+        )
+        assert not suppresses_recovery_hint(self._raised("--session", _IDS[0]))
+
+    def test_rejected_credential_names_its_checks_instead_of_the_hint(self) -> None:
+        for args in (("--session", _IDS[0]), ("--last", "1")):
+            with self.subTest(args=args):
+                self.replies[_IDS[0]] = _response(401, {"detail": "Authentication required"})
+                self.replies[_IDS[2]] = _response(401, {"detail": "Authentication required"})
+                raised = self._raised(*args)
+                assert suppresses_recovery_hint(raised)
+                assert "Check which profile or workspace minted it" in str(raised)
 
 
 class ImportCliAlreadyImportedTest(ImportCliTestCase):
