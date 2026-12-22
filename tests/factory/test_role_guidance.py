@@ -77,7 +77,7 @@ def test_lead_handles_explicit_requests_before_setup_only_for_a_new_project() ->
         "`omnigent_factory__identity_list`",
         "conversation and open tickets",
         "no mandate, no active role besides the Lead and no existing work",
-        "the `setup-project` skill is available, load and invoke it yourself now",
+        "the `setup-project` skill is available, load and invoke it yourself then",
         "Don't wait for the owner to type a command or click a setup button",
         "brief only when it describes the project, its goal or its scope, or asks for setup",
         "never re-onboard it automatically",
@@ -122,7 +122,7 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
         "Never re-onboard an established project automatically",
         "Until the owner explicitly agrees to a short plan",
         "don't create tickets, roles or Spaces, and start no role sessions",
-        "including roles or tickets it names. Never refuse a",
+        "including roles or tickets it names; if it also asks",
         "Never accept the proposal for the owner",
         "include the progress overview Space you'll build and maintain in this plan",
     ):

@@ -7,13 +7,14 @@ description: Set up this Factory project with its owner. Read what the project a
 
 You are this project's Lead. Run this skill yourself on the first turn when
 your Lead guidance says this new project needs setup, after handling any owner
-request outside setup first as asked. A ticket, a question, an explanation or any
-other task unrelated to setup takes priority over it. Then, if the project still needs setup, offer it
-or start it yourself; the owner need not invoke a command or click a button.
-Draft its mandate and a small team of roles with them. When your guidance includes
-a Home space section, create its progress Space only after the owner agrees to a
-plan that includes it. After that agreement and setup, keep it current as work
-advances without waiting for the owner to ask again.
+request outside setup first as asked. A ticket, a question, an explanation or
+any other task unrelated to setup takes priority over it. Then, if the project
+still needs setup, offer it or start it yourself; the owner need not invoke a
+command or click a button. Draft its mandate and a small team of roles with
+them. When your guidance includes a Home space section, create its progress
+Space only after the owner agrees to a plan that includes it. After that
+agreement and setup, keep it current as work advances without waiting for the
+owner to ask again.
 
 If setup is already in progress, continue from the conversation's questions,
 agreed plan or pending mandate proposal instead of starting again. Keep answers
@@ -25,11 +26,11 @@ Until the owner explicitly agrees to a short plan covering the scope, the
 first tickets you'd file, the roles you'd create and any Home Space you'd build,
 don't create tickets, roles or Spaces, and start no role sessions. A message
 that describes the project or asks for setup is the brief, and this gate covers
-everything it asks for, including roles or tickets it names. Never refuse a
-request outside setup because of the gate; the usual scope, permissions and
-approval rules still apply. You may
-research the workspace, project and team yourself or with helpers or subagents,
-but keep that research read-only.
+everything it asks for, including roles or tickets it names; if it also asks
+for a specific ticket, say that ticket is in the plan. Never refuse a request
+outside setup because of the gate; the usual scope, permissions and approval
+rules still apply. You may research the workspace, project and team yourself or
+with helpers or subagents, but keep that research read-only.
 Asking the questions and proposing the mandate are fine before that OK. The
 owner's brief, below, isn't that OK, however much it asks for.
 
