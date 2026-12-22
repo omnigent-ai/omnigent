@@ -6245,7 +6245,10 @@ async def _forward_available_items(
             await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         mirrored = item
         if item.source_id in dedupe.images_left_out:
-            mirrored = _with_images_left_out(item)
+            # Marked as the off path marks it, so a server whose flag turned off since skips it.
+            mirrored = replace(
+                _with_images_left_out(item), native_images_only=_is_images_only(item)
+            )
         try:
             await _post_external_conversation_item(
                 client,
@@ -6819,12 +6822,12 @@ _stamping_servers: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionar
 def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response) -> None:
     """Take the flag the server stamps on its reply to a mirrored item, so a flip is heard."""
     stamped = response.headers.get(CLAUDE_NATIVE_IMAGES_HEADER)
-    if stamped not in ("0", "1"):
-        # A reply from an older server, after a rollback or from an older replica: it
-        # would record an image-only echo, so none goes until a stamp comes back.
+    if stamped in ("0", "1"):
+        _stamping_servers[client] = True
+    else:
+        # A reply from an older server, after a rollback or from an older replica, has no
+        # image flag: off, and no image-only echo goes until a stamp comes back.
         _stamping_servers.pop(client, None)
-        return
-    _stamping_servers[client] = True
     from omnigent.runner.journal_tools import record_server_features
 
     record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: stamped == "1"})
@@ -6898,6 +6901,11 @@ def _with_mirrored_content(
     )
 
 
+def _is_images_only(item: ClaudeTranscriptItem) -> bool:
+    content = _user_image_content(item)
+    return content is not None and all(_is_inline_image(block) for block in content)
+
+
 def _with_images_left_out(item: ClaudeTranscriptItem) -> ClaudeTranscriptItem:
     """Mirror a user message whose image requests exhausted their retries with its labels."""
     content = _user_image_content(item)
@@ -6935,7 +6943,7 @@ async def _reference_user_images(
         record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: True})
         images_on = True
     if not images_on:
-        if all(_is_inline_image(block) for block in content):
+        if _is_images_only(item):
             if bridge_dir is None or not _stamping_servers.get(client, False):
                 # A sub-agent's, or one for a server too old to skip it unrecorded.
                 return None

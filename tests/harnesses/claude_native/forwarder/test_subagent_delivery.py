@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     TranscriptRecordItems,
     record_hook_event,
 )
+from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
 from tests.harnesses.claude_native.forwarder._support import (
     _ForwarderClock,
     _get_recorded_request,
@@ -610,6 +611,7 @@ async def test_subagent_images_that_keep_failing_leave_their_text(tmp_path: Path
             json=[
                 {"queued": False, "item_id": f"item-{index}"} for index, _event in enumerate(body)
             ],
+            headers={CLAUDE_NATIVE_IMAGES_HEADER: "1"},
         )
 
     tracker = forwarder._PostRetryTracker(base_delay_s=0.0)

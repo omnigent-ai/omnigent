@@ -356,6 +356,49 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
 
 
 @pytest.mark.asyncio
+async def test_an_unstamped_reply_turns_a_cached_on_answer_off() -> None:
+    """After a rollback, an older server's reply stops the image requests it can't answer."""
+    image = ClaudeTranscriptItem(
+        source_id="image",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[Image #1] describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    )
+    text = ClaudeTranscriptItem(
+        source_id="text",
+        item_type="message",
+        response_id="turn",
+        data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    )
+    stamps = iter([{CLAUDE_NATIVE_IMAGES_HEADER: "1"}, {}, {}])
+    requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        return httpx.Response(202, headers=next(stamps))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=image)
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=text)
+        requests.clear()
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=image)
+
+    assert requests == [("POST", "/v1/sessions/parent/events")]
+
+
+@pytest.mark.asyncio
 async def test_an_unstamped_reply_stops_image_only_echoes_until_a_stamp_returns(
     tmp_path: Path,
 ) -> None:
@@ -584,8 +627,11 @@ async def test_a_message_of_left_out_images_posts_their_labels(
 # A 403 gives up after three attempts; a 503 once it has failed for the retry budget.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("upload_status", "image_attempts"), [(403, 3), (503, 1)])
+@pytest.mark.parametrize(
+    "typed", ["[Image #1] [Image #2] describe these images", ""], ids=["text", "images-only"]
+)
 async def test_image_requests_that_keep_failing_leave_the_images_out(
-    tmp_path: Path, upload_status: int, image_attempts: int
+    tmp_path: Path, upload_status: int, image_attempts: int, typed: str
 ) -> None:
     images = [
         {
@@ -598,11 +644,11 @@ async def test_image_requests_that_keep_failing_leave_the_images_out(
         }
         for image in (b"first", b"second")
     ]
-    text = {"type": "text", "text": "[Image #1] [Image #2] describe these images"}
+    text = [{"type": "text", "text": typed}] if typed else []
     record = {
         "type": "user",
         "uuid": "two-images",
-        "message": {"role": "user", "content": [text, *images]},
+        "message": {"role": "user", "content": [*text, *images]},
     }
     transcript = json.dumps(record) + "\n"
     transcript_path = tmp_path / "session.jsonl"
@@ -650,9 +696,11 @@ async def test_image_requests_that_keep_failing_leave_the_images_out(
 
     assert uploads == image_attempts
     assert [event["data"]["item_data"]["content"] for event in delivered] == [
-        [{"type": "input_text", "text": text["text"]}]
+        [{"type": "input_text", "text": typed or "[Image #1] [Image #2]"}]
     ]
     assert delivered[0]["data"]["native_image_count"] == 2
+    # Marked as the off path marks it, so a server whose flag turned off since skips it.
+    assert delivered[0]["data"].get("native_images_only", False) is not bool(typed)
     assert state.byte_offset == len(transcript.encode("utf-8"))
     assert not (bridge_dir / "dead_letter.jsonl").exists()
 
