@@ -155,6 +155,7 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     settings = root + "/factory/settings"
     opened = await _view(client, project)
     assert opened["approval_delegation"]
+    assert opened["approval_label_filters"]
     rules = opened["work_rules"]
     assert not rules["kinds"] and not rules["approvals"]
     rules = opened["software_template"]

@@ -67,7 +67,8 @@ Only project owners can edit **Approvals**.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
   Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, a requester
   and label filters. Match a label by name or include its exact value. Suggestions
-  come from recent tickets. Sign-offs, `needs-human` and `waiting` are reserved.
+  come from recent tickets. Older servers offer **Risk** in place of **Labels**.
+  Sign-offs, `needs-human` and `waiting` are reserved.
   A ticket must meet every filter in a group, with any
   selected kind. **+ Add OR group** adds another way to match. No filters
   means all tickets. Choose whether to ask before starting or before completing.

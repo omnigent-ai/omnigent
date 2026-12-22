@@ -210,11 +210,13 @@ function GroupMenu({
   group,
   work,
   projectId,
+  labelFilters,
   edit,
 }: {
   group: ApprovalCondition;
   work: FactoryWorkRules;
   projectId: string;
+  labelFilters: boolean;
   edit: (fields: Partial<ApprovalCondition>) => void;
 }) {
   const [attribute, setAttribute] = useState("Ticket kind");
@@ -222,7 +224,7 @@ function GroupMenu({
   return (
     <div className="flex flex-wrap gap-2">
       <div className="min-w-32 flex-1">
-        {["Ticket kind", "Requester", "Labels"].map((name) => (
+        {["Ticket kind", "Requester", labelFilters ? "Labels" : "Risk"].map((name) => (
           <Button
             key={name}
             size="sm"
@@ -277,7 +279,15 @@ function GroupMenu({
               {group.requester === id && <CheckIcon aria-hidden />}
             </Button>
           ))}
-        {attribute === "Labels" && (
+        {!labelFilters && attribute === "Risk" && (
+          <FactoryRuleMenu
+            label="Risk label"
+            value={String(group.risk)}
+            options={{ null: "Any", true: "Include risk", false: "Exclude risk" }}
+            onChange={(option) => edit({ risk: option === "null" ? null : option === "true" })}
+          />
+        )}
+        {labelFilters && attribute === "Labels" && (
           <LabelOptions
             projectId={projectId}
             labels={labelsOf(group)}
@@ -286,7 +296,7 @@ function GroupMenu({
               const rest = labels.filter((item) => item !== risk);
               edit({
                 risk: risk ? !risk.exclude : null,
-                labels: rest.length || group.labels ? rest : undefined,
+                labels: rest.length ? rest : undefined,
               });
             }}
           />
@@ -300,11 +310,13 @@ export function FactoryApprovalConditions({
   groups,
   work,
   projectId,
+  labelFilters,
   change,
 }: {
   groups: ConditionGroup[];
   work: FactoryWorkRules;
   projectId: string;
+  labelFilters: boolean;
   change: (groups: ConditionGroup[]) => void;
 }) {
   const [nextId, setNextId] = useState(randomUUID);
@@ -388,6 +400,7 @@ export function FactoryApprovalConditions({
             >
               <GroupMenu
                 group={group}
+                labelFilters={labelFilters}
                 work={work}
                 projectId={projectId}
                 edit={(patch) => {

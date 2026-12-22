@@ -107,6 +107,7 @@ export interface FactorySettings {
   work_rules_fingerprint?: string;
   software_template?: FactoryWorkRules;
   approval_delegation?: boolean;
+  approval_label_filters?: boolean;
   approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
   kind_slots_available?: number;

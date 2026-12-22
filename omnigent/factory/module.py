@@ -171,6 +171,7 @@ def _settings_response(
     )
     if caller.is_owner:
         view["approval_delegation"] = factory.uses_sql_sharing()
+        view["approval_label_filters"] = True
     return view
 
 

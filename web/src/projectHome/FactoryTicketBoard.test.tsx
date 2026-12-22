@@ -12884,6 +12884,7 @@ describe("Config contents", () => {
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
       server.delegation = true;
+      server.labelFilters = true;
       server.saved = {
         ...template,
         approvals: [
@@ -12898,7 +12899,7 @@ describe("Config contents", () => {
           },
         ],
       };
-      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
@@ -13026,6 +13027,16 @@ describe("Config contents", () => {
           kinds: [{ id: "feature" }, { id: "bug" }],
         },
       });
+      fireEvent.click(section.getByRole("button", { name: "Edit Legal" }));
+      server.labelFilters = undefined;
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      expect(await section.findByRole("alert")).toHaveTextContent("Settings changed");
+      expect(section.getByText("Save")).toBeDisabled();
+      expect(section.getByText("priority = high")).toBeVisible();
+      server.labelFilters = true;
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+      await waitFor(() => expect(section.getByText("Save")).toBeEnabled());
+      fireEvent.click(section.getByText("Cancel"));
       fireEvent.click(section.getByRole("button", { name: "Delete Legal" }));
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toHaveLength(3);
@@ -13039,6 +13050,30 @@ describe("Config contents", () => {
       expect(await section.findByText("No approvals configured.")).toBeVisible();
       expect(preconditions).toEqual(['"0"', '"1"', '"1"', '"2"', '"3"']);
       expect(writes()[4]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
+    });
+
+    it("keeps kind, requester and risk editable on servers without label filters", async () => {
+      const { server, writes } = serveWorkRules(true);
+      server.delegation = true;
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
+      fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+      fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+      const menu = within(await screen.findByRole("dialog"));
+      expect(menu.queryByText("Labels")).toBeNull();
+      fireEvent.click(menu.getByText("Bug"));
+      fireEvent.click(menu.getByText("Requester"));
+      fireEvent.click(menu.getByText("External requester"));
+      fireEvent.click(menu.getByText("Risk"));
+      await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      fireEvent.click(section.getByText("Save"));
+      await section.findByRole("button", { name: "Edit Technical review" });
+      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+      expect(saved?.[0].when).toMatchObject([
+        { kinds: ["bug"], requester: "external", risk: false },
+      ]);
+      expect(saved?.[0].when[0]).not.toHaveProperty("labels");
     });
 
     it("protects a draft when another save changes the approval list", async () => {
@@ -13103,6 +13138,7 @@ describe("Config contents", () => {
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
         delegation: undefined as boolean | undefined,
+        labelFilters: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
@@ -13114,6 +13150,7 @@ describe("Config contents", () => {
         betaAvailable: true,
         extraSettings: () => ({
           approval_delegation: server.delegation,
+          approval_label_filters: server.labelFilters,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -13189,6 +13226,7 @@ describe("Config contents", () => {
                 stages: { stages: [] },
                 mandate: "",
                 approval_delegation: server.delegation,
+                approval_label_filters: server.labelFilters,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,

@@ -368,6 +368,7 @@ function ApproverSelector({
 export function FactoryApprovalRules({
   people,
   projectId,
+  labelFilters,
   work,
   template,
   limits,
@@ -375,6 +376,7 @@ export function FactoryApprovalRules({
   fingerprint,
 }: {
   projectId: string;
+  labelFilters: boolean;
   work: FactoryWorkRules;
   template?: FactoryWorkRules;
   people: People;
@@ -416,7 +418,10 @@ export function FactoryApprovalRules({
 
   if (draft && fingerprint) {
     const { mode, rule, revision } = draft;
-    const stale = revision !== fingerprint;
+    const stale =
+      revision !== fingerprint ||
+      (!labelFilters &&
+        [rule, ...rules].some((item) => item.when.some((group) => group.labels?.length)));
     const deleting = mode === "delete";
     const duplicate =
       !deleting &&
@@ -450,6 +455,7 @@ export function FactoryApprovalRules({
         ) : (
           <ApprovalForm
             projectId={projectId}
+            labelFilters={labelFilters}
             people={people}
             rule={rule}
             work={work}
@@ -613,6 +619,7 @@ export function FactoryApprovalRules({
 
 function ApprovalForm({
   projectId,
+  labelFilters,
   people,
   rule,
   work,
@@ -620,6 +627,7 @@ function ApprovalForm({
 }: {
   rule: DraftRule;
   projectId: string;
+  labelFilters: boolean;
   work: FactoryWorkRules;
   people: People;
   update: (fields: Partial<DraftRule>) => void;
@@ -642,6 +650,7 @@ function ApprovalForm({
         <h4 className="font-medium">Conditions</h4>
         <FactoryApprovalConditions
           groups={rule.when}
+          labelFilters={labelFilters}
           projectId={projectId}
           work={work}
           change={(when) => update({ when })}
