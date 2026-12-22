@@ -40,13 +40,16 @@ import {
 } from "@/lib/renderItems";
 import {
   BubbleView,
+  PendingElicitationCards,
   WorkingIndicatorRow,
   bubbleKey,
+  collectPendingElicitations,
   computeIsWorking,
   computeIsTurnActive,
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
+  stripPendingElicitations,
   buildRateLimitedBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
@@ -592,7 +595,12 @@ export function SideChatPane({
     sessionStatus,
   ]);
 
-  const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
+  const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
+  const transcriptBubbles = useMemo(
+    () => (pendingElicitations.length === 0 ? bubbles : stripPendingElicitations(bubbles)),
+    [bubbles, pendingElicitations.length],
+  );
+  const lastAssistantIndex = liveCandidateAssistantIndex(transcriptBubbles);
   const sourceChatId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels);
   // The side chat's agent delivers the summary with `sys_session_message`, which the server
   // gates on this flag. The runner and admin switches that can also block it are not visible here.
@@ -807,7 +815,7 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                {bubbles.map((bubble, index) => (
+                {transcriptBubbles.map((bubble, index) => (
                   <BubbleView
                     key={bubbleKey(bubble)}
                     bubble={bubble}
@@ -817,6 +825,7 @@ export function SideChatPane({
                   />
                 ))}
               </EditSentMessageContext.Provider>
+              <PendingElicitationCards items={pendingElicitations} />
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (
                 <RunnerStartingIndicator variant="row" status={launch} />

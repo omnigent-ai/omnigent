@@ -18,8 +18,6 @@ import {
   ConversationEmptyState,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
-import { Message, MessageContent } from "@/components/ai-elements/message";
-import { ElicitationCard } from "@/components/blocks/ApprovalCard";
 import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
 import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
@@ -65,6 +63,7 @@ import {
   JumpToTopButton,
   KeepBottomOnResize,
   LatestTurnSpacer,
+  PendingElicitationCards,
   ScrollToBottomOnSend,
   WorkingIndicatorRow,
   bubbleKey,
@@ -590,25 +589,9 @@ function TranscriptImpl({
                   messageId={messageId}
                   onGeometryChange={onGeometryChange}
                 />
-                {/* Pending elicitation cards, floated to the bottom of the chat
-                so an outstanding question stays in view. Newest renders last,
-                nearest the composer. Above the Working… indicator. */}
-                {display.pendingElicitations.map((item) => (
-                  <Message
-                    key={item.elicitationId}
-                    from="assistant"
-                    className="max-w-full"
-                    data-testid="bottom-elicitation"
-                    data-message-id={item.elicitationId}
-                  >
-                    <MessageContent className="w-full">
-                      {/* Pending cards render ONLY here (stripPendingElicitations
-                          lifts them out of the inline stream), so gating this one
-                          callsite covers every actionable approval. */}
-                      <ElicitationCard item={item} readOnly={readOnly} />
-                    </MessageContent>
-                  </Message>
-                ))}
+                {/* Pending elicitation cards, above the Working… indicator. Pending cards
+                render ONLY here, so gating this callsite covers every actionable approval. */}
+                <PendingElicitationCards items={display.pendingElicitations} readOnly={readOnly} />
                 {/* Working… shimmer, lit for the whole busy turn. */}
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}
