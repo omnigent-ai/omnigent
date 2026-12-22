@@ -96,6 +96,7 @@ import {
 } from "./workspaceTabsSessions";
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import { placeIdentity } from "./workspacePlace";
+import { WORKSPACE_HISTORY_LIMIT } from "./workspaceHistory";
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -573,6 +574,26 @@ describe("WorkspaceTabsPanel session tools", () => {
       expect(strip.getByRole("button", { name: label })).toHaveAttribute("aria-pressed", "true");
       // Other tools stay reachable through the rail; this row holds only this tool's tabs.
       expect(document.querySelectorAll("aside [data-workspace-tab-id]")).toHaveLength(2);
+
+      await userEvent.click(strip.getByRole("button", { name: "Diffs" }));
+      await act(async () => {
+        await Promise.all(
+          Array.from({ length: WORKSPACE_HISTORY_LIMIT + 1 }, (_, step) =>
+            store.open(
+              { place: { kind: "changes", path: `other-${step}.ts` } },
+              { opener: "user" },
+            ),
+          ),
+        );
+      });
+      expect(store.history.state.visits).toHaveLength(WORKSPACE_HISTORY_LIMIT);
+      expect(store.history.state.visits.some((visit) => visit.tabId === tabId)).toBe(false);
+
+      await userEvent.click(strip.getByRole("button", { name: label }));
+
+      expect(store.selectedTabId()).toBe(tabId);
+      expect(store.findTab(tabId)).toEqual(resource);
+      expect(store.tabs()).toHaveLength(tabCount);
     },
   );
 

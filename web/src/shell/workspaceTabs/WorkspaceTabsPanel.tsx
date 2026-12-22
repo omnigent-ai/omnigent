@@ -416,6 +416,17 @@ function WorkspaceTabsPanelImpl({
   const toolbarRef = tabListRef ?? localTabListRef;
   const [headerHost, setHeaderHost] = useState<HTMLElement | null>(null);
   const { store } = session;
+  const lastSelectedToolTabs = useRef(new Map<string, TabId>());
+  useEffect(() => {
+    lastSelectedToolTabs.current = new Map();
+    const rememberSelection = () => {
+      const tab = store.selectedTab();
+      const toolId = sessionToolId(tab);
+      if (tab && toolId !== null) lastSelectedToolTabs.current.set(toolId, tab.id);
+    };
+    rememberSelection();
+    return store.subscribe(rememberSelection);
+  }, [store]);
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
   // The spaces shown beside the session, as tabs; a full screen space shows alone.
@@ -1342,14 +1353,15 @@ function WorkspaceTabsPanelImpl({
     const tool = sessionTools.find((candidate) => candidate.id === id);
     if (!tool || tool.disabled) return;
     const candidates = stripToolTabs(id);
-    // Reuse the last visited tab of this tool, including its file, split or draft resource.
+    // Keep the last selection even after its visits fall out of the bounded history.
+    const remembered = candidates.find((tab) => tab.id === lastSelectedToolTabs.current.get(id));
     const { visits, cursor } = store.history.state;
     const recent = visits
       .slice(0, cursor + 1)
       .reverse()
       .map((visit) => candidates.find((tab) => tab.id === visit.tabId))
       .find((tab) => tab !== undefined);
-    const existing = recent ?? candidates[0];
+    const existing = remembered ?? recent ?? candidates[0];
     if (existing) {
       store.select(existing.id);
       onReveal?.();

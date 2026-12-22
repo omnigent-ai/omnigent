@@ -2472,8 +2472,13 @@ function WorkspacePanelImpl({
       const previous =
         tab === "files" || tab === "changes" ? lastResources.current[tab] : undefined;
       if (previous !== selectedFilePath || rightRailTab !== tab) {
-        selectPermanentTab(tab);
-        if (previous && openFiles.includes(previous)) openFileViewer(previous);
+        const path = previous && openFiles.includes(previous) ? previous : null;
+        leaveFileRef.current(path, () => {
+          selectPermanentTab(tab);
+          if (path !== null) openFileViewer(path);
+          onReveal?.();
+        });
+        return;
       }
     }
     onReveal?.();

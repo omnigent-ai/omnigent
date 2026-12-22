@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 // Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
 const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
+const editableFileViewer = vi.hoisted(() => ({ enabled: false }));
 vi.mock("@/shell/markAllReadPaletteCommand", async (importOriginal) => {
   const original = await importOriginal<typeof MarkAllReadPaletteCommandModule>();
   return {
@@ -60,7 +61,7 @@ import { spaceFixture } from "@/spaces/ui/testUtils";
 import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 
-import { lazy, Suspense, useCallback, useContext, useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
@@ -286,6 +287,7 @@ vi.mock("./FileViewer", () => ({
       data-column={position?.column}
       data-end-line={position?.endLine}
     >
+      {editableFileViewer.enabled && <DirtyFileViewerProbe key={path} path={path} />}
       <button type="button" aria-label="file-viewer: close" onClick={onClose}>
         close
       </button>
@@ -574,23 +576,50 @@ function LocationDisplay() {
  * router transition rather than a re-render.
  */
 /** A file viewer holding unsaved edits: file navigation waits until "allow leaving". */
-function DirtyFileViewerProbe() {
+function DirtyFileViewerProbe({ path }: { path?: string } = {}) {
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   const [allowLeaving, setAllowLeaving] = useState<(() => void) | null>(null);
+  const [edits, setEdits] = useState("");
+  const dirty = useRef(false);
   useLayoutEffect(
-    () => registerNavigationGuard?.((_path, _options, navigate) => setAllowLeaving(() => navigate)),
-    [registerNavigationGuard],
+    () =>
+      registerNavigationGuard?.((destination, _options, navigate) => {
+        if (path !== undefined && (destination === path || !dirty.current)) navigate();
+        else setAllowLeaving(() => navigate);
+      }),
+    [registerNavigationGuard, path],
   );
-  return allowLeaving ? (
+  return (
     <>
-      <button type="button" onClick={allowLeaving}>
-        allow leaving
-      </button>
-      <button type="button" onClick={() => setAllowLeaving(null)}>
-        Keep editing
-      </button>
+      {path !== undefined && (
+        <textarea
+          aria-label="File contents"
+          value={edits}
+          onChange={(event) => {
+            dirty.current = true;
+            setEdits(event.target.value);
+          }}
+        />
+      )}
+      {allowLeaving && (
+        <div role="alertdialog" aria-label="Unsaved edits">
+          <button
+            type="button"
+            onClick={() => {
+              dirty.current = false;
+              setAllowLeaving(null);
+              allowLeaving();
+            }}
+          >
+            allow leaving
+          </button>
+          <button type="button" onClick={() => setAllowLeaving(null)}>
+            Keep editing
+          </button>
+        </div>
+      )}
     </>
-  ) : null;
+  );
 }
 
 function NavProbe() {
@@ -6165,6 +6194,48 @@ describe("AppShell fullscreen file links", () => {
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
     expect(screen.getByTestId("url-params")).toHaveTextContent("file=AGENTS.md");
     expect(screen.getByTestId("url-params").textContent).not.toContain("fullscreen");
+  });
+
+  it("confirms dirty edits before switching tools and restoring their remembered file", () => {
+    mockWideDesktop();
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    editableFileViewer.enabled = true;
+    onTestFinished(() => {
+      editableFileViewer.enabled = false;
+    });
+    writeSessionWorkspaceState("conv_abc", {
+      open: true,
+      rightRailTab: "changes",
+      selectedFilePath: "AGENTS.md",
+      openFiles: ["AGENTS.md", "README.md"],
+    });
+    renderShell("/c/conv_abc", serverInfo());
+    const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+    fireEvent.click(strip.getByRole("button", { name: "Files" }));
+    fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "File contents" }), {
+      target: { value: "Unsaved changes in file A" },
+    });
+
+    fireEvent.click(strip.getByRole("button", { name: "Changes" }));
+
+    expect(screen.getByRole("alertdialog", { name: "Unsaved edits" })).toBeVisible();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(strip.getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("alertdialog", { name: "Unsaved edits" })).toBeNull();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByRole("textbox", { name: "File contents" })).toHaveValue(
+      "Unsaved changes in file A",
+    );
+
+    fireEvent.click(strip.getByRole("button", { name: "Changes" }));
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+
+    expect(screen.queryByRole("alertdialog", { name: "Unsaved edits" })).toBeNull();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    expect(strip.getByRole("button", { name: "Changes" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("url-params")).toHaveTextContent("file=AGENTS.md");
   });
 
   it("ignores a pending file link's acceptance after navigation to another session", () => {
