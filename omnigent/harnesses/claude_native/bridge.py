@@ -104,6 +104,7 @@ from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
+from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -288,6 +289,9 @@ _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+# Pi's ask mode posts the tools its hook skips here. Only a relay whose calls can take
+# the server's ask-only path serves it; any other relay, an older one included, 404s.
+_PI_ASK_TOOL_PATH = "/tool/pi-ask"
 _LOST_CONNECTION_MESSAGE = (
     "Omnigent tools aren't available: this session's connection files are missing. "
     "If this doesn't clear within a few seconds, restart the session."
@@ -9436,6 +9440,7 @@ def start_tool_relay(
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    ask_only_calls: bool = False,
 ) -> ClaudeNativeToolRelay:
     """
     Start the shared relay for native-harness Omnigent tool calls.
@@ -9463,6 +9468,9 @@ def start_tool_relay(
         for each ``/hook/observe-tool`` payload; the runner uses it to
         record native file-mutating tool calls in the session's filesystem
         registry.
+    :param ask_only_calls: Whether ``tool_executor`` sends calls through the runner's
+        MCP proxy, so the relay serves Pi's ``ask`` calls on ``/tool/pi-ask`` and sends
+        them to the server's ask-only path.
     :returns: Started relay handle. Call :meth:`close` when done.
     """
     token = secrets.token_urlsafe(32)
@@ -9495,6 +9503,7 @@ def start_tool_relay(
         session_id=session_id,
         bridge_dir=bridge_dir,
         file_change_observer=file_change_observer,
+        ask_only_calls=ask_only_calls,
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
     relay_info: _JsonObject = {
@@ -9833,6 +9842,7 @@ def _tool_relay_handler_factory(
     session_id: str | None = None,
     bridge_dir: Path | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
+    ask_only_calls: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -9848,6 +9858,8 @@ def _tool_relay_handler_factory(
         for each ``/hook/observe-tool`` payload, so the runner can record
         native file-mutating tool calls in the session's filesystem
         registry.
+    :param ask_only_calls: Whether to serve ``/tool/pi-ask``, whose calls take the
+        server's ask-only path through the runner's MCP proxy.
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
 
@@ -9871,8 +9883,9 @@ def _tool_relay_handler_factory(
 
             :returns: None.
             """
+            tool_paths = ("/tool", _PI_ASK_TOOL_PATH) if ask_only_calls else ("/tool",)
             if self.path not in (
-                "/tool",
+                *tool_paths,
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
                 "/hook/claude/memory-permission",
@@ -9961,7 +9974,12 @@ def _tool_relay_handler_factory(
             with mutation, selectors.DefaultSelector() as connection_monitor:
                 connection_monitor.register(self.connection, selectors.EVENT_READ)
                 result = _run_relay_tool(
-                    tool_executor, loop, name, arguments, keep_alive=keep_alive
+                    tool_executor,
+                    loop,
+                    name,
+                    arguments,
+                    keep_alive=keep_alive,
+                    ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
                 self.wfile.write(json.dumps(result).encode("utf-8") + b"\n")
@@ -10338,6 +10356,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    ask_only: bool = False,
 ) -> _JsonObject:
     """
     Execute one relay tool call on the harness event loop.
@@ -10348,6 +10367,8 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param ask_only: Send the call to the server's ask-only MCP path, which runs it
+        only after the Pi ``ask`` guard was checked.
     :returns: MCP tool-call response.
     """
     deadline = ToolCallDeadline(
@@ -10357,7 +10378,10 @@ def _run_relay_tool(
         deadline.cover(shell_timeout)
 
     async def execute() -> object:
-        with bind_tool_call_deadline(deadline):
+        with (
+            bind_tool_call_deadline(deadline),
+            ask_only_mcp_calls() if ask_only else contextlib.nullcontext(),
+        ):
             return await tool_executor(name, arguments)
 
     future = asyncio.run_coroutine_threadsafe(execute(), loop)

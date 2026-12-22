@@ -37,6 +37,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import { getCliServerUrl } from "@/lib/host";
+import { useFactoryRoleModes } from "@/lib/agentLabels";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
   factoryRuntimeConfigChanged,
@@ -145,6 +146,7 @@ export function ProjectSettingsDialog({
     pinnedAgentIds: [stored?.agent_id, launch?.agentId].filter((id): id is string => id != null),
   });
   const info = useServerInfo();
+  const roleModes = useFactoryRoleModes();
   // Sandbox is only a real default when the server can provision managed
   // sandbox hosts — mirror the composer's gate so we don't offer a target that
   // can only fail on create.
@@ -434,7 +436,9 @@ export function ProjectSettingsDialog({
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
   const supportsProjectModes =
     factoryEnabled && info !== "loading" && info.factory_project_permission_modes === true;
-  const permissionModes = supportsProjectModes ? identityPermissionModes(stored?.harness) : [];
+  const permissionModes = supportsProjectModes
+    ? identityPermissionModes(stored?.harness, roleModes)
+    : [];
   const modeUnavailable =
     permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
   const modeEdited = supportsProjectModes && permissionMode !== (stored?.permission_mode ?? NONE);
