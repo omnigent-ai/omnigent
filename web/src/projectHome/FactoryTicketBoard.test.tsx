@@ -1363,9 +1363,12 @@ describe("Expanded Factory ticket", () => {
 });
 
 describe("Factory project home gate", () => {
-  it.each([false, true])(
+  it.each([
+    [false, "?tab=rules", "Payments · Config"],
+    [true, "", "Payments · Board"],
+  ])(
     "waits for server capabilities before mounting a board (factory=%s)",
-    async (factory) => {
+    async (factory, search, loadingTitle) => {
       const recorded = serve({ owned: true, level: LEVEL_READ });
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       function Home({ loading }: { loading: boolean }) {
@@ -1379,7 +1382,7 @@ describe("Factory project home gate", () => {
                     : { ...FALLBACK_SERVER_INFO, features: { factory }, factory_available: factory }
                 }
               >
-                <MemoryRouter initialEntries={["/projects/Payments"]}>
+                <MemoryRouter initialEntries={[`/projects/Payments${search}`]}>
                   <Routes>
                     <Route
                       path="/projects/:projectName"
@@ -1399,6 +1402,8 @@ describe("Factory project home gate", () => {
       }
       const view = render(<Home loading />);
       expect(screen.getByLabelText("Loading project")).toBeInTheDocument();
+      // Until the settings load, the tab names the view the link asks for.
+      expect(document.title).toBe(loadingTitle);
       expect(screen.queryByTestId("sessions-board")).toBeNull();
       expect(recorded).toEqual([]);
       view.rerender(<Home loading={false} />);
@@ -2643,12 +2648,14 @@ describe("Factory project navigation", () => {
     const panel = await screen.findByTestId("factory-ticket-panel");
     const draft = await within(panel).findByRole("textbox", { name: "Comment" });
     fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
+    expect(document.title).toBe("Payments · Board");
     const beforeRules = recorded.length;
     fireEvent.click(projectViews().getByRole("link", { name: "Config" }));
     const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
     const sections = within(rules().getByRole("navigation", { name: "Config sections" }));
     const rulesSections = () => sections;
     expect(rules().getByRole("heading", { name: "Config" })).toBeVisible();
+    expect(document.title).toBe("Payments · Config");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(
@@ -9396,16 +9403,24 @@ describe("Factory board groups", () => {
 });
 
 describe("Factory board retained state", () => {
-  it("keeps a legacy own project instead of selecting a shared project with the same name", async () => {
+  it("keeps an own project instead of selecting a shared project with the same name", async () => {
     const recorded = serve({
       owned: false,
       level: LEVEL_READ,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
+      override: (_method, path) => {
+        if (path === "/v1/sessions/projects")
+          return [200, [{ id: "project-payments", name: "Payments" }]];
+        if (path === "/v1/sessions")
+          return [
+            200,
+            sessionRowsPage([wireListRow("owned-session", { project_id: "project-payments" })]),
+          ];
+        return undefined;
+      },
     });
     renderHome(true);
     expect(await screen.findByTestId("sessions-board")).toBeInTheDocument();
-    expect(factoryRequests(recorded)).toEqual([]);
+    expect(factoryRequests(recorded)).toEqual(["/v1/projects/project-payments/factory"]);
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
     expect(screen.getByTestId("project-floating-composer")).toBeInTheDocument();
   });

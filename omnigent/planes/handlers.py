@@ -26,6 +26,7 @@ from omnigent.planes.api import (
     PlaneError,
     RoleSessionRequest,
     SessionEventsRequest,
+    TicketActivityRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -256,6 +257,25 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(status, code, exc.message)
             except ValueError:
                 return _error(503, "retry", "Role session creation is unavailable")
+
+    @app.post("/internal/v1/projects/{project_id}/ticket-activity")
+    async def ticket_activity(project_id: str, body: TicketActivityRequest) -> Any:
+        # The project plane posts here, because board sockets are served by this plane.
+        with workspace_scope(body.workspace_id):
+            runtime = session_app.state.factory
+            # Unknown or closed projects, and a missing runtime, answer 409. A 404 from the
+            # middleware means the deployment has Factory off.
+            if runtime is None or not await asyncio.to_thread(
+                runtime.session_events_open, project_id
+            ):
+                return _error(409, "not_found", "Ticket activity project is unavailable")
+            await asyncio.to_thread(
+                runtime.ticket_activity_received,
+                body.workspace_id,
+                project_id,
+                body.ticket_ids,
+            )
+            return {}
 
     return app
 

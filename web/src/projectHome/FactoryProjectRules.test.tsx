@@ -1,4 +1,5 @@
-// Guards Rules navigation, settings writes, clipboard feedback and rendered mandate Markdown.
+// Guards Rules navigation, settings writes, clipboard feedback, rendered mandate Markdown
+// and Factory-only board reader choices.
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -198,7 +199,7 @@ it.each([
   expect(editBoardReaders([...readers], projectId, action, id)).toEqual(expected);
 });
 
-it("lets the owner pick a board reader by name and saves the full list", async () => {
+it("offers only Factory readers, marks saved plain readers and saves the full list", async () => {
   const writes = serveSettings(false);
   const { client } = renderRules(
     "rules_section=people",
@@ -208,10 +209,30 @@ it("lets the owner pick a board reader by name and saves the full list", async (
     },
     true,
   );
-  client.setQueryData(["projects"], [{ id: "new", name: "Design" }]);
+  client.setQueryData(
+    ["projects"],
+    [
+      { id: "new", name: "Design", factory_enabled: true },
+      { id: "plain", name: "Notes", factory_enabled: false },
+      { id: "old", name: "Old board", factory_enabled: false },
+      { id: projectId, name: "Current board", factory_enabled: true },
+      { id: "unconfirmed", name: "Unconfirmed board" },
+    ],
+  );
   fireEvent.click(await screen.findByRole("button", { name: "Edit board readers" }));
-  await pick("Add a project", "Design");
-  fireEvent.click(screen.getByRole("button", { name: "Remove old" }));
+  expect(screen.getAllByText(/not a Factory project, has no Lead/i)).toHaveLength(1);
+  fireEvent.pointerDown(screen.getByRole("combobox", { name: "Add a project" }), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  expect(await screen.findByRole("option", { name: "Design" })).toBeVisible();
+  // A project whose Factory status the server didn't report stays offered.
+  expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+    "Design",
+    "Unconfirmed board",
+  ]);
+  fireEvent.click(screen.getByRole("option", { name: "Design" }));
+  fireEvent.click(screen.getByRole("button", { name: "Remove Old board" }));
   fireEvent.click(screen.getByRole("button", { name: "Save board readers" }));
   await waitFor(() => expect(writes).toEqual([{ board_readers: ["unknown", "new"] }]));
 });

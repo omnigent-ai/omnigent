@@ -13377,6 +13377,12 @@
       "SessionProjectSummary": {
         "description": "A first-class project folder in `GET /v1/sessions/projects`.",
         "properties": {
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the project's config enables Factory.",
+            "title": "Factory Enabled",
+            "type": "boolean"
+          },
           "icon": {
             "anyOf": [
               {
@@ -14793,6 +14799,12 @@
             "default": true,
             "description": "`False` when the caller skipped usage aggregation with `include_usage=false`. Both usage fields are then unknown, not zero or this session's own-only spend. Display clients can load them with a separate `GET /v1/sessions/{id}` using `include_usage=true`, `include_items=false`, `include_liveness=false`, and `refresh_state=false`.",
             "title": "Usage Included",
+            "type": "boolean"
+          },
+          "waiting": {
+            "default": false,
+            "description": "`True` while the session's turn has ended but it waits on background work, such as sub-agents or workers it started. `status` still reads `\"running\"` then; clients that know this field treat the turn as finished, so the composer is free. `False` otherwise.",
+            "title": "Waiting",
             "type": "boolean"
           },
           "workspace": {

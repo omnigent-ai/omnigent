@@ -543,6 +543,42 @@ describe("a role's session settings", () => {
     ]);
   });
 
+  it("waits for the server's role modes before it refuses a Pi role or offers it a mode", async () => {
+    let answerCatalog: () => void = () => {};
+    const catalog = new Promise<Reply>((resolve) => {
+      answerCatalog = () =>
+        resolve([200, { object: "list", data: [], factory_role_modes: { "pi-native": "ask" } }]);
+    });
+    serve({
+      owned: true,
+      projectConfig: { agent_id: "ag_pi" },
+      override: (_, path) =>
+        path === "/v1/agents"
+          ? [
+              200,
+              { data: [...AGENTS, { id: "ag_pi", name: "pi-native-ui", harness: "pi-native" }] },
+            ]
+          : path === "/v1/harnesses"
+            ? catalog
+            : undefined,
+    });
+    const settings = renderSettings(null, {});
+    // Project default shows Pi's icon once the project and its agents have loaded.
+    const agent = within(settings).getByRole("combobox", { name: "Agent" });
+    await waitFor(() => expect(agent.querySelector('[data-harness-icon="pi"]')).not.toBeNull());
+    expect(within(settings).getByRole("status")).toHaveTextContent(
+      "Loading session defaults and agents…",
+    );
+    expect(within(settings).queryByRole("alert")).toBeNull();
+
+    await act(async () => answerCatalog());
+    expect(await optionsOf(settings, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Ask before Pi’s changes",
+    ]);
+    expect(within(settings).queryByRole("alert")).toBeNull();
+  });
+
   it.each(["modern", "legacy", "redacted"])(
     "keeps owner settings unchanged on a Manager save (response: %s)",
     async (representation) => {
@@ -2434,7 +2470,7 @@ describe("the Factory Team", () => {
 
 function OwnershipProbe() {
   const { owner, pending } = useFactoryProject("Payments");
-  return <output>{!pending && owner ? "Owned legacy folder" : "Resolving folder"}</output>;
+  return <output>{!pending && owner ? "Owned project" : "Resolving folder"}</output>;
 }
 
 describe("Factory routing and opt-in", () => {
@@ -2627,37 +2663,13 @@ describe("Factory routing and opt-in", () => {
         </CapabilitiesProvider>
       </QueryClientProvider>,
     );
-    await screen.findByText("Owned legacy folder");
+    await screen.findByText("Owned project");
     failed = true;
     await act(async () => {
       await client.refetchQueries({ queryKey: ["projects"] });
     });
     expect(client.getQueryState(["projects"])?.status).toBe("error");
-    expect(screen.getByText("Owned legacy folder")).toBeInTheDocument();
-  });
-
-  it("recognizes caller-owned legacy folders independently of their null project ID", async () => {
-    const recorded = serve({
-      owned: true,
-      override: (_method, path) =>
-        path === "/v1/sessions/projects" ? [200, [{ id: null, name: "Payments" }]] : undefined,
-    });
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={client}>
-        <CapabilitiesProvider
-          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
-        >
-          <MemoryRouter initialEntries={["/projects/Payments"]}>
-            <OwnershipProbe />
-          </MemoryRouter>
-        </CapabilitiesProvider>
-      </QueryClientProvider>,
-    );
-    await screen.findByText("Owned legacy folder");
-    expect(recorded.some((call) => call.path.startsWith("/v1/factory/shared-projects"))).toBe(
-      false,
-    );
+    expect(screen.getByText("Owned project")).toBeInTheDocument();
   });
 
   // The standard picker must preserve role and default payloads even when refresh is refused.

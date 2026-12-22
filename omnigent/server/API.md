@@ -458,6 +458,12 @@ Fields:
     show the session as waiting, with its composer free. Each entry has
     the same shape as a `background_tasks` entry. Omitted otherwise.
 
+  waiting (boolean, optional)
+    `true` while the session's turn has ended but it waits on background
+    work, such as sub-agents or workers it started. `status` still reads
+    `"running"` then; clients that know this field treat the turn as
+    finished, so the composer is free. `false` otherwise.
+
   created_at (integer, required)
     Unix timestamp (seconds) when the session was created.
 
