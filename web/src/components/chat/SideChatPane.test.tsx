@@ -4171,7 +4171,12 @@ describe("side-chat Factory question tray", () => {
   const tray = () => screen.queryByTestId("composer-factory-question-tray");
   const composerCard = () => document.querySelector("[data-composer-card]");
 
-  function renderLead({ factory = true, identity = "orchestrator", grid = false } = {}) {
+  function renderLead({
+    factory = true,
+    identity = "orchestrator",
+    grid = false,
+    fullSession = false,
+  } = {}) {
     mockSession.labels = identity ? { "omnigent.project_identity_id": identity } : {};
     const entry = conversationRegistry.acquire(childId);
     entry.setState({
@@ -4184,7 +4189,7 @@ describe("side-chat Factory question tray", () => {
         {grid ? (
           <SideChatPane childId={childId} fullSession gridComposer={{}} />
         ) : (
-          <SideChatPane childId={childId} />
+          <SideChatPane childId={childId} fullSession={fullSession} />
         )}
       </CapabilitiesProvider>,
     );
@@ -4267,6 +4272,26 @@ describe("side-chat Factory question tray", () => {
       entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
     );
     expect(input()).toHaveValue("The billing service");
+  });
+
+  it("gives a failed custom answer back, not the suggestion, when the question reopens", async () => {
+    useChatStore
+      .getState()
+      .updateSideChatComposer(childId, (current) => ({ ...current, text: "Only billing" }));
+    useChatStore.setState({ send: initialStoreState.send });
+    const post = vi
+      .spyOn(sessionsApi, "postEvent")
+      .mockRejectedValueOnce(new Error("Network down"));
+    renderLead({ fullSession: true });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    await waitFor(() => expect(tray()).toBeVisible());
+    expect(input()).toHaveValue("Only billing");
+    expect(suggestionNote()).toBeNull();
+    cleanup();
+    renderLead({ fullSession: true });
+    expect(input()).toHaveValue("Only billing");
+    expect(suggestionNote()).toBeNull();
   });
 
   it("doesn't pre-fill a grid cell, whose composer is the session's draft", () => {

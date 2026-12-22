@@ -1677,7 +1677,13 @@ function SideChatComposer({
     open: openQuestion,
     text: serializeReplyDraft({ quotes, text }),
     // A grid cell's composer is its session's draft, so a pre-fill there would save as one.
-    canFill: !gridCell && files.length === 0 && quotes.length === 0 && reviewComments.length === 0,
+    // A failed send's text, waiting to come back, goes back before any pre-fill.
+    canFill:
+      !gridCell &&
+      !failedSendDraft &&
+      files.length === 0 &&
+      quotes.length === 0 &&
+      reviewComments.length === 0,
     canAnswer: !pending,
     fill: setText,
     send: answerQuestion,

@@ -5015,6 +5015,8 @@ function ComposerImpl(
     canFill:
       !inputDisabled &&
       settledConversationId === conversationId &&
+      // A failed send's text, waiting to come back, goes back before any pre-fill.
+      failedSendDraft?.conversationId !== conversationId &&
       files.length === 0 &&
       draft.quotes.length === 0 &&
       !hasMentions &&

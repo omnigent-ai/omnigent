@@ -340,7 +340,7 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
   ...(await importOriginal<typeof GoalApiModule>()),
   getGoal: vi.fn(),
 }));
-import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, ErrorBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
@@ -10647,6 +10647,52 @@ describe("Composer Factory question tray", () => {
     expect(textarea()).toHaveValue(saved);
     expect(suggestionNote()).toBeNull();
     expect(getSessionDraft("conv_test")?.text).toBe(saved);
+  });
+
+  it("gives a failed custom answer back, not the suggestion, when the question reopens", () => {
+    setSessionDraft("conv_test", { text: "Only the billing jobs", files: [] });
+    const props = renderLead();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("Only the billing jobs", undefined);
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "Only the billing jobs" }] },
+        ],
+      }),
+    );
+    expect(textarea()).toHaveValue("");
+
+    // As the store fails a send: its notice reopens the question, and the text waits to go back.
+    const asked = blocks(message("r1", "assistant", asks(QUESTION)));
+    const notice: ErrorBlock = {
+      type: "error",
+      ctx: asked[0]!.ctx,
+      message: "Network down",
+      source: "client",
+      code: "",
+      unansweredSend: { stableId: "s1" },
+    };
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [],
+        blocks: [...asked, notice],
+        failedSendDraft: {
+          conversationId: "conv_test",
+          text: "Only the billing jobs",
+          files: [],
+          stableId: "s1",
+        },
+      }),
+    );
+    expect(tray()).toBeVisible();
+    expect(textarea()).toHaveValue("Only the billing jobs");
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft("conv_test")?.text).toBe("Only the billing jobs");
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("Only the billing jobs");
+    expect(suggestionNote()).toBeNull();
   });
 
   it("takes back an unedited suggestion once the question is answered", () => {
