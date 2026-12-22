@@ -198,18 +198,32 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
   return (await res.json()) as Project;
 }
 
-/**
- * Delete a project. Only the container is removed; member sessions are kept
- * (never cascade-deleted). Their `project_id` is left dangling server-side, but
- * the dual-read listing joins against the (now-absent) project, so they surface
- * as unfiled. Returns 404 if not found / not owned.
- */
-export async function deleteProject(id: string): Promise<void> {
-  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    retryRateLimited: true,
-  });
-  if (!res.ok) throw new Error(await readError(res));
+/** Delete the container, optionally archiving and unfiling its members first. */
+export async function deleteProject(
+  id: string,
+  { cleanupMembers = false }: { cleanupMembers?: boolean } = {},
+): Promise<void> {
+  const query = cleanupMembers ? "?cleanup_members=true" : "";
+  for (let request = 0; request < CLEANUP_REQUESTS_PER_CLICK; request++) {
+    // Each retry resumes the previous request's committed cleanup.
+    // oxlint-disable-next-line no-await-in-loop
+    const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}${query}`, {
+      method: "DELETE",
+      retryRateLimited: true,
+    });
+    if (res.ok) return;
+    // oxlint-disable-next-line no-await-in-loop
+    const error = await apiErrorFromResponse(res);
+    if (
+      cleanupMembers &&
+      error.status === 409 &&
+      error.code === "conflict" &&
+      error.errorFields.cleanup_code === "members_remaining" &&
+      request + 1 < CLEANUP_REQUESTS_PER_CLICK
+    )
+      continue;
+    throw error;
+  }
 }
 
 export interface TicketDeletionProgress {
@@ -253,8 +267,8 @@ export async function deleteProjectTickets(
   return progress;
 }
 
-// Each request removes up to 5,000 rows (25 batches of 200), so one click clears up to
-// 50,000 rows. Larger boards need another click.
+// Bound member and ticket cleanup requests per click. Ticket requests remove up to
+// 5,000 rows each, so one click clears at most 50,000 ticket rows.
 const CLEANUP_REQUESTS_PER_CLICK = 10;
 
 /** Clear tickets with bounded retries, including tickets spanning several batches. */

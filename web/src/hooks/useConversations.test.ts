@@ -5411,10 +5411,17 @@ describe("useDeleteProject", () => {
     });
   }
 
-  it.each([true, false, undefined])(
-    "archives and unfiles through the appropriate authority (factory_enabled=%s)",
-    async (factoryEnabled) => {
-      // Factory DELETE owns member cleanup; other projects retain client PATCHes.
+  it.each([
+    [true, undefined, 0],
+    [true, false, 0],
+    [true, true, 0],
+    [false, true, 0],
+    [false, undefined, 0],
+    [true, true, 1],
+  ] as const)(
+    "archives and unfiles through the advertised authority (factory_enabled=%s, cleanup=%s, conflicts=%s)",
+    async (factoryEnabled, deleteCleansUpMembers, cleanupConflicts) => {
+      // The cleanup capability is independent of the project's live Factory setting.
       fetchMock.mockResolvedValueOnce(
         mockResponse({
           data: [
@@ -5426,9 +5433,23 @@ describe("useDeleteProject", () => {
           has_more: false,
         }),
       );
-      if (!factoryEnabled) {
+      if (!deleteCleansUpMembers) {
         fetchMock.mockResolvedValueOnce(archivedConv("conv_a"));
         fetchMock.mockResolvedValueOnce(archivedConv("conv_b"));
+      }
+      for (let request = 0; request < cleanupConflicts; request++) {
+        fetchMock.mockResolvedValueOnce(
+          mockResponse(
+            {
+              error: {
+                code: "conflict",
+                cleanup_code: "members_remaining",
+                message: "Retry deletion.",
+              },
+            },
+            { ok: false, status: 409 },
+          ),
+        );
       }
       fetchMock.mockResolvedValueOnce(
         mockResponse({ id: "p_1", object: "project.deleted", deleted: true }),
@@ -5437,7 +5458,14 @@ describe("useDeleteProject", () => {
       const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
       queryClient.setQueryData(
         ["projects"],
-        [{ id: "p_1", name: "Sprint 42", factory_enabled: factoryEnabled }],
+        [
+          {
+            id: "p_1",
+            name: "Sprint 42",
+            factory_enabled: factoryEnabled,
+            delete_cleans_up_members: deleteCleansUpMembers,
+          },
+        ],
       );
       const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
       const wrapper = ({ children }: { children: ReactNode }) =>
@@ -5453,12 +5481,15 @@ describe("useDeleteProject", () => {
       expect(listUrl).toContain("include_archived=true");
       expect(listUrl).toContain("visibility=all");
 
-      // Only non-Factory clients archive and detach each member via PATCH.
-      const patches = (fetchMock.mock.calls.slice(1, -1) as [string, RequestInit][]).map(
-        ([url, init]) => ({ url, init }),
-      );
+      // Older servers retain the per-session archive and unfile flow.
+      const patches = (
+        fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH") as [
+          string,
+          RequestInit,
+        ][]
+      ).map(([url, init]) => ({ url, init }));
       expect(patches.map((p) => p.url).sort()).toEqual(
-        factoryEnabled ? [] : ["/v1/sessions/conv_a", "/v1/sessions/conv_b"],
+        deleteCleansUpMembers ? [] : ["/v1/sessions/conv_a", "/v1/sessions/conv_b"],
       );
       expect(result.current.data).toEqual({
         status: "deleted",
@@ -5476,8 +5507,13 @@ describe("useDeleteProject", () => {
 
       // Finally the first-class container is removed.
       const [delUrl, delInit] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
-      expect(delUrl).toBe("/v1/projects/p_1");
+      expect(delUrl).toBe(
+        deleteCleansUpMembers ? "/v1/projects/p_1?cleanup_members=true" : "/v1/projects/p_1",
+      );
       expect(delInit.method).toBe("DELETE");
+      const deletes = fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE");
+      expect(deletes).toHaveLength(1 + cleanupConflicts);
+      for (const [url] of deletes) expect(url).toBe(delUrl);
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["projects"] });

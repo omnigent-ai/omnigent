@@ -105,6 +105,7 @@ def test_shared_project_not_listed_as_recipients_own_project(db_uri: str) -> Non
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "delete_cleans_up_members": True,
         }
     ]
 

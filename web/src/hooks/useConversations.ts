@@ -2778,6 +2778,8 @@ export interface ProjectSummary {
   name: string;
   /** Whether the project's config enables Factory; absent from older servers. */
   factory_enabled?: boolean;
+  /** Whether DELETE supports explicitly requested member cleanup; absent on older servers. */
+  delete_cleans_up_members?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
@@ -3346,7 +3348,7 @@ export type DeleteProjectResult =
   | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /** Archive and unfile every member before deleting its project container.
- * Factory projects leave member cleanup to DELETE; others use per-session PATCHes.
+ * Servers advertising member cleanup handle it through DELETE; others use per-session PATCHes.
  * Running agents and Factory tickets require confirmation before any writes. */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
@@ -3372,15 +3374,14 @@ export function useDeleteProject() {
         return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
-      const factoryProject = queryClient
+      const serverCleansUpMembers = queryClient
         .getQueryData<ProjectSummary[]>(["projects"])
-        ?.some((project) => project.id === id && project.factory_enabled === true);
-      if (id !== null && factoryProject) {
+        ?.some((project) => project.id === id && project.delete_cleans_up_members === true);
+      if (serverCleansUpMembers) {
         if (deleteTickets && preview?.remaining !== "unknown") {
           await clearProjectTickets(id, onTicketProgress);
         }
-        // Factory membership can only be removed by the authorized DELETE.
-        await apiDeleteProject(id);
+        await apiDeleteProject(id, { cleanupMembers: true });
         for (const member of members) markConversationSeen(member.id, member.updated_at);
         return { status: "deleted", succeeded: ids, failed: [] };
       }

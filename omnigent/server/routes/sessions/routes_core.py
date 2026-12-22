@@ -3622,6 +3622,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=project_uses_factory(proj),
+                            delete_cleans_up_members=True,
                         )
                     )
             from omnigent.stores.project_store import apply_project_order

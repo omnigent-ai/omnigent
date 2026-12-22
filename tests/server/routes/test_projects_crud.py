@@ -404,12 +404,29 @@ async def test_patch_empty_config_clears_it(project_client: httpx.AsyncClient) -
     assert resp.json()["config"] == {}
 
 
-async def test_delete_project(project_client: httpx.AsyncClient) -> None:
-    """DELETE removes the project; a second delete 404s."""
-    created = (await project_client.post("/v1/projects", json={"name": "Doomed"})).json()
-    resp = await project_client.delete(f"/v1/projects/{created['id']}")
-    assert resp.status_code == 200
+@pytest.mark.parametrize(
+    "cleanup_members", [False, True], ids=["legacy-delete", "cleanup-requested"]
+)
+async def test_delete_project(
+    project_client: httpx.AsyncClient, db_uri: str, cleanup_members: bool
+) -> None:
+    """Ordinary DELETE preserves main's members unless cleanup is explicitly requested."""
+    created = (await project_client.post("/v1/projects", json={"name": "Disposable"})).json()
+    sessions = SqlAlchemyConversationStore(db_uri)
+    member = sessions.create_conversation(
+        project_id=created["id"], labels={"omni_project": "Disposable"}
+    )
+    resp = await project_client.delete(
+        f"/v1/projects/{created['id']}",
+        params={"cleanup_members": "true"} if cleanup_members else None,
+    )
+    assert resp.status_code == 200, resp.text
     assert resp.json()["deleted"] is True
+    kept = sessions.get_conversation(member.id)
+    assert kept is not None
+    assert kept.archived is cleanup_members
+    assert kept.project_id == (None if cleanup_members else created["id"])
+    assert kept.labels.get("omni_project") == (None if cleanup_members else "Disposable")
 
     second_delete = await project_client.delete(f"/v1/projects/{created['id']}")
     assert second_delete.status_code == 404
@@ -437,13 +454,21 @@ async def test_session_projects_ignores_retired_labels(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": both["id"], "name": "Both", "icon": None, "muted": False, "factory_enabled": False},
+        {
+            "id": both["id"],
+            "name": "Both",
+            "icon": None,
+            "muted": False,
+            "factory_enabled": False,
+            "delete_cleans_up_members": True,
+        },
         {
             "id": empty["id"],
             "name": "Empty FC",
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "delete_cleans_up_members": True,
         },
     ]
 
@@ -473,13 +498,21 @@ async def test_session_projects_surfaces_config_icon(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": fire["id"], "name": "Fire", "icon": "🔥", "muted": False, "factory_enabled": False},
+        {
+            "id": fire["id"],
+            "name": "Fire",
+            "icon": "🔥",
+            "muted": False,
+            "factory_enabled": False,
+            "delete_cleans_up_members": True,
+        },
         {
             "id": plain["id"],
             "name": "Plain",
             "icon": None,
             "muted": False,
             "factory_enabled": False,
+            "delete_cleans_up_members": True,
         },
     ]
 
@@ -499,8 +532,22 @@ async def test_session_projects_surfaces_config_muted(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": muted["id"], "name": "A", "icon": None, "muted": True, "factory_enabled": False},
-        {"id": truthy["id"], "name": "B", "icon": None, "muted": False, "factory_enabled": False},
+        {
+            "id": muted["id"],
+            "name": "A",
+            "icon": None,
+            "muted": True,
+            "factory_enabled": False,
+            "delete_cleans_up_members": True,
+        },
+        {
+            "id": truthy["id"],
+            "name": "B",
+            "icon": None,
+            "muted": False,
+            "factory_enabled": False,
+            "delete_cleans_up_members": True,
+        },
     ]
 
 

@@ -13,6 +13,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from omnigent.db.db_models import SqlConversationMetadata
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
@@ -29,6 +30,10 @@ from omnigent.server.auth import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
+from omnigent.server.routes.projects import (
+    _PROJECT_DELETE_PAGE_SIZE,
+    _PROJECT_DELETE_PAGES_PER_REQUEST,
+)
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -509,12 +514,37 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "project_owner", [True, False], ids=["project-owner", "session-owner-project-manager"]
+    ("project_owner", "cleanup_members", "cleanup_case"),
+    [
+        (True, False, "normal"),
+        (False, True, "normal"),
+        (True, True, "normal"),
+        (True, True, "capped"),
+        (True, True, "split-family"),
+    ],
+    ids=[
+        "project-owner",
+        "session-owner-project-manager",
+        "factory-off-explicit-cleanup",
+        "bounded-cleanup-retry",
+        "split-family-repair",
+    ],
 )
 async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
-    runtime_init: None, db_uri: str, tmp_path: Path, project_owner: bool
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    project_owner: bool,
+    cleanup_members: bool,
+    cleanup_case: str,
 ) -> None:
-    app, _ = _app(db_uri, tmp_path, "factory")
+    enabled_users = {ALICE, BOB}
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
     sessions = SqlAlchemyConversationStore(db_uri)
     projects = SqlAlchemyProjectStore(db_uri)
     try:
@@ -538,6 +568,9 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
             assert sessions.get_conversation(session_id) == before
 
             if project_owner:
+                summaries = (await client.get("/v1/sessions/projects", headers=headers)).json()
+                assert summaries[0]["factory_enabled"] is True
+                assert summaries[0]["delete_cleans_up_members"] is True
                 members = await client.get("/v1/sessions?project=Board", headers=headers)
                 assert members.status_code == 200, members.text
                 assert [row["id"] for row in members.json()["data"]] == [session_id]
@@ -554,7 +587,11 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
             assert "Sessions cannot move" in archived.text
             assert sessions.get_conversation(session_id) == before
             if not project_owner:
-                refused = await client.delete(f"/v1/projects/{project_id}", headers=headers)
+                refused = await client.delete(
+                    f"/v1/projects/{project_id}",
+                    params={"cleanup_members": "true"},
+                    headers=headers,
+                )
                 assert refused.status_code == 404, refused.text
                 assert projects.get(project_id, user_id=ALICE) is not None
                 return
@@ -562,9 +599,18 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
             # a side chat and an already archived member. Project ownership
             # authorizes cleanup even without individual session grants.
             member_ids = [session_id]
-            for index in range(130):
+            if cleanup_case == "capped":
+                additional_members = (
+                    _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST + 1
+                )
+            elif cleanup_case == "split-family":
+                additional_members = 1
+            else:
+                additional_members = 130
+            for index in range(additional_members):
                 member = sessions.create_conversation(
                     agent_id=AGENT_ID,
+                    conversation_id=f"{index + 1:032x}" if cleanup_case == "capped" else None,
                     project_id=project_id,
                     parent_conversation_id=session_id if index == 1 else None,
                     side_chat_parent_id=session_id if index == 2 else None,
@@ -573,10 +619,84 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
                 member_ids.append(member.id)
                 if index == 3:
                     sessions.update_conversation(member.id, archived=True)
+            if cleanup_case == "capped":
+                # The family's root falls outside the page containing its peer.
+                assert session_id > max(member_ids[1:])
             sessions.add_new_sibling(session_id, member_ids[1], user_id=ALICE, move_existing=True)
             sessions.update_conversation(session_id, archived=True)
+            if cleanup_case == "split-family":
+                other = await client.post("/v1/projects", json={"name": "Other"}, headers=headers)
+                assert other.status_code == 200, other.text
+                other_id = other.json()["id"]
+                # Simulate legacy metadata that split a family across projects.
+                with get_or_create_engine(db_uri).begin() as connection:
+                    connection.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == member_ids[1])
+                        .values(project_id=other_id)
+                    )
+                family_before = {sid: sessions.get_conversation(sid) for sid in member_ids}
+                refused = await client.delete(
+                    f"/v1/projects/{project_id}",
+                    params={"cleanup_members": "true"},
+                    headers=headers,
+                )
+                assert refused.status_code == 409, refused.text
+                assert refused.json()["error"]["code"] == "conflict"
+                assert "cleanup_code" not in refused.json()["error"]
+                assert {sid: sessions.get_conversation(sid) for sid in member_ids} == family_before
+                assert projects.get(project_id, user_id=ALICE) is not None
+                disabled = await client.post(
+                    f"/v1/projects/{project_id}/tickets:delete-all", headers=headers
+                )
+                assert disabled.status_code == 200, disabled.text
+                assert disabled.json()["remaining"] == 0
+                project = projects.get(project_id, user_id=ALICE)
+                assert project is not None and project.config["factory"]["enabled"] is False
+                SqlAlchemyPermissionStore(db_uri).grant(ALICE, member_ids[1], LEVEL_OWNER)
+                repaired = await client.patch(
+                    f"/v1/sessions/{member_ids[1]}",
+                    json={"project_id": project_id},
+                    headers=headers,
+                )
+                assert repaired.status_code == 200, repaired.text
+                assert {m.project_id for m in sessions.get_session_family(session_id)} == {
+                    project_id
+                }
+                assert projects.get(other_id, user_id=ALICE) is not None
+            elif cleanup_members:
+                enabled_users.clear()
             with _statements(db_uri) as statements:
-                deleted = await client.delete(f"/v1/projects/{project_id}", headers=headers)
+                deleted = await client.delete(
+                    f"/v1/projects/{project_id}",
+                    params={"cleanup_members": "true"} if cleanup_members else None,
+                    headers=headers,
+                )
+                if cleanup_case == "capped":
+                    assert deleted.status_code == 409, deleted.text
+                    error = deleted.json()["error"]
+                    assert (
+                        error["code"] == "conflict"
+                        and error["cleanup_code"] == "members_remaining"
+                    )
+                    assert error["retryable"] is True and "retry" in error["message"]
+                    assert projects.get(project_id, user_id=ALICE) is not None
+                    completed = [
+                        sid
+                        for sid in member_ids
+                        if sessions.get_conversation(sid).project_id is None
+                    ]
+                    assert (
+                        0
+                        < len(completed)
+                        <= _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST
+                    )
+                    assert len(completed) < len(member_ids)
+                    deleted = await client.delete(
+                        f"/v1/projects/{project_id}",
+                        params={"cleanup_members": "true"},
+                        headers=headers,
+                    )
             assert deleted.status_code == 200, deleted.text
             pages = [
                 sql
@@ -598,7 +718,12 @@ async def test_archiving_and_unfiling_for_deletion_requires_project_ownership(
                 kept = sessions.get_conversation(member_id)
                 assert kept is not None and kept.archived and kept.project_id is None
                 assert "omni_project" not in kept.labels
-            assert len(pages) == 3 and all("LIMIT" in sql.upper() for sql in pages), pages
+            expected_pages = 2 if cleanup_case == "split-family" else 3
+            if cleanup_case == "capped":
+                assert len(pages) >= 4, pages
+            else:
+                assert len(pages) == expected_pages, pages
+            assert all("LIMIT" in sql.upper() for sql in pages), pages
     finally:
         app.state.factory.close()
 

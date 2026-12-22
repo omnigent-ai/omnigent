@@ -13415,6 +13415,12 @@
       "SessionProjectSummary": {
         "description": "A first-class project folder in `GET /v1/sessions/projects`.",
         "properties": {
+          "delete_cleans_up_members": {
+            "default": false,
+            "description": "Whether DELETE supports requested member cleanup.",
+            "title": "Delete Cleans Up Members",
+            "type": "boolean"
+          },
           "factory_enabled": {
             "default": false,
             "description": "Whether the project's config enables Factory.",
@@ -23203,7 +23209,7 @@
     },
     "/v1/projects/{project_id}": {
       "delete": {
-        "description": "Delete one of the caller's projects.\n\nMember sessions are not deleted; they are left for the caller to\nunfile (clearing their `project_id`). Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
+        "description": "Delete one of the caller's projects.\n\nMembers are archived and unfiled when requested or when Factory is active;\nother requests leave that step to the caller. Factory tickets must first be\nexplicitly removed through POST `/projects/{project_id}/tickets:delete-all`\nuntil its `remaining` count is zero; this DELETE never removes tickets.\nMember cleanup handles at most 256 sessions per request; retry DELETE\nwhen its cleanup conflict reports that members remain.\n\n**Returns:** `{\"id\": ..., \"object\": \"project.deleted\", \"deleted\": True}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned by the caller; 409 if tickets remain or another bounded share-cleanup batch requires retrying DELETE.",
         "operationId": "delete_project_v1_projects__project_id__delete",
         "parameters": [
           {
@@ -23214,6 +23220,18 @@
             "schema": {
               "title": "Project Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Archive and unfile member sessions before deleting the project.",
+            "in": "query",
+            "name": "cleanup_members",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Archive and unfile member sessions before deleting the project.",
+              "title": "Cleanup Members",
+              "type": "boolean"
             }
           }
         ],

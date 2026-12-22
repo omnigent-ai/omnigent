@@ -197,18 +197,44 @@ describe("renameProject", () => {
 });
 
 describe("deleteProject", () => {
-  it("DELETEs /v1/projects/{id}", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
-    await deleteProject("p_1");
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/projects/p_1");
-    expect(init.method).toBe("DELETE");
-  });
+  it.each([undefined, false, true])(
+    "DELETE requests member cleanup only when asked (%s)",
+    async (cleanupMembers) => {
+      fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
+      await deleteProject("p_1", cleanupMembers === undefined ? undefined : { cleanupMembers });
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe(
+        cleanupMembers ? "/v1/projects/p_1?cleanup_members=true" : "/v1/projects/p_1",
+      );
+      expect(init.method).toBe("DELETE");
+    },
+  );
 
-  it("throws on non-2xx", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
-    await expect(deleteProject("missing")).rejects.toThrow();
-  });
+  it.each([
+    [404, "not_found", undefined, true, 1],
+    [409, "conflict", undefined, true, 1],
+    [409, "conflict", "members_remaining", false, 1],
+    [500, "conflict", "members_remaining", true, 1],
+    [409, "conflict", "members_remaining", true, 10],
+  ] as const)(
+    "surfaces failures after bounded cleanup retries (%s, %s, %s, cleanup=%s)",
+    async (status, code, cleanupCode, cleanupMembers, requests) => {
+      fetchMock.mockResolvedValue(
+        mockResponse(
+          {
+            error: { code, cleanup_code: cleanupCode, message: "Retry deletion." },
+          },
+          { ok: false, status },
+        ),
+      );
+      await expect(deleteProject("p_1", { cleanupMembers })).rejects.toMatchObject({
+        status,
+        code,
+        message: "Retry deletion.",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(requests);
+    },
+  );
 });
 
 describe("ticket cleanup", () => {

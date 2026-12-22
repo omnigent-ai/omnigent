@@ -6827,6 +6827,7 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param delete_cleans_up_members: Whether DELETE supports requested member cleanup.
     """
 
     id: str
@@ -6834,6 +6835,7 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    delete_cleans_up_members: bool = False
 
 
 class CreateProjectRequest(BaseModel):
