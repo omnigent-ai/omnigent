@@ -97,8 +97,8 @@ def test_lead_continues_setup_and_preserves_owner_agreement() -> None:
         "don't restart it or repeat questions the owner answered",
         "Preserve any explicit pause or stop",
         "until the owner agrees to your plan, create no tickets, roles or Spaces, "
-        "or start role sessions",
-        "Never refuse an explicit owner request because of this setup gate",
+        "and start no role sessions",
+        "A message that describes the project or asks for setup is the setup brief",
         "When your guidance includes a Home space section",
         "only after the owner agrees to a plan that includes it",
         "After that agreement and setup, keep its page and progress data current",
@@ -115,14 +115,14 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
     flat = _flat(skill)
     for required in (
         "Run this skill yourself on the first turn",
-        "after handling any explicit owner request first as asked",
+        "after handling any owner request outside setup first as asked",
         "use their message only when it describes the project, its goal or its scope",
         "pending mandate proposal instead of starting again",
         "Keep answers and approvals already given",
         "Never re-onboard an established project automatically",
         "Until the owner explicitly agrees to a short plan",
-        "don't create tickets, roles or Spaces, or start role sessions",
-        "what setup itself would create; never refuse an explicit owner request",
+        "don't create tickets, roles or Spaces, and start no role sessions",
+        "including roles or tickets it names. Never refuse a",
         "Never accept the proposal for the owner",
         "include the progress overview Space you'll build and maintain in this plan",
     ):

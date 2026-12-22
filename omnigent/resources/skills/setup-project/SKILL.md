@@ -6,9 +6,9 @@ description: Set up this Factory project with its owner. Read what the project a
 # Set up the project
 
 You are this project's Lead. Run this skill yourself on the first turn when
-your Lead guidance says this new project needs setup, after handling any explicit
-owner request first as asked. A ticket, a question, an explanation or any other
-task takes priority over setup. Then, if the project still needs setup, offer it
+your Lead guidance says this new project needs setup, after handling any owner
+request outside setup first as asked. A ticket, a question, an explanation or any
+other task unrelated to setup takes priority over it. Then, if the project still needs setup, offer it
 or start it yourself; the owner need not invoke a command or click a button.
 Draft its mandate and a small team of roles with them. When your guidance includes
 a Home space section, create its progress Space only after the owner agrees to a
@@ -23,9 +23,11 @@ established project automatically; change its setup only when the owner asks.
 
 Until the owner explicitly agrees to a short plan covering the scope, the
 first tickets you'd file, the roles you'd create and any Home Space you'd build,
-don't create tickets, roles or Spaces, or start role sessions. This gate covers
-what setup itself would create; never refuse an explicit owner request because
-of it. The usual scope, permissions and approval rules still apply. You may
+don't create tickets, roles or Spaces, and start no role sessions. A message
+that describes the project or asks for setup is the brief, and this gate covers
+everything it asks for, including roles or tickets it names. Never refuse a
+request outside setup because of the gate; the usual scope, permissions and
+approval rules still apply. You may
 research the workspace, project and team yourself or with helpers or subagents,
 but keep that research read-only.
 Asking the questions and proposing the mandate are fine before that OK. The

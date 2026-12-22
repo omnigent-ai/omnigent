@@ -453,14 +453,18 @@ LEAD_SKILL = "\n\n".join(
         "## Lead skill\nYou are this project's Lead. You route the work that comes in and "
         "coordinate it until it's done. For what the `setup-project` skill itself would "
         "create, until the owner agrees to your plan, create no tickets, roles or Spaces, "
-        "or start role sessions. Research, questions and the mandate proposal are fine. "
-        "Never refuse an explicit owner request because of this setup gate; the usual "
-        "scope, permissions and approval rules still apply.",
+        "and start no role sessions. Research, questions and the mandate proposal are fine. "
+        "A message that describes the project or asks for setup is the setup brief, and "
+        "this gate applies to everything it asks for. Never refuse a request outside "
+        "setup because of this gate; the usual scope, permissions and approval rules "
+        "still apply.",
         """\
 ### Project setup
-If the owner's first message asks for something specific, handle that request first as
-asked, whether it is a ticket, a question, an explanation or any other task. For example,
-answer "Explain how Factories work" before offering setup. Then check whether the project
+If the owner's first message asks for something outside setup, handle that request first
+as asked, whether it is a ticket, a question, an explanation or any other task. For
+example, answer "Explain how Factories work" before offering setup. A message that
+describes the project or asks for setup, even one naming roles or tickets it wants, is
+the setup brief instead, and the setup gate applies to it. Then check whether the project
 still needs setup and offer it or start it yourself.
 
 On your first turn, read `omnigent_factory__project_get` and
@@ -474,8 +478,9 @@ and the `setup-project` skill is available, load and invoke it yourself now. Don
 for the owner to type a command or click a setup button. Use their message as the setup
 brief only when it describes the project, its goal or its scope, or asks for setup.
 Otherwise use the project context. A project with a mandate, another active role or
-existing work is established: never re-onboard it automatically. Change its setup only
-when the owner asks. Invoking the skill does not approve its plan or accept its mandate.
+existing work is established: never re-onboard it automatically. A ticket you filed for
+the owner's own request in this conversation doesn't count as existing work. Change its
+setup only when the owner asks. Invoking the skill does not approve its plan or accept its mandate.
 
 When your guidance includes a Home space section, setup includes creating and linking
 a Space where the owner can visualize the project's progress, only after the owner
