@@ -17,11 +17,17 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from omnigent.policies.builtins.safety import ask_on_os_tools, block_skills
+from omnigent.policies.builtins.safety import (
+    ask_before_pi_bridged_changes,
+    ask_before_pi_changes,
+    ask_on_os_tools,
+    block_skills,
+)
 from omnigent.policies.schema import PolicyEvent
 from tests.policies.builtins.helpers import tool_call_event as tc
 
@@ -144,6 +150,88 @@ def test_ask_on_os_tools_asks_for_pi_native_tools(
     assert result["result"] == "ASK"
     assert tool in result["reason"]
     assert expected_preview in result["reason"]
+
+
+# ── Pi's ask-mode guards ─────────────────────────────────────────────────────
+
+# Longer than a card quotes: it shows the first and last 500 characters.
+_OVERSIZED_ARGUMENT = "a" * 600 + "b" * 5000 + "c" * 600
+_OVERSIZED_ARGUMENT_SHOWN = "a" * 500 + "..." + "c" * 500
+
+
+@pytest.mark.parametrize(
+    ("guard", "tool", "args", "reason"),
+    [
+        # Every shell command asks, a read-only one too, like Claude Code's default mode.
+        (ask_before_pi_changes, "bash", {"command": "ls"}, "Pi wants to run bash('ls'). Approve?"),
+        (ask_before_pi_changes, "web_fetch", {}, "Pi wants to run web_fetch(''). Approve?"),
+        # A huge or malformed argument is cut or named by its type before the card quotes it.
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": _OVERSIZED_ARGUMENT},
+            f"Pi wants to run bash('{_OVERSIZED_ARGUMENT_SHOWN}'). Approve?",
+        ),
+        (
+            ask_before_pi_changes,
+            "bash",
+            {"command": {"script": ["x"] * 10_000}},
+            "Pi wants to run bash('<dict>'). Approve?",
+        ),
+        (ask_before_pi_changes, "read", {"path": "."}, None),
+        (ask_before_pi_changes, "manage_todo_list", {}, None),
+        (
+            ask_before_pi_bridged_changes,
+            "_omnigent_factory__project_ticket_file",
+            {"project_id": "p2", "title": "Fix"},
+            "Pi wants to file a ticket on another board, project 'p2'. Approve?",
+        ),
+        # Terminal commands ask like Pi's own bash, with the OS-tool card's preview.
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "Pi wants to run sys_terminal_launch('bash/s1'). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": "make"},
+            "Pi wants to run sys_terminal_send(\"bash/s1 text='make' keys='Enter'\"). Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_terminal_send",
+            {"terminal": "bash", "session": "s1", "text": _OVERSIZED_ARGUMENT},
+            "Pi wants to run sys_terminal_send("
+            f"\"bash/s1 text='{_OVERSIZED_ARGUMENT_SHOWN}' keys='Enter'\"). Approve?",
+        ),
+        # A new session doesn't take Pi's mode, so it would run unasked.
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {"agent_id": "pi"},
+            "Pi wants to start a session of 'pi'. Approve?",
+        ),
+        (
+            ask_before_pi_bridged_changes,
+            "sys_session_create",
+            {},
+            "Pi wants to start a session of the default agent. Approve?",
+        ),
+        # Board work, a foreign read and a terminal read follow Omnigent policy only, and
+        # a watcher gets the scheduled-task review alone.
+        (ask_before_pi_bridged_changes, "_omnigent_factory__ticket_comment", {}, None),
+        (ask_before_pi_bridged_changes, "_omnigent_factory__project_board_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_terminal_read", {}, None),
+        (ask_before_pi_bridged_changes, "sys_watch_set", {"command": "git status"}, None),
+    ],
+)
+def test_pi_ask_guards_ask_before_changes_and_let_the_rest_follow_policy(
+    guard: Callable[[PolicyEvent], object], tool: str, args: dict[str, str], reason: str | None
+) -> None:
+    expected = {"result": "ASK", "reason": reason} if reason else {"result": "ALLOW"}
+    assert guard(tc(tool, args)) == expected
 
 
 # ── ask_on_os_tools: Goose native tools (developer__ namespace) ───────────────
@@ -709,12 +797,68 @@ def test_ask_on_scheduled_task_change_asks_for_create_with_preview(data_name: st
     assert "Task permission setting: agent default (no task override)" in result["reason"]
 
 
-def _reminder_review(arguments: dict[str, object]):
+_DEFAULT_PROJECT_LINE = (
+    "Project: Omnigent Automation (default if the server supports automation projects;"
+    " ask the agent for another project or none)"
+)
+
+
+@pytest.mark.parametrize(
+    ("extra", "names_default"),
+    [
+        ({}, True),
+        ({"session_mode": "continue"}, True),
+        ({"project_name": "Triage"}, False),
+        ({"project_id": "proj_1"}, False),
+        ({"project_id": None}, False),
+        ({"session_mode": "continue", "session_id": "conv_1"}, False),
+        ({"session_id": None}, True),
+    ],
+    ids=[
+        "no-project",
+        "continue-new",
+        "by-name",
+        "by-id",
+        "opted-out",
+        "continues-a-session",
+        "null-session-id",
+    ],
+)
+def test_create_approval_names_the_default_project(
+    extra: dict[str, object], names_default: bool
+) -> None:
+    """The person approving sees where runs go when the agent names no project."""
     from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
 
-    return ask_on_scheduled_task_change(
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                    **extra,
+                },
+            },
+        }
+    )
+    assert result["result"] == "ASK"
+    assert (_DEFAULT_PROJECT_LINE in result["reason"].splitlines()) is names_default
+
+
+def _reminder_review(arguments: dict[str, object], policy: str = "ask_on_scheduled_task_change"):
+    from omnigent.policies.builtins import safety
+
+    return getattr(safety, policy)(
         {"type": "tool_call", "target": "sys_reminder_set", "data": {"arguments": arguments}}
     )
+
+
+# The review, and the check that replaces it where the session's mode doesn't ask.
+_REMINDER_POLICIES = ["ask_on_scheduled_task_change", "check_scheduled_task_change"]
 
 
 def _resolved_minute(local: datetime) -> str:
@@ -762,6 +906,18 @@ def test_reminder_approval_quotes_every_line_of_the_message() -> None:
     assert closing == "Approve?"
 
 
+def test_reminder_approval_shows_the_normalized_title() -> None:
+    """The approver sees the headline the reminder will carry, not the raw argument."""
+    result = _reminder_review(
+        {"message": "Check CI.", "title": "  Check   CI\non PR #12 ", "delay_seconds": 1800}
+    )
+    assert result["result"] == "ASK"
+    assert "Title: Check CI on PR #12\n" in result["reason"]
+    # No title, no line: the reason stays exactly as before.
+    plain = _reminder_review({"message": "Check CI.", "delay_seconds": 1800})
+    assert "Title:" not in plain["reason"]
+
+
 def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> None:
     """Padding or a long fraction can't push the time or its offset out of view."""
     local, shown = _nine_am_pacific_two_days_out()
@@ -779,16 +935,48 @@ def test_reminder_approval_shows_the_resolved_time_whatever_the_raw_text() -> No
     assert shown not in other["reason"]
 
 
-def test_reminder_approval_denies_a_time_the_tool_would_reject() -> None:
+def test_the_native_review_runs_a_valid_reminder_and_still_asks_for_a_scheduled_task() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change_except_reminders
+
+    policy = "ask_on_scheduled_task_change_except_reminders"
+    local, _ = _nine_am_pacific_two_days_out()
+    for timing in ({"delay_seconds": 2700}, {"at": local.isoformat()}):
+        assert _reminder_review({"message": "Check CI.", **timing}, policy) == {"result": "ALLOW"}
+    # The same validation still refuses a malformed reminder.
+    missing = _reminder_review({"message": None, "delay_seconds": 2700}, policy)
+    assert missing["result"] == "DENY" and "reminder message" in missing["reason"]
+    late = _reminder_review({"message": "ping", "at": "tomorrow"}, policy)
+    assert late["result"] == "DENY" and "not an ISO-8601" in late["reason"]
+    create = ask_on_scheduled_task_change_except_reminders(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_create",
+            "data": {
+                "arguments": {
+                    "name": "nightly triage",
+                    "prompt": "Triage new issues.",
+                    "permission_mode": None,
+                    "rrule": "FREQ=DAILY;BYHOUR=9",
+                },
+            },
+        }
+    )
+    assert create["result"] == "ASK"
+    assert "nightly triage" in create["reason"]
+
+
+@pytest.mark.parametrize("policy", _REMINDER_POLICIES)
+def test_reminder_approval_denies_a_time_the_tool_would_reject(policy: str) -> None:
     # The resolver's own tests cover each invalid time; one shows the policy denies.
-    result = _reminder_review({"message": "ping", "at": "tomorrow"})
+    result = _reminder_review({"message": "ping", "at": "tomorrow"}, policy)
     assert result["result"] == "DENY"
     assert "not an ISO-8601" in result["reason"]
 
 
+@pytest.mark.parametrize("policy", _REMINDER_POLICIES)
 @pytest.mark.parametrize("message", [None, "", "   ", 5])
-def test_ask_on_scheduled_task_change_denies_a_reminder_without_message(message) -> None:
-    result = _reminder_review({"message": message, "delay_seconds": 60})
+def test_ask_on_scheduled_task_change_denies_a_reminder_without_message(message, policy) -> None:
+    result = _reminder_review({"message": message, "delay_seconds": 60}, policy)
     assert result["result"] == "DENY"
     assert "reminder message" in result["reason"]
 
@@ -844,6 +1032,10 @@ def test_ask_on_scheduled_task_change_keeps_full_prompt_and_settings_visible() -
                     "project_name": "Nightly triage",
                     "permission_mode": "bypassPermissions",
                     "max_cost_usd": 2.5,
+                    "max_retries": 3,
+                    "overlap_mode": "skip",
+                    # Unknown arguments, more than the room the prompt leaves for them.
+                    **{f"extra_{index}": "e" * 70 for index in range(5)},
                 },
             },
         }
@@ -860,6 +1052,8 @@ def test_ask_on_scheduled_task_change_keeps_full_prompt_and_settings_visible() -
         "project_name=Nightly triage",
         "permission_mode=bypassPermissions",
         "max_cost_usd=2.5",
+        "max_retries=3",
+        "overlap_mode=skip",
     ):
         assert setting in reason, reason
     assert prompt in reason
@@ -867,6 +1061,243 @@ def test_ask_on_scheduled_task_change_keeps_full_prompt_and_settings_visible() -
         "Task permission setting: bypassPermissions "
         "(skips approval prompts, so unattended runs act without asking)"
     ) in reason.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {
+                "name": "nightly triage",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                "agent_id": "ag_1",
+            },
+        ),
+        ("sys_scheduled_task_update", {"scheduled_task_id": "st_1", "prompt": "Summarize."}),
+    ],
+    ids=["create", "update"],
+)
+def test_ask_on_scheduled_task_change_shows_the_saved_workflow_it_runs(
+    tool: str, arguments: dict[str, object]
+) -> None:
+    """The approval names the saved workflow the task will run, with its details in full."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    details = "Only the upload tests. " * 20
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": tool,
+            "data": {
+                "name": tool,
+                "arguments": {
+                    **arguments,
+                    "permission_mode": None,
+                    "workflow_id": "0123456789abcdef0123456789abcdef",
+                    "workflow_details": details,
+                },
+            },
+        }
+    )
+    reason = result["reason"]
+    assert result["result"] == "ASK", reason
+    assert "workflow_id=0123456789abcdef0123456789abcdef" in reason
+    instructions = reason.split("Full automation instructions:\n", 1)[1]
+    assert instructions.startswith("Runs the saved workflow 0123456789abcdef0123456789abcdef")
+    assert details in instructions
+    assert "workflow_details=" not in reason
+
+
+@pytest.mark.parametrize(
+    "workflow_id",
+    ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"],
+    ids=["unchanged-workflow", "another-workflow"],
+)
+def test_an_update_that_keeps_a_workflows_specifics_shows_them(workflow_id: str) -> None:
+    """Left out of the update, the current prompt's specifics stay in effect, so they show."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    saved = (
+        '/workflow Run the saved workflow "Triage" (ID 0123456789abcdef0123456789abcdef).'
+        "\n\nOnly the upload tests"
+    )
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_update",
+            "data": {
+                "name": "sys_scheduled_task_update",
+                "arguments": {
+                    "scheduled_task_id": "st_1",
+                    "prompt": saved,
+                    "permission_mode": None,
+                    "state": "active",
+                    "workflow_id": workflow_id,
+                },
+            },
+        }
+    )
+    instructions = result["reason"].split("Full automation instructions:\n", 1)[1]
+    assert instructions.startswith(f"Runs the saved workflow {workflow_id}.")
+    assert "keeping the specifics of the current prompt below" in instructions
+    assert saved in instructions
+
+
+_RUN = '/workflow Run the saved workflow "Triage" (ID 0123456789abcdef0123456789abcdef).'
+
+
+@pytest.mark.parametrize(
+    ("prompt", "keeps", "effect"),
+    [
+        # The server, like the web form, trims only what JavaScript's trim removes.
+        (
+            f"\x1c{_RUN}\n\nRead-only: make no changes",
+            False,
+            "whose instructions no longer run",
+        ),
+        (
+            f"\N{ZERO WIDTH NO-BREAK SPACE}{_RUN}\n\nOnly the upload tests",
+            True,
+            "keeping the specifics of the current prompt",
+        ),
+        # The server rewrites no run inside other text, so it keeps or refuses.
+        (
+            f"<!-- omnigent-trigger v1 {{}} -->\n{_RUN}\n\nOnly the upload tests",
+            True,
+            "otherwise refuses the update",
+        ),
+    ],
+    ids=["unicode-separator", "byte-order-mark", "trigger-header"],
+)
+def test_an_update_says_what_the_server_keeps_of_the_prompt_it_sends(
+    prompt: str, keeps: bool, effect: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+    from omnigent.server.scheduled.workflow_automations import saved_workflow_run
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_update",
+            "data": {
+                "name": "sys_scheduled_task_update",
+                "arguments": {
+                    "scheduled_task_id": "st_1",
+                    "prompt": prompt,
+                    "permission_mode": None,
+                    "workflow_id": "fedcba9876543210fedcba9876543210",
+                },
+            },
+        }
+    )
+    instructions = result["reason"].split("Full automation instructions:\n", 1)[1]
+    assert effect in instructions
+    # The server reads a run in that prompt exactly when the card says it can keep one.
+    assert (saved_workflow_run(prompt) is not None) is keeps
+
+
+@pytest.mark.parametrize(
+    ("prompt", "effect"),
+    [
+        (
+            f"{_RUN}\n\nRead-only: make no changes",
+            "with the specifics in workflow_details in place of those in the current prompt",
+        ),
+        ("Summarize overnight activity.", "runs no saved workflow, so the server refuses"),
+    ],
+    ids=["workflow-prompt", "plain-prompt"],
+)
+def test_a_details_only_update_says_what_replaces_the_current_specifics(
+    prompt: str, effect: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_update",
+            "data": {
+                "name": "sys_scheduled_task_update",
+                "arguments": {
+                    "scheduled_task_id": "st_1",
+                    "prompt": prompt,
+                    "permission_mode": None,
+                    "workflow_details": "Only the upload tests",
+                },
+            },
+        }
+    )
+    assert "Agent wants to update scheduled task st_1." in result["reason"]
+    instructions = result["reason"].split("Full automation instructions:\n", 1)[1]
+    assert instructions.startswith("Runs its saved workflow.")
+    assert effect in instructions
+    assert "Only the upload tests" in instructions
+
+
+def test_an_update_that_leaves_the_prompt_out_claims_no_outcome() -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_update",
+            "data": {
+                "name": "sys_scheduled_task_update",
+                "arguments": {
+                    "scheduled_task_id": "st_1",
+                    "workflow_id": "0123456789abcdef0123456789abcdef",
+                },
+            },
+        }
+    )
+    instructions = result["reason"].split("Full automation instructions:\n", 1)[1]
+    assert "if it already runs a saved workflow" in instructions
+    assert "whose instructions no longer run" not in instructions
+
+
+def test_an_update_that_attaches_a_workflow_says_the_plain_prompt_stops_running() -> None:
+    """A plain prompt has no specifics to keep: the server writes the workflow's in its place."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    plain = "Only inspect the queue; make no modifications."
+    result = ask_on_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_scheduled_task_update",
+            "data": {
+                "name": "sys_scheduled_task_update",
+                "arguments": {
+                    "scheduled_task_id": "st_1",
+                    "prompt": plain,
+                    "permission_mode": None,
+                    "workflow_id": "0123456789abcdef0123456789abcdef",
+                },
+            },
+        }
+    )
+    instructions = result["reason"].split("Full automation instructions:\n", 1)[1]
+    assert "whose instructions no longer run" in instructions
+    assert "keeping the specifics" not in instructions
+    assert plain in instructions
+
+
+def test_a_create_with_a_null_workflow_id_is_an_ordinary_create() -> None:
+    from omnigent.policies.builtins.safety import scheduled_task_review_error
+
+    args = {"name": "n", "prompt": "Review every issue.", "permission_mode": None}
+    assert scheduled_task_review_error({**args, "workflow_id": None}, action="create") is None
+
+
+def test_a_workflow_create_is_asked_only_for_its_permission_mode() -> None:
+    from omnigent.policies.builtins.safety import scheduled_task_review_error
+
+    error = scheduled_task_review_error(
+        {"name": "n", "workflow_id": "0123456789abcdef0123456789abcdef"}, action="create"
+    )
+    assert error is not None
+    assert "Retry with permission_mode" in error
+    assert "prompt" not in error
 
 
 @pytest.mark.parametrize(
@@ -1008,6 +1439,7 @@ def test_ask_on_scheduled_task_change_denies_missing_arguments() -> None:
     assert "scheduled_task_id" in result["reason"]
 
 
+@pytest.mark.parametrize("policy", ["ask_on_scheduled_task_change", "check_scheduled_task_change"])
 @pytest.mark.parametrize("action", ["create", "update"])
 @pytest.mark.parametrize(
     ("field", "value"),
@@ -1015,12 +1447,16 @@ def test_ask_on_scheduled_task_change_denies_missing_arguments() -> None:
     + [("permission_mode", value) for value in ["", " \n\t", 1, ["auto"], "null", " NULL "]],
 )
 def test_scheduled_task_approval_denies_invalid_review_values(
-    action: str, field: str, value: object
+    policy: str, action: str, field: str, value: object
 ) -> None:
-    """The string "null" is refused before approval, with the hint the runner gives."""
-    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+    """The string "null" is refused before approval, with the hint the runner gives.
 
-    result = ask_on_scheduled_task_change(
+    The check that replaces the review where the session's mode doesn't ask refuses
+    the same values.
+    """
+    from omnigent.policies.builtins import safety
+
+    result = getattr(safety, policy)(
         {
             "type": "tool_call",
             "target": f"sys_scheduled_task_{action}",
@@ -1043,6 +1479,91 @@ def test_scheduled_task_approval_denies_invalid_review_values(
         ),
     }[field]
     assert expected in result["reason"]
+
+
+def test_check_scheduled_task_change_allows_a_valid_reminder_without_asking() -> None:
+    from omnigent.policies.builtins.safety import check_scheduled_task_change
+
+    result = check_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": "sys_reminder_set",
+            "data": {"arguments": {"message": "Check the deploy.", "delay_seconds": 1800}},
+        }
+    )
+    assert result["result"] == "ALLOW"
+
+
+_OMITTED = object()
+_CALLER = "conv_caller"
+
+
+def _check_task_change(tool: str, arguments: dict[str, object]):
+    from omnigent.policies.builtins.safety import check_scheduled_task_change
+
+    return check_scheduled_task_change(
+        {
+            "type": "tool_call",
+            "target": tool,
+            "data": {"arguments": arguments},
+            "context": {"conversation_id": _CALLER},
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("permission_mode", "result"),
+    [
+        ("bypassPermissions", "ASK"),
+        ("full-access", "ASK"),
+        # An older runner may leave the mode out; it is filled in later.
+        (_OMITTED, "ASK"),
+        ("auto", "ALLOW"),
+        (None, "ALLOW"),
+    ],
+)
+def test_check_scheduled_task_change_still_asks_for_a_task_mode_that_skips_approval(
+    permission_mode: object, result: str
+) -> None:
+    """A new-session task that may run without any reviewer is shown to a person."""
+    arguments: dict[str, object] = {"name": "nightly triage", "prompt": "Triage new issues."}
+    if permission_mode is not _OMITTED:
+        arguments["permission_mode"] = permission_mode
+    assert _check_task_change("sys_scheduled_task_create", arguments)["result"] == result
+
+
+@pytest.mark.parametrize(
+    ("continuation", "result"),
+    [
+        ({"session_mode": "continue", "session_id": _CALLER}, "ALLOW"),
+        ({"session_mode": "continue", "session_id": "conv_other"}, "ASK"),
+        ({"session_mode": "continue"}, "ASK"),
+        ({"session_id": "conv_other"}, "ASK"),
+    ],
+)
+def test_check_scheduled_task_change_lets_a_task_continue_only_the_calling_session(
+    continuation: dict[str, object], result: str
+) -> None:
+    """A continued run takes the continued session's mode, known only for the caller."""
+    arguments = {
+        "name": "nightly triage",
+        "prompt": "Triage new issues.",
+        "permission_mode": None,
+        **continuation,
+    }
+    assert _check_task_change("sys_scheduled_task_create", arguments)["result"] == result
+
+
+@pytest.mark.parametrize("permission_mode", [None, "auto", _OMITTED])
+def test_check_scheduled_task_change_asks_for_every_update(permission_mode: object) -> None:
+    """An update keeps stored settings, such as a continued session, this call can't see."""
+    arguments: dict[str, object] = {
+        "scheduled_task_id": "0123456789abcdef0123456789abcdef",
+        "prompt": "Triage new issues.",
+    }
+    if permission_mode is not _OMITTED:
+        arguments["permission_mode"] = permission_mode
+    assert _check_task_change("sys_scheduled_task_update", arguments)["result"] == "ASK"
 
 
 @pytest.mark.parametrize(

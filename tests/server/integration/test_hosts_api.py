@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -16,18 +19,26 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeProfileSetupSettingsFrame,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostHelloFrame,
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
@@ -51,12 +62,46 @@ _HOST_ID = "33296f9b15e02671c34e013dd711407e"
 _LAUNCH_FRAME_TIMEOUT_S = 10.0
 
 
+def _blocking_gate(
+    workspace: ContextVar[str],
+) -> tuple[Callable[[], bool], threading.Event, threading.Event]:
+    entered, release = threading.Event(), threading.Event()
+
+    def enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another host connected")
+        return current in {"slow", "fast"}
+
+    return enabled, entered, release
+
+
+def _add_workspace_middleware(
+    app: FastAPI, workspace: ContextVar[str], workspaces: dict[str, str]
+) -> None:
+    class WorkspaceContext:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            token = workspace.set(workspaces[scope["path"]])
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                workspace.reset(token)
+
+    app.add_middleware(WorkspaceContext)
+
+
 def _make_hello(
     name: str = "test-laptop",
     configured_harnesses: dict[str, bool | str] | None = None,
     gateway_inference: dict[str, bool] | None = None,
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
+    workspace_file_mentions: dict[str, bool] | None = None,
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
@@ -78,6 +123,7 @@ def _make_hello(
             gateway_inference=gateway_inference,
             harness_accounts=harness_accounts,
             capabilities=capabilities or [],
+            workspace_file_mentions=workspace_file_mentions,
         )
     )
 
@@ -98,6 +144,8 @@ def _build_host_api_app(
     db_uri: str,
     *,
     harness_install: bool | Callable[[], bool] | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
     """Build one replica's app over *db_uri*.
 
@@ -107,6 +155,7 @@ def _build_host_api_app(
 
     :param db_uri: SQLite URI from the shared fixture.
     :param harness_install: Optional harness-repair feature override.
+    :param chrome_profile_setup: Chrome browser profile setup sent to capable hosts.
     :returns: Tuple of (app, registry, host_store, conv_store).
     """
     registry = HostRegistry()
@@ -119,6 +168,8 @@ def _build_host_api_app(
             registry,
             host_store,
             harness_install=False if harness_install is None else harness_install,
+            chrome_profile_setup=chrome_profile_setup,
+            chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
         ),
         prefix="/v1",
     )
@@ -155,6 +206,7 @@ async def _connect_host(
     gateway_inference: dict[str, bool] | None = None,
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
+    workspace_file_mentions: dict[str, bool] | None = None,
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -183,6 +235,7 @@ async def _connect_host(
                 gateway_inference,
                 harness_accounts,
                 capabilities,
+                workspace_file_mentions,
             ),
         },
     )
@@ -459,6 +512,204 @@ async def test_connect_requests_accounts_only_when_enabled_and_supported(
         assert isinstance(decode_host_frame(output["text"]), HostProbeAccountsFrame)
 
 
+_DOMAINS_ONLY_SETTING = ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "has_setting", "expects_settings"),
+    [
+        ([CAP_CHROME_PROFILE_SETUP], True, True),
+        ([], True, False),
+        ([CAP_CHROME_PROFILE_SETUP], False, False),
+        ([CAP_CHROME_PROFILE_SETUP, CAP_CHROME_COPY_SIGN_INS], "domains_only", True),
+        # A host that predates copy_sign_in_domains would read it as invalid.
+        ([CAP_CHROME_PROFILE_SETUP], "domains_only", False),
+    ],
+    ids=[
+        "current-host",
+        "older-host",
+        "no-server-setting",
+        "domains-only-copy-host",
+        "domains-only-older-host",
+    ],
+)
+async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
+    db_uri: str, capabilities: list[str], has_setting: bool | str, expects_settings: bool
+) -> None:
+    """An older host, or a server without a setting, sends no frame; hosts keep their own."""
+    setting = (
+        _DOMAINS_ONLY_SETTING
+        if has_setting == "domains_only"
+        else ChromeBrowserProfileSetup(
+            setup_start_url="https://sso.example.com/start",
+            needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+        )
+        if has_setting
+        else None
+    )
+    gate_calls: list[bool] = []
+
+    def profile_setup_enabled() -> bool:
+        gate_calls.append(True)
+        return True
+
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    if expects_settings:
+        output = await comm.receive_output(timeout=1)
+        frame = decode_host_frame(output["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
+    else:
+        assert await comm.receive_nothing(timeout=0.2)
+    assert gate_calls == ([True] if expects_settings else [])
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expects_prefix"),
+    [
+        ([CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_CONFIG], True),
+        ([CAP_CHROME_PROFILE_SETUP], False),
+    ],
+    ids=["current-host", "host-without-match-modes"],
+)
+async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
+    db_uri: str, capabilities: list[str], expects_prefix: bool
+) -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        needs_setup_patterns=["https://sso.example.com/signin"],
+        needs_setup_match="prefix",
+    )
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri, chrome_profile_setup=setting
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
+    assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+    if expects_prefix:
+        assert frame.profile_setup == setting.to_json_object()
+    else:
+        assert "needs_setup_match" not in frame.profile_setup
+        assert frame.profile_setup["needs_setup_patterns"] == [
+            r"https://sso\.example\.com/signin.*"
+        ]
+
+
+async def test_slow_profile_setup_gate_keeps_hosts_responsive_and_unregistered_until_ready(
+    db_uri: str,
+) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    profile_setup_enabled, entered, release = _blocking_gate(workspace)
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+    app, registry, _hosts, _conversations = _build_host_api_app(
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
+    )
+    slow_host_id, fast_host_id = str(uuid.uuid4()), str(uuid.uuid4())
+    slow_path, fast_path = (
+        f"/v1/hosts/{host_id}/tunnel" for host_id in (slow_host_id, fast_host_id)
+    )
+    _add_workspace_middleware(app, workspace, {slow_path: "slow", fast_path: "fast"})
+    slow = ApplicationCommunicator(app, _websocket_scope(slow_path))
+    fast = ApplicationCommunicator(app, _websocket_scope(fast_path))
+    started: list[ApplicationCommunicator] = []
+    try:
+        for connection in (slow, fast):
+            started.append(connection)
+            await connection.send_input({"type": "websocket.connect"})
+            assert (await connection.receive_output(timeout=budget(2)))[
+                "type"
+            ] == "websocket.accept"
+            await connection.send_input(
+                {
+                    "type": "websocket.receive",
+                    "text": _make_hello(capabilities=[CAP_CHROME_PROFILE_SETUP]),
+                }
+            )
+            if connection is slow:
+                assert await asyncio.to_thread(entered.wait, budget(2))
+                # Launch/recovery cannot discover this connection before setup is decided.
+                assert registry.get(slow_host_id) is None
+        frame = decode_host_frame((await fast.receive_output(timeout=budget(2)))["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert frame.profile_setup == setting.to_json_object()
+        assert await slow.receive_nothing(timeout=budget(0.01))
+        assert registry.get(slow_host_id) is None
+        release.set()
+        frame = decode_host_frame((await slow.receive_output(timeout=budget(2)))["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert frame.profile_setup == setting.to_json_object()
+        assert registry.get(slow_host_id) is not None
+    finally:
+        release.set()
+        for connection in started:
+            await connection.send_input({"type": "websocket.disconnect", "code": 1000})
+            await connection.wait(timeout=budget(5))
+
+
+async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+    settings = {"enabled": True, "disabled": False}
+    calls: list[str] = []
+
+    def profile_setup_enabled() -> bool:
+        current = workspace.get()
+        calls.append(current)
+        if current == "error":
+            raise RuntimeError("flag unavailable")
+        return settings[current]
+
+    app, registry, _hosts, _conversations = _build_host_api_app(
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
+    )
+    assert calls == []
+    workspaces: dict[str, str] = {}
+
+    _add_workspace_middleware(app, workspace, workspaces)
+    steps = (("enabled", setting), ("disabled", None), ("error", None), ("enabled", setting))
+    for index, (current, expected) in enumerate(steps):
+        host_id = str(uuid.uuid4())
+        workspaces[f"/v1/hosts/{host_id}/tunnel"] = current
+        comm = await _connect_host(
+            app,
+            registry,
+            host_id=host_id,
+            name=f"profile-host-{index}",
+            capabilities=[CAP_CHROME_PROFILE_SETUP],
+        )
+        if expected is not None:
+            frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
+            assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+            assert frame.profile_setup == expected.to_json_object()
+        else:
+            assert await comm.receive_nothing(timeout=0.2)
+        assert calls == [step[0] for step in steps[: index + 1]]
+
+    settings["enabled"] = False
+    assert await comm.receive_nothing(timeout=0.2)
+    assert calls == [step[0] for step in steps]
+
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    await comm.wait(timeout=5)
+    assert registry.get(host_id) is None
+    reconnected = await _connect_host(
+        app, registry, host_id=host_id, capabilities=[CAP_CHROME_PROFILE_SETUP]
+    )
+    assert await reconnected.receive_nothing(timeout=0.2)
+    assert calls == [*[step[0] for step in steps], "enabled"]
+
+
 async def test_hosts_api_surfaces_gateway_inference(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
 ) -> None:
@@ -512,6 +763,7 @@ async def test_hosts_api_gateway_inference_null_for_older_host(
     assert listing.json()["hosts"][0]["gateway_inference"] is None
     assert single.status_code == 200
     assert single.json()["gateway_inference"] is None
+    assert single.json()["workspace_file_mentions"] is None
 
 
 async def test_gateway_inference_reconverges_after_a_server_restart(
@@ -606,7 +858,8 @@ async def test_list_and_get_host_report_online_from_other_replica(
     """
     app, registry_b, _hs, _cs = host_api_app
     # Replica B owns the WebSocket connection.
-    _comm = await _connect_host(app, registry_b)
+    mentions = {"acp:demo": True}
+    comm = await _connect_host(app, registry_b, workspace_file_mentions=mentions)
 
     # Replica A: fresh app, fresh registry, same DB. It never sees
     # the host's WebSocket — only the persisted row.
@@ -632,6 +885,8 @@ async def test_list_and_get_host_report_online_from_other_replica(
     assert list_resp.status_code == 200
     hosts = list_resp.json()["hosts"]
     assert len(hosts) == 1, f"Replica A should see 1 host via the shared DB, got {len(hosts)}."
+    assert hosts[0]["workspace_file_mentions"] is None
+    assert get_resp.json()["workspace_file_mentions"] is None
     assert hosts[0]["status"] == "online", (
         "Replica A reported offline for a host connected to replica B — "
         "the read path is consulting the local registry instead of the DB."
@@ -642,6 +897,40 @@ async def test_list_and_get_host_report_online_from_other_replica(
         "GET /v1/hosts/{id} reported offline for a host connected to "
         "replica B — same bug as list_hosts."
     )
+
+    # A list can land on A; the edge routes host-scoped detail reads to B.
+    # This guards warnings disappearing when the list replica has no disk report.
+    try:
+        async with (
+            AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as any_replica,
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as host_routed,
+        ):
+            assert (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()[
+                "workspace_file_mentions"
+            ] == mentions
+            for free_gib, level in [(1, "critical"), (30, "normal")]:
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(
+                                [HostDiskVolume("/work", free_gib * 1024**3, 100 * 1024**3)]
+                            )
+                        ),
+                    }
+                )
+                async with asyncio.timeout(budget(5)):
+                    while True:
+                        detail = (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if detail["disk_status"] and detail["disk_status"]["level"] == level:
+                            break
+                        await asyncio.sleep(0.01)
+                assert detail["disk_status"]["volumes"][0]["level"] == level
+                listed = (await any_replica.get("/v1/hosts")).json()["hosts"][0]
+                assert listed["disk_status"] is None
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)
 
 
 async def test_list_hosts_reports_offline_after_disconnect(
@@ -1729,3 +2018,58 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
     assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
     # The callback owns the event; the tunnel must not log a session-less duplicate.
     assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+
+
+async def test_disk_warning_clears_after_host_reports_recovery(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # A real tunnel-to-REST journey guards stale warnings and old-host compatibility.
+    import shutil
+
+    from omnigent.host.disk_status import read_disk_volumes
+    from omnigent.host.frames import HostDiskStatusFrame
+
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(app, registry)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get(f"/v1/hosts/{_HOST_ID}")).json()["disk_status"] is None
+            assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] is None
+            before = time.time()
+            for free_gib, level in [(5, "low"), (1, "critical"), (30, "normal")]:
+                usage = shutil._ntuple_diskusage(
+                    100 * 1024**3, (100 - free_gib) * 1024**3, free_gib * 1024**3
+                )
+                monkeypatch.setattr(shutil, "disk_usage", lambda _path, usage=usage: usage)
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(read_disk_volumes([tmp_path]))
+                        ),
+                    }
+                )
+                async with asyncio.timeout(5):
+                    while True:
+                        view = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if (
+                            view["disk_status"] is not None
+                            and view["disk_status"]["level"] == level
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                status = view["disk_status"]
+                assert before <= status["checked_at"] <= time.time()
+                assert len(status["volumes"]) == 1
+                assert status["volumes"][0] == {
+                    "path": read_disk_volumes([tmp_path])[0].path,
+                    "free_bytes": free_gib * 1024**3,
+                    "total_bytes": 100 * 1024**3,
+                    "level": level,
+                }
+                assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] == status
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)
