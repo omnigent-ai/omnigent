@@ -1,6 +1,7 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { version } from "react";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ComposerContextRing, contextUsedPercent } from "./ComposerContextRing";
@@ -23,6 +24,24 @@ afterEach(() => {
 });
 
 describe("ComposerContextRing", () => {
+  it("detaches a forwarded cleanup ref", () => {
+    const seen: (HTMLButtonElement | null)[] = [];
+    const onDetach = vi.fn();
+    const { unmount } = renderRing(1000, 123, {
+      triggerRef: (element) => {
+        seen.push(element);
+        return element ? onDetach : undefined;
+      },
+    });
+    const ring = screen.getByTestId("composer-context-ring");
+    expect(seen).toEqual([ring]);
+    unmount();
+    // React 18 calls the ref with null; React 19 calls its cleanup.
+    const onReact18 = version.startsWith("18.");
+    expect(seen).toEqual(onReact18 ? [ring, null] : [ring]);
+    expect(onDetach).toHaveBeenCalledTimes(onReact18 ? 0 : 1);
+  });
+
   it("renders nothing when the context window is unknown or zero", () => {
     expect(renderRing(null, 100).container).toBeEmptyDOMElement();
     expect(renderRing(0, 100).container).toBeEmptyDOMElement();
@@ -119,6 +138,33 @@ describe("ComposerContextRing", () => {
       setTimeout(resolve, 400);
     });
     expect(screen.queryByText("12% context used")).not.toBeInTheDocument();
+  });
+
+  it("shows its hover summary on the next hover after focus returns from its tray", () => {
+    vi.useFakeTimers();
+    try {
+      const ringProps = { contextWindow: 1000, tokensUsed: 123, onToggleBreakdown: vi.fn() };
+      const { rerender } = renderRing(1000, 123, { ...ringProps, breakdownOpen: true });
+      const ring = screen.getByTestId("composer-context-ring");
+      act(() => ring.focus());
+      // The tray closes and hands focus back, which keeps the summary from popping up.
+      rerender(
+        <TooltipProvider>
+          <ComposerContextRing {...ringProps} breakdownOpen={false} />
+        </TooltipProvider>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(310);
+      });
+      expect(screen.queryByText("12% context used")).not.toBeInTheDocument();
+      fireEvent.pointerEnter(ring, { pointerType: "mouse" });
+      act(() => {
+        vi.advanceTimersByTime(310);
+      });
+      expect(screen.getByText("12% context used")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([

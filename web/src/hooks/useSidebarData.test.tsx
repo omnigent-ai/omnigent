@@ -1,3 +1,4 @@
+// Guards shared sidebar requests, disconnected polling cadence and cached row projections.
 import { type InfiniteData, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -28,7 +29,10 @@ import { useDirectorySessions } from "./useDirectorySessions";
 
 const viewer = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock("./useViewerId", () => ({ useViewerId: () => viewer.id }));
-vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: () => true }));
+const stream = vi.hoisted(() => ({ connected: true }));
+vi.mock("./useSessionUpdatesConnected", () => ({
+  useSessionUpdatesConnected: () => stream.connected,
+}));
 const fetchMock = vi.fn();
 const row = (id: string, permission_level = 4): Conversation =>
   wireListRow(id, {
@@ -39,6 +43,7 @@ const row = (id: string, permission_level = 4): Conversation =>
   });
 let client: QueryClient;
 beforeEach(() => {
+  stream.connected = true;
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   fetchMock.mockReset().mockImplementation((url: string) => {
     const params = new URL(url, "http://localhost").searchParams;
@@ -93,6 +98,33 @@ it("shares the two scope requests across consumers and includes old pins once", 
   expect(result.current.data.inboxCount).toBe(3);
 });
 
+it("keeps the capped summary watch set stable when a folder re-registers", async () => {
+  const { result } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.watchedIds).toContain("mine"));
+  const first = Array.from({ length: 100 }, (_, index) => `z-role-${index}`);
+  const second = Array.from({ length: 100 }, (_, index) => `a-role-${index}`);
+  act(() => {
+    result.current.registerFolder(
+      "loaded",
+      Array.from({ length: 350 }, (_, index) => row(`loaded-${index}`)),
+    );
+    result.current.registerSummarySessions("first", first);
+    result.current.registerSummarySessions("second", second);
+  });
+  const before = result.current.summarySessionIds;
+  expect(before).toHaveLength(200);
+  expect(result.current.watchedIds.length + before.length).toBeGreaterThan(500);
+  const capped = [...result.current.watchedIds, ...before].slice(0, 500);
+  act(() => {
+    result.current.registerSummarySessions("first", null);
+    result.current.registerSummarySessions("first", [...first]);
+  });
+  expect(result.current.summarySessionIds).toEqual(before);
+  expect([...result.current.watchedIds, ...result.current.summarySessionIds].slice(0, 500)).toEqual(
+    capped,
+  );
+});
+
 it("excludes cached shared rows when disabled and keeps inbox policy separate", async () => {
   let enabled = true;
   const wrap = ({ children }: { children: ReactNode }) => (
@@ -126,6 +158,7 @@ it("keeps the archived snapshot out of polling and invalidation refetches", asyn
 
 it("refreshes mine every 60 seconds and shared every 180 seconds", async () => {
   vi.useFakeTimers();
+  stream.connected = false;
   const { result } = renderHook(useSidebarData, { wrapper });
   await act(async () => {
     await vi.advanceTimersByTimeAsync(10);

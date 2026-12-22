@@ -4,7 +4,7 @@ Workflows are rows of ``workflows`` in the database that holds the session
 metadata. Every read and write is scoped to the caller: another owner's
 workflow reads as missing. :meth:`WorkflowStore.get_many` is the exception, for
 callers that already checked the caller's grant on each workflow. A unique
-owner-and-name index arbitrates competing saves. Every workflow query is served
+owner-and-name index arbitrates competing saves. Every workflow read is served
 by, and on MySQL pinned to, the primary key or ``uq_workflows_user_id_name``.
 Description and plan codecs run in batches in the store.
 """
@@ -16,9 +16,9 @@ import json
 import logging
 import uuid
 from collections.abc import Sequence
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
-from sqlalchemy import ColumnElement, Select, select, update
+from sqlalchemy import ColumnElement, CursorResult, Select, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, undefer
 
@@ -502,12 +502,14 @@ class WorkflowStore:
 
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
-            row = session.execute(
-                _using(select(SqlWorkflow).where(*_owned(workflow_id, user_id)), "PRIMARY")
-            ).scalar_one_or_none()
-            if row is None:
-                return False
-            session.delete(row)
-            return True
+            result = cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    delete(SqlWorkflow)
+                    .where(*_owned(workflow_id, user_id))
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            return result.rowcount > 0
 
         return run_write_transaction(self._session_immediate, "delete_workflow", write)
