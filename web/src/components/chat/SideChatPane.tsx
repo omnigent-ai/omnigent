@@ -24,6 +24,11 @@ import type {
   ComposerPasteEvent,
   ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
+import {
+  type OpenFactoryQuestion,
+  openFactoryQuestionOf,
+  useFactoryQuestionComposer,
+} from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import {
@@ -92,7 +97,7 @@ import { RunnerStartingIndicator, SandboxActionBanner } from "@/pages/ChatIndica
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
-import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
+import { type ComposerSendOptions, isTurnBlockingSend, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -114,11 +119,14 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
+  COMPOSER_ACCENT_RING_CLASS,
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   nativeShellHarness,
   ownerOnlyShellHarness,
   useComposerHighlight,
   usePublishComposerCommands,
 } from "@/components/composer/composerHighlight";
+import { FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
@@ -137,6 +145,7 @@ import {
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  type StoredReplyDraft,
 } from "@/lib/replyDraft";
 import {
   buildOutgoingMessage,
@@ -162,6 +171,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
 
 /** The block field that marks it as copied into a side chat. */
 interface CopiedBlock {
@@ -519,9 +529,19 @@ export function SideChatPane({
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
-
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const allQueuedMessages = useChatStore((s) => s.queuedMessages);
+  // From the blocks the pane shows, so a fork's copied or inherited history never opens one.
+  // A queued answer counts as sent.
+  const leadSession = useIsFactoryLeadSession(session);
+  const answerQueued = allQueuedMessages.some((message) => message.conversationId === childId);
+  const openQuestion = useMemo(
+    () =>
+      leadSession
+        ? openFactoryQuestionOf(visibleBlocks, pendingUserMessages.length + Number(answerQueued))
+        : null,
+    [leadSession, visibleBlocks, pendingUserMessages.length, answerQueued],
+  );
   const steerQueuedMessage = useChatStore((s) => s.steerMessage);
   const dequeueQueuedMessage = useChatStore((s) => s.dequeueMessage);
   const bubbles = useMemo<Bubble[]>(() => {
@@ -582,6 +602,11 @@ export function SideChatPane({
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
+  // A generic side chat's own turn is over while it only waits on workers it started.
+  const composerBusy =
+    fullSession || usesNativeSideChatFork(sessionHarness)
+      ? showsWorking
+      : !readOnly && (starting || isTurnBlockingSend(state.status, sessionStatus));
   // Background shells can outlive the child's turn; the indicator shows them.
   const showsBackgroundTasks = (!readOnly || fullSession) && state.backgroundTaskCount > 0;
   // A full session shows its sandbox launch as the session page does: the stage, not
@@ -674,13 +699,14 @@ export function SideChatPane({
           agentId={boundAgentId}
           responseId={activeResponse?.responseId}
           interruptReady={interruptReady}
-          busy={showsWorking}
+          busy={composerBusy}
           pending={pending}
           starting={starting}
           onStart={onStart ? startSideChat : undefined}
           onSend={followSentMessage}
           onSubmission={onSubmission}
           gridComposer={gridComposer}
+          openQuestion={openQuestion}
         />
       )}
     </div>
@@ -1018,6 +1044,7 @@ function SideChatComposer({
   onSend,
   onSubmission,
   gridComposer,
+  openQuestion,
 }: {
   /** The side chat around this composer: typing there after a click comes here. */
   paneRef: RefObject<HTMLElement | null>;
@@ -1039,6 +1066,8 @@ function SideChatComposer({
   /** Told the stable id of each message sent now (not queued). */
   onSubmission?: (stableId: string) => void;
   gridComposer?: GridComposerSlots;
+  /** The Lead's open question, for the tray, outline and pre-filled answer; `null` when none is open. */
+  openQuestion: OpenFactoryQuestion | null;
 }) {
   const send = useChatStore((s) => s.send);
   const sendSlashCommand = useChatStore((s) => s.sendSlashCommand);
@@ -1577,7 +1606,36 @@ function SideChatComposer({
     const composed = gridCell
       ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext)
       : { text: serializeReplyDraft({ quotes, text: trimmed }), replyDraft: undefined };
-    const message = composed.text;
+    deliver(composed.text, agentId, {
+      files: outgoing,
+      queuedDraft: gridCell ? composed.replyDraft : snapshotReplyDraft({ quotes, text: trimmed }),
+      sentDraft: composed.replyDraft,
+      queue,
+      onDelivered: () => {
+        clearComposer(composerKey);
+        if (gridCell) clearLocalReviewContexts(childId);
+      },
+    });
+  };
+
+  /** Queues *message* or posts it now, as a send does; `false` when nothing went out. */
+  const deliver = (
+    message: string,
+    sendAgentId: string,
+    {
+      files: outgoing,
+      queuedDraft,
+      sentDraft,
+      queue = false,
+      onDelivered,
+    }: {
+      files?: File[];
+      queuedDraft?: StoredReplyDraft;
+      sentDraft?: StoredReplyDraft;
+      queue?: boolean;
+      onDelivered?: () => void;
+    } = {},
+  ): boolean => {
     const child = conversationRegistry.peek(childId)?.getState();
     if (
       queues &&
@@ -1593,29 +1651,43 @@ function SideChatComposer({
         holdsInitialDraft(child),
       )
     ) {
-      clearComposer(composerKey);
-      if (gridCell) clearLocalReviewContexts(childId);
+      onDelivered?.();
       onSend();
-      enqueueMessage(
-        message,
-        outgoing,
-        gridCell ? composed.replyDraft : snapshotReplyDraft({ quotes, text: trimmed }),
-        childId,
-        { drainInStore: true },
-      );
-      return;
+      enqueueMessage(message, outgoing, queuedDraft, childId, { drainInStore: true });
+      return true;
     }
     // A running Codex chat refuses a steered /compact; keep the draft as the main composer does.
-    if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return;
-    clearComposer(composerKey);
-    if (gridCell) clearLocalReviewContexts(childId);
+    if (isCompactControl(harness, message, outgoing) && rejectBusyCompact(childId)) return false;
+    onDelivered?.();
     onSend();
-    void send(message, agentId, outgoing, {
+    void send(message, sendAgentId, outgoing, {
       pinnedConversationId: childId,
-      ...(composed.replyDraft ? { replyDraft: composed.replyDraft } : {}),
+      ...(sentDraft ? { replyDraft: sentDraft } : {}),
       ...(onSubmission ? { onStableId: onSubmission } : {}),
     }).finally(refreshLabels);
+    return true;
   };
+
+  // "Use this" on the open question's card sends its suggestion and leaves any draft alone.
+  const answerQuestion = (answer: string) =>
+    !pending && agentId !== null && !settingsSavePending() && deliver(answer, agentId);
+  const suggested = useFactoryQuestionComposer({
+    conversationId: pending ? null : childId,
+    composerKey,
+    open: openQuestion,
+    text: serializeReplyDraft({ quotes, text }),
+    // A grid cell's composer is its session's draft, so a pre-fill there would save as one.
+    // A failed send's text, waiting to come back, goes back before any pre-fill.
+    canFill:
+      !gridCell &&
+      !failedSendDraft &&
+      files.length === 0 &&
+      quotes.length === 0 &&
+      reviewComments.length === 0,
+    canAnswer: !pending,
+    fill: setText,
+    send: answerQuestion,
+  });
 
   const handleKeyDown = (event: ComposerKeyboardEvent, intent: ComposerKeyIntent) => {
     // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the queue
@@ -1725,6 +1797,9 @@ function SideChatComposer({
           />
         </TooltipProvider>
       )}
+      {openQuestion !== null && (
+        <FactoryQuestionTray question={openQuestion.question} suggested={suggested} />
+      )}
       <ChatComposer
         engine={composerEngine}
         dictating={dictation.hasInterim}
@@ -1734,7 +1809,11 @@ function SideChatComposer({
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
         keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
-        className={highlight.cardClassName}
+        className={cn(
+          highlight.cardClassName,
+          openQuestion !== null && COMPOSER_ACCENT_RING_CLASS,
+          suggested && COMPOSER_SUGGESTION_TEXT_CLASS,
+        )}
         input={{
           ref: bindTailTextarea,
           value: text,
