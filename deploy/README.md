@@ -668,11 +668,12 @@ across when you switch, so they keep their sessions and admin rights:
 
 ```bash
 omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com \
-  --space-dir /data/spaces
+  --space-dir /data/artifacts/spaces
 ```
 
-`--space-dir` is the server's space directory (`<data dir>/spaces` unless
-the config sets `space_location`), so the command can refuse users who own
+`--space-dir` is the server's space directory (`<ARTIFACT_DIR>/spaces` in the
+Docker image, `<data dir>/spaces` under `omnigent server`, unless the config
+sets `space_location`), so the command can refuse users who own
 spaces instead of cutting them off. A `--config` whose file sets
 `space_location` works too; pass `--no-spaces` instead for a server that
 never kept any. Without any of these it checks only this machine's default

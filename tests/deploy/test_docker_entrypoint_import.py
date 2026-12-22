@@ -27,6 +27,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.artifact_store.s3 import S3ArtifactStore
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+from omnigent.stores.space_store.local import LocalSpaceStore
 from tests._helpers.providers import isolate_provider_resolution
 
 _ENTRYPOINT_MODULE = "deploy.docker.entrypoint"
@@ -199,6 +200,37 @@ def test_select_artifact_store(
     assert isinstance(_select_artifact_store(resolved), expected_type)
 
 
+@pytest.mark.parametrize(
+    ("artifact_store_uri", "space_location", "expected"),
+    [
+        (None, None, "artifacts/spaces"),
+        (None, "/srv/spaces", "/srv/spaces"),
+        # A remote store's artifact_dir is scratch, so spaces need their own location.
+        ("s3://my-bucket/artifacts", None, None),
+        ("s3://my-bucket/artifacts", "/srv/spaces", "/srv/spaces"),
+    ],
+)
+def test_space_location(
+    tmp_path: Path,
+    artifact_store_uri: str | None,
+    space_location: str | None,
+    expected: str | None,
+) -> None:
+    from deploy.docker.entrypoint import _ResolvedConfig, _space_location
+
+    resolved = _ResolvedConfig(
+        cfg={"space_location": space_location} if space_location else {},
+        database_url="postgresql://u:p@localhost/omnigent",
+        artifact_dir=tmp_path / "artifacts",
+        artifact_store_uri=artifact_store_uri,
+        host="0.0.0.0",
+        port=8000,
+    )
+    if expected is not None and not expected.startswith("/"):
+        expected = str(tmp_path / expected)
+    assert _space_location(resolved) == expected
+
+
 # ── config wiring parity with `omnigent server` ───────────────────────────
 # build_app on a migrated SQLite DB must honour the same config keys the CLI
 # passes to create_app / RuntimeCaps, rather than silently dropping them.
@@ -368,6 +400,50 @@ def test_build_app_defaults_memory_store_to_sqlalchemy(
     _build_app_from_config(monkeypatch, tmp_path, "{}\n")
 
     assert isinstance(create_app_kwargs["memory_store"], SqlAlchemyMemoryStore)
+
+
+# build_app must give create_app a space store, as the CLI does: without one the
+# spaces feature never turns on, whatever OMNIGENT_FEATURES says.
+
+
+@pytest.mark.parametrize(
+    ("config_yaml", "features", "location", "enabled"),
+    [
+        ("{}\n", "spaces", "artifacts/spaces", True),
+        ("{}\n", "", "artifacts/spaces", False),
+        ("space_location: kept-spaces\n", "spaces", "kept-spaces", True),
+    ],
+)
+def test_build_app_wires_space_store(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config_yaml: str,
+    features: str,
+    location: str,
+    enabled: bool,
+) -> None:
+    from omnigent.server import app as server_app
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    create_app_kwargs: dict[str, object] = {}
+    real_create_app = server_app.create_app
+
+    def _recording_create_app(**kwargs: object) -> FastAPI:
+        create_app_kwargs.update(kwargs)
+        return real_create_app(**kwargs)
+
+    monkeypatch.setattr(server_app, "create_app", _recording_create_app)
+
+    app = _build_app_from_config(monkeypatch, tmp_path, config_yaml)
+
+    space_store = create_app_kwargs["space_store"]
+    assert isinstance(space_store, LocalSpaceStore)
+    # A relative space_location resolves beside the config file, as under the CLI.
+    assert space_store.storage_location == str(tmp_path / location)
+    assert app.state.spaces_available() is enabled
+    # With spaces off the store creates nothing on the volume.
+    assert (tmp_path / location).is_dir() is enabled
 
 
 def test_build_app_wires_hindsight_memory_store(
