@@ -70,12 +70,15 @@ def _server(tmp_path: Path) -> Iterator[httpx.Client]:
         yield client
 
 
-def _new_session(client: httpx.Client, title: str) -> str:
+def _new_session(client: httpx.Client, title: str, *, project_id: str | None = None) -> str:
+    metadata = {"title": title}
+    if project_id is not None:
+        metadata["project_id"] = project_id
     created = create_native_session(
         client,
         str(client.base_url),
         harness="claude",
-        metadata={"title": title},
+        metadata=metadata,
         headers=_as(OWNER),
     )
     return str(created["session_id"])
@@ -232,12 +235,11 @@ def test_patch_answers_like_a_fresh_get_for_every_kind_and_caller(tmp_path: Path
             headers=_as(OWNER),
         )
         assert shared_project.status_code == 200, shared_project.text
-        filed = _new_session(client, "filed session")
-        _assert_refused(client, filed, PROJECT_EDITOR, {"title": "before filing"}, 404)
-        # The owner files it into the shared project; the response is the owner's view.
-        _assert_answers_like_a_fresh_get(
-            client, filed, OWNER, {"project_id": board}, level=LEVEL_OWNER
-        )
+        unfiled = _new_session(client, "unfiled session")
+        _assert_refused(client, unfiled, PROJECT_EDITOR, {"title": "before filing"}, 404)
+        # Existing sessions cannot join a Factory project; new sessions start there.
+        _assert_refused(client, unfiled, OWNER, {"project_id": board}, 403)
+        filed = _new_session(client, "filed session", project_id=board)
         for body in (
             {"title": "renamed through the project"},
             {"labels": {"omnigent.pinned": "1"}},
