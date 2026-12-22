@@ -153,6 +153,21 @@ describe("newestReplyItemFences", () => {
     ]);
   });
 
+  it("starts the newest reply after a shell command, as the transcript does", () => {
+    const command: AnyBlock = {
+      type: "terminal_command",
+      ctx,
+      kind: "input",
+      input: "git status",
+      stdout: null,
+      stderr: null,
+    };
+    const blocks = [user("Go"), text(TEAM, at("t1")), command];
+    expect(newestReplyItemFences(blocks)).toEqual([]);
+    const after = [...blocks, text(ask("Ship it?"), at("t2"))];
+    expect(newestReplyItemFences(after).map(({ itemId }) => itemId)).toEqual(["t2"]);
+  });
+
   it("parses each of a long reply's texts once, for the pins and the open question alike", () => {
     const texts = Array.from({ length: 20 }, (_, index) =>
       text(team(`Team ${index}`), at(`t${index}`)),

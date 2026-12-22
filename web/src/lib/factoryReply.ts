@@ -4,7 +4,12 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { isUnclosedFence, remarkFindUnclosedFences } from "@/components/charts/unclosedFences";
-import { type AnyBlock, LIVE_ITEM_PREFIX, type TextDone } from "@/lib/blocks";
+import {
+  type AnyBlock,
+  isTerminalCommandInput,
+  LIVE_ITEM_PREFIX,
+  type TextDone,
+} from "@/lib/blocks";
 import { type FactoryFence, parseFactoryFence, type QuestionFence } from "@/lib/factoryFences";
 
 /** The parts of a parsed tree this reads. */
@@ -87,9 +92,12 @@ function parseText(text: string): ReplyFactoryFences {
   return parsed;
 }
 
-/** The blocks after the chat's last user message. */
+/** The blocks after the chat's last user turn: a message, or a shell command shown as one. */
 function newestReply(blocks: readonly AnyBlock[]): readonly AnyBlock[] {
-  return blocks.slice(blocks.findLastIndex((block) => block.type === "user_message") + 1);
+  const start = blocks.findLastIndex(
+    (block) => block.type === "user_message" || isTerminalCommandInput(block),
+  );
+  return blocks.slice(start + 1);
 }
 
 /**
