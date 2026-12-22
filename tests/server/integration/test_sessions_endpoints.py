@@ -15775,7 +15775,8 @@ async def test_message_forwards_a_genie_session_mode_from_its_launch_args(
     """A Genie turn carries the session's mode, read from its launch args on every turn.
 
     The runner spawns the harness with the mode it was given, so a session that was
-    created on Ask for approval keeps asking after the runner restarts.
+    created on Ask for approval keeps asking after the runner restarts, and one whose
+    owner clears the flag runs with full access on the warm runner, as it would after.
     """
     forwarded: list[dict[str, Any]] = []
 
@@ -15815,17 +15816,27 @@ async def test_message_forwards_a_genie_session_mode_from_its_launch_args(
         assert store.replace_session_recovery(session["id"], None, intent)
         assert store.admit_session_recovery(session["id"], intent)
 
-        resp = await client.post(
-            f"/v1/sessions/{session['id']}/events",
-            json={
-                "type": "message",
-                "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-            },
-        )
-        assert resp.status_code == 202, resp.text
+        async def send(text: str) -> None:
+            resp = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                },
+            )
+            assert resp.status_code == 202, resp.text
 
-    assert forwarded, "the message reached no runner"
-    assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+        await send("hello")
+        assert forwarded, "the message reached no runner"
+        assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+        cleared = await client.patch(
+            f"/v1/sessions/{session['id']}", json={"terminal_launch_args": []}
+        )
+        assert cleared.status_code == 200, cleared.text
+        await send("again")
+
+    assert forwarded[-1]["genie_permission_mode"] == "full-access"
 
 
 async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(

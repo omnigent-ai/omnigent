@@ -10105,6 +10105,7 @@ async def _dispatch_skill_slash_command_to_runner(
     created_by: str | None,
     legacy_skill_names: Mapping[str, str] | None = None,
     startup_input: StartupInputContext | None = None,
+    runs_genie: bool = False,
 ) -> str:
     """
     Persist a skill slash command and forward hidden skill context.
@@ -10249,7 +10250,7 @@ async def _dispatch_skill_slash_command_to_runner(
     # time and never forwarded verbatim.
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
-    runner_body.update(genie_permission_turn_fields(conv))
+    runner_body.update(genie_permission_turn_fields(conv, runs_genie=runs_genie))
 
     try:
         await runner_client.post(

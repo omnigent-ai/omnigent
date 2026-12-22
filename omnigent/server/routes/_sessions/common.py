@@ -1198,15 +1198,17 @@ def host_interactive_shells_for_request(
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
-def genie_permission_turn_fields(conv: Any) -> dict[str, str]:
-    """Turn-body field with a Genie session's permission mode from its launch args.
+def genie_permission_turn_fields(conv: Any, *, runs_genie: bool = False) -> dict[str, str]:
+    """Turn-body field with the Genie permission mode a session's launch args select.
 
-    Sent on every turn, so a mode the owner changed reaches the runner. A turn without
-    it runs in the mode the runner last knew for the session.
+    Sent on every turn of a Genie session, so a mode the owner changed, or a flag they
+    cleared, reaches a warm runner. A turn without it, such as recovery, runs in the mode
+    the runner last knew for the session.
 
     :param conv: The session's conversation, e.g. ``Conversation``.
-    :returns: ``{"genie_permission_mode": mode}`` when the args name a mode or the session
-        is pinned to Genie, else ``{}``.
+    :param runs_genie: Whether the caller resolved the session's agent spec to Genie.
+    :returns: ``{"genie_permission_mode": mode}`` when the session runs Genie or its args
+        name a mode, else ``{}``.
     """
     from omnigent.native.permission_modes import (
         genie_permission_mode_from_launch_args,
@@ -1216,8 +1218,11 @@ def genie_permission_turn_fields(conv: Any) -> dict[str, str]:
     if conv is None or conv.harness_override not in (None, "genie"):
         return {}
     args = conv.terminal_launch_args
-    if conv.harness_override is None and genie_permission_mode_from_launch_args(args) is None:
-        # Most of these sessions aren't Genie; an unflagged Genie one keeps its init mode.
+    if (
+        conv.harness_override is None
+        and not runs_genie
+        and genie_permission_mode_from_launch_args(args) is None
+    ):
         return {}
     return {"genie_permission_mode": genie_session_permission_mode(args)}
 
