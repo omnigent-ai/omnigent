@@ -90,6 +90,12 @@ from ._subprocess_lifecycle import (
     terminate_subprocess,
 )
 from .async_utils import run_sync_on_thread
+from .codex_context import (
+    CODEX_CONTEXT_MIN_VERSION,
+    codex_additional_context,
+    prepare_codex_context,
+    split_codex_context,
+)
 from .codex_goal_command import goal_objective_from_content as _goal_objective_from_content
 from .codex_goal_command import goal_objective_length_error as _goal_objective_length_error
 from .codex_staging import (
@@ -3492,6 +3498,7 @@ class _CodexAppServerSession:
         # tool-call responses don't interleave bytes on the pipe.
         self._stdin_lock = asyncio.Lock()
         self._supports_direct_tool_namespaces = False
+        self._supports_additional_context = False
 
     async def start(self) -> None:
         """Start signer and worker transactionally."""
@@ -3752,9 +3759,13 @@ class _CodexAppServerSession:
                 if isinstance(user_agent, str)
                 else None
             )
-            self._supports_direct_tool_namespaces = version is not None and tuple(
-                int(part) for part in version.groups()
-            ) >= (0, 142, 0)
+            server_version = tuple(int(part) for part in version.groups()) if version else None
+            self._supports_direct_tool_namespaces = (
+                server_version is not None and server_version >= (0, 142, 0)
+            )
+            self._supports_additional_context = (
+                server_version is not None and server_version >= CODEX_CONTEXT_MIN_VERSION
+            )
             self._containment_confirmed = self._worker_launch.sandboxed
             self._started = True
             if router_bridge_dir is not None:
@@ -4394,6 +4405,9 @@ class _CodexAppServerSession:
             # started for a turn that then fails would be resumed empty.
             _refuse_remote_latest_image(messages)
         is_new_thread = self.thread_id is None
+        messages, additional_context = prepare_codex_context(
+            messages, replay_history=is_new_thread
+        )
         if is_new_thread:
             params: CodexParams = {
                 "approvalPolicy": "never",
@@ -4515,6 +4529,8 @@ class _CodexAppServerSession:
             "threadId": self.thread_id,
             "input": turn_input,
         }
+        if self._supports_additional_context:
+            turn_params["additionalContext"] = additional_context
         if effort_via_turn_start:
             turn_params["effort"] = effort
             turn_params["summary"] = "detailed"
@@ -5008,24 +5024,20 @@ class _CodexAppServerSession:
     async def enqueue_message(self, content: CodexEnqueuedContent) -> bool:
         if self.thread_id is None or self.active_turn_id is None:
             return False
+        content, notice = split_codex_context(content)
         if isinstance(content, str):
             text = content
         else:
             text = json.dumps(content, ensure_ascii=True)
+        params: CodexParams = {
+            "threadId": self.thread_id,
+            "expectedTurnId": self.active_turn_id,
+            "input": [{"type": "text", "text": text}],
+        }
+        if self._supports_additional_context:
+            params["additionalContext"] = codex_additional_context(notice)
         try:
-            response = await self._request(
-                "turn/steer",
-                {
-                    "threadId": self.thread_id,
-                    "expectedTurnId": self.active_turn_id,
-                    "input": [
-                        {
-                            "type": "text",
-                            "text": text,
-                        }
-                    ],
-                },
-            )
+            response = await self._request("turn/steer", params)
         except Exception as exc:  # noqa: BLE001 — steer is best-effort; any failure surfaces as False
             logger.debug("Codex turn/steer failed: %s", exc)
             return False

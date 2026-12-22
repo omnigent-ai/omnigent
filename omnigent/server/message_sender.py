@@ -9,9 +9,9 @@ from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
 
 # Harnesses whose executors read framework notices: OpenAI Agents as system
-# context, the Claude SDK and Claude Code through their prompt-hook context.
+# context, Claude through prompt hooks, and the Codex SDK through additionalContext.
 # Others would drop the block or reject it, so they get the message as typed.
-_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native", "codex"})
 
 
 def _notice_harness(harness: str | None) -> str | None:
@@ -30,6 +30,10 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
     text = "\n".join(str(block.get("text", "")) for block in content).strip()
     if harness == "claude-sdk":
         return text == "/compact"
+    if harness == "codex":
+        from omnigent.inner.codex_goal_command import goal_objective_from_content
+
+        return goal_objective_from_content(content) is not None
     if harness == "claude-native":
         from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
 
