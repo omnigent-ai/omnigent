@@ -2499,6 +2499,43 @@ def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
         )
 
 
+def test_submit_stopped_draft_submits_our_draft_with_no_menu(
+    tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """A stopped delivery's own draft, alone in an idle composer, is submitted once."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = f"{'─' * 60}\n> do the thing\n{'─' * 60}\n? for shortcuts"
+
+    assert _mod.submit_stopped_draft_via_tui(bridge_dir, content="do the thing") is True
+
+    # Exactly one key reached agy: the normal submit key into its composer.
+    assert agy_pane.typed == [["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Enter"]]
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        _AGY_TOOL_APPROVAL_PANE,
+        _AGY_TRUST_MENU_PANE,
+        f"{'─' * 60}\n> do the thing\n{'─' * 60}\nesc to cancel",
+        f"{'─' * 60}\n> an earlier draft\n{'─' * 60}\n? for shortcuts",
+        "",
+    ],
+    ids=["approval-menu", "trust-menu", "running-turn", "foreign-draft", "unreadable-pane"],
+)
+def test_submit_stopped_draft_refuses_ambiguous_panes(
+    tmp_path: Path, agy_pane: _FakeAgyPane, screen: str
+) -> None:
+    """Anything but exactly our draft on an idle, readable composer submits nothing."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+
+    assert _mod.submit_stopped_draft_via_tui(bridge_dir, content="do the thing") is False
+    assert agy_pane.typed == []
+
+
 def test_inject_user_message_via_tui_stops_waiting_for_a_terminal_agy_has_not_advertised(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -83,6 +83,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id,
     read_bridge_state,
     read_completed_agy_turn,
+    submit_stopped_draft_via_tui,
 )
 from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
 from omnigent.harnesses.antigravity_native.reader import (
@@ -413,7 +414,12 @@ class AntigravityNativeExecutor(Executor):
             typed_at = datetime.now(UTC)
             turn_interrupt.typed_at = typed_at
             try:
-                outcome = await self._deliver(text, stop=turn_interrupt.typing_stop)
+                # An initiating message may submit-then-cancel: a stop that lands
+                # after the paste submits its own draft when the composer holds
+                # exactly it, and the wait below cancels the turn that starts.
+                outcome = await self._deliver(
+                    text, stop=turn_interrupt.typing_stop, rescue_stopped_draft=True
+                )
             except AgyDeliveryStoppedAfterSubmitError:
                 # agy may hold the message, so the wait cancels it if it starts.
                 outcome = None
@@ -685,7 +691,9 @@ class AntigravityNativeExecutor(Executor):
             cascade_id=cascade_id,
         )
 
-    async def _deliver(self, text: str, *, stop: threading.Event) -> ExecutorError | None:
+    async def _deliver(
+        self, text: str, *, stop: threading.Event, rescue_stopped_draft: bool = False
+    ) -> ExecutorError | None:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -717,11 +725,16 @@ class AntigravityNativeExecutor(Executor):
         :param text: User message text to deliver.
         :param stop: Set when the turn is interrupted, so the message is not submitted. A
             cancelled delivery sets it too, and waits for the typing to stop.
+        :param rescue_stopped_draft: Whether a stop that landed after the paste may
+            submit the pasted draft it left in agy's composer (submit-then-cancel —
+            the initiating turn's stop cancels what it submits). A steer keeps its
+            own draft-left handling.
         :returns: ``None`` on success, or the error when the turn could not be
             delivered to the TUI (e.g. the agy pane exited). It is ``undelivered``
             when nothing was submitted, so the server settles the message now.
         :raises AgyDeliveryStoppedError: When *stop* is set before the submit.
-        :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after it.
+        :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after it, or
+            when a rescued draft was submitted after the stop.
         """
         async with self._send_lock:
             # The runner seeds bridge state before launching the terminal, so a
@@ -751,6 +764,17 @@ class AntigravityNativeExecutor(Executor):
                 with contextlib.suppress(Exception):
                     await asyncio.shield(typing)
                 raise
+            except AgyDeliveryStoppedWithDraftError as exc:
+                if not rescue_stopped_draft or not await asyncio.to_thread(
+                    submit_stopped_draft_via_tui, self._bridge_dir, content=text
+                ):
+                    raise
+                # agy's composer held exactly this draft with no menu up, so it was
+                # submitted after all; the stop now cancels the turn it starts like
+                # any post-submit stop, instead of stranding the draft in the box.
+                raise AgyDeliveryStoppedAfterSubmitError(
+                    "the turn was stopped as its message was submitted"
+                ) from exc
             except (AgyDeliveryStoppedError, AgyDeliveryStoppedAfterSubmitError):
                 raise
             except RuntimeError as exc:

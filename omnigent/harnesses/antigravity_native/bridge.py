@@ -3868,6 +3868,66 @@ def inject_user_message_via_tui(
         (stop or threading.Event()).wait(_VERIFY_RETRY_INTERVAL_S)
 
 
+def submit_stopped_draft_via_tui(bridge_dir: Path, *, content: str) -> bool:
+    """
+    Submit a stopped delivery's draft when agy's composer holds exactly it, and nothing else.
+
+    An interrupt that lands after the paste but before the submit leaves the message in
+    agy's input box, where it strands every later delivery behind the existing-draft
+    check. Rather than typing keys to erase it, the initiating turn's stop path offers
+    this submit-then-cancel rescue: when a fresh pane read shows the composer holding
+    exactly Omnigent's own pasted draft — with no menu, trust prompt or approval drawn
+    in or under the box, and no turn running (a steer keeps its own handling) — the
+    draft is submitted with the normal submit key. The caller then cancels the turn it
+    starts over the RPC stop path, so the chat shows the message plus an interrupted
+    turn and the composer is left empty.
+
+    Every guard is fail-closed: an unreadable pane, agy's trust menu, a missing or
+    hidden input box, a running turn, or a composer that does not match the pasted
+    message all submit nothing and return ``False``, leaving the draft-left outcome
+    the delivery raised with. A menu is never answered.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :param content: The message text that was pasted. Must be non-empty.
+    :returns: Whether the submit key was typed into agy's composer.
+    """
+    if not content:
+        return False
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return False
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        return False
+    needles = _submit_needles(content)
+    needle = needles[0] if needles else ""
+    extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
+    pasted = content.replace("\r\n", "\n").replace("\r", "\n").split("\n", 1)[0]
+    try:
+        # The same guards every submit key honors: an unreadable pane or agy's trust
+        # menu raises, and a menu drawn in or under the box hides the input box.
+        pane = _pane_before_typing(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            unreadable=_UNREADABLE_AFTER_PASTE,
+            no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
+            pasted=pasted,
+        )
+    except (RuntimeError, _AgyInputBoxHiddenError):
+        return False
+    if _agy_turn_running(pane):
+        return False
+    if not _draft_in_input_region(pane, needle, "", extra_needles=extra_needles):
+        return False
+    # The composer holds exactly this delivery's draft: submit it. The interrupt has
+    # already fenced the delivery, so its stop event deliberately does not gate this
+    # key — the caller's RPC cancel is what stops the turn it starts.
+    _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter", stop=None)
+    return True
+
+
 def send_interaction_keys_via_tui(
     bridge_dir: Path,
     *keys: str,
