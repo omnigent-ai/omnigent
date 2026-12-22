@@ -648,12 +648,8 @@ function ProjectHomeActionsMenu({
   const spacesEnabled = useSpacesEnabled();
   const unavailableTools = useUnavailableProjectTools();
   // Phones have no tool rail, so this menu carries the Team tab's mark.
-  const teamNeeds = useReviewerSetupNeeded(
-    isMobile ? factory.projectId : null,
-    factory.owner,
-    factory.reviewWorkflow,
-  )
-    ? reviewerEmptyStateText(true)
+  const teamNeeds = useReviewerSetupNeeded(isMobile ? factory.projectId : null, factory.owner)
+    ? reviewerEmptyStateText()
     : null;
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;

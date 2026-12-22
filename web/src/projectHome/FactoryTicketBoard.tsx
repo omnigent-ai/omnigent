@@ -166,7 +166,6 @@ import {
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
-  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
@@ -756,11 +755,7 @@ function FactoryProjectHome({
     sessionPanelId,
     closeSessionPanel,
   ]);
-  const reviewerSetupNeeded = useReviewerSetupNeeded(
-    projectId,
-    owner,
-    hasReviewWorkflow(settings.data?.review_stage),
-  );
+  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner);
   // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
   const setupEligible =
     settings.data?.beta_available === true &&
@@ -799,7 +794,6 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
-  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
     <FactoryProjectToolsRail
       boardAndTicketRef={boardAndTicketRef}
@@ -814,7 +808,7 @@ function FactoryProjectHome({
       attention={{
         team: [
           teamNeedsResponse && "Needs response",
-          reviewerSetupNeeded && reviewerEmptyStateText(true),
+          reviewerSetupNeeded && reviewerEmptyStateText(),
         ]
           .filter(Boolean)
           .join(", "),
@@ -979,7 +973,6 @@ function FactoryProjectHome({
                     viewActive={rulesOpen}
                     settings={settings.data}
                     owner={owner}
-                    reviewWorkflow={reviewWorkflow}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -1121,7 +1114,6 @@ function FactoryProjectHome({
           projectName={projectName}
           access={teamAccess(owner, level)}
           initialSelection={teamDialogMember}
-          reviewWorkflow={reviewWorkflow}
           onClose={() => setTeamDialogMember(null)}
         />
       )}
