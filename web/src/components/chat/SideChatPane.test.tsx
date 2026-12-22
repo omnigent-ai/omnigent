@@ -4412,6 +4412,22 @@ describe("side-chat Factory question tray", () => {
     expect(useThis()).toBeNull();
   });
 
+  it.each(["/compact", "!ls"])(
+    "pre-fills a command-shaped suggestion (%s), with no Use this to send it",
+    (suggestion) => {
+      const entry = renderLead();
+      const runs = `\`\`\`factory-question\nQuestion: What runs first?\nSuggested answer: ${suggestion}\n\`\`\``;
+      const blocks = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", runs)];
+      act(() =>
+        entry.setState({ blocks: itemsToBlocks(blocks as Parameters<typeof itemsToBlocks>[0]) }),
+      );
+      expect(tray()).toHaveTextContent("The Lead asked a question: What runs first?");
+      expect(input()).toHaveValue(suggestion);
+      expect(screen.getAllByTestId("factory-question-card")).toHaveLength(2);
+      expect(useThis()).toBeNull();
+    },
+  );
+
   it("shows no tray for a question only in the history a fork copied", () => {
     mockSession.labels = { "omnigent.project_identity_id": "orchestrator" };
     mockSession.snapshot = { sideChatParentId: "conv_main" };

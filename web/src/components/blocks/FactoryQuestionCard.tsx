@@ -3,6 +3,7 @@
 import { MessageCircleQuestionMarkIcon } from "lucide-react";
 import { type ReactNode, useContext, useState } from "react";
 import { useScopedConversationId } from "@/components/chat/conversationScope";
+import { isSlashCommandText } from "@/components/SlashCommandMenu";
 import { Button } from "@/components/ui/button";
 import { useSession } from "@/hooks/useSession";
 import type { QuestionFence } from "@/lib/factoryFences";
@@ -16,6 +17,11 @@ import { cn } from "@/lib/utils";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
+
+// A suggestion shaped like a `/` or `!` command has no one-click send: the composer's own send
+// knows how to run, refuse or show a command.
+const readsAsCommand = (text: string) =>
+  isSlashCommandText(text) || text.trimStart().startsWith("!");
 
 /** The card for a question in the Lead's reply; with Factory off, or elsewhere, it stays code. */
 export function FactoryQuestionCard({
@@ -45,7 +51,7 @@ export function FactoryQuestionCard({
     answer.question === fence.question &&
     answer.suggestion === (suggestion ?? null);
   const sendSuggestion =
-    isOpen && suggestion !== undefined && usedOffer !== answer
+    isOpen && suggestion !== undefined && !readsAsCommand(suggestion) && usedOffer !== answer
       ? () => {
           if (answer.send(suggestion)) setUsedOffer(answer);
         }
