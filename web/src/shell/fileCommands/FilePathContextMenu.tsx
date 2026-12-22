@@ -29,6 +29,9 @@ export function useOutputFilePathMenu() {
   const [selected, setSelected] = useState<{ path: string; x: number; y: number } | null>(null);
   const onContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
+    // A selection keeps the native menu, so Copy copies what was selected.
+    const selection = event.target.ownerDocument.getSelection();
+    if (selection && !selection.isCollapsed && selection.toString().trim() !== "") return;
     if (
       event.target.closest(
         "a, button, input, textarea, [contenteditable=true], [role=menu], [data-streamdown=inline-code]",
@@ -110,7 +113,7 @@ export function FilePathContextMenu({
   );
 }
 
-/** Workspace markdown links use shared actions when their file action host is mounted. */
+/** Markdown file links, outside-workspace ones included, use shared actions where a host runs. */
 export function WorkspaceFileLinkContextMenu({
   copyPath,
   path,
@@ -126,7 +129,7 @@ export function WorkspaceFileLinkContextMenu({
 }) {
   const hostMounted = useFileActionHostMounted();
   const target = useFileCommandTarget(path, { directory });
-  if (!hostMounted || !target || target.relativePath === null) {
+  if (!hostMounted || !target) {
     return <FilePathContextMenu copyPath={copyPath}>{children}</FilePathContextMenu>;
   }
   return (

@@ -1369,14 +1369,15 @@ describe("file path menus across chat output", () => {
     ] as unknown as DOMRectList);
   });
 
+  // A markdown link keeps its file actions outside the workspace; inline code copies its path.
   it.each([
-    ["markdown", false],
-    ["markdown", true],
-    ["inline", false],
-    ["inline", true],
+    ["markdown", false, ["Copy path", "Open in VS Code", "Open in Cursor"]],
+    ["markdown", true, ["Open file", "Copy path", "Open in VS Code", "Open in Cursor"]],
+    ["inline", false, ["Copy path"]],
+    ["inline", true, ["Copy path"]],
   ] as const)(
-    "offers only Copy path for an outside-workspace %s path (verified: %s)",
-    async (surface, verified) => {
+    "menus an outside-workspace %s path (verified: %s)",
+    async (surface, verified, items) => {
       const path = "/home/u/reviews/change-1/staging.toml";
       const citation = `${path}:12:4`;
       fetchMock.mockResolvedValue(verified ? dirListing([path]) : jsonResponse({ error: {} }, 500));
@@ -1394,9 +1395,7 @@ describe("file path menus across chat output", () => {
       expect(openFile).not.toHaveBeenCalled();
       fireEvent.contextMenu(reference);
       await screen.findByRole("menuitem", { name: "Copy path" });
-      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
-        "Copy path",
-      ]);
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(items);
       fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
       await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(path));
       expect(openFile).not.toHaveBeenCalled();
@@ -1486,6 +1485,46 @@ describe("file path menus across chat output", () => {
       expect(fireEvent.contextMenu(output, { clientX: 500, clientY: 40 })).toBe(true);
       expect(screen.queryByRole("menu")).toBeNull();
     } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it.each(["and/or", "1/2", "acme/app", "/clear", "Node.js", "example.com", "e.g."])(
+    "keeps the native menu on the prose word %s in output and inline code",
+    (word) => {
+      renderMarkdown(`Use ${word} here, or \`${word}\``);
+      const output = screen.getByText((_, element) => element?.tagName === "P");
+      const textNode = output.firstChild!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: textNode, offset: "Use ".length + 1 }),
+      });
+      try {
+        expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(true);
+        fireEvent.contextMenu(screen.getByText(word, { selector: "code" }));
+        expect(screen.queryByRole("menu")).toBeNull();
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
+  it("keeps the native menu over a selection, so Copy copies what was selected", () => {
+    renderMarkdown("Created docs/notes.md");
+    const output = screen.getByText("Created docs/notes.md");
+    const selected = document.createRange();
+    selected.selectNodeContents(output);
+    document.getSelection()!.removeAllRanges();
+    document.getSelection()!.addRange(selected);
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: output.firstChild!, offset: 12 }),
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    } finally {
+      document.getSelection()!.removeAllRanges();
       Reflect.deleteProperty(document, "caretPositionFromPoint");
     }
   });

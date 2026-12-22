@@ -45,14 +45,21 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   return isOutputFilePath(candidate) ? candidate : null;
 }
 
-/** Recognize path-shaped output without treating text containing a URL as a file. */
+/**
+ * Recognize path-shaped output without treating text containing a URL as a file. Prose such as
+ * `and/or`, `1/2`, `/clear` and `Node.js` isn't a path: a relative path needs a file name, an
+ * absolute one a second segment or a file name, and a bare name a cited position or a leading dot.
+ */
 export function isOutputFilePath(text: string): boolean {
   if (!text || text.includes("://")) return false;
-  const { path } = splitWorkspaceFileCitation(text);
-  return (
-    looksLikeWorkspaceFilePath(path) ||
-    path.startsWith("/") ||
-    path.startsWith("~/") ||
-    /^(?:\.[\w.-]+|[\w-][\w.-]*\.[A-Za-z][\w-]*)$/.test(path)
-  );
+  const { path, hasPosition } = splitWorkspaceFileCitation(text);
+  const segments = path.split("/");
+  const name = segments[segments.length - 1] ?? "";
+  const dotfile = /^\.[A-Za-z][\w.-]*$/.test(name);
+  const fileName = dotfile || /^[^.].*\.[A-Za-z][\w-]*$/.test(name);
+  if (path.startsWith("/") || path.startsWith("~/")) {
+    return segments.filter(Boolean).length >= 2 || fileName;
+  }
+  if (segments.length >= 2) return fileName && looksLikeWorkspaceFilePath(path);
+  return dotfile || (fileName && hasPosition);
 }

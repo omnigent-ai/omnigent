@@ -8,7 +8,7 @@ describe("outputFilePathAtOffset", () => {
     ["At (docs/notes.md:12:4), continue", "docs/notes.md:12:4"],
     ['{"path":"src/main.ts"}', "src/main.ts"],
     ["Read ~/project/README.md", "~/project/README.md"],
-    ["Check README.md", "README.md"],
+    ["Check README.md:3", "README.md:3"],
     ["Set .gitignore", ".gitignore"],
     ['Wrote "/tmp/Design Notes.md" successfully', "/tmp/Design Notes.md"],
     ["Read 'docs/Design Notes.md:12'", "docs/Design Notes.md:12"],
@@ -18,12 +18,24 @@ describe("outputFilePathAtOffset", () => {
     expect(outputFilePathAtOffset(text, start + path.length)).toBe(path);
   });
 
-  it.each(["https://example.test/docs/main.ts", "useState", "running", "123.456", ""])(
-    "leaves %s alone",
-    (text) => {
-      expect(outputFilePathAtOffset(text, Math.floor(text.length / 2))).toBeNull();
-    },
-  );
+  it.each([
+    "https://example.test/docs/main.ts",
+    "useState",
+    "running",
+    "123.456",
+    "",
+    // Prose that only looks like a path: no file name, or a bare name without a position.
+    "and/or",
+    "1/2",
+    "acme/app",
+    "/clear",
+    "Node.js",
+    "example.com",
+    "e.g.",
+    "README.md",
+  ])("leaves %s alone", (text) => {
+    expect(outputFilePathAtOffset(text, Math.floor(text.length / 2))).toBeNull();
+  });
 
   it("uses the path under the pointer when output has several paths", () => {
     const text = "src/first.ts src/second.ts";
@@ -77,7 +89,7 @@ describe("isOutputFilePath", () => {
     ["/review:post https://example.test/project/pull/123", false],
     ["/tmp/notes.md https://example.test/project/pull/123", false],
     ["docs/notes.md https://example.test/project/pull/123", false],
-    ["/report:final", true],
+    ["/report:final", false],
     ["/tmp/Design Notes.md:12:4", true],
     ["/tmp/name:part.ts", true],
     ["/report:final.ts", true],

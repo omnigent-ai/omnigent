@@ -55,16 +55,17 @@ and the recording protocol for comparing revisions.
   listing already confirmed stays a link; an asleep sandbox's other recognized
   paths, absolute ones included on a cold load, stay clickable in the text
   colour until a listing confirms them. Right-clicking or long-pressing the
-  link opens its menu. Workspace markdown links retain the shared file actions
-  where the window's file action host runs (the tabs sidebar): Open file at the
-  cited line (only once the file is found), Copy path, Copy relative path, Copy
-  link to file in a session, and, in the desktop app, Show in Finder and Open in
-  an editor. Outside-workspace or rejected paths, and pages without a file
-  action host (such as the approval page), offer only Copy path, which copies
-  the path (absolute when the workspace root is known). Inline-code paths,
-  file-tool headings, and paths in plain chat or tool output also offer only
-  Copy path. Copying removes citation suffixes and leaves the file viewer
-  closed.
+  link opens its menu. Markdown file links, outside-workspace ones included,
+  retain the shared file actions where the window's file action host runs (the
+  tabs sidebar): Open file at the cited line (only once the file is found), Copy
+  path, Copy relative path for workspace files, Copy link to file in a session,
+  and, in the desktop app, Show in Finder and Open in an editor. Rejected paths,
+  and pages without a file action host (such as the approval page), offer only
+  Copy path, which copies the path (absolute when the workspace root is known).
+  Inline-code paths, file-tool headings, and paths in plain chat or tool output
+  also offer only Copy path. Prose that only looks like a path (`and/or`, `1/2`,
+  `/clear`, `Node.js`) and a right-click on a selection keep the native menu.
+  Copying removes citation suffixes and leaves the file viewer closed.
 - `tool-row`: click the path on an agent's Read, Write, or Edit row for a
   Markdown file, including one the agent just created; absolute paths open too.
 - `agent-api`: ask the agent to use `ui_open_file` with a workspace-relative
