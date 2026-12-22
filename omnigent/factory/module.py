@@ -45,7 +45,7 @@ from omnigent.factory.work_rules import (
     MAX_APPROVALS,
     OWNER_CONFIRMATION_KEY,
     WORK_RULES_MAX_KINDS,
-    TicketKindChange,
+    KindEdit,
     WorkRules,
     project_work_rules,
     software_template,
@@ -97,7 +97,7 @@ class FactorySettingsChange(BaseModel):
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
-    work_rules: WorkRules | TicketKindChange | None = None
+    work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -145,6 +145,7 @@ def settings_view(
         view["work_rules_error"] = error
     if caller.is_owner or caller.level >= LEVEL_MANAGE:
         view["kind_limit_reached"] = len(rules.kinds) >= WORK_RULES_MAX_KINDS
+        view["kind_slots_available"] = WORK_RULES_MAX_KINDS - len(rules.kinds)
         view["work_rules_fingerprint"] = work_rules_fingerprint(settings)
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
@@ -329,7 +330,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
-        if isinstance(body.work_rules, TicketKindChange):
+        if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
         if not changes:

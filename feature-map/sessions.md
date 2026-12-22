@@ -28,6 +28,17 @@ the header menu), and each place is a separate entry point.
   **Remove from nest** target is also available without shifting rows.
   Ordinary forks remain standalone and may reuse the source host.
 
+- `main-session`: with `main_session` (off by default), the sidebar's logo opens
+  `/main` instead of New session; visiting `/main` directly does the same. That page reads the viewer's Main session
+  (`GET /v1/main-session`) and opens it, or, before they have one, shows setup:
+  host, directory, agent and model start as New session's do (the last-used host
+  and agent), and **Start** creates the session and makes it Main
+  (`PUT /v1/main-session`). If the session starts but naming it fails, the
+  button reads **Try again**, which names that same session instead of starting
+  another. A viewer has one: archiving or deleting it, alone,
+  in bulk or with its project, brings setup back, and unarchiving it before
+  another is made restores it.
+
 - `session-grid`: with `grid_sessions_display_ui` (on by default), drag sidebar sessions into a
   conversation to split left/right or top/bottom with a hover preview. Up to four
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
@@ -170,7 +181,9 @@ the header menu), and each place is a separate entry point.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
-  `web/src/shell/NewProjectButton.test.tsx`).
+  `web/src/shell/NewProjectButton.test.tsx`). A Factory project can also start
+  from a starter card on the new-session home; see
+  [project mode](composer.md#how-to-get-to-it-user-pov).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
@@ -448,6 +461,14 @@ the header menu), and each place is a separate entry point.
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
   Live side chats accept pasted images in every reply text field.
+- `side-chat-anchors`: Behind the `side_chat_anchors` release flag (off by default), Side chat from here, in a response's hover actions, starts a
+  side chat whose copied history ends at that response; other entry points copy the
+  whole history and record no response. A side chat started from a response records it,
+  and the parent shows "1 side chat" or "N side
+  chats" under that response: one opens its tab, several open a menu. Only the owner
+  sees them. Neither appears inside a side chat. The action is withheld for Codex native
+  sessions and while a response is streaming, but a link already recorded for an
+  earlier response still shows. Side chats not started from a response get no link.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
   menu of an archived session. Unarchiving a row in Settings › Archived opens
   the restored session, unless you have moved on before it finishes. An archived session opened from ⌘K search or a
@@ -502,19 +523,30 @@ the header menu), and each place is a separate entry point.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
-  creating the project. If setup cannot be confirmed, it keeps the created project
-  for retry, including when the open dialog is reopened from ⌘K. Turning the switch
+  creating the project. A Factory sandbox with a repository catalog offers only that
+  catalog and **Provider default**, without a branch; switching from a free-form
+  repository requires a supported pick or another host. If setup cannot be confirmed,
+  it keeps the created project for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
   (`web/src/shell/NewProjectButton.test.tsx`). Both the sidebar and canvas dialogs
   open a new Factory project's full-page Lead chat. The sidebar only expands
   other projects (`web/src/shell/Sidebar.newProject.test.tsx`). Turning on Factory
   in settings opens the chat only if the project still needs setup and there are
   no unsaved edits. The empty Lead chat offers **Explain how Factories work**
-  and, with beta on, **Help me set up my team**.
+  and, with beta on, **Help me set up my team**. It and the board's **Set up my
+  project** send the `setup-project` skill, with any queued brief, every line of
+  it, as its arguments. A terminal Lead gets it in its own syntax:
+  `$setup-project` in Codex, `/skill:setup-project` in Pi, `/setup-project`
+  elsewhere. Pi Leads can't start yet: Factory roles keep approvals, and Pi has
+  no approval prompts.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
   row; a rejected name shows a toast and keeps the old name.
+  On desktop, owners can also click a Factory board's title to rename it inline.
+  Other projects rename from the project menu or sidebar.
+  Enter or blur saves, Escape cancels, and editing stays disabled until the rename
+  finishes. A saved rename follows the new project URL without waiting for the list refresh.
   Agents rename projects and set their emoji with `sys_project_update`, and
   rename, pin or archive
   sessions with `sys_session_update` (see
@@ -540,6 +572,7 @@ the header menu), and each place is a separate entry point.
   row that adds five more and carries the hidden pins' state; the page holding
   the open space always shows, and each expand starts at five again. The page
   size is fixed; the project folder setting does not change it.
+  **Edit sidebar…** can hide Spaces and its pins; Spaces then stays reachable from **More**.
 - `bulk-actions`: select several rows, then mark as read or unread, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and
@@ -1569,7 +1602,12 @@ a separate action that leaves the session connected.
 chat**, type `/side` in the parent composer, or choose **Start a new side chat**
 from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
-see none of these. On mobile,
+see none of these. Hovering an assistant response in the parent also offers **Side
+chat from here**, which starts a side chat whose copied history ends at that
+response. The parent then shows **1 side chat** (or **N side chats**, which opens a
+menu) under the response a side chat branched from; clicking opens its tab, also
+after a reload. Neither appears inside a side chat, while a response streams, or for
+Codex native sessions. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
 chats** reopens it. With `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
@@ -1664,6 +1702,11 @@ composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
 create or select a closable Browser soft tab automatically.
+
+**Main session:** with `OMNIGENT_FEATURES=main_session` on the server, click the
+sidebar's logo. Before there is a Main session it opens setup; after, the Main
+session. `web/src/pages/MainSessionPage.test.tsx` and
+`tests/server/routes/test_main_session_routes.py` cover the page and the routes.
 
 **Desktop recent sessions:** hold Control and press Tab to open the five most
 recent sessions. Continue pressing Tab (or Shift+Tab) to cycle, release Control
@@ -2110,6 +2153,15 @@ feature overrides cannot enable unavailable ticket routes.
   mobile side-chat drawer. Its stale-branch scenarios simulate a stopped parent
   runner and verify parent recovery before binding; the hosted lifecycle test
   above proves live-parent reuse with actual runner processes.
+- **`side-chat-anchors`, Side chat from here and response links:**
+  `tests/e2e_ui/chat/test_side_chat_from_response.py` branches from an earlier response,
+  checks the model sees only history up to it, and reopens the side chat through its
+  link after a reload; `test_side_chat_entrypoints.py::test_side_chat_sends_with_stale_branch_metadata`
+  checks that `/side` and the Workspace menu leave no link under the last reply.
+  `web/src/components/chat/sideChatAnchors.test.tsx` covers the action's gating, the
+  singular and plural links and menu, and direct-open side chats.
+  `tests/server/routes/test_sessions_fork.py` covers label stamping, truncation,
+  rejected response ids, no anchor without a response on a real store, and owner-only listing.
 - **`side-chat-settings`, desktop panel and mobile drawer:**
   `tests/e2e_ui/chat/test_side_chat_entrypoints.py::test_side_chat_sends_with_stale_branch_metadata`
   checks that a legacy harness without advertised picker capabilities hides the

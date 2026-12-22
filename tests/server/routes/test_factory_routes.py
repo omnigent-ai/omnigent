@@ -1119,6 +1119,26 @@ async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: 
     )
     assert reused.status_code == 400 and "Add a ticket kind by name" in reused.text
 
+    # A manager can import kinds in one revision without editing the owner's approvals.
+    manager = {**AS_BOB, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'}
+    first = {"name": "Incident", "start": {"instructions": "Check impact first."}}
+    batch = {"action": "add_kinds", "kinds": [first, {"name": " incident "}]}
+    refused = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert refused.status_code == 400, refused.text
+    batch["kinds"] = [first, {"name": "Report"}]
+    imported = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert imported.status_code == 200, imported.text
+    saved = imported.json()["work_rules"]
+    assert saved["approvals"] == rules["approvals"]
+    assert saved["kinds"][:-2] == rules["kinds"]
+    incident, report = saved["kinds"][-2:]
+    assert incident == {**first, "id": incident["id"]}
+    assert report["name"] == "Report" and report["id"] != incident["id"]
+    assert imported.json()["kind_slots_available"] == 32 - len(saved["kinds"])
+    assert (
+        await client.patch(url, json={"work_rules": batch}, headers=manager)
+    ).status_code == 409
+
 
 class _CountingKeyService:
     """An outside key service stand-in: counts its calls and gives each ciphertext a new nonce."""

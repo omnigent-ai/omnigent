@@ -46,6 +46,9 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_browser_action_bridge import _drain_until_action_request
+from tests.server.integration.test_browser_action_bridge import (
+    _keep_action_claimable as _keep_action_claimable,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -525,6 +528,7 @@ async def test_a_session_created_with_a_copied_binding_is_not_bound(
 # ── eligibility: only the session's own runner ───────────────────
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "eligible"),
     [
@@ -638,6 +642,7 @@ def _permission_reads(statements: list[str]) -> tuple[int, int]:
     return lookups, len(reads) - lookups
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_publishing_and_claiming_read_the_owners_grant_once_each(
     auth_client: httpx.AsyncClient, session_id: str, db_uri: str
 ) -> None:
@@ -833,6 +838,7 @@ async def test_a_project_that_shares_a_sessions_input_rules_out_mac_chrome(
 # ── mac_chrome claim ─────────────────────────────────────────────
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_the_owners_bound_device_claims_and_resolves(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -854,6 +860,7 @@ async def test_the_owners_bound_device_claims_and_resolves(
         assert registry == {}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("headers", "body", "refused"),
     [
@@ -877,6 +884,7 @@ async def test_a_mac_chrome_claim_needs_the_owner_on_the_bound_device(
     assert winner["claimed"] is True
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_mac_chrome_claim_on_an_unbound_session_is_refused(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -891,6 +899,7 @@ async def test_a_mac_chrome_claim_on_an_unbound_session_is_refused(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 async def test_a_binding_made_after_the_action_does_not_count(
     auth_client: httpx.AsyncClient, session_id: str
 ) -> None:
@@ -904,6 +913,7 @@ async def test_a_binding_made_after_the_action_does_not_count(
         await _abandon(request_task)
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     "rebinds",
     [
@@ -940,6 +950,7 @@ async def test_unbinding_or_rebinding_revokes_a_pending_action(
     assert embedded["claimed"] is True
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize("new_binding", [None, "device-2"])
 async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     auth_client: httpx.AsyncClient,
@@ -982,6 +993,7 @@ async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
     assert sessions_routes._browser_action_claims == {}
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
 async def test_a_mac_chrome_claim_is_refused_once_chrome_browser_turns_off(
     auth_app: FastAPI,

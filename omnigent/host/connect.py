@@ -1008,6 +1008,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",

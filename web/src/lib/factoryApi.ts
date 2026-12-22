@@ -84,6 +84,7 @@ export interface FactorySettings {
   software_template?: FactoryWorkRules;
   approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
+  kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -762,6 +763,7 @@ export async function updateWorkRules(
   projectId: string,
   rules:
     | FactoryWorkRules
+    | { action: "add_kinds"; kinds: Omit<FactoryWorkRules["kinds"][number], "id">[] }
     | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {

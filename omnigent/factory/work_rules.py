@@ -414,21 +414,46 @@ class TicketKindChange(_Rule):
     start: StartRules = Field(default_factory=StartRules)
 
 
-def _change_kind(settings: dict[str, Any], change: TicketKindChange) -> dict[str, Any]:
+class NewTicketKind(_Rule):
+    """A ticket kind before the server assigns its stable ID."""
+
+    name: str = Field(min_length=1, max_length=80)
+    start: StartRules = Field(default_factory=StartRules)
+
+
+class AddTicketKinds(_Rule):
+    """Create selected kinds together under the work rules lock."""
+
+    action: Literal["add_kinds"]
+    kinds: list[NewTicketKind] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
+
+
+KindEdit = TicketKindChange | AddTicketKinds
+
+
+def _change_kind(settings: dict[str, Any], change: KindEdit) -> dict[str, Any]:
     rules = project_work_rules(settings)
     if isinstance(rules, InvalidWorkRules):
         raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
     document = rules.document()
     kinds = document["kinds"]
-    if change.action == "add":
-        name = change.value.strip()
-        if not name or any(
-            kind.name.strip().casefold() == name.casefold() for kind in rules.kinds
-        ):
-            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
-        # Kind IDs can appear in the plain filter column. Keep user text out of them.
-        kind = KindRule(id=f"kind-{uuid4().hex}", name=name, start=change.start)
-        kinds.append(kind.model_dump(mode="json"))
+    if change.action != "remove":
+        additions = (
+            change.kinds
+            if isinstance(change, AddTicketKinds)
+            else [NewTicketKind(name=change.value, start=change.start)]
+        )
+        names = {kind.name.strip().casefold() for kind in rules.kinds}
+        for addition in additions:
+            name = addition.name.strip()
+            if not name or name.casefold() in names:
+                raise OmnigentError(
+                    "Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT
+                )
+            names.add(name.casefold())
+            # Kind IDs can appear in the plain filter column. Keep user text out of them.
+            kind = KindRule(id=f"kind-{uuid4().hex}", name=name, start=addition.start)
+            kinds.append(kind.model_dump(mode="json"))
         return validate_work_rules(document).document()
 
     target = change.value
@@ -452,7 +477,7 @@ def store_work_rules(settings: dict[str, Any], document: object, *, owner: bool 
     """Persist a validated edit under the project lock."""
     saved = (
         _change_kind(settings, document)
-        if isinstance(document, TicketKindChange)
+        if isinstance(document, KindEdit)
         else check_work_rules_change(settings, document, owner=owner)
     )
     settings[WORK_RULES_SETTING] = saved

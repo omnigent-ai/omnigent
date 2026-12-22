@@ -437,6 +437,7 @@ def test_agent_ask_needs_a_question(
     agent = _caller(board, OWNER, _working_as(db_uri, project, role))
     before = tickets.get_ticket(factory, agent, ticket)
     events = tickets.list_events(factory, agent, ticket)
+    listing = factory.tickets.list_tickets(project).items
     with pytest.raises(OmnigentError) as error:
         if write == "create":
             tickets.create_ticket(
@@ -451,11 +452,15 @@ def test_agent_ask_needs_a_question(
             )
     assert error.value.code == ErrorCode.INVALID_INPUT
     assert str(error.value) == (
-        "A needs-human ask needs the exact question: put it in `comment`, "
+        "A needs-human ask needs the exact question: put it in the `needs-human` label value, "
+        "or create the ticket first and ask with ticket_update and `comment`."
+        if write == "create"
+        else "A needs-human ask needs the exact question: put it in `comment`, "
         "with an @mention of the person who decides."
     )
     assert tickets.get_ticket(factory, agent, ticket) == before
     assert tickets.list_events(factory, agent, ticket) == events
+    assert factory.tickets.list_tickets(project).items == listing
 
 
 def test_person_can_add_a_bare_ask(board: tuple[FactoryRuntime, str]) -> None:

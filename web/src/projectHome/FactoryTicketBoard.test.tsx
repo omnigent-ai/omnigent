@@ -64,7 +64,7 @@ import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { projectLeadLandingPath, projectTicketChatSearch } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
-import { resetSetupRunsForTesting } from "./FactorySetupProject";
+import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
@@ -103,16 +103,19 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
     sessionId,
     panelTitle,
     notice,
+    emptyStatus,
     onClose,
   }: {
     sessionId: string;
     panelTitle?: string;
     notice?: ReactNode;
+    emptyStatus?: string;
     onClose: () => void;
   }) => (
     <section data-testid="project-session-panel">
       {panelTitle ?? `Chat with ${sessionId}`}
       {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
+      {emptyStatus && <p role="status">{emptyStatus}</p>}
       <textarea aria-label="Message" />
       <Link to={`/c/${sessionId}`} aria-label="Open full session">
         Expand
@@ -4825,16 +4828,20 @@ describe("Set up my project", () => {
     },
   );
 
+  const BRIEF = "Triage support escalations.\nAsk me for the repos.";
+
+  // A native terminal gets the text in its own skill syntax, which it reads itself.
   it.each([
-    ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill"],
-    ["the text when the session doesn't offer it yet", [], "claude-sdk", "text"],
-    [
-      "the text to a native terminal, which reads it itself",
-      ["setup-project"],
-      "claude-native",
-      "text",
-    ],
-  ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent) => {
+    ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill", ""],
+    ["the text when the session doesn't offer it yet", [], "claude-sdk", "/setup-project", ""],
+    ["Claude Code's command", ["setup-project"], "claude-native", "/setup-project", ""],
+    ["Codex's skill mention", ["setup-project"], "codex-native", "$setup-project", ""],
+    ["Pi's skill command", ["setup-project"], "pi-native", "/skill:setup-project", ""],
+    ["a queued brief as the skill's args", ["setup-project"], "claude-sdk", "skill", BRIEF],
+    ["a queued brief after Claude Code's command", [], "claude-native", "/setup-project", BRIEF],
+    ["a queued brief after Codex's skill mention", [], "codex-native", "$setup-project", BRIEF],
+    ["a queued brief after Pi's skill command", [], "pi-native", "/skill:setup-project", BRIEF],
+  ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent, brief) => {
     const roster = serveRoster();
     const leadChat = serveLeadChat([...skills], harness);
     serve({
@@ -4843,6 +4850,8 @@ describe("Set up my project", () => {
       betaAvailable: true,
       override: (method, path) => roster(method, path) ?? leadChat(method, path),
     });
+    // With no session named, the brief waits for the click.
+    if (brief) queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: ` ${brief} ` });
     renderHome(true);
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
@@ -4852,16 +4861,17 @@ describe("Set up my project", () => {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
           "setup-project",
-          "",
+          brief,
           "agent-lead",
           pinned,
         ),
       );
       expect(send).not.toHaveBeenCalled();
     } else {
+      const text = brief ? `${sent} ${brief}` : sent;
       await waitFor(() =>
         // Not the composer's own message, so its retry state stays as it is.
-        expect(send).toHaveBeenCalledExactlyOnceWith("/setup-project", "agent-lead", undefined, {
+        expect(send).toHaveBeenCalledExactlyOnceWith(text, "agent-lead", undefined, {
           ...pinned,
           external: true,
         }),
@@ -4907,24 +4917,26 @@ describe("Set up my project", () => {
     ["the Lead's session can't be read", 500, 200],
     ["its skills can't be read", 200, 500],
   ] as const)(
-    "says so and lets the viewer retry when %s",
+    "says so and lets the viewer retry with the brief when %s",
     async (_case, sessionStatus, skillsStatus) => {
       const error = vi.spyOn(toast, "error");
       const roster = serveRoster();
       const leadChat = serveLeadChat(["setup-project"]);
+      let failing = true;
       serve({
         owned: true,
         level: LEVEL_EDIT,
         betaAvailable: true,
         override: (method, path) => {
-          if (path === "/v1/sessions/lead-1" && sessionStatus !== 200)
+          if (failing && path === "/v1/sessions/lead-1" && sessionStatus !== 200)
             return [sessionStatus, { error: { code: "internal", message: "Unavailable" } }];
-          if (path === "/v1/skills" && skillsStatus !== 200)
+          if (failing && path === "/v1/skills" && skillsStatus !== 200)
             return [skillsStatus, { error: { code: "internal", message: "Unavailable" } }];
           return roster(method, path) ?? leadChat(method, path);
         },
       });
       conversationRegistry.acquire("lead-1");
+      queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
       renderHome(true);
 
       fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
@@ -4936,8 +4948,154 @@ describe("Set up my project", () => {
       // A failed read never falls back to sending the command as text.
       expect(send).not.toHaveBeenCalled();
       expect(sendSlashCommand).not.toHaveBeenCalled();
+
+      // The failed attempt kept the brief, so the retry sends it.
+      failing = false;
+      fireEvent.click(screen.getByRole("button", { name: "Set up my project" }));
+      await waitFor(() =>
+        expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+          "setup-project",
+          BRIEF,
+          "agent-lead",
+          { pinnedConversationId: "lead-1" },
+        ),
+      );
     },
   );
+
+  it("sends a brief queued with the Lead's session once the board opens, and only once", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // Queued before the project page opens, as a caller that just created the project does.
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, undefined, { reactStrictMode: true });
+
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        {
+          pinnedConversationId: "lead-1",
+        },
+      ),
+    );
+    // Opening the project again sends nothing more and offers no second run, even with a
+    // second brief queued.
+    cleanup();
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "Another brief." });
+    renderHome(true);
+    await screen.findByRole("button", { name: "Lead chat" });
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    // A second send would go out once the Lead's session and skills load, as the first did.
+    await expect(
+      waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(2)),
+    ).rejects.toThrow();
+    expect(sendSlashCommand).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  const STARTING = "Starting your project’s Lead…";
+
+  it.each([
+    ["the brief goes out", 200],
+    ["the send fails", 500],
+  ] as const)(
+    "shows the Lead starting in its empty chat while a brief is queued, until %s",
+    async (_case, sessionStatus) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat(["setup-project"]);
+      // The Lead's session reads as started only once the test answers.
+      const sessionReads: ((reply: Reply) => void)[] = [];
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          path === "/v1/sessions/lead-1"
+            ? new Promise<Reply>((resolve) => {
+                sessionReads.push(resolve);
+              })
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      renderHome(true, "/projects/Payments?session=lead-1");
+
+      const panel = await screen.findByTestId("project-session-panel");
+      await screen.findByRole("button", { name: "Lead chat" });
+      // With nothing queued, the empty chat is as it was.
+      expect(within(panel).queryByText(STARTING)).toBeNull();
+
+      act(() => queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF }));
+      expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+      await waitFor(() => expect(sessionReads.length).toBeGreaterThan(0));
+      const reply: Reply =
+        sessionStatus === 200
+          ? leadChat("GET", "/v1/sessions/lead-1")!
+          : [500, { error: { code: "internal", message: "Unavailable" } }];
+      await act(async () => sessionReads.forEach((answer) => answer(reply)));
+
+      await waitFor(() => expect(within(panel).queryByText(STARTING)).toBeNull());
+      if (sessionStatus === 200) {
+        expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+          "setup-project",
+          BRIEF,
+          "agent-lead",
+          { pinnedConversationId: "lead-1" },
+        );
+        expect(error).not.toHaveBeenCalled();
+      } else {
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again.");
+        expect(sendSlashCommand).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("shows no starting status to a viewer who can't run setup, even with a brief queued", async () => {
+    serve({ owned: false, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    // No sender runs for this viewer, so nothing would ever clear it.
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await screen.findByRole("button", { name: "Lead chat" });
+    expect(within(panel).queryByText(STARTING)).toBeNull();
+  });
+
+  it("holds a brief queued again without a session for the click, then sends only it", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "First brief." });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
+    renderHome(true);
+
+    // Not busy sending: the second call dropped the first one's session.
+    const setUp = await screen.findByRole("button", { name: "Set up my project" });
+    expect(setUp).toBeEnabled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    fireEvent.click(setUp);
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        { pinnedConversationId: "lead-1" },
+      ),
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("still sends after the viewer opens another view while the Lead starts", async () => {
     let leadSession: string | null = null;
@@ -12808,6 +12966,7 @@ describe("Config contents", () => {
         extraSettings: () => ({
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
+          kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
           approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
@@ -12829,17 +12988,31 @@ describe("Config contents", () => {
                 },
               ];
             const { work_rules } = body as {
-              work_rules: FactoryWorkRules | { action: string; value: string };
+              work_rules:
+                | FactoryWorkRules
+                | { action: "add" | "remove"; value: string }
+                | {
+                    action: "add_kinds";
+                    kinds: { name: string; start: { instructions: string } }[];
+                  };
             };
-            const current = server.saved ?? defaults;
+            const current = server.saved ?? (unified ? template : defaults);
             server.saved =
               "action" in work_rules
                 ? {
                     ...current,
                     kinds:
-                      work_rules.action === "add"
-                        ? [...current.kinds, { id: "kind-generated", name: work_rules.value }]
-                        : current.kinds.filter((kind) => kind.id !== work_rules.value),
+                      work_rules.action === "add_kinds"
+                        ? [
+                            ...current.kinds,
+                            ...work_rules.kinds.map((kind, index) => ({
+                              ...kind,
+                              id: "kind-" + index,
+                            })),
+                          ]
+                        : work_rules.action === "add"
+                          ? [...current.kinds, { id: "kind-generated", name: work_rules.value }]
+                          : current.kinds.filter((kind) => kind.id !== work_rules.value),
                   }
                 : work_rules;
             server.revision++;
@@ -12853,6 +13026,7 @@ describe("Config contents", () => {
                 mandate: "",
                 work_rules: server.saved,
                 software_template: software,
+                kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
                 approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
@@ -12953,6 +13127,52 @@ describe("Config contents", () => {
       return { client, rules, click, change };
     }
 
+    it("offers the template only when there are no ticket kinds", async () => {
+      const { server, writes, preconditions } = serveWorkRules(true);
+      server.saved = { ...template, kinds: [] };
+      renderHome(true, entry);
+      const kinds = within(await screen.findByRole("region", { name: "Ticket kinds" }));
+      const preview = () =>
+        fireEvent.click(
+          kinds.getByRole("button", { name: "Preview software development template" }),
+        );
+      preview();
+      expect(kinds.getByRole("checkbox", { name: "Feature" })).toBeChecked();
+      fireEvent.click(kinds.getByText("Cancel"));
+      expect(writes()).toEqual([]);
+      preview();
+      server.revision++;
+      fireEvent.click(kinds.getByText("Apply template"));
+      await kinds.findByText(/Settings changed/);
+      expect(kinds.getByText("Apply template")).toBeDisabled();
+      fireEvent.click(kinds.getByText("Cancel"));
+      preview();
+      for (const name of ["Feature", "Bug", "Design"]) {
+        fireEvent.click(kinds.getByRole("checkbox", { name }));
+      }
+      fireEvent.click(kinds.getByText("Apply template"));
+      await kinds.findByRole("heading", { name: "Performance" });
+      expect(preconditions).toEqual(['"0"', '"1"']);
+      expect(writes()[1]).toEqual({
+        work_rules: {
+          action: "add_kinds",
+          kinds: [
+            { name: "Performance", start: { instructions: expect.stringContaining("baseline") } },
+            { name: "Documentation", start: { instructions: expect.stringContaining("examples") } },
+          ],
+        },
+      });
+      async function deleteKind(name: string) {
+        expect(kinds.queryByRole("button", { name: /Preview software/ })).toBeNull();
+        fireEvent.click(kinds.getByRole("button", { name: "Delete " + name }));
+        fireEvent.click(await kinds.findByRole("button", { name: "Delete kind" }));
+        await waitFor(() => expect(kinds.queryByRole("heading", { name })).toBeNull());
+      }
+      await deleteKind("Performance");
+      await deleteKind("Documentation");
+      expect(kinds.getByRole("button", { name: /Preview software/ })).toBeVisible();
+    });
+
     it("discards a cancelled draft without writing settings", async () => {
       const { writes } = serveWorkRules();
       const { rules, click, change } = await openEditor();
@@ -13027,8 +13247,8 @@ describe("Config contents", () => {
       click("Create kind");
       await rules.findByRole("heading", { name: "Incident" });
       expect(writes()[2]).toEqual({ work_rules: { action: "add", value: "Incident" } });
-      click("Remove Incident");
-      fireEvent.click(await rules.findByRole("button", { name: "Confirm removal" }));
+      click("Delete Incident");
+      fireEvent.click(await rules.findByRole("button", { name: "Delete kind" }));
       await waitFor(() => expect(rules.queryByRole("heading", { name: "Incident" })).toBeNull());
       expect(writes()[3]).toEqual({ work_rules: { action: "remove", value: "kind-generated" } });
       expect(preconditions).toEqual(['"0"', '"1"', '"2"', '"3"']);

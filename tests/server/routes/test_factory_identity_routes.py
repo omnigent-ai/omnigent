@@ -50,7 +50,7 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -162,6 +162,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
         return session_id
 
     lead_session = bind(LEAD_IDENTITY_UUID)
+    conversations.set_labels(lead_session, {LATEST_ACTIVITY_ERROR_LABEL_KEY: "error"})
     role = identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
     role_session = bind(role.id)
     conversations.set_pending_elicitation_count(role_session, 2)
@@ -210,15 +211,30 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
             }
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
+            assert rows[LEAD]["active_session"]["state"] == "error"
+            assert rows[LEAD]["active_session"]["blocked_on"] is None
             assert rows[foreign.id]["active_session"] is None
             assert rows[closed.id]["active_session"] is None
             assert rows[failed.id]["active_session"]["id"] == failed_session
             assert rows[failed.id]["active_session"]["state"] == "error"
+            assert rows[failed.id]["active_session"]["blocked_on"] is None
             assert rows[starting.id]["active_session"]["id"] == starting_session
             extra_counts.append(len(rich_sql) - len(plain_sql))
     assert extra_counts[0] > 0
     assert extra_counts[0] == extra_counts[2]
     assert extra_counts[1] == extra_counts[3]
+
+    # Restricted sharing keeps the project visible but hides sessions in unknown directories.
+    app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    restricted = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
+    assert restricted.status_code == 200, restricted.text
+    restricted_rows = {row["id"]: row for row in restricted.json()["data"]}
+    assert restricted_rows[role.id]["active_session"] is None
+    assert restricted_rows[LEAD]["active_session"] is None
+    app.state.factory_sharing_mode = lambda: SharingMode.OFF
+    denied = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
+    assert denied.status_code == 404, denied.text
+    app.state.factory_sharing_mode = lambda: SharingMode.ON
 
     # A start older than the timeout is no longer live, though its label still says pending.
     stalled = identities.create_identity(project_id, actor_user_id=ALICE, name="Stalled")
@@ -1115,10 +1131,8 @@ async def test_a_single_stored_reviewer_reads_as_a_list_of_one(
         assert _stored_reviewers(db_uri, project_id) == left
 
 
-async def test_identity_start_inherits_project_launch_defaults(
-    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    client, app, project_id = board
+def _claude_native_agent(app: Any, tmp_path: Path) -> str:
+    """A stored agent named "role" that runs on claude-native."""
     agent_id = uuid.uuid4().hex
     bundle = f"{agent_id}/bundle"
     LocalArtifactStore(str(tmp_path / "artifacts")).put(
@@ -1133,6 +1147,83 @@ async def test_identity_start_inherits_project_launch_defaults(
         ),
     )
     app.state.factory.agent_store.create(agent_id, "role", bundle)
+    return agent_id
+
+
+def _resolved_role_creates(
+    app: Any, db_uri: str, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> list[ProjectSessionCreateRequest]:
+    """Each role start's create request as the server resolves it, recorded without a host."""
+    resolved: list[ProjectSessionCreateRequest] = []
+
+    async def create_on_host(request: Any, user_id: str, body: Any, **kwargs: Any) -> Any:
+        # Exercise real default validation without introducing a host transport fixture.
+        result = await resolve_project_session_create(
+            body=body,
+            user_id=user_id,
+            project_store=SqlAlchemyProjectStore(db_uri),
+            factory=app.state.factory,
+            source_session_id=kwargs.get("identity_source"),
+        )
+        resolved.append(result.body)
+        return SqlAlchemyConversationStore(db_uri).create_conversation(
+            agent_id=result.body.agent_id,
+            project_id=project_id,
+            workspace=result.body.workspace,
+            labels={PROJECT_IDENTITY_LABEL_KEY: kwargs["role_session"].identity_id},
+        )
+
+    monkeypatch.setattr(app.state, "session_create", create_on_host)
+    return resolved
+
+
+async def test_a_project_created_with_launch_settings_starts_its_lead_on_them(
+    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Create, opt in and start the Lead, as the web's new-project helper does."""
+    client, app, _board_project = board
+    agent_id = _claude_native_agent(app, tmp_path)
+    created = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Garden",
+            "config": {
+                "host_id": "saved-host",
+                "workspace": "/work/garden",
+                "agent_id": agent_id,
+                "harness": "claude-native",
+                "model": "project-model",
+                "effort": "high",
+                "permission_mode": "plan",
+            },
+            "factory_enabled": True,
+        },
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=AS_ALICE
+    )
+    assert enabled.status_code == 200, enabled.text
+    resolved = _resolved_role_creates(app, db_uri, project_id, monkeypatch)
+
+    started = await client.post(_url(project_id, f"/{LEAD}/session"), headers=AS_ALICE)
+    assert started.status_code == 200, started.text
+    lead = app.state.factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.agent_id not in (None, agent_id)
+    [body] = resolved
+    assert body.agent_id == lead.agent_id
+    assert (body.host_id, body.workspace) == ("saved-host", "/work/garden")
+    assert (body.model_override, body.reasoning_effort) == ("project-model", "high")
+    assert (body.harness_override, body.permission_mode) == ("claude-native", "plan")
+
+
+async def test_identity_start_inherits_project_launch_defaults(
+    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, app, project_id = board
+    agent_id = _claude_native_agent(app, tmp_path)
     projects = SqlAlchemyProjectStore(db_uri)
     projects.update(
         project_id,
@@ -1153,28 +1244,7 @@ async def test_identity_start_inherits_project_launch_defaults(
         "Reviewer",
         session_overrides={"use_worktree": True, "model": "identity-model"},
     )
-    resolved: list[ProjectSessionCreateRequest] = []
-
-    async def create_on_host(request: Any, user_id: str, body: Any, **kwargs: Any) -> Any:
-        # Exercise real default validation without introducing a host transport fixture.
-        result = await resolve_project_session_create(
-            body=body,
-            user_id=user_id,
-            project_store=projects,
-            factory=app.state.factory,
-            source_session_id=kwargs.get("identity_source"),
-        )
-        resolved.append(result.body)
-        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-
-        return SqlAlchemyConversationStore(db_uri).create_conversation(
-            agent_id=result.body.agent_id,
-            project_id=project_id,
-            workspace=result.body.workspace,
-            labels={PROJECT_IDENTITY_LABEL_KEY: kwargs["role_session"].identity_id},
-        )
-
-    monkeypatch.setattr(app.state, "session_create", create_on_host)
+    resolved = _resolved_role_creates(app, db_uri, project_id, monkeypatch)
     started = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
     assert started.status_code == 200, started.text
     assert started.json()["created"] is True
