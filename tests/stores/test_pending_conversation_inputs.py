@@ -719,7 +719,7 @@ def test_host_startup_work_page_reads_are_bounded_by_the_page(db_uri):
     assert len(executed) == 3, executed
     expected_index = {
         "omnigent_conversation_metadata": "ix_conversation_metadata_host_id",
-        "conversation_items": "ix_conversation_items_response_id",
+        "conversation_items": "ix_conversation_items_pending_status_position",
         "conversation_labels": "sqlite_autoindex_conversation_labels_1",
     }
     read_tables = set()
