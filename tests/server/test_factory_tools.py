@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 import time
 import uuid
 from typing import Any
@@ -25,6 +26,16 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools, parse_tool_arguments
+from omnigent.harnesses.claude_native.bridge import (
+    _TOOL_RELAY_FILE,
+    _read_json_file,
+    start_tool_relay,
+)
+from omnigent.harnesses.pi_native.bridge import (
+    inject_relay_into_config,
+    prepare_bridge_dir,
+    write_extension_files,
+)
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner.identity import (
@@ -48,7 +59,8 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import FakeSandboxLauncher, session_create_request
+from tests.budgets import budget
+from tests.server.helpers import FakeSandboxLauncher, create_test_agent, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -409,6 +421,128 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed, deliberate
     assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
     assert deliberate["related_ids"] == [ticket["id"]]
+
+
+# Loads the real Pi extension, runs one registered tool and prints Pi's result.
+_PI_TOOL_CALL = r"""
+const [extensionPath, configPath, toolName] = process.argv.slice(1);
+process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
+global.setInterval = () => ({ unref() {} });
+const registered = {};
+require(extensionPath)({
+  registerCommand() {}, on() {}, sendUserMessage() {},
+  registerTool(spec) { registered[spec.name] = spec; },
+});
+registered[toolName].execute("call-1", {}).then(
+  (result) => { process.stdout.write(JSON.stringify(result)); process.exit(0); },
+  (error) => { console.error(error); process.exit(1); },
+);
+"""
+
+
+@pytest.mark.parametrize("deny", [False, True], ids=["allowed", "denied"])
+async def test_pi_factory_tools_take_the_runner_relay_with_the_same_policy(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    deny: bool,
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the Pi extension")
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent_id = IDENTITY_AGENT_ID
+    if deny:
+        expression = (
+            'event.type == "tool_call" ? {"result": "DENY", "reason": "No board reads"} : null'
+        )
+        agent = await create_test_agent(
+            client,
+            name="pi-lead",
+            user=HEADERS["X-Forwarded-Email"],
+            executor={"type": "omnigent", "config": {"harness": "pi-native"}},
+            guardrails={
+                "policies": {
+                    "deny_board": {
+                        "type": "function",
+                        "on": ["tool_call"],
+                        "function": {
+                            "path": "omnigent.policies.builtins.cel.cel_policy",
+                            "arguments": {"expression": expression},
+                        },
+                    }
+                }
+            },
+        )
+        agent_id = agent["id"]
+    lead = _agent_in(db_uri, project_id, agent_id=agent_id)
+    session_id, token = _session_of(lead)
+    bridge_dir = prepare_bridge_dir(session_id)
+    tool_name = f"{FACTORY_MCP_SERVICE}__project_get"
+    runner_paths: list[str] = []
+
+    async def record_request(request: httpx.Request) -> None:
+        runner_paths.append(request.url.path)
+
+    async with httpx.AsyncClient(
+        transport=client._transport,
+        base_url="http://test",
+        headers={**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: token},
+        event_hooks={"request": [record_request]},
+    ) as runner:
+        manager = ProxyMcpManager(session_id, runner)
+        spec = AgentSpec(
+            spec_version=1,
+            name="pi-lead",
+            mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+        )
+
+        # The runner's relay executor, minus its session plumbing.
+        async def execute(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            return json.loads(await manager.call_tool(spec, name, arguments))
+
+        relay = start_tool_relay(
+            bridge_dir=bridge_dir,
+            tools=[{"name": tool_name}],
+            tool_executor=execute,
+            loop=asyncio.get_running_loop(),
+            session_id=session_id,
+        )
+        try:
+            # The session MCP proxy is unreachable, so only the relay can answer.
+            extension, config = write_extension_files(
+                bridge_dir,
+                session_id=session_id,
+                server_url="http://127.0.0.1:9",
+                conversation_url="",
+                tools=[{"name": tool_name, "parameters": {"type": "object"}}],
+            )
+            # Wired as the runner's Pi launch does.
+            relay_info = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+            inject_relay_into_config(bridge_dir, relay_info["url"], relay_info["token"])
+            process = await asyncio.create_subprocess_exec(
+                node,
+                "-e",
+                _PI_TOOL_CALL,
+                str(extension),
+                str(config),
+                tool_name,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+        finally:
+            await asyncio.to_thread(relay.close)
+    assert process.returncode == 0, stderr.decode()
+    result = json.loads(stdout)
+    assert runner_paths == ["/v1/factory/mcp"]
+    if deny:
+        assert result["isError"] is True and "No board reads" in result["content"][0]["text"]
+    else:
+        assert result["isError"] is False, result
+        stages = json.loads(result["content"][0]["text"])["stages"]["stages"]
+        assert [stage["id"] for stage in stages][:3] == ["open", "in_progress", "review"]
 
 
 async def test_ticket_events_rejects_oversized_cursor_before_numeric_guidance() -> None:
@@ -1653,13 +1787,13 @@ async def test_restart_reports_failure_without_partial_successor(
             monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2)
             start = asyncio.create_task(_start(case.client, case.project, case.role))
             try:
-                await asyncio.wait_for(recovering.wait(), timeout=5)
-                failed, result = await asyncio.wait_for(case.replace(), timeout=2)
+                await asyncio.wait_for(recovering.wait(), timeout=budget(5))
+                failed, result = await asyncio.wait_for(case.replace(), timeout=budget(2))
                 assert failed and "still starting" in result, result
                 assert case.wire == [] and case.ids() == case.before
             finally:
                 release.set()
-                await asyncio.wait_for(start, timeout=5)
+                await asyncio.wait_for(start, timeout=budget(5))
             assert not case.store.get_conversation(case.source).archived
             return
         if failure in {"host-unknown", "host-dead"}:

@@ -787,13 +787,16 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   start (Pi, or Cursor without Ask, Plan or Auto-review) gets a note and a
   disabled Create. In a sandbox, the profile picker shows and keeps the
   provider's default profile, which the project's sandboxes use; a provider
-  without a default is refused the same way. File tags work only when the
-  project uses the current folder. Create makes the folder and project, then
+  without a default, or whose default it no longer lists, is refused the same
+  way; if it lists profiles, the picker reads **No default profile**. File tags
+  work only when the project uses the current folder. Create makes the folder
+  and project, then
   opens its Lead with the prompt and tags. A failed create keeps the prompt and
   offers **Try again**; once the project is saved, its settings, card and ✕ stay
   locked until the retry. If Factory turns off for you mid-create, the saved
   project's notice and locks stay, and Try again returns once Factory is back
-  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode
+  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode,
+  as does Factory or `factory_home_ideas` turning off before Create
   (`starter card project mode` in `web/src/shell/NewChatDialog.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
