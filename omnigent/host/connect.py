@@ -978,6 +978,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # linux_bwrap's relative-grant kill switch; the runner that resolves the
         # sandbox policy must see a host-set value.
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The non-secret switch that gives sandboxed goose, qwen and kimi a private copy of
+        # their CLI state. The runner that spawns those harnesses reads it, so it must
+        # survive the host filter.
+        "OMNIGENT_PRIVATE_HARNESS_HOME",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
         # Opt-in that puts Git's own message back into workspace git failure
