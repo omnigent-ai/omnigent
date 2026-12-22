@@ -107,6 +107,12 @@ def test_comment_level_round_trips_through_migration(db_uri: str) -> None:
         _insert(engine, seeded)
         _insert(engine, comment_on_conversation)
         _insert(engine, edit_on_other_conversation, conversation=_OTHER_CONVERSATION)
+        if engine.dialect.name == "mysql":
+            # A later revision's index drop reloads InnoDB's persisted statistics,
+            # which still count the just-seeded table as empty; plan against the
+            # row count a live table's statistics carry.
+            with engine.begin() as connection:
+                connection.exec_driver_sql(f"ANALYZE TABLE {_TABLE}")
 
         sa.event.listen(engine, "before_cursor_execute", explain)
         try:

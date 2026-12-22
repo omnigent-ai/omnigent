@@ -1418,17 +1418,17 @@ function ManagerIdentityActions({
             disabled={busy}
             onClick={() => setConfirming("retire")}
           >
-            Retire…
+            Retire
           </Button>
         )}
         <Button
           size="sm"
-          variant="ghost"
+          variant="outline"
           className="text-destructive"
           disabled={busy}
           onClick={() => setConfirming("delete")}
         >
-          Delete…
+          Delete
         </Button>
       </div>
       {confirming === "retire" && (

@@ -41,11 +41,18 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
+export interface ApprovalLabelFilter {
+  key: string;
+  value?: string | null;
+  exclude?: boolean;
+}
+
 /** Filters within a condition must all match. */
 export interface ApprovalCondition {
   no_kind?: boolean;
   kinds: string[];
   risk: boolean | null;
+  labels?: ApprovalLabelFilter[];
   requester: "any" | "owner" | "non_owner" | "external";
 }
 export interface Approvers {
@@ -54,9 +61,14 @@ export interface Approvers {
   revision?: string;
 }
 
-export function describeApprovers({ roles, members }: Approvers) {
-  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
-  return [...roles.map((role) => labels[role]), ...members.map((id) => "@" + id)].join(" or ");
+export const approverRoles = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+
+export function approverNames({ roles, members }: Approvers) {
+  return [...roles.map((role) => approverRoles[role]), ...members.map((id) => "@" + id)];
+}
+
+export function describeApprovers(approvers: Approvers) {
+  return approverNames(approvers).join(", ");
 }
 
 export interface ApprovalRule {
@@ -96,6 +108,7 @@ export interface FactorySettings {
   work_rules_fingerprint?: string;
   software_template?: FactoryWorkRules;
   approval_delegation?: boolean;
+  approval_label_filters?: boolean;
   approval_limits?: { ordinary: number; confirmation_key: string };
   kind_limit_reached?: boolean;
   kind_slots_available?: number;
@@ -114,7 +127,7 @@ export interface FactorySettings {
    */
   ticket_filter_groups?: string[];
   /**
-   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Most helper sessions a role is asked to run at once, from 1 to 1000; 10 until set.
    * Returned only for a project with Factory on, and omitted by older servers.
    */
   max_concurrent_helpers?: number;
@@ -1254,6 +1267,11 @@ export interface FactoryShare {
   factory_enabled: boolean;
 }
 
+export interface FactorySharesPage extends Page<FactoryShare> {
+  /** Live deployment policy; older servers omit this and offer all three levels. */
+  grantable_levels?: FactoryShareLevel[];
+}
+
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
 export function canManageShares(level: number): boolean {
   // Ranked, so a Comment grant (raw value 5) does not count as Manager.
@@ -1277,7 +1295,7 @@ function sharePath(projectId: string, userId?: string): string {
 export function listFactoryShares(
   projectId: string,
   after: string | null,
-): Promise<Page<FactoryShare>> {
+): Promise<FactorySharesPage> {
   return request(`${sharePath(projectId)}${query({ after, limit: SHARE_PAGE })}`);
 }
 

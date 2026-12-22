@@ -7,6 +7,7 @@ import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
+import type * as HostFilesystemModule from "@/hooks/useHostFilesystem";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
@@ -46,7 +47,8 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   getFactorySettings: mocks.getFactorySettings,
 }));
 
-vi.mock("@/hooks/useHostFilesystem", () => ({
+vi.mock("@/hooks/useHostFilesystem", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostFilesystemModule>()),
   useCreateHostDirectory: () => ({
     mutateAsync: mocks.createDirectory,
     isPending: false,
@@ -121,6 +123,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  localStorage.clear();
   mocks.createProject.mockReset();
   mocks.onCreated.mockReset();
   mocks.setFactoryEnabled.mockReset().mockResolvedValue({ enabled: true });

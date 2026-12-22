@@ -4972,7 +4972,11 @@ describe("Right workspace card visibility", () => {
     const panelWidth = Number.parseFloat(panel.style.width);
     const headerGroup = panel.parentElement;
     expect(headerGroup?.querySelector("header")).not.toBeNull();
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe(`${panelWidth}px`);
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe(`${panelWidth}px`);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
     const exiting = document.querySelector('aside[aria-label="Workspace"]');
@@ -4982,7 +4986,11 @@ describe("Right workspace card visibility", () => {
     expect(exiting).toHaveClass("workspace-panel-motion", "md:overflow-hidden");
     expect(exiting).toHaveStyle({ width: "0px" });
     expect(headerGroup).toHaveAttribute("data-workspace-panel-animate", "true");
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe("0px");
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe("0px");
   });
 
   it("restores a different session width without visibility motion", () => {

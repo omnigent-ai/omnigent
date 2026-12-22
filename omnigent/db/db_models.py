@@ -662,12 +662,22 @@ class SqlSessionPermission(OmnigentBase):
 
     __table_args__ = (
         CheckConstraint("level IN (1, 2, 3, 4, 5)", name="ck_session_permissions_level"),
-        # Lookups by conversation (get_session_owner) filter workspace_id +
-        # conversation_id; user_id trails to complete the PK.
+        # Grant listings and the bounded owner preview page one conversation's
+        # grants by user_id across every level; user_id trails to complete the PK.
         Index(
             "ix_session_permissions_conversation_id",
             "workspace_id",
             "conversation_id",
+            "user_id",
+        ),
+        # The owner lookup (get_session_owner) reads one conversation's grants
+        # by level, so it stops at the first live grantee instead of reading
+        # every grant; user_id trails to complete the PK.
+        Index(
+            "ix_session_permissions_conversation_level",
+            "workspace_id",
+            "conversation_id",
+            "level",
             "user_id",
         ),
     )
@@ -1644,6 +1654,16 @@ class SqlConversationItem(ConversationBase):
             "conversation_id",
             "response_id",
             "id",
+        ),
+        Index(
+            "ix_conversation_items_pending_status_position",
+            "workspace_id",
+            "conversation_id",
+            "response_id",
+            "status",
+            "position",
+            "id",
+            "created_at",
         ),
         # Latest-message previews scan one type per conversation ordered by
         # position DESC (list_latest_message_items_for_conversations). Ordering
