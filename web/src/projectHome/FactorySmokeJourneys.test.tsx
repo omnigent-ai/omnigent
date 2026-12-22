@@ -164,6 +164,7 @@ function serve({
   config?: Record<string, unknown>;
 } = {}) {
   let remainingRoutingRefusals = routingRefusals;
+  let projectConfig = config;
   const state = {
     enabled,
     permissionLevel: LEVEL_MANAGE,
@@ -277,17 +278,25 @@ function serve({
       return json({
         hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
       });
+    if (path === "/v1/hosts/intake-host/filesystem")
+      return json({
+        data: [{ name: "repo", path: "/work/repo", type: "directory" }],
+        has_more: false,
+      });
+    if (path === "/v1/hosts/intake-host/worktrees") return json({ data: [] });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
     if (path === "/v1/projects")
       return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
-    if (path === PROJECT)
+    if (path === PROJECT) {
+      if (method === "PATCH") projectConfig = body.config;
       return json({
         id: PROJECT_ID,
         name: "Payments",
-        config: { ...config, factory: { enabled: state.enabled } },
+        config: { ...projectConfig, factory: { enabled: state.enabled } },
       });
+    }
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
       if (state.refuseSettings) return json({ error: { message: "Settings unavailable" } }, 503);
@@ -647,6 +656,63 @@ it("keeps disabling Factory available for an incomplete legacy project", async (
   await waitFor(() => expect(toggle).not.toBeChecked());
   expect(server.enabled).toBe(false);
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("saves the draft host and working directory before enabling Factory in Project settings", async () => {
+  const server = serve({ enabled: false, config: {} });
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(toggle);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Choose a host for this Factory project.",
+  );
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.requests).not.toContain(`PUT ${PROJECT}/factory`);
+
+  fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(await screen.findByRole("option", { name: "Synthetic host" }));
+  fireEvent.click(toggle);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Choose a working directory on the selected host.",
+  );
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Browse…" }));
+  const picker = await screen.findByRole("dialog", { name: "Select working directory" });
+  const confirm = within(picker).getByRole("button", { name: "Confirm" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent("/work");
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(server.enabled).toBe(true);
+  const writes = server.calls.filter(
+    (call) => call.method === "PATCH" || (call.method === "PUT" && call.path.endsWith("/factory")),
+  );
+  expect(writes).toEqual([
+    expect.objectContaining({
+      method: "PATCH",
+      path: PROJECT,
+      body: { config: { host_id: "intake-host", workspace: "/work", factory: { enabled: false } } },
+    }),
+    expect.objectContaining({ method: "PUT", path: `${PROJECT}/factory`, body: { enabled: true } }),
+  ]);
 });
 
 it("clears settings state when the Factory control unmounts", async () => {

@@ -269,7 +269,7 @@ export function ProjectSettingsDialog({
   }, [open, stored, loadFailed, launch]);
 
   const closeForLead = useStableCallback(() => {
-    // The switch saves separately. Keep any edits made before or during the Lead start.
+    // Keep edits made while Factory was saving or starting the Lead.
     const seeded = projectConfigWithLaunch(stored ?? {}, launch);
     if (
       !open ||
@@ -287,11 +287,10 @@ export function ProjectSettingsDialog({
     return true;
   });
 
-  const onSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed) return;
+    if (loadFailed || isLoading) return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -373,13 +372,15 @@ export function ProjectSettingsDialog({
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
-      factoryEnabled &&
+      (factoryEnabled || enablingFactory) &&
       runtimeChanged &&
       config.workspace !== undefined &&
       workspaceHostId !== config.host_id;
     const runtimeConfig = workspaceChangedHosts ? { ...config, workspace: undefined } : config;
     const issue =
-      factoryEnabled && runtimeChanged ? factoryRuntimeConfigIssue(runtimeConfig) : null;
+      enablingFactory || (factoryEnabled && runtimeChanged)
+        ? factoryRuntimeConfigIssue(runtimeConfig)
+        : null;
     if (workspaceChangedHosts) {
       setWorkspace("");
       setWorkspaceHostId(null);
@@ -387,19 +388,18 @@ export function ProjectSettingsDialog({
     setRuntimeIssue(issue);
     if (issue) return;
 
-    updateConfig.mutate(
-      { id: projectId, name: projectName, config },
-      {
-        onSuccess: (project) => {
-          if (modeEdited)
-            void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
-          // The saved settings replace the last start, even when they match the
-          // settings it was recorded against.
-          if (projectId !== null) clearProjectLaunchDefaults(projectId);
-          onOpenChange(false);
-        },
-      },
-    );
+    const project = await updateConfig.mutateAsync({ id: projectId, name: projectName, config });
+    if (modeEdited)
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
+    // Saved settings replace the last start, even when they match its original settings.
+    if (projectId !== null) clearProjectLaunchDefaults(projectId);
+    if (!enablingFactory) onOpenChange(false);
+    return project.config ?? config;
+  };
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    // The mutation displays save errors in the dialog.
+    void saveSettings().catch(() => undefined);
   };
 
   // Offer only online hosts (an offline host can only fail on create), plus the
@@ -1009,7 +1009,8 @@ export function ProjectSettingsDialog({
               onOpenLead={closeForLead}
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
-              disabled={updateConfig.isPending}
+              prepareEnable={() => saveSettings(true)}
+              disabled={isLoading || loadFailed || updateConfig.isPending}
             />
           )}
 
