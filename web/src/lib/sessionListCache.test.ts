@@ -1,17 +1,23 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import type { Conversation, ConversationsPage } from "@/hooks/useConversations";
+import type { Session } from "@/lib/types";
 import {
   type ConversationsInfiniteData,
   type SessionListWireItem,
+  clearRecentlyCreated,
   collectConversationIds,
+  conversationRowFromSession,
   filtersFromConversationQueryKey,
+  insertCreatedRowIntoCaches,
   parseProjectSessionsQueryKey,
   insertNewRowsIntoPages,
   mergeItemsIntoPages,
   nullsToUndefined,
   overlayArchivedIntoCaches,
+  settleUpdatedAtIntoCaches,
   overlayTitleIntoCaches,
+  recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
 } from "./sessionListCache";
@@ -305,17 +311,42 @@ describe("nullsToUndefined", () => {
 });
 
 describe("mergeItemsIntoPages project-filtered membership", () => {
-  const alpha = filtersFromConversationQueryKey(["conversations", "", true, "Alpha"]);
+  const alpha = filtersFromConversationQueryKey(
+    ["conversations", "", true, "Alpha"],
+    [{ id: "Alpha", name: "Alpha" }],
+  );
   const unfiltered = filtersFromConversationQueryKey(["conversations", "", true]);
+
+  it("evicts a moved row without a cached project list", () => {
+    const before = data([conv("a", { project_id: "project-alpha" })]);
+    const filters = filtersFromConversationQueryKey(["conversations", "", true, "Alpha"]);
+    const { data: after, needsRefetch } = mergeItemsIntoPages(
+      before,
+      new Map([["a", { id: "a", project_id: "project-beta" }]]),
+      filters,
+    );
+    expect(after!.pages[0].data).toEqual([]);
+    expect(needsRefetch).toBe(true);
+  });
+
+  it("keeps an archived scope row when includeArchived is false", () => {
+    const before = data([conv("a", { archived: true })]);
+    const { data: after } = mergeItemsIntoPages(
+      before,
+      new Map([["a", { id: "a", title: "Updated" }]]),
+      { searchQuery: "", includeArchived: false, visibility: "archived" },
+    );
+    expect(after!.pages[0].data).toEqual([expect.objectContaining({ id: "a", title: "Updated" })]);
+  });
 
   it("evicts a row relabeled OUT of the selected project and flags a refetch", () => {
     const before = data([
-      conv("a", { archived: true, labels: { omni_project: "Alpha" } }),
-      conv("b", { archived: true, labels: { omni_project: "Alpha" } }),
+      conv("a", { archived: true, project_id: "Alpha", labels: {} }),
+      conv("b", { archived: true, project_id: "Alpha", labels: {} }),
     ]);
     // A push-delta moves `a` from Alpha to Beta (full row, new labels).
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, labels: { omni_project: "Beta" } }],
+      ["a", { id: "a", archived: true, project_id: "Beta", labels: {} }],
     ]);
 
     const { data: after, needsRefetch } = mergeItemsIntoPages(before, items, alpha);
@@ -331,7 +362,7 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
     // can place it. The unfiltered list itself still holds it correctly.
     const before = data([conv("a", { archived: true, labels: {} })]);
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, labels: { omni_project: "Alpha" } }],
+      ["a", { id: "a", archived: true, project_id: "Alpha", labels: {} }],
     ]);
 
     const { data: after, needsRefetch, changes } = mergeItemsIntoPages(before, items, unfiltered);
@@ -339,19 +370,20 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
     expect(after!.pages[0].data.map((c) => c.id)).toEqual(["a"]);
     expect(needsRefetch).toBe(false);
     expect(changes.get("a")?.fields).toEqual(new Set(["project"]));
-    expect(changes.get("a")?.row.labels).toEqual({ omni_project: "Alpha" });
+    expect(changes.get("a")?.row.project_id).toBe("Alpha");
   });
 
   it("patches labels no list filters on without a refetch or a membership change", () => {
     // A failing session gains, then loses, a server-written error label on
     // every turn; no list's membership or order reads it.
-    const before = data([conv("a", { labels: { omni_project: "Alpha" } })]);
+    const before = data([conv("a", { project_id: "Alpha", labels: {} })]);
     const items = new Map<string, SessionListWireItem>([
       [
         "a",
         {
           id: "a",
-          labels: { omni_project: "Alpha", "omnigent.last_task_error_code": "rate_limited" },
+          project_id: "Alpha",
+          labels: { "omnigent.last_task_error_code": "rate_limited" },
         },
       ],
     ]);
@@ -397,10 +429,10 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
 
   it("keeps a row whose project still matches when a non-label field changes", () => {
     const before = data([
-      conv("a", { archived: true, status: "idle", labels: { omni_project: "Alpha" } }),
+      conv("a", { archived: true, status: "idle", project_id: "Alpha", labels: {} }),
     ]);
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, status: "running", labels: { omni_project: "Alpha" } }],
+      ["a", { id: "a", archived: true, status: "running", project_id: "Alpha", labels: {} }],
     ]);
 
     const { data: after, needsRefetch } = mergeItemsIntoPages(before, items, alpha);
@@ -419,7 +451,7 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
     const allProjects = filtersFromConversationQueryKey(["conversations", "", true, ""]);
     const before = data([conv("a", { archived: true, labels: {} })]);
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, labels: { omni_project: "Alpha" } }],
+      ["a", { id: "a", archived: true, project_id: "Alpha", labels: {} }],
     ]);
 
     const { data: after } = mergeItemsIntoPages(before, items, allProjects);
@@ -605,6 +637,26 @@ describe("overlayArchivedIntoCaches", () => {
   });
 });
 
+describe("settleUpdatedAtIntoCaches", () => {
+  it("writes the confirmed updated_at over an older one and keeps a newer one", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["conversations", "", true], data([conv("a", { updated_at: 5 })]));
+    qc.setQueryData(["conversations", "", false], data([conv("a", { updated_at: 30 })]));
+    qc.setQueryData(
+      ["project-sessions", "proj", "updated_at", true],
+      data([conv("a", { archived: true, updated_at: 5 })]),
+    );
+
+    settleUpdatedAtIntoCaches(qc, "a", 20);
+
+    const updatedAt = (key: unknown[]) =>
+      qc.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].updated_at;
+    expect(updatedAt(["conversations", "", true])).toBe(20);
+    expect(updatedAt(["conversations", "", false])).toBe(30);
+    expect(updatedAt(["project-sessions", "proj", "updated_at", true])).toBe(20);
+  });
+});
+
 describe("insertNewRowsIntoPages", () => {
   const candidate = (id: string, extra: Partial<Conversation> = {}) =>
     new Map<string, SessionListWireItem>([[id, { id, updated_at: 100, ...extra }]]);
@@ -728,5 +780,109 @@ describe("settleOpenSessionRow", () => {
     expect(client.getQueryData(key)).toEqual(
       conv("a", { owner: "teammate", archived: true, title: "Renamed", updated_at: 5 }),
     );
+  });
+});
+
+function session(overrides: Partial<Session> = {}): Session {
+  return {
+    id: "conv_fork",
+    agentId: "ag_1",
+    agentName: "hello",
+    status: "idle",
+    createdAt: 100,
+    title: "Fork of My session",
+    items: [],
+    permissionLevel: 4,
+    parentSessionId: null,
+    subAgentName: null,
+    kind: "default",
+    ...overrides,
+  };
+}
+
+describe("conversationRowFromSession", () => {
+  it("maps a session snapshot onto the sidebar row shape", () => {
+    const row = conversationRowFromSession(
+      session({
+        updatedAt: 150,
+        labels: { k: "v" },
+        hostId: "host_1",
+        workspace: "/repo",
+        gitBranch: "feat",
+        projectId: "proj_1",
+        harness: "codex",
+        family: { id: "fam_1", representative_id: "conv_src", pinned: false },
+      }),
+    );
+    expect(row).toMatchObject({
+      id: "conv_fork",
+      object: "conversation",
+      title: "Fork of My session",
+      created_at: 100,
+      updated_at: 150,
+      labels: { k: "v" },
+      permission_level: 4,
+      agent_id: "ag_1",
+      agent_name: "hello",
+      host_id: "host_1",
+      workspace: "/repo",
+      git_branch: "feat",
+      parent_session_id: null,
+      project_id: "proj_1",
+      harness: "codex",
+      family: { id: "fam_1", representative_id: "conv_src", pinned: false },
+    });
+    // A snapshot names no owner, so the row reads as the viewer's own.
+    expect(row.owner).toBeUndefined();
+  });
+
+  it("falls back to created_at when the snapshot carries no updated_at", () => {
+    const row = conversationRowFromSession(session());
+    expect(row.updated_at).toBe(100);
+    expect(row.labels).toEqual({});
+    expect(row.project_id).toBeNull();
+  });
+});
+
+describe("insertCreatedRowIntoCaches", () => {
+  afterEach(() => clearRecentlyCreated());
+
+  const ids = (qc: QueryClient, key: unknown[]) =>
+    qc.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data.map((c) => c.id);
+
+  it("prepends the row to the unfiltered lists and arms the keep-alive", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["conversations", "", false], data([conv("old")]));
+    qc.setQueryData(["conversations", "", false, null, "mine"], data([conv("old")]));
+    // A search list and the archived tab can't place a brand-new row.
+    qc.setQueryData(["conversations", "old", false], data([conv("old")]));
+    qc.setQueryData(
+      ["conversations", "", true, null, "archived"],
+      data([conv("gone", { archived: true })]),
+    );
+    // Nor can another project's list or the shared tab hold a fork the viewer owns.
+    qc.setQueryData(["conversations", "", true, "Alpha"], data([conv("old")]));
+    qc.setQueryData(["conversations", "", false, null, "shared"], data([conv("theirs")]));
+
+    qc.setQueryData(
+      ["projects"],
+      [
+        { id: "Alpha", name: "Alpha" },
+        { id: "Beta", name: "Beta" },
+      ],
+    );
+    const row = conv("fork", { title: "Fork of old", project_id: "Beta", labels: {} });
+    insertCreatedRowIntoCaches(qc, row);
+
+    expect(ids(qc, ["conversations", "", false])).toEqual(["fork", "old"]);
+    expect(ids(qc, ["conversations", "", false, null, "mine"])).toEqual(["fork", "old"]);
+    expect(ids(qc, ["conversations", "old", false])).toEqual(["old"]);
+    expect(ids(qc, ["conversations", "", true, null, "archived"])).toEqual(["gone"]);
+    expect(ids(qc, ["conversations", "", true, "Alpha"])).toEqual(["old"]);
+    expect(ids(qc, ["conversations", "", false, null, "shared"])).toEqual(["theirs"]);
+    expect(recentlyCreatedSessions.get("fork")).toEqual(row);
+
+    insertCreatedRowIntoCaches(qc, row);
+    expect(ids(qc, ["conversations", "", false])).toEqual(["fork", "old"]);
   });
 });

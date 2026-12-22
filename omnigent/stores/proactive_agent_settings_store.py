@@ -21,9 +21,11 @@ from omnigent.db.account_authority import lock_account, require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 
@@ -56,13 +58,13 @@ def _decode_enabled(raw: bytes | str | memoryview | None) -> bool:
 class ProactiveAgentSettingsStore:
     """Reads and writes the workspace setting and each user's override."""
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.proactive_agent_settings",

@@ -34,6 +34,7 @@ from unittest.mock import patch
 
 import pytest
 
+from omnigent.inner import seatbelt_sandbox
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.sandbox import SandboxPolicy, with_denied_unix_sockets
 from omnigent.inner.seatbelt_sandbox import (
@@ -624,6 +625,31 @@ def test_profile_network_section_for_allow_network_false_no_egress(
     assert "(allow network-bind" not in profile
     assert "(allow network-outbound" not in profile
     assert "(allow network-inbound" not in profile
+
+
+def test_profile_collapses_nested_credential_file_denials_without_losing_socket_rules(
+    tmp_path: Path,
+) -> None:
+    protected = tmp_path / "protected"
+    protected.mkdir()
+    nested = protected / "settings.json"
+    nested.write_text("{}")
+    external = tmp_path / "external.json"
+    external.write_text("{}")
+    alias = protected / "external-link"
+    alias.symlink_to(external)
+    policy = _make_policy(tmp_path)
+    policy.credential_source_paths = [nested, protected, alias]
+
+    profile = _build_profile(policy, tmp_path)
+
+    file_deny = "(deny file-read* file-write* (subpath {}))"
+    socket_deny = "(deny network-outbound (remote unix-socket (path-literal {})))"
+    assert profile.count(file_deny.format(_quote(str(protected)))) == 1
+    assert file_deny.format(_quote(str(nested))) not in profile
+    assert file_deny.format(_quote(str(external))) in profile
+    for source in (nested, protected, external):
+        assert socket_deny.format(_quote(str(source))) in profile
 
 
 def test_profile_denies_unix_control_socket_after_allow_network(
@@ -1253,6 +1279,113 @@ def test_helper_boots_when_interpreter_lives_under_home_uv_layout(
         _shutil.rmtree(fake_install_root, ignore_errors=True)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="darwin_seatbelt requires macOS")
+@pytest.mark.parametrize("argument_selector", [38, 49], ids=["procargs", "procargs2"])
+def test_sibling_cannot_read_process_arguments(tmp_path: Path, argument_selector: int) -> None:
+    """A generic sandbox must not recover another process's proxy capability."""
+    import errno
+    import json
+    import os
+    import shutil
+    import subprocess
+    from textwrap import dedent
+
+    from tests._helpers.live_server import terminate_process
+
+    if shutil.which("sandbox-exec") is None:
+        pytest.skip("sandbox-exec not on PATH")
+
+    victim_directory = tmp_path / "victim"
+    victim_directory.mkdir()
+    sibling_directory = tmp_path / "sibling"
+    sibling_directory.mkdir()
+    capability = "http://omnigent:synthetic-proxy-capability@127.0.0.1:1"
+    capability_file = victim_directory / "proxy-capability"
+    capability_file.write_text(capability)
+    capability_file.chmod(0o600)
+    environment = {"PATH": os.defpath}
+    victim = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        env={**environment, "HTTPS_PROXY": capability},
+    )
+    try:
+        probe = dedent("""\
+            import ctypes, json, os, sys
+            from pathlib import Path
+
+            library = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            library.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                ctypes.c_size_t]
+            result = {}
+            for name, selectors in [('arguments', [1, int(sys.argv[2]), int(sys.argv[1])]),
+                                    ('argmax', [1, 8])]:
+                mib = (ctypes.c_int * len(selectors))(*selectors)
+                buffer = ctypes.create_string_buffer(os.sysconf('SC_ARG_MAX'))
+                size = ctypes.c_size_t(len(buffer))
+                ctypes.set_errno(0)
+                status = library.sysctl(mib, len(selectors), buffer,
+                    ctypes.byref(size), None, 0)
+                result[name] = {'status': status, 'errno': ctypes.get_errno(),
+                    'has_capability': b'HTTPS_PROXY=http://omnigent:synthetic-proxy-capability@'
+                        in buffer.raw[:size.value] if status == 0 else False}
+            try:
+                Path(sys.argv[3]).read_bytes()
+                result['file_errno'] = 0
+            except OSError as error:
+                result['file_errno'] = error.errno
+            print(json.dumps(result))
+            """)
+        arguments = [
+            sys.executable,
+            "-I",
+            "-c",
+            probe,
+            str(victim.pid),
+            str(argument_selector),
+            str(capability_file),
+        ]
+        parent = subprocess.run(
+            arguments, env=environment, capture_output=True, text=True, timeout=15, check=True
+        )
+        parent_result = json.loads(parent.stdout)
+        if argument_selector == 38 and parent_result["arguments"]["status"] != 0:
+            assert parent_result["arguments"]["errno"] in (
+                errno.EINVAL,
+                errno.ENOENT,
+                errno.ENOTSUP,
+            )
+            pytest.skip("legacy KERN_PROCARGS is unavailable")
+        assert parent_result["arguments"] == {"status": 0, "errno": 0, "has_capability": True}
+        assert parent_result["file_errno"] == 0
+
+        # No model authority or shared grants: the baseline profile owns this boundary.
+        policy = _make_policy(sibling_directory, allow_network=True)
+        wrapped = _make_backend().wrap_launcher_argv(arguments, policy, sibling_directory)
+        sibling = subprocess.run(
+            wrapped,
+            cwd=sibling_directory,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        sibling_result = json.loads(sibling.stdout)
+        assert sibling_result["arguments"] == {
+            "status": -1,
+            "errno": errno.EPERM,
+            "has_capability": False,
+        }
+        assert sibling_result["file_errno"] == errno.EPERM
+        assert sibling_result["argmax"] == {"status": 0, "errno": 0, "has_capability": False}
+    finally:
+        terminate_process(victim, timeout_s=5)
+        if victim.stdin is not None:
+            victim.stdin.close()
+
+
 def test_ensure_executable_visible_two_hop_proxy_finds_cpython_install_root(
     tmp_path: Path,
 ) -> None:
@@ -1871,6 +2004,42 @@ def test_m6_wrap_launcher_argv_uses_absolute_sandbox_exec_path(
         "``$PATH`` can swap in a malicious sandbox-exec."
     )
     assert wrapped[0] == _SANDBOX_EXEC_PATH
+
+
+def test_sandbox_exec_path_ignores_earlier_path_entries(tmp_path: Path) -> None:
+    """The wrapper is the system ``sandbox-exec`` whatever PATH the importer has.
+
+    A ``sandbox-exec`` placed first on PATH (as a project ``.venv/bin``
+    could be) must not be picked up when the module is imported.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shadow = bin_dir / "sandbox-exec"
+    shadow.write_text("#!/bin/sh\nexit 0\n")
+    shadow.chmod(0o755)
+    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    # Control: a PATH lookup would pick the earlier entry.
+    assert shutil.which("sandbox-exec", path=path) == str(shadow)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.inner import seatbelt_sandbox as s; print(s._SANDBOX_EXEC_PATH)",
+        ],
+        env={**os.environ, "PATH": path},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+
+    assert result.stdout.strip().splitlines()[-1] == "/usr/bin/sandbox-exec"
+    assert _SANDBOX_EXEC_PATH == "/usr/bin/sandbox-exec"
 
 
 def test_s1_default_read_subpaths_omits_broad_private_var_folders(
@@ -2746,3 +2915,77 @@ def test_seatbelt_grant_inside_cwd_resolves_through_contained_symlink(tmp_path: 
     target.mkdir(parents=True)
     (cwd / "linked").symlink_to(target, target_is_directory=True)
     assert _resolve_grant(cwd, "linked/secret") == target / "secret"
+
+
+_SINGLE_GRANT_SWITCH = "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED"
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_seatbelt_relative_grant_uses_checked_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """A symlink swapped after the first resolution does not pick the granted path."""
+    if enabled:
+        monkeypatch.delenv(_SINGLE_GRANT_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_SINGLE_GRANT_SWITCH, "0")
+    work = (tmp_path / "work").resolve()
+    outside = (tmp_path / "outside").resolve()
+    work.mkdir()
+    outside.mkdir()
+    link = work / "grant"
+    link.symlink_to(outside, target_is_directory=True)
+    original = seatbelt_sandbox._resolve_root
+
+    def resolve_then_replace(cwd: Path, root: str) -> Path:
+        resolved = original(cwd, root)
+        if link.is_symlink():
+            link.unlink()
+            link.mkdir()
+        return resolved
+
+    monkeypatch.setattr(seatbelt_sandbox, "_resolve_root", resolve_then_replace)
+
+    resolved = _resolve_grant(work, "grant")
+
+    if enabled:
+        assert resolved == work / "grant"
+        assert outside not in (resolved, *resolved.parents)
+    else:
+        assert resolved == outside
+
+
+def test_seatbelt_relative_grant_escaping_cwd_is_refused_with_switch_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(_SINGLE_GRANT_SWITCH, raising=False)
+    work = (tmp_path / "work").resolve()
+    outside = (tmp_path / "outside").resolve()
+    work.mkdir()
+    outside.mkdir()
+    (work / "grant").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="outside its working directory"):
+        _resolve_grant(work, "grant")
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_seatbelt_grant_resolution_accepts_ordinary_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str | None
+) -> None:
+    if switch is None:
+        monkeypatch.delenv(_SINGLE_GRANT_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(_SINGLE_GRANT_SWITCH, switch)
+    work = (tmp_path / "work").resolve()
+    outside = (tmp_path / "outside").resolve()
+    (work / "inner").mkdir(parents=True)
+    outside.mkdir()
+    (work / "alias").symlink_to(work / "inner", target_is_directory=True)
+
+    assert _resolve_grant(work, ".") == work
+    assert _resolve_grant(work, "inner") == work / "inner"
+    assert _resolve_grant(work, "alias") == work / "inner"
+    assert _resolve_grant(work, "missing/dir") == work / "missing" / "dir"
+    assert _resolve_grant(work, str(outside)) == outside
+    assert _resolve_grant(work, "../outside") == outside

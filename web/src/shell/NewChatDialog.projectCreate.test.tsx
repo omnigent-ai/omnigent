@@ -1,3 +1,4 @@
+import { landingDrafts } from "./landingDrafts";
 import type * as WorkspacePickerModule from "./WorkspacePicker";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 
@@ -24,9 +25,12 @@ import {
   useProjects,
 } from "@/hooks/useConversations";
 
-vi.mock("@/hooks/useSidebarData", () => ({
+vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
+  ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+    () => useTestConversations().data,
+  ),
 }));
 
 vi.mock("@/hooks/useSkills", () => ({
@@ -44,7 +48,8 @@ import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type * as SessionHostModule from "@/lib/sessionHost";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { discardNestedSessionDraft, type NestedSessionDraft } from "@/lib/nestedSessionDrafts";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
 import { authenticatedFetch } from "@/lib/identity";
@@ -78,7 +83,6 @@ import { setOmnigentHostConfig } from "@/lib/host";
 // creates the session WITH `project_id`: the server files it atomically and
 // default-fills config-seeded fields the composer omits. These tests pin the
 // new request shape, the field-omission semantics, the skipped follow-up
-// move, the legacy paths (label-only, plain visits), and the saved start.
 const navigateMock = vi.fn();
 
 const RECENT_KEY = "omnigent:recent-workspaces";
@@ -126,6 +130,7 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
   showToast: vi.fn(),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -200,6 +205,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({}),
   useHarnessSetupSteps: () => ({}),
 }));
@@ -232,11 +239,16 @@ function setProjectConfig(config: ProjectConfig | undefined, isLoading = false):
   >);
 }
 
+let projectListRevision = 0;
 function setProjects(
   data: { id: string | null; name: string }[] | undefined,
   isLoading = false,
 ): void {
-  vi.mocked(useProjects).mockReturnValue({ data, isLoading } as ReturnType<typeof useProjects>);
+  vi.mocked(useProjects).mockReturnValue({
+    data,
+    isLoading,
+    dataUpdatedAt: ++projectListRevision,
+  } as ReturnType<typeof useProjects>);
 }
 
 /** Serve a git repo (has an is_main worktree) at REPO; [] elsewhere. */
@@ -259,12 +271,15 @@ function setRepoIsGit(): void {
   });
 }
 
-function renderLanding(infoOverrides: Partial<ServerInfo> = {}): {
+function renderLanding(
+  infoOverrides: Partial<ServerInfo> = {},
+  landingProps: Parameters<typeof NewChatLandingScreen>[0] = {},
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+): {
   rerender: (ui: ReactNode) => void;
   unmount: () => void;
   client: QueryClient;
 } {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const info = {
     accounts_enabled: false,
     single_user: false,
@@ -298,7 +313,9 @@ function renderLanding(infoOverrides: Partial<ServerInfo> = {}): {
       </QueryClientProvider>
     );
   }
-  const { rerender, unmount } = render(<NewChatLandingScreen />, { wrapper: Wrapper });
+  const { rerender, unmount } = render(<NewChatLandingScreen {...landingProps} />, {
+    wrapper: Wrapper,
+  });
   return { rerender, unmount, client };
 }
 
@@ -375,6 +392,142 @@ afterEach(() => {
 });
 
 describe("NewChatLandingScreen project-aware create (first-class project_id)", () => {
+  it.each([false, true])(
+    "reuses a retained project unless a refreshed list removes it (deleted=%s)",
+    async (deleted) => {
+      setProjects([]);
+      setProjectConfig(undefined);
+      const requests: { path: string; body: Record<string, unknown> }[] = [];
+      let sessionAttempts = 0;
+      let projectAttempts = 0;
+      vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
+        const path = String(url);
+        if (options?.method !== "POST") throw new Error(`Unexpected request: ${path}`);
+        const body = JSON.parse(String(options.body)) as Record<string, unknown>;
+        requests.push({ path, body });
+        if (path === "/v1/projects") {
+          projectAttempts += 1;
+          return Response.json({
+            id: projectAttempts === 1 ? "proj_new" : "proj_recreated",
+            name: "Roadmap",
+          });
+        }
+        if (path === "/v1/sessions") {
+          sessionAttempts += 1;
+          return sessionAttempts === 1
+            ? Response.json({ error: { message: "Session unavailable" } }, { status: 500 })
+            : Response.json({ id: "conv_new" });
+        }
+        throw new Error(`Unexpected request: ${path}`);
+      });
+      const { unmount } = renderLanding(
+        { features: { factory: false } },
+        { projectName: "Roadmap" },
+      );
+      fireEvent.change(await screen.findByTestId("new-chat-landing-input"), {
+        target: { value: "Plan the release" },
+      });
+      await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() =>
+        expect(requests.map(({ path }) => path)).toEqual(["/v1/projects", "/v1/sessions"]),
+      );
+      await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+      unmount();
+      if (deleted) setProjects([]);
+      renderLanding({ features: { factory: false } }, { projectName: "Roadmap" });
+      await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(sessionAttempts).toBe(2));
+      await waitFor(() => expect(navigateMock).toHaveBeenCalled());
+      expect(requests.map(({ path }) => path)).toEqual([
+        "/v1/projects",
+        "/v1/sessions",
+        ...(deleted ? ["/v1/projects"] : []),
+        "/v1/sessions",
+      ]);
+      expect(projectAttempts).toBe(deleted ? 2 : 1);
+      expect(requests[0].body).toEqual({ name: "Roadmap" });
+      const sessions = requests.filter(({ path }) => path === "/v1/sessions");
+      for (const [index, { body }] of sessions.entries()) {
+        expect(body.project_id).toBe(deleted && index === 1 ? "proj_recreated" : "proj_new");
+        expect(body.labels ?? {}).not.toHaveProperty("omni_project");
+      }
+      expect(landingDrafts.get(null)?.createdProject).toBeUndefined();
+    },
+  );
+
+  it("clears a retained project when the composer switches to another name", async () => {
+    landingDrafts.set(null, {
+      draft: null,
+      revision: 0,
+      createdProject: { id: "old", name: "Other", projectsUpdatedAt: 0 },
+    });
+    renderLanding();
+    await waitFor(() => expect(landingDrafts.get(null)?.createdProject).toBeUndefined());
+  });
+
+  it("shows the project's create error when a conflict has no matching project", async () => {
+    setProjects([]);
+    setProjectConfig(undefined);
+    vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
+      if (url === "/v1/projects" && options?.method === "POST")
+        return Response.json(
+          { error: { message: "A project with that name already exists" } },
+          { status: 409 },
+        );
+      if (url === "/v1/projects") return Response.json({ data: [] });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    renderLanding({}, { projectName: "Roadmap" });
+    fireEvent.change(await screen.findByTestId("new-chat-landing-input"), {
+      target: { value: "Plan the release" },
+    });
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    expect(await screen.findByTestId("new-chat-landing-error")).toHaveTextContent(
+      "A project with that name already exists",
+    );
+    expect(screen.getByTestId("new-chat-landing-error")).not.toHaveTextContent(
+      "Couldn't reach the server",
+    );
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([url]) => url === "/v1/projects")
+        .map(([, options]) => options?.method ?? "GET"),
+    ).toEqual(["POST", "GET"]);
+    expect(vi.mocked(authenticatedFetch).mock.calls.some(([url]) => url === "/v1/sessions")).toBe(
+      false,
+    );
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("creates the session in an existing project after a create conflict", async () => {
+    setProjects([]);
+    setProjectConfig(undefined);
+    vi.mocked(authenticatedFetch).mockImplementation(async (url, options) => {
+      if (url === "/v1/projects" && options?.method === "POST")
+        return Response.json({ error: { message: "Project already exists" } }, { status: 409 });
+      if (url === "/v1/projects")
+        return Response.json({ data: [{ id: "proj_existing", name: "Roadmap" }] });
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    renderLanding({}, { projectName: "Roadmap" });
+    const body = await submitAndReadBody();
+    expect(body.project_id).toBe("proj_existing");
+    expect(body.labels ?? {}).not.toHaveProperty("omni_project");
+    expect(
+      vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([url]) => url === "/v1/projects" || url === "/v1/sessions")
+        .map(([url, options]) => [url, options?.method ?? "GET"]),
+    ).toEqual([
+      ["/v1/projects", "POST"],
+      ["/v1/projects", "GET"],
+      ["/v1/sessions", "POST"],
+    ]);
+  });
+
   it("sends project_id and omits config-seeded agent_id + workspace when nothing was overridden", async () => {
     setProjectConfig({ host_id: "host_1", workspace: REPO, agent_id: "ag_other" });
     renderLanding();
@@ -390,7 +543,6 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
     expect("workspace" in body).toBe(false);
     // The host is not part of the omission contract — still sent explicitly.
     expect(body.host_id).toBe("host_1");
-    // Born filed via first-class project_id — no legacy omni_project label.
     expect((body.labels as Record<string, string> | undefined)?.omni_project).toBeUndefined();
   });
 
@@ -464,31 +616,6 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
     const body = await submitAndReadBody();
     expect(body.project_id).toBe("proj_alpha");
     expect(vi.mocked(moveConversationToProject)).not.toHaveBeenCalled();
-  });
-
-  it("keeps the label + follow-up move for a label-only folder (no first-class id)", async () => {
-    // The folder exists only as a legacy label: no project row to address by
-    // id, so the create cannot send project_id — it stamps the born-filed
-    // label and the follow-up move creates the row on demand.
-    setProjects([{ id: null, name: "Alpha" }]);
-    setProjectConfig(undefined);
-    vi.mocked(moveConversationToProject).mockResolvedValue({ project_id: "proj_new" } as never);
-    renderLanding();
-    await waitFor(() =>
-      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("foo"),
-    );
-
-    const body = await submitAndReadBody();
-    expect("project_id" in body).toBe(false);
-    expect((body.labels as Record<string, string>).omni_project).toBe("Alpha");
-    expect(vi.mocked(moveConversationToProject)).toHaveBeenCalledWith("conv_new", "Alpha");
-    // The start is remembered under the project row the move created.
-    expect(readProjectLaunchDefaults("proj_new", {})).toEqual({
-      agentId: "ag_hello",
-      pickedHarness: null,
-      hostId: "host_1",
-      workspace: RECENT_WORKSPACE,
-    });
   });
 
   it("sends agent_id when the user explicitly re-picks the config agent", async () => {
@@ -653,10 +780,14 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
     });
   });
 
-  it("omits host_id and skips setSessionHost on a managed bundled create", async () => {
+  it("sends a client-chosen host_id and routes the session by it on a managed bundled create", async () => {
     vi.mocked(setSessionHost).mockClear();
     vi.mocked(createBundledSession).mockResolvedValue({ id: "conv_new", agentId: "ag_pending" });
-    renderLanding({ managed_sandboxes_enabled: true, session_bundle_workspaces: true });
+    renderLanding({
+      managed_sandboxes_enabled: true,
+      request_managed_sandbox_host_id: true,
+      session_bundle_workspaces: true,
+    });
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
     fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
     fireEvent.click(screen.getByTestId("test-create-pending"));
@@ -667,18 +798,67 @@ describe("NewChatLandingScreen project-aware create (first-class project_id)", (
     await waitFor(() => expect(vi.mocked(createBundledSession)).toHaveBeenCalled());
     await waitFor(() => expect(navigateMock).toHaveBeenCalled());
 
-    // Bundle creates allocate their sandbox host server-side until multipart host_id ships.
     const metadata = vi.mocked(createBundledSession).mock.calls[0][1] ?? {};
     expect(metadata).toMatchObject({ host_type: "managed" });
-    expect("host_id" in metadata).toBe(false);
-    expect(setSessionHost).not.toHaveBeenCalled();
+    expect(metadata.host_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(setSessionHost).toHaveBeenCalledWith("conv_new", metadata.host_id);
   });
+
+  it.each([
+    { target: "a connected host", sandbox: false },
+    { target: "a durable sandbox", sandbox: true },
+  ])(
+    "delivers a pending custom agent's first message from the project home on $target",
+    async ({ sandbox }) => {
+      setProjectConfig({ host_id: "host_1", workspace: REPO });
+      vi.mocked(createBundledSession).mockResolvedValue({ id: "conv_new", agentId: "ag_pending" });
+      searchParams = new URLSearchParams();
+      const onSessionStarted = vi.fn();
+      renderLanding(
+        {
+          session_bundle_workspaces: true,
+          managed_sandboxes_enabled: sandbox,
+          durable_initial_input: sandbox,
+        },
+        { projectName: "Alpha", onSessionStarted },
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain(
+          "alpha",
+        ),
+      );
+      if (sandbox) {
+        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+        fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+      }
+      fireEvent.click(screen.getByTestId("test-create-pending"));
+      fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+        target: { value: "hello" },
+      });
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(onSessionStarted).toHaveBeenCalled());
+
+      const { setPendingInitialPrompt } = await import("@/store/chatStore");
+      if (sandbox) {
+        // The server delivers it once, so the board stays in view.
+        expect(setPendingInitialPrompt).not.toHaveBeenCalled();
+        expect(navigateMock).not.toHaveBeenCalled();
+      } else {
+        expect(setPendingInitialPrompt).toHaveBeenCalledWith(
+          "conv_new",
+          expect.objectContaining({ text: "hello" }),
+        );
+        expect(navigateMock).toHaveBeenCalledWith("/c/conv_new");
+      }
+    },
+  );
 });
 
 describe("NewChatLandingScreen nested agent creation", () => {
   it.each(["", "Nested task"])(
-    "preserves drafts across composer scopes: %s",
+    "resumes nested drafts across navigation and deletes only the chosen draft: %s",
     async (nestedText) => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       vi.mocked(getSessionSlim).mockImplementation(async (id) => ({ ...SOURCE_SESSION, id }));
       const drafts = [
         { source: null, text: "Standalone task", file: "standalone.txt" },
@@ -687,7 +867,7 @@ describe("NewChatLandingScreen nested agent creation", () => {
       ];
       for (const draft of drafts) {
         searchParams = new URLSearchParams(draft.source ? `sibling=${draft.source}` : "");
-        renderLanding({ sibling_sessions: true });
+        renderLanding({ sibling_sessions: true }, {}, client);
         // oxlint-disable-next-line no-await-in-loop -- Each visit must unmount before the next.
         const input = await screen.findByTestId("new-chat-landing-input");
         expect(input).toHaveValue("");
@@ -699,9 +879,11 @@ describe("NewChatLandingScreen nested agent creation", () => {
         }
         cleanup();
       }
+      const parkedDrafts = client.getQueryData<NestedSessionDraft[]>(["nested-session-drafts"])!;
+      expect(parkedDrafts.map((draft) => draft.source.id)).toEqual(["first", "second"]);
       for (const draft of drafts) {
         searchParams = new URLSearchParams(draft.source ? `sibling=${draft.source}` : "");
-        renderLanding({ sibling_sessions: true });
+        renderLanding({ sibling_sessions: true }, {}, client);
         // oxlint-disable-next-line no-await-in-loop -- Each visit must unmount before the next.
         expect(await screen.findByTestId("new-chat-landing-input")).toHaveValue(draft.text);
         for (const other of drafts) {
@@ -710,6 +892,22 @@ describe("NewChatLandingScreen nested agent creation", () => {
         }
         cleanup();
       }
+      expect(client.getQueryData(["nested-session-drafts"])).toEqual(parkedDrafts);
+
+      searchParams = new URLSearchParams("sibling=first");
+      renderLanding({ sibling_sessions: true }, {}, client);
+      expect(await screen.findByTestId("new-chat-landing-input")).toHaveValue(nestedText);
+      act(() => {
+        discardNestedSessionDraft(client, parkedDrafts[0].key);
+      });
+      cleanup();
+      expect(client.getQueryData(["nested-session-drafts"])).toEqual([parkedDrafts[1]]);
+      renderLanding({ sibling_sessions: true }, {}, client);
+      expect(await screen.findByTestId("new-chat-landing-input")).toHaveValue("");
+      expect(screen.queryByText("first.txt")).toBeNull();
+      expect(client.getQueryData<NestedSessionDraft[]>(["nested-session-drafts"])?.[1].id).not.toBe(
+        parkedDrafts[0].id,
+      );
     },
   );
 
@@ -776,6 +974,10 @@ describe("NewChatLandingScreen nested agent creation", () => {
   it.each([false, true])(
     "submits the clicked source for JSON and uploaded agents (bundle=%s)",
     async (bundled) => {
+      // jsdom's default user agent names the OS running the tests; pin one the label maps.
+      const userAgent = vi
+        .spyOn(navigator, "userAgent", "get")
+        .mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
       vi.mocked(getSessionSlim).mockImplementation(async (id) => ({ ...SOURCE_SESSION, id }));
       searchParams = new URLSearchParams("sibling=other");
       renderLanding({ sibling_sessions: true });
@@ -787,8 +989,9 @@ describe("NewChatLandingScreen nested agent creation", () => {
       });
       cleanup();
       searchParams = new URLSearchParams("sibling=source");
-      renderLanding({ sibling_sessions: true, session_bundle_workspaces: true });
+      const { client } = renderLanding({ sibling_sessions: true, session_bundle_workspaces: true });
       await screen.findByRole("heading", { name: "Add nested agent" });
+      const draftKey = client.getQueryData<NestedSessionDraft[]>(["nested-session-drafts"])![0].key;
       expect(useHosts).toHaveBeenCalledWith({ refetchOnFocus: true, sourceHostId: "host_1" });
       expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAttribute(
         "aria-label",
@@ -819,9 +1022,13 @@ describe("NewChatLandingScreen nested agent creation", () => {
       }
       await waitFor(() => expect(navigateMock).toHaveBeenCalled());
       cleanup();
-      renderLanding({ sibling_sessions: true });
+      renderLanding({ sibling_sessions: true }, {}, client);
       expect(await screen.findByTestId("new-chat-landing-input")).toHaveValue("");
       expect(screen.queryByText("submitted.txt")).not.toBeInTheDocument();
+      expect(client.getQueryData(["nested-session-drafts"])).toEqual([
+        expect.objectContaining({ key: draftKey, created: true }),
+        expect.objectContaining({ key: expect.not.stringMatching(draftKey), creating: false }),
+      ]);
       cleanup();
       searchParams = new URLSearchParams("sibling=other");
       renderLanding({ sibling_sessions: true });
@@ -830,6 +1037,7 @@ describe("NewChatLandingScreen nested agent creation", () => {
       );
       expect(screen.getByText("other.txt")).toBeVisible();
       expect(screen.queryByText("submitted.txt")).not.toBeInTheDocument();
+      userAgent.mockRestore();
     },
   );
 });

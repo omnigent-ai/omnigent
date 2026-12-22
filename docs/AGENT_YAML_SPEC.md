@@ -49,7 +49,7 @@ of the agent YAML.
 | `terminals` | Optional | Named interactive terminal environments the agent can launch. |
 | `async` | Optional | Whether async work tools are exposed. Defaults to `true`. |
 | `cancellable` | Optional | Whether the session can be cancelled. Defaults to `true`. |
-| `timers` | Optional | Whether timer tools are exposed. Defaults to `false`. |
+| `timers` | Optional | Whether timer tools are exposed. Defaults to `true`; set `false` to turn them off. |
 | `tool_groups` | Optional | Opt out of framework-owned tool groups the agent cannot use. Every group defaults to `true`. |
 
 ## Executor
@@ -293,9 +293,8 @@ apply on the next terminal launch; explicit native CLI arguments remain availabl
 `harness: copilot` runs the agent through the
 [GitHub Copilot SDK](https://pypi.org/project/github-copilot-sdk/)
 (`pip install "omnigent[copilot]"`). The SDK bundles the Copilot CLI it drives
-as a backing server, so no separate CLI install is needed. Like cursor and
-antigravity it talks only to GitHub's Copilot backend — there is no Databricks
-gateway / `auth.type: databricks` path. Authenticate with a **GitHub token** that
+as a backing server, so no separate CLI install is needed. By default it talks
+to GitHub's Copilot backend. Authenticate with a **GitHub token** that
 carries Copilot access: a fine-grained PAT with the "Copilot Requests"
 permission, or an OAuth token from the GitHub CLI (`gh auth token`) / Copilot
 CLI. Resolution: spec `auth.api_key` → a token registered via `omnigent setup`
@@ -313,10 +312,15 @@ executor:
     api_key: ${GH_TOKEN}       # a GitHub token with Copilot access
 ```
 
-To route through OpenRouter / a gateway, declare a key/gateway provider in
+To route through a LiteLLM proxy, OpenRouter or another Anthropic- or
+OpenAI-compatible endpoint, declare a `key`, `gateway` or `local` provider in
 `~/.omnigent/config.yaml` and reference it (`auth: {type: provider, name: …}`),
-or set `auth.base_url` to the OpenAI-compatible endpoint alongside the key.
-For Databricks, use `auth: {type: databricks, profile: …}`.
+or set `copilot: {backend: provider, provider: <name>}` to make it Copilot's
+default. Copilot then uses the SDK's bring-your-own-key mode: no GitHub token is
+used, the model id is the provider's own (a Claude model uses the provider's
+`anthropic` family and others `openai`; a provider with only one of the two
+serves every model through it), and the provider's `wire_api` selects Chat
+Completions or Responses. For Databricks, use `auth: {type: databricks, profile: …}`.
 
 ### Kimi Code
 
@@ -338,6 +342,22 @@ declares no `executor.auth` block. To route through a gateway, either set
 shell, declare a key/gateway provider in `~/.omnigent/config.yaml`, or use
 `executor.auth: {type: databricks, profile: …}` and let Omnigent resolve
 the workspace.
+
+Tool-call policies on Kimi turns need Kimi Code 2.6.0 or newer. With that version,
+a turn that has policies to apply runs through `kimi acp` instead of
+`kimi -p`, so each native tool call (shell, file read and edit, web fetch) goes
+through the TOOL_CALL policy and approval cards before it runs. On those turns:
+
+- Sub-agent tools (`Agent`, `AgentSwarm`) are not available.
+- User-level MCP servers and Kimi hooks are not loaded; the turn starts from a
+  private Kimi home that keeps only the model and provider settings.
+- Skills come from `HARNESS_KIMI_SKILLS_DIRS`, not from the user's Kimi home.
+- `HARNESS_KIMI_CONTINUE_LAST` is ignored.
+
+On Kimi older than 2.6.0, or when the installed version cannot be read, a turn with
+policies to apply runs `kimi -p` without them and logs one warning per session. Setting
+`KIMI_UNSUPPORTED_POLICY_MODE` to `"refuse"` in `omnigent/inner/kimi_executor.py`
+fails those turns instead.
 
 CLI flags such as `--harness` and `--model` can override or supply missing
 executor values for a run. Databricks credentials come from the spec's
@@ -515,6 +535,92 @@ os_env:
     allow_network: true
 ```
 
+For `harness: claude-sdk`, an active sandbox contains the entire Claude CLI
+and its descendants, including inline skill shell expansion (``!`command` ``),
+hooks, and plugin subprocesses. Both system-installed and SDK-bundled CLIs use
+the same launcher. A sandbox resolution or launch failure stops startup;
+`OMNIGENT_CLAUDE_SDK_NO_SANDBOX` cannot bypass a requested sandbox. Bash is
+available in the contained CLI so skills can execute their shell commands.
+Native Bash calls pass an Omnigent `PreToolUse` policy gate even when Claude's
+permission mode approves tools automatically; Claude's own permission rules
+remain in force.
+Claude's own Bash sandbox is separate from this outer process boundary.
+Containment requires `linux_bwrap` or `darwin_seatbelt`. Windows
+`windows_jobobject` provides process containment without filesystem or network
+isolation and is rejected for sandboxed Claude SDK launches and callbacks.
+Omitting `os_env` or selecting `sandbox.type: none` does not request this
+boundary; skills, hooks, and local MCP commands can then run uncontained.
+On Linux, the optional default CLI wrapper still checks the installed Python
+runtime for mutable hard-link aliases. An integrity failure can stop startup
+even when `os_env` is omitted. Reinstall a `uv tool` environment with
+`uv tool upgrade --reinstall --link-mode copy omnigent` if this occurs.
+Setting `OMNIGENT_CLAUDE_SDK_NO_SANDBOX` while requesting a sandbox raises a
+startup error; use an explicit `sandbox.type: none` to opt out.
+
+Model access is automatic; no model egress rule is needed:
+
+```yaml
+executor:
+  harness: claude-sdk
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: auto
+    write_paths: ["."]
+    allow_network: false
+```
+
+The trusted parent derives the model host and gateway prefix from the selected
+provider. It signs only HTTPS `POST` requests to that provider's
+`/v1/messages` and `/v1/messages/count_tokens` routes, optionally with exactly
+`?beta=true`. Requests must have matching CONNECT, TLS SNI, and Host authorities,
+a session placeholder, and a bounded JSON body. The relay reconstructs upstream
+headers before attaching the provider credential. Broader `egress_rules` cannot
+expand this signing authority. Redirects, account APIs, and arbitrary model-host
+paths receive no credential. Gateway thinking compatibility is preserved.
+
+The CLI, sandboxed session terminals, and `sys_os_*` shell environments get this
+model relay automatically, including when `allow_network: false`. They can make
+inference requests using the placeholder; skills therefore have the session's inference
+capability. Real model tokens and auth commands stay in the trusted parent. The
+CLI, sandboxed session terminals, and `sys_os_*` shell environments use private
+HOME/config/scratch directories. Home-relative Git, package-manager, and shell
+configuration may therefore be unavailable in all three. Host Claude state and
+credential files are excluded; conflicting filesystem grants stop startup. macOS
+also denies Keychain service access. Bundled skills remain available; host Claude
+state and plugins are not imported into the private home. Only bundled skills
+and their supporting files are copied into a separate plugin directory. Keep
+the original agent bundle, including its credential-bearing `config.yaml` and
+MCP configuration, outside the sandbox workspace and read/write grants;
+conflicting layouts fail before execution. Omnigent's Python runtime and
+framework installation must also remain outside sandbox-writable paths.
+
+Direct networking is disabled for these contained launches, including policies
+that previously enabled it with `allow_network: true`. Additional ordinary
+HTTP(S) access requires `egress_rules`; those requests do not receive the model
+credential. API-key providers, explicit Anthropic bearer/OAuth tokens, and host
+Claude OAuth credentials are supported. Host OAuth credentials are reread from
+the credentials file or macOS Keychain; expired credentials require signing in
+again. Databricks profile credentials refresh in the trusted parent. Arbitrary shell auth helpers, HTTP/nonstandard-port model endpoints,
+and Bedrock/Vertex/Foundry transports fail closed. This automatic integration is
+specific to `claude-sdk`; it does not change `claude-native` launches or other
+harnesses' model-authentication policy.
+
+Profile authentication requires the trusted Python profile-token helper on the parent's `PATH`; a profile
+configured only through the Databricks CLI cannot start a sandboxed Claude worker.
+The helper requires an absolute Python interpreter shebang, and its interpreter
+and installed modules must stay outside sandbox write grants.
+The parent retains any `DATABRICKS_CONFIG_FILE` selection. Managed Claude policy
+remains in force, but managed configuration containing model credentials or
+`apiKeyHelper` is rejected before it becomes readable by the CLI. Store model
+credentials in the parent provider configuration instead. Validation includes
+settings-only directories, settings drop-ins, and macOS device and per-user MDM
+preference plists.
+
+See [Claude sandbox CLI verification](CLAUDE_SANDBOX_TESTING.md) for the real CLI
+test matrix, worker prerequisites, and reproducible commands.
+
 On Linux, the `openai-agents` harness supports disposable copy-on-write mounts:
 
 ```yaml
@@ -647,7 +753,7 @@ not pass secrets through the environment unless the tool genuinely needs them.
 
 You usually don't need to choose a `sandbox.type` — omit it and Omnigent picks
 the platform default (`linux_bwrap` on Linux, `darwin_seatbelt` on macOS, or
-`windows_jobobject` on Windows), so the same YAML works across platforms. Use
+`windows_jobobject` on Windows). Use
 `type: auto` to explicitly request the platform-default sandbox backend:
 
 ```yaml
@@ -664,6 +770,13 @@ to share one policy across `sys_os_*` and terminals, and how to set up network
 egress rules, see the `sandbox:` examples below and the sandbox source under
 `omnigent/inner/`.
 
+`sandbox.docker_build` is an experimental boolean request for Linux bwrap
+build support, and defaults to `false`. This release has no build engine:
+setting it to `true` logs read-only prerequisite diagnostics and leaves the
+existing sandbox restrictions intact. Unverified storage, launcher permissions
+and shared resource accounting are reported as unavailable. It never connects
+to a host Docker daemon. With the option absent or `false`, no build checks run.
+
 Runner-local `sys_os_read`, `sys_os_write` and `sys_os_edit` calls reuse a helper
 within a session when the environment spec, sandbox mounts and inherited
 environment values remain unchanged.
@@ -678,15 +791,91 @@ fresh helper. Shell calls therefore still incur helper startup cost; warm shell
 reuse needs a complete per-request process lifetime boundary. This tool lease
 policy does not change shared copy-on-write environments or forked environments.
 
+Inner harness adapters reject `windows_jobobject`, including the Windows
+default, because it cannot enforce the requested filesystem and network
+boundaries. Confined harness processes require a supported Linux or macOS
+backend. Codex checks these capabilities during session initialization, before
+starting its worker. Claude SDK containment also requires a system-installed or SDK-bundled CLI;
+`OMNIGENT_CLAUDE_SDK_NO_SANDBOX` cannot bypass a requested sandbox.
+
+The Copilot, Cursor, Hermes, and Antigravity inner adapters cannot install
+process confinement and reject requests for it. Supplying `os_env` without a
+sandbox type selects the platform default, which these adapters also reject.
+Choose a sandbox-capable harness for confinement. Use an explicit
+`sandbox.type: none` only when unrestricted execution is intended.
+
+The framework-created `web_fetch` researcher inherits its parent's harness and
+requests the platform-default sandbox when the parent has no `os_env`.
+On Copilot, Cursor, Hermes, and Antigravity, that researcher therefore refuses to start.
+Use a sandbox-capable harness for this confined research path.
+
+ACP, Claude SDK, Codex, Goose, Kimi, Pi, and Qwen worker containment supports
+`os_env.type: caller_process` and rejects `fork`, `start_in_scratch`, and
+`sandbox.git_ssh`. Worker `egress_rules` are supported by Codex and Claude SDK.
+Worker `credential_proxy` requires Codex's supported brokered gateway
+configuration or Claude SDK's owned worker environment and credential broker.
+When a later turn supplies a changed OS policy, the runtime replaces its retained
+worker before running that turn so the new policy reaches a fresh process.
+Launch-policy overrides such as `enforce_sandbox` are reapplied before deriving
+the spawn environment, including after an agent revision changes.
+Whole-process `allow_network: false` denies direct external network connections
+from the worker. Supported brokered inference, including Claude SDK's owned
+model broker, can remain available without granting direct provider connections.
+
+Claude SDK routes supported HTTP egress and credential injection through an
+owned broker outside its confined worker. Direct CLI preparation without an
+owned worker environment rejects these settings. `sys_os_shell` shares the
+agent's primary `os_env`; it cannot substitute for worker containment.
+
+- For HTTP egress on the primary worker policy, use Claude SDK's owned broker
+  or Codex's supported egress configuration. Credentialed Codex operations
+  require the [brokered Codex gateway configuration](#secretless-credential-proxy)
+  below, including `broker_gateway: true` and its required gateway binding.
+  Nonbrokered or signer-backed Codex is not a substitute for that configuration.
+- For terminal-only HTTP or TCP egress without credentials, put `egress_rules`
+  or `tcp_egress` in the terminal's own `os_env`. Terminal launches ignore
+  `credential_proxy` and do not inject its credentials. Keep the primary
+  worker's required confinement; terminal-local rules do not replace a worker
+  egress boundary.
+
+Inner workers cannot enforce `tcp_egress`. If that restriction must cover the
+worker itself, there is no supported inner-harness migration yet. Retain the
+restriction and treat the configuration as unsupported.
+
+Relative `os_env.cwd` does not override a workspace selected by the runner.
+Claude SDK additionally resolves a named relative directory such as `./project`
+against the runner base when that base is still the selected workspace; `.`
+continues to use the selected workspace. Other adapters retain the selected
+workspace rather than applying that Claude-specific directory selection.
+Claude's CLI-preparation callbacks already resolve named relative directories;
+the SDK uses that prepared cwd for settings, credentials, execution, and transcript
+lookup so the process runs in the directory its sandbox protects.
+An absolute `os_env.cwd` must contain the selected session workspace; conflicting
+absolute boundaries refuse launch. Codex skips optional provider discovery when
+the worker policy blocks its loopback transport; configured providers still apply.
+
+Sandbox launchers also grant read access to the installed `omnigent` Python
+package. With an editable installation, this includes that package's source
+directory even when it is outside the executable's installation roots. Existing
+private scratch and vendor runtime-state write grants also remain.
+
 ### Secretless credential proxy
 
-`sandbox.credential_proxy` lets sandboxed tools authenticate to external hosts
-without the real secret ever entering the sandbox: the mandatory L7 egress proxy
-attaches the credential on the way out. It requires `egress_rules` and a
+The credential-proxy machinery lets sandboxed framework tools authenticate to
+external hosts without the real secret ever entering the sandbox: the mandatory
+L7 egress proxy attaches the credential on the way out. It requires `egress_rules` and a
 network-isolating backend (`linux_bwrap` or `darwin_seatbelt`). See
 `designs/SANDBOX_CREDENTIAL_PROXY.md` for the full type table.
 
-The `databricks_cli` type proxies the Databricks CLI. List the profiles to
+Inner workers accept `sandbox.credential_proxy` with Codex's supported brokered
+gateway configuration or Claude SDK's owned worker environment and credential
+broker. Direct Claude CLI preparation without an owned worker environment,
+nonbrokered Codex, and other inner adapters reject these policies. The general
+proxy types described below do not imply support for launching an inner worker
+with them.
+
+The `databricks_cli` type is for framework tools, not inner workers. It proxies
+the Databricks CLI. List the profiles to
 proxy; only those are materialized into the sandbox (with placeholder tokens)
 and swapped by the proxy. As with every other credential-proxy type, you must
 list each workspace host in `egress_rules` yourself — the proxy does not widen
@@ -719,8 +908,9 @@ The runner replaces the provider's auth command with a fixed command that
 prints only the placeholder. The trusted parent reads the protected source and
 renews its token; Codex receives a private home without host auth or provider
 configuration. A locked profile requires an explicit `broker_gateway: true`;
-missing or mismatched bindings prevent launch. Other gateway profiles retain
-their existing authentication.
+missing or mismatched bindings prevent launch. Nonbrokered gateway profiles
+retain their existing authentication only when `credential_proxy` is absent;
+configuring it on a nonbrokered Codex worker prevents launch.
 
 ```yaml
 executor:
@@ -850,10 +1040,29 @@ that support a stdin/stdout proxy can run
 sandboxed terminal. For example, OpenSSH can use
 `ssh -o 'ProxyCommand=omnigent-egress-connect git_host' git@github.com`
 with the `git_host` route above, a separately available SSH credential, and
-its own pinned host key. A
-plain `psql -h db.internal.example` cannot use this connector directly;
-PostgreSQL client wiring and secretless credentials require the separate
-PostgreSQL capability. Native Codex workers and sandbox backends other than
+its own pinned host key.
+
+On `linux_bwrap`, hostname routes on unprivileged ports (`>= 1024`) also work
+for clients that connect directly to `host:port` without `HTTP(S)_PROXY` or
+`omnigent-egress-connect`:
+
+- Each distinct hostname gets its own loopback IPv4 address from
+  `127.254.0.0/16` in a read-only `/etc/hosts` overlay (a launch-time snapshot
+  preserving the host's original `/etc/hosts` entries, or `127.0.0.1 localhost`
+  if `/etc/hosts` is unreadable), with an in-namespace TCP relay bound on each
+  granted port.
+- Multiple hostnames can share the same port, multiple ports on one hostname
+  share its loopback IP, and TLS SNI / server certificate verification stay
+  intact end-to-end (no MITM).
+- Redirected hostnames resolve to loopback for all ports inside the sandbox;
+  the broker's existing concurrency, idle, session, and transfer limits still
+  apply.
+- Raw IP routes, privileged ports (`< 1024`), ambiguous duplicate `(host, port)`
+  routes (logged as a warning), and `darwin_seatbelt` (macOS) continue using
+  `omnigent-egress-connect`.
+
+Secretless PostgreSQL credentials still require the separate PostgreSQL
+capability. Native Codex workers and sandbox backends other than
 `linux_bwrap` and `darwin_seatbelt` reject `tcp_egress` rather than silently
 discarding the route. Native launchers that have not started a TCP broker
 also fail at spawn rather than retaining direct network access. Git SSH
@@ -971,6 +1180,14 @@ absolute/escaping working directories. This includes terminals and nested
 agents. These restrictions apply on multi-user servers and, starting in 0.19.0,
 on local single-user servers too, including bundles uploaded by `omnigent run`.
 Loopback requests can originate from agents as well as the operator.
+
+Uploaded bundles also cannot declare absolute, `~`, or `..` entries in
+`os_env.sandbox` `read_paths`, `write_paths`, or `write_files`. A host that
+needs to expose paths outside the workspace lists absolute paths under
+`runner.sandbox_grants.read_paths` / `write_paths` in its own `config.yaml`
+(`$OMNIGENT_CONFIG_HOME/config.yaml`, default `~/.omnigent/config.yaml`). The
+runner adds them to every agent, terminal, and nested agent with an
+`os_env.sandbox` block that the host runs.
 
 Invalid uploads return HTTP 400 before tools or policy handlers are imported.
 Existing uploaded agents using these features also fail bundle validation when
@@ -1195,7 +1412,8 @@ launcher weaken the sandbox at launch time.
 Several framework-owned tool groups register on every agent without any
 declaration. Each one has a `tool_groups` key so an agent can drop a group it
 cannot use — a headless sub-agent has no embedded browser to drive, and a
-byte-bounded provider counts every advertised tool against its limit.
+byte-bounded provider counts every advertised tool against its limit. The
+`files` group is the exception: it is off until an agent turns it on.
 
 ```yaml
 tool_groups:
@@ -1208,19 +1426,27 @@ tool_groups:
   projects: false         # sys_project_* / sys_session_update
   user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
   memory: false           # memory_search / _get / _list / _write / _delete
+  files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
+  spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
 ```
 
-Every group defaults to `true`, so omitting the block changes nothing. Values
+Every group except `files` defaults to `true`, so omitting the block changes
+nothing; `files` defaults to `false`, so an agent that shares files with the
+user sets `files: true`. Values
 must be booleans and group names must match exactly; a typo fails the load
 rather than silently leaving the group registered. The `journal` group also
-requires the server's `workflows` feature flag, which defaults off; enable it
-with `OMNIGENT_FEATURES=workflows` on the server. The `user_inbox` group, which
+requires the server's `workflows` feature flag, which defaults on. To disable
+workflows for all agents, append `-workflows` to the server's
+`OMNIGENT_FEATURES`. The `user_inbox` group, which
 posts to and reads the session owner's Inbox, requires the server's `user_inbox`
 feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
+The `spaces` group requires the server's `spaces` feature flag, which
+defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 Disabling `browser` also
 drops the embedded-browser guidance from the composed system prompt, and
 disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see
-[Session journal](session-journal.md)). The block is read the same way from a
+[Session journal](session-journal.md)), and disabling `spaces` drops the
+agent-facing `space` skill. The block is read the same way from a
 `config.yaml` bundle and a single-file agent YAML.
 
 The `memory` group is the long-term memory tools. It applies only when the server
@@ -1237,16 +1463,35 @@ on them is an error:
 - Specs with their own local tool or MCP server named like a memory tool, which
   keep that tool. See [MEMORY.md](MEMORY.md).
 
+The `files` group shares files through the current session's file resources
+(`/v1/sessions/{id}/resources/files`). `sys_files_upload` stores a file from
+inside the session workspace, `sys_files_list` lists the session's files, and
+`sys_files_download` returns a stored file's content as text, so it suits text
+files rather than binary ones. The group is off by default: an agent turns the
+tools on with `tool_groups.files: true`, and they cannot be listed under
+`tools.builtins`. They don't need `os_env`: an agent without one can still
+upload from its session workspace. `files: true` alongside the removed
+`upload_file`, `list_files` or `download_file` builtins is an error, because a
+policy written for the old names would not match the new ones. Remove those
+entries and rename such policy selectors to the `sys_` names.
+
 `agent_discovery: false` is rejected while `spawn: true` or the
 `scheduled_tasks` group is on: `sys_session_create` and
 `sys_scheduled_task_create` take an `agent_id` the model looks up with
 `sys_agent_list` / `sys_agent_get`.
 
 The session read tools (`sys_session_list` / `sys_session_get_history` /
-`sys_session_get_info`), `sys_session_rename`, `ui_open_file`, and `sys_cancel_task`
+`sys_session_get_info`), `sys_session_rename`, `sys_session_compact`, `ui_open_file`, and `sys_cancel_task`
 have no key: any agent in a multi-agent session needs the reads, and async work
 handles point at the cancel tool. [`ui_open_file`](agent-ui-api.md) asks current
 session viewers to open a workspace-relative file without switching sessions.
+`sys_session_compact()` queues compaction of the calling session after its turn
+ends. Save essential working state first, call it directly, then finish the turn.
+Pending requests coalesce; a queued result confirms acceptance, not completion.
+A pending request has no time limit; stopping, clearing or deleting the
+session, or restarting the runner, drops it.
+It uses the existing compaction support in Claude SDK and native Claude, Codex,
+OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
 ## Complete example
 

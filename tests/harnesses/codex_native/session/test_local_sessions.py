@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -85,7 +86,9 @@ def test_local_run_prints_resume_hint_after_attach(
         """
         del kwargs
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23456, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -202,7 +205,9 @@ def test_local_run_resume_hint_follows_native_new_rotation(
             ),
         )
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23456, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -296,7 +301,9 @@ def test_local_resume_does_not_print_redundant_resume_hint(
         """
         del kwargs
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23457)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23457, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -332,7 +339,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
     :param monkeypatch: Pytest monkeypatch fixture.
     :returns: None.
     """
-    remote_called = False
+    remote_project_ids: list[str | None] = []
 
     def fake_which(command: str) -> str | None:
         """
@@ -355,13 +362,13 @@ def test_run_codex_native_does_not_require_local_codex_binary(
         model: str | None,
         prompt: str | None,
         auto_open_conversation: bool,
+        project_id: str | None,
     ) -> None:
         """
         Record that the remote daemon path was selected.
 
         :returns: None.
         """
-        nonlocal remote_called
         del (
             base_url,
             spec_path,
@@ -372,7 +379,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
             prompt,
             auto_open_conversation,
         )
-        remote_called = True
+        remote_project_ids.append(project_id)
 
     monkeypatch.setattr(codex_native.shutil, "which", fake_which)
     monkeypatch.setattr(codex_native, "_run_with_remote_server", fake_remote)
@@ -382,9 +389,10 @@ def test_run_codex_native_does_not_require_local_codex_binary(
         session_id=None,
         codex_args=(),
         command="codex",
+        project_id="proj_factory",
     )
 
-    assert remote_called is True
+    assert remote_project_ids == ["proj_factory"]
 
 
 def test_record_launch_for_fresh_session_persists_current_cwd(
@@ -574,15 +582,34 @@ def test_run_with_remote_server_aligns_cwd_before_daemon_prepare(
             reattached=True,
         )
 
-    async def fake_attach_terminal_resource(**_kwargs: object) -> None:
+    async def fake_attach_terminal_resource(**kwargs: Any) -> None:
         """
         Record attach order.
 
         :returns: None.
         """
         order.append("attach")
+        headers = kwargs["headers"]
+        await kwargs["recover"]()
+        assert kwargs["headers"] is headers
+        assert headers == {"Authorization": "Bearer token-2"}
+        await kwargs["recover"]()
+        assert headers == {"Authorization": "Bearer token-3"}
 
-    monkeypatch.setattr(chat_mod, "_remote_headers", lambda *_args, **_kwargs: {})
+    caller_thread = threading.get_ident()
+    header_reads: list[int] = []
+
+    def remote_headers(*, server_url: str, host_id: str) -> dict[str, str]:
+        assert server_url == "https://example.com" and host_id == "host_local"
+        if header_reads:
+            assert threading.get_ident() != caller_thread, "reconnect auth blocked the event loop"
+        header_reads.append(1)
+        return {
+            "Authorization": f"Bearer token-{len(header_reads)}",
+            **({"old-selector": "remove-me"} if len(header_reads) == 1 else {}),
+        }
+
+    monkeypatch.setattr(chat_mod, "_remote_headers", remote_headers)
     monkeypatch.setattr(chat_mod, "_server_auth", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(cli_mod, "_ensure_host_daemon", fake_ensure_host_daemon)
     monkeypatch.setattr(
@@ -635,6 +662,7 @@ def test_run_with_remote_server_aligns_cwd_before_daemon_prepare(
     )
 
     assert order == ["align", "ensure-daemon", "prepare", "attach"]
+    assert len(header_reads) == 3
 
 
 def test_run_with_local_server_records_fresh_session_before_attach(
@@ -691,7 +719,9 @@ def test_run_with_local_server_records_fresh_session_before_attach(
         """
         order.append("attach")
 
-    monkeypatch.setattr(chat_mod, "_find_free_port", lambda: 9876)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (9876, None)
+    )
     monkeypatch.setattr(chat_mod, "_start_local_server", lambda *_args, **_kwargs: _FakeServer())
     monkeypatch.setattr(chat_mod, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_mod, "_stop_local_server", lambda _server: None)

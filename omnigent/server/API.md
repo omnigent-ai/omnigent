@@ -458,6 +458,12 @@ Fields:
     show the session as waiting, with its composer free. Each entry has
     the same shape as a `background_tasks` entry. Omitted otherwise.
 
+  waiting (boolean, optional)
+    `true` while the session's turn has ended but it waits on background
+    work, such as sub-agents or workers it started. `status` still reads
+    `"running"` then; clients that know this field treat the turn as
+    finished, so the composer is free. `false` otherwise.
+
   created_at (integer, required)
     Unix timestamp (seconds) when the session was created.
 
@@ -525,8 +531,11 @@ Fields:
     delivered, e.g. because the managed sandbox host did not come online.
     Same `{pending_id, content, created_by?}` shape as `pending_inputs`, in
     submission order. File blocks keep their `file_id`, so attachments stay
-    downloadable from this session. Clients show these as undelivered
-    messages; a `retry_session` that redelivers them removes them.
+    downloadable from this session. Each also carries `preceding_item_ids`
+    and `following_item_ids`: up to 20 ids each of the transcript items
+    saved just before it (newest first) and just after it (oldest first).
+    Clients show these as undelivered messages next to the nearest of those
+    items they render; a `retry_session` that redelivers them removes them.
 
   todos (array, default `[]`)
     Current native Plan/TODO list reported by a harness.
@@ -668,8 +677,10 @@ already uploaded or registered an agent. The response is the full
     `request_managed_sandbox_host_id`, so the caller can route the
     session's requests by it before the host connects. It is recorded
     in the `omnigent.sandbox.requested_host_id` label until the host
-    binds; null lets the server mint one. A malformed id, or one on a
-    child (`parent_session_id`) create, is a 422; an id that names an
+    binds; null lets the server mint one, which a host-sharded server
+    also records there when the create carries a slice key. A
+    malformed id, or one on a child (`parent_session_id`) create, is
+    a 422; an id that names an
     existing host, or whose `managed-<first 8 hex>` name one of the
     caller's hosts already uses, is a 409 `already_exists`, raised
     before the session is created. The multipart bundle create takes
@@ -678,8 +689,14 @@ already uploaded or registered an agent. The response is the full
     immediately with `host_id` / `workspace` null, and they appear
     on `GET /v1/sessions/{id}` once the sandbox host registers. A
     message POSTed before the launch settles waits for it (and
-    reports the launch failure as 503 if it failed) instead of
-    failing with "no runner bound". 400 when the server has no
+    reports a settled launch failure as 409 `managed_launch_failed`,
+    including its recorded cause) instead of
+    failing with "no runner bound". A message that waits out a launch
+    still running (at create, or when a stopped sandbox is woken) gets
+    503 `sandbox_starting` if it sent
+    `x-omnigent-hold-when-host-offline: on`, otherwise 503
+    `runner_unavailable`. Neither case records the message, so it can
+    be sent again. 400 when the server has no
     `sandbox:` config or the configured provider lacks managed
     support. Deleting a managed session terminates its sandbox
     (best-effort), including a session deleted mid-provision.
@@ -838,8 +855,8 @@ usage remain `null`. The response is `Cache-Control: no-store`; read failures
 return an error, never a zero total.
 
 This request runs independently of initial snapshot and transcript loading.
-Display clients consume only `total_cost_usd` and `usage_by_model` from its
-response, keep usage unknown until it arrives, and must not overwrite newer
+Display clients consume only `total_cost_usd`, `cost_hidden` and `usage_by_model`
+from its response, keep usage unknown until it arrives, and must not overwrite newer
 streamed usage with an older in-flight response. Keep this fetch outside the
 shared session-metadata query/cache so it cannot delay metadata reads or
 replace newer metadata. The request performs its own authorization; the initial
@@ -1126,9 +1143,21 @@ Request body matches `SessionEventInput`:
                                   published `session.usage` event additionally
                                   carries `total_cost_usd` (cumulative session
                                   spend, USD) when the session is priced; it is
-                                  omitted when unpriced. The same value is seeded
-                                  on the session snapshot as `total_cost_usd`
-                                  (`null` when unpriced).
+                                  omitted when unpriced. A context-only report
+                                  publishes the event without cost fields. A
+                                  cost report that lands while its spawn tree's
+                                  roll-up runs, or within about a second (longer
+                                  for large trees) after one, publishes only its
+                                  context fields at once, or nothing if it has
+                                  none; the tree's next roll-up publishes the
+                                  cost, and a failed deferred roll-up is logged
+                                  and dropped. Clients keep their cached cost
+                                  while the fields are absent. The priced total is
+                                  also seeded on the session snapshot as
+                                  `total_cost_usd` (`null` when unpriced). With
+                                  `OMNIGENT_HIDE_COST=1` both omit the cost and
+                                  carry `cost_hidden: true`, so clients clear a
+                                  cached cost.
       - "external_reasoning_effort_change"
                                 — internal terminal-observed thinking-level
                                   update from a native forwarder. Persists
@@ -1178,12 +1207,17 @@ Request body matches `SessionEventInput`:
 {"queued": false}                           # "interrupt" and status/control bypasses
 {"queued": false, "item_id": "item_..."}    # "external_conversation_item"
 {"queued": true, "pending_id": "pending_..."} # native-terminal "message" (see below)
+{"queued": true, "rejected": true, "reason": "..."} # definitive native launch failure
 [{"queued": false, "item_id": "item_..."}, ...] # top-level event array
 
 400 Bad Request — unknown `type`, or `data` fails the per-type schema
 404 Not Found — no session with that id
 422 Unprocessable Entity — request body fails Pydantic validation
 ```
+
+**Definitive native launch failures** retain HTTP 202 and return `rejected: true`
+with a `reason`. The input was consumed as a failed turn; it is not queued for
+later delivery. Clients can report the failure and cancel associated future work.
 
 **Native-terminal `message` events return `pending_id`.** On
 claude-native / codex-native sessions a web-composer `message` is NOT
@@ -1217,7 +1251,24 @@ also settles the web messages still queued at that moment: they leave
 drains it without persisting a `native_prompt_not_recorded` error (an
 exact mirror of it still drains it normally, since the agent did record
 it). A message sent after the Stop, or an interrupt the runner did not
-accept, leaves the queue as it was. The internal terminal-observed
+accept, leaves the queue as it was. An interrupt the runner answers with
+an error status returns 503 `runner_unavailable` and emits no
+`session.interrupted`, since the turn is still running. When the runner
+cannot be reached at all, the route still emits `session.interrupted` so
+a client stuck on a gone runner can clear. `session.interrupted` names
+the turn the Stop targeted as `data.response_id` when the server knew
+it (the session's active response when the Stop arrived). When another
+turn is active by the time the runner answers (its response id differs
+from the stopped one), the server omits `session.interrupted` on both
+the accepted and the unreachable path, and does not settle the queued
+messages the Stop captured, since the newer turn may own them. The
+fence is left as it is on that path: the newer turn's running edge has
+already lifted it. Clients also ignore a `session.interrupted` whose
+`response_id` names a different, known active response, so an event
+from an older server or from a path the server cannot scope still does
+not finalize the wrong turn. A client with no active id, an event
+without `response_id` (a turn that had no id when stopped), or a
+matching id treats the event as the stop of its active turn. The internal terminal-observed
 envelopes also bypass the queue: `external_conversation_item`
 appends/broadcasts an already-observed item and returns its stored
 `item_id`, while `external_output_text_delta` publishes a transient
@@ -1293,6 +1344,18 @@ Request body matches `SessionForkRequest`:
     its transcript from the truncated items instead of resuming the
     source's full native transcript. When null or omitted, the full
     history is copied.
+
+  side_chat (boolean, default false)
+    Creates the fork as a side chat: hidden from the session list,
+    listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
+    only for the owner of the source's root session (403 otherwise).
+    The fork records the source response it branched from in the
+    `omnigent.side_chat.source_response_id` label only when
+    `up_to_response_id` is given (a side chat from that response, copying
+    history only up to it). The list endpoint returns it as
+    `source_response_id` on each entry (null when the side chat was not
+    started from a response), so clients can link a response to its side
+    chats. Only the owner gets any entries.
 
   host_type (string, "external" | "managed", default "external")
     How the fork's host is obtained. `"external"` (the default, and
@@ -1599,7 +1662,7 @@ stream and surface queue/interrupt semantics.
 | `session.codex_approval_mode` | `SessionCodexApprovalModeEvent` | `{type, conversation_id, approval_mode: "ask-for-approval" \| "approve-for-me" \| "full-access" \| "read-only"}` |
 | `session.background_tasks` | `SessionBackgroundTasksEvent` | `{type, conversation_id, background_task_count: int, background_tasks: BackgroundTaskInfo[]}` |
 | `session.input.consumed` | `SessionInputConsumedEvent` | `{type, data: {queued_item_id, type, data, position}}` (nested envelope) |
-| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, queued_item_id?: null}}` (nested envelope) |
+| `session.interrupted` | `SessionInterruptedEvent` | `{type, data: {requested_at, response_id?: string, queued_item_id?: null}}` (nested envelope; `response_id` is the Stopped turn, see above) |
 | `session.created` | `SessionCreatedEvent` | `{type, conversation_id: <parent>, child_conversation_id, agent_id, ...}` — emitted on the PARENT session's stream when a sub-agent is spawned. |
 
 > **Note on `session.input.consumed`:** This event name and payload
@@ -1667,13 +1730,54 @@ in-flight HTTP roundtrip rather than the full turn duration. Clients
 should rely on `session.input.consumed` events and item-id dedupe
 against the snapshot to reconcile accepted inputs.
 
+User message items and `session.input.consumed` may carry `origin` (for example,
+`"loop"`). It identifies a generated prompt: it can label the message, but must
+not acknowledge an unrelated human send via FIFO. Reconnect should reconcile
+snapshot-replayed entries by `pending_inputs` ids, since native transcript text
+can differ from the submitted content.
+
+Native slash-command receipts carry `cleared_pending_id`: a string names the
+acknowledged entry; null means the server correlated no pending entry (including
+expired correlation); absent means a legacy receipt. A client may reconcile a
+unique, accepted local command by text when its id is unavailable, but should
+preserve ambiguous duplicates and unsent drafts. Correlation is ephemeral.
+
 Native shell-mode inputs (`!cmd`) settle when the matching `terminal_command`
 input is persisted. Its output does not acknowledge an input, and no
 `session.input.consumed` event is emitted for the shell command. Clients should
-remove only the sent bubble matching that command. During a mixed-version
+remove only the submission named by the input's server-owned `submission`:
+`{"pending_id": "...", "stable_id": "..."}`. `pending_id` names the queued entry;
+`stable_id`, when supplied by the sender, also correlates an optimistic bubble
+before the POST response arrives. This identity is persisted with the item and
+included in live events and history, so reconnect can acknowledge a missed input.
+Forwarded shell submissions retain correlation beyond the pending-entry cleanup
+timeout while awaiting their mirror, under the existing queue cap. Active-pending
+eligibility still expires after ten minutes and ends on an identity-linked failure,
+rejection or cancellation. A runner turn completing after typing into the native CLI
+does not establish shell execution. Retained correlation alone does not keep a
+session working or replay a bubble.
+A sufficiently delayed command can therefore disappear from a reload's pending list
+while its later terminal record still acknowledges the original submission.
+An empty `submission: {}` means no web submission was correlated to the record. Missing
+`submission` means a legacy record; clients must not infer history acknowledgements
+from command text. Output items carry no submission identity. During a mixed-version
 rollout, an older client can retain that bubble until refreshing its snapshot;
 an older server can still report the command as `native_prompt_not_recorded`.
 Updated clients preserve later bubbles when that older server's receipt arrives.
+
+Reconnect settlement covers the fetched history window. The fresh-window fallback
+loads only the newest 100 items; a terminal input older than that window cannot
+acknowledge an outstanding bubble through this recovery path. Paging older history
+currently renders those records without repeating shell settlement. Correlation
+before terminal persistence uses command text. Non-retired identical shell
+submissions take precedence over retired ones, including a match held for
+persistence. Retired entries remain fallback correlation when no non-retired
+match exists. Queue and interruption ordering apply within the non-retired
+group; retired entries do not count as intervening inputs. Age alone does not
+prove command loss. A silently lost command and a delayed one are
+indistinguishable by text, as are a retired command's late
+mirror and a newer identical submission. Persisted identity records that
+matching decision; it does not prove that the named submission executed.
 
 ### Sessions Typical Flow
 
