@@ -3566,11 +3566,13 @@ function NewChatLandingContent({
   const projectSandboxProvider =
     homeProjectDraft !== null && sandboxSelected ? effectiveSandboxProvider : null;
   const projectSandboxProfiles = useSandboxProfileCatalog(projectSandboxProvider, null);
+  // A default the provider no longer lists counts as none.
   const projectProfileIssue =
     projectSandboxProvider !== null &&
     projectSandboxProfiles.required &&
     projectSandboxProfiles.query.isSuccess &&
-    projectSandboxProfiles.query.data.default_profile_ids?.[projectSandboxProvider] == null
+    (projectSandboxProfiles.query.data.default_profile_ids?.[projectSandboxProvider] == null ||
+      projectSandboxProfiles.defaultMissing)
       ? "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host."
       : null;
   // The profile issue that blocks this composer's launch, and the notice that explains it.
@@ -5184,13 +5186,21 @@ function NewChatLandingContent({
     selectDirectMode(mode);
     homeProject.setModeReset(null);
   };
-  const leaveHomeProject = () => {
+  const restoreReplacedMode = useStableCallback(() => {
     const replaced = projectReplacedModeRef.current;
+    if (replaced === null) return;
     projectReplacedModeRef.current = null;
+    homeProject.setModeReset(null);
+    if (replaced.harness === selectedNativeHarness) selectDirectMode(replaced.mode, false);
+  });
+  // Project mode also ends when a flag turns off, and that exit puts the mode back as ✕ does.
+  const projectModeOn = homeProjectDraft !== null;
+  useEffect(() => {
+    if (!projectModeOn) restoreReplacedMode();
+  }, [projectModeOn, restoreReplacedMode]);
+  const leaveHomeProject = () => {
+    restoreReplacedMode();
     homeProject.leave();
-    if (replaced !== null && replaced.harness === selectedNativeHarness) {
-      selectDirectMode(replaced.mode, false);
-    }
     textareaRef.current?.focus();
   };
   // Clear shared state on agent changes; the harness seed restores its own
@@ -7981,6 +7991,7 @@ function NewChatLandingContent({
             }}
             rememberedProfileId={homeProjectDraft !== null ? null : rememberedSandboxProfileId}
             disabled={homeProjectDraft !== null}
+            emptyLabel={projectProfileIssue !== null ? "No default profile" : undefined}
           />
         </ComposerWorkspaceBar>
       )}

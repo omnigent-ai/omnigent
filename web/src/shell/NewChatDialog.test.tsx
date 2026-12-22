@@ -15195,6 +15195,8 @@ describe("New Chat composer engine", () => {
 describe("starter card project mode", () => {
   const CARD = /^Codebase migration/;
   const NEW_FOLDER = "~/omnigent-projects/codebase-migration";
+  // The host expands `~`, so a created folder comes back as an absolute path.
+  const hostPath = (path: string) => path.replace(/^~/, "/home/user");
   const CREATED: Project = { id: "proj_1", name: "Codebase migration" };
   const createDirectory = vi.fn();
 
@@ -15207,7 +15209,9 @@ describe("starter card project mode", () => {
     factoryProject.create.mockReset();
     factoryProject.enableFactory.mockReset();
     factoryProject.queueSetup.mockReset();
-    createDirectory.mockReset().mockImplementation(async ({ path }: { path: string }) => path);
+    createDirectory
+      .mockReset()
+      .mockImplementation(async ({ path }: { path: string }) => hostPath(path));
     vi.mocked(useCreateHostDirectory).mockReturnValue({
       mutateAsync: createDirectory,
       isPending: false,
@@ -15306,8 +15310,13 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("home-project-note")).not.toHaveTextContent("instead of");
   });
 
-  async function chooseCardOverBypass(): Promise<void> {
-    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+  const MODES_INFO: Partial<ServerInfo> = {
+    ...FACTORY_IDEAS_INFO,
+    factory_project_permission_modes: true,
+  };
+
+  async function chooseCardOverBypass() {
+    const rendered = renderLanding(MODES_INFO);
     pickPermissionOption("bypassPermissions");
     fireEvent.click(await screen.findByRole("button", { name: CARD }));
     await waitFor(() =>
@@ -15315,6 +15324,7 @@ describe("starter card project mode", () => {
         "Permission mode: Auto",
       ),
     );
+    return rendered;
   }
 
   it("keeps the saved mode for ordinary sessions while it uses Auto", async () => {
@@ -15331,6 +15341,23 @@ describe("starter card project mode", () => {
       "Permission mode: Bypass permissions",
     );
   });
+
+  it.each(["factory", "factory_home_ideas"])(
+    "puts the replaced mode back when %s turns off, and swaps it again once it's on",
+    async (flag) => {
+      const { rerenderWith } = await chooseCardOverBypass();
+      rerenderWith({ ...MODES_INFO, features: { ...MODES_INFO.features, [flag]: false } });
+      await waitFor(() => expect(screen.queryByTestId("home-project-name")).toBeNull());
+      const chip = screen.getByTestId("new-chat-landing-permission-chip");
+      expect(chip).toHaveAccessibleName("Permission mode: Bypass permissions");
+
+      rerenderWith(MODES_INFO);
+      await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Auto"));
+      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+        "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
+      );
+    },
+  );
 
   it("creates the project with the composer's settings, then briefs and opens its Lead", async () => {
     let finish: (created: unknown) => void = () => {};
@@ -15356,7 +15383,7 @@ describe("starter card project mode", () => {
     expect(factoryProject.create).toHaveBeenCalledWith(
       {
         name: "Codebase migration",
-        config: { host_id: "host_1", workspace: NEW_FOLDER },
+        config: { host_id: "host_1", workspace: hostPath(NEW_FOLDER) },
         launch: expect.objectContaining({
           agentId: "a1",
           harness: "claude-native",
@@ -15452,7 +15479,7 @@ describe("starter card project mode", () => {
     createDirectory.mockImplementation(
       ({ path }: { path: string }) =>
         new Promise((resolve) => {
-          finishFolder = () => resolve(path);
+          finishFolder = () => resolve(hostPath(path));
         }),
     );
     await chooseCard();
@@ -15524,15 +15551,24 @@ describe("starter card project mode", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
 
     const error = await screen.findByTestId("home-project-error");
-    expect(error).toHaveTextContent(
-      "The project couldn’t be created. Try again. Your prompt is kept.",
-    );
+    // The link is the only "Try again".
+    expect(error.textContent).toBe("The project couldn’t be created.Try again");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
     fireEvent.click(screen.getByTestId("home-project-retry"));
     await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
     expect(factoryProject.create).toHaveBeenCalledTimes(2);
     // The retry reuses the folder the first attempt made.
     expect(createDirectory).toHaveBeenCalledTimes(1);
+  });
+
+  it("points a folder it can't make to the folder menu", async () => {
+    createDirectory.mockRejectedValueOnce(new Error("parent is a file"));
+    await chooseCard();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    const error = await screen.findByTestId("home-project-error");
+    expect(error.textContent).toBe("That folder can’t be created. Choose another folder.Try again");
+    expect(factoryProject.create).not.toHaveBeenCalled();
   });
 
   it("keeps a saved project's card and ✕ until its setup is retried", async () => {
@@ -15596,9 +15632,9 @@ describe("starter card project mode", () => {
     });
     expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Creating project…");
     await act(async () => finish({ project: CREATED, factory: false }));
-    expect(screen.getByTestId("home-project-error")).toHaveTextContent(
-      "The project was created, but Factory is off, so no Lead was started. Your prompt is kept.",
-    );
+    const factoryOff =
+      "The project was created, but Factory was off so no lead session was started.";
+    expect(screen.getByTestId("home-project-error").textContent).toBe(factoryOff);
     // No Factory work while it's off: no retry, and the saved settings stay locked.
     expect(screen.queryByTestId("home-project-retry")).toBeNull();
     expect(screen.getByTestId("home-project-close")).toBeDisabled();
@@ -15614,7 +15650,9 @@ describe("starter card project mode", () => {
 
     // Back on, Try again only sets up Factory for the saved project, then briefs its Lead.
     rerenderWith(FACTORY_IDEAS_INFO);
-    fireEvent.click(await screen.findByTestId("home-project-retry"));
+    const retry = await screen.findByTestId("home-project-retry");
+    expect(screen.getByTestId("home-project-error")).toHaveTextContent(factoryOff);
+    fireEvent.click(retry);
     await waitFor(() =>
       expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
         leadSessionId: "lead_1",
@@ -15683,12 +15721,17 @@ describe("starter card project mode", () => {
       );
     });
 
-    it("refuses a provider without a default profile before creating anything", async () => {
-      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
-        profiles: [STANDARD, LARGE],
+    // A default the provider no longer lists, which its by-id lookup doesn't find, counts as none.
+    it.each([
+      ["without a default profile", undefined],
+      ["whose default profile it no longer lists", "retired"],
+    ])("refuses a provider %s before creating anything", async (_case, defaultId) => {
+      vi.mocked(fetchSandboxProfiles).mockImplementation(async (_provider, options) => ({
+        profiles: options?.profileId ? [] : [STANDARD, LARGE],
         managed_providers: ["agent_sandbox"],
+        ...(defaultId ? { default_profile_ids: { agent_sandbox: defaultId } } : {}),
         next_cursor: null,
-      });
+      }));
       chooseSandbox();
       fireEvent.click(await screen.findByRole("button", { name: CARD }));
       const prompt = (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
@@ -15696,6 +15739,9 @@ describe("starter card project mode", () => {
       expect(await screen.findByTestId("home-project-lead-issue")).toHaveTextContent(
         "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host.",
       );
+      expect(
+        screen.getByRole("button", { name: "Sandbox profile: No default profile" }),
+      ).toBeDisabled();
       expect(screen.queryByTestId("home-project-note")).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await act(async () => {});
