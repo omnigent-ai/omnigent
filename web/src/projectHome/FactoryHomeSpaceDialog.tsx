@@ -42,7 +42,7 @@ export function FactoryHomeSpaceDialog({
   const supported = settings.data !== undefined && "home_space_id" in settings.data;
   const currentId = settings.data?.home_space_id ?? null;
   const [chosenId, setChosenId] = useState<string | null | undefined>(undefined);
-  const [removing, setRemoving] = useState(false);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   const selectedId = chosenId === undefined ? currentId : chosenId;
 
   const activeProject = useRef<string | null>(projectId);
@@ -64,6 +64,9 @@ export function FactoryHomeSpaceDialog({
       onClose();
     },
   });
+  if (removeHomeSpaceFor !== null && removeHomeSpaceFor !== currentId && !save.isPending) {
+    setRemoveHomeSpaceFor(null);
+  }
 
   // Templates are blueprints for creating spaces, not runnable project Home pages.
   const candidates = (spaces.data ?? []).filter((space) => space.share_mode !== "template");
@@ -74,7 +77,7 @@ export function FactoryHomeSpaceDialog({
     selectedId !== currentId &&
     !settings.isPending;
 
-  if (removing) {
+  if (removeHomeSpaceFor !== null) {
     return (
       <FactoryRemoveHomeSpaceDialog
         projectName={projectName}
@@ -82,7 +85,7 @@ export function FactoryHomeSpaceDialog({
         error={
           save.isError ? `Couldn’t remove Home space: ${writeErrorMessage(save.error)}` : undefined
         }
-        onClose={() => setRemoving(false)}
+        onClose={() => setRemoveHomeSpaceFor(null)}
         onConfirm={() => save.mutate(null)}
       />
     );
@@ -192,7 +195,7 @@ export function FactoryHomeSpaceDialog({
               disabled={save.isPending}
               onClick={() => {
                 save.reset();
-                setRemoving(true);
+                setRemoveHomeSpaceFor(currentId);
               }}
             >
               Remove Home space

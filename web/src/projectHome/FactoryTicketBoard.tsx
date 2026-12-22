@@ -448,8 +448,7 @@ function FactoryProjectHome({
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
-  const [removeHomeSpaceOpen, setRemoveHomeSpaceOpen] = useState(false);
-  if (removeHomeSpaceOpen && homeSpaceId === null) setRemoveHomeSpaceOpen(false);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   if (
     homeSpaceDialogOpen &&
     (!owner || !spacesEnabled || settings.data?.beta_available === false)
@@ -466,7 +465,7 @@ function FactoryProjectHome({
   const unlinkHomeSpace = useMutation({
     mutationFn: () => setHomeSpace(projectId, null),
     onSuccess: (updated) => {
-      setRemoveHomeSpaceOpen(false);
+      setRemoveHomeSpaceFor(null);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       if (activeHomeProject.current !== projectId) return;
@@ -480,6 +479,13 @@ function FactoryProjectHome({
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
     },
   });
+  if (
+    removeHomeSpaceFor !== null &&
+    removeHomeSpaceFor !== homeSpaceId &&
+    !unlinkHomeSpace.isPending
+  ) {
+    setRemoveHomeSpaceFor(null);
+  }
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
@@ -959,7 +965,7 @@ function FactoryProjectHome({
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
-                    onUnlink={() => setRemoveHomeSpaceOpen(true)}
+                    onUnlink={() => setRemoveHomeSpaceFor(homeSpaceId)}
                   />
                 ) : null
               }
@@ -1146,11 +1152,11 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
-      {removeHomeSpaceOpen && homeSpaceId !== null && (
+      {removeHomeSpaceFor !== null && (
         <FactoryRemoveHomeSpaceDialog
           projectName={projectName}
           pending={unlinkHomeSpace.isPending}
-          onClose={() => setRemoveHomeSpaceOpen(false)}
+          onClose={() => setRemoveHomeSpaceFor(null)}
           onConfirm={() => unlinkHomeSpace.mutate()}
         />
       )}
