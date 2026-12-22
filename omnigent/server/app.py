@@ -3259,6 +3259,9 @@ def create_app(
             github_credential=lambda user_id: github_pr_status.viewer_credential(
                 app.state, user_id
             ),
+            # A deployment whose background work can't read sessions looks them up through
+            # its own lookup; without one, the outbox reads sessions as it always has.
+            resolve_sessions=getattr(app.state, "factory_resolve_sessions", None),
         )
 
     @asynccontextmanager
