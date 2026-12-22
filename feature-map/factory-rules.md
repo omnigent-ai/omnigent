@@ -78,14 +78,8 @@ Only project owners can edit **Approvals**.
   kinds and their instructions are preserved. Previously paused approvals stay paused
   until the owner explicitly chooses **Save and activate**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Delegation is staged off by default. Only deployments enforcing compatible
-  readers and membership writers (including rollback targets) may supply
-  `app.state.factory_approval_writers_ready`. With that guarantee and built-in sharing,
-  owners select **Approvers** by exact role or named Editor or Manager. Remove a
-  selection with its ×. General label filters separately require
-  `app.state.factory_label_filter_writers_ready` after all readers, writers and rollback
-  targets support them. While disabled, approval saves must clear all general
-  label filters. Existing filters still apply until cleared. Any selected
+  With built-in sharing, owners select **Approvers** by role or named Editor or Manager.
+  Remove a selection with its ×. Any selected
   person can sign. Commit rules require the full reviewed SHA. The signer or owner
   can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
   rule and membership changes reset all configured decisions. Unconfigured custom

@@ -31,8 +31,6 @@ def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
-        approval_delegation_enabled=lambda: True,
-        approval_label_filters_enabled=lambda: True,
         access_provider=SqlProjectShareProvider(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -777,7 +775,6 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     ]
     risk["required"] = True
     save()
-    factory._approval_label_filters_enabled = lambda: False
     with pytest.raises(OmnigentError, match="Approval filters changed"):
         tickets.update_ticket(factory, editor, ticket, add_labels=[{"key": "draft"}])
     editor = _caller(board, EDITOR)
@@ -795,5 +792,4 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
         tickets.update_ticket(factory, agent, ticket, remove_labels=["priority"])
     # One coordination check before the write and one fresh read under the project lock.
     assert sum(" from conversations " in " ".join(sql.lower().split()) for sql in statements) == 2
-    factory._approval_label_filters_enabled = lambda: True
     assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["approvals"])

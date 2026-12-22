@@ -170,8 +170,7 @@ def _settings_response(
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
     if caller.is_owner:
-        view["approval_delegation"] = factory.approval_delegation_enabled()
-        view["approval_label_filters"] = factory.approval_label_filters_enabled()
+        view["approval_delegation"] = factory.uses_sql_sharing()
     return view
 
 

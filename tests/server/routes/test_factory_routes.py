@@ -148,12 +148,13 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
 async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     server: Any, db_uri: str
 ) -> None:
-    client, _, app = await server("factory")
+    client, _, _ = await server("factory")
     project = await _project(client, db_uri)
     _share(db_uri, project, LEVEL_MANAGE)
     root = f"/v1/projects/{project}"
     settings = root + "/factory/settings"
     opened = await _view(client, project)
+    assert opened["approval_delegation"]
     rules = opened["work_rules"]
     assert not rules["kinds"] and not rules["approvals"]
     rules = opened["software_template"]
@@ -304,16 +305,8 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     rules = opened["work_rules"]
     filters = [{"key": "draft", "exclude": True}]
     rules["approvals"][0]["when"][0]["labels"] = filters
-    assert (await save()).status_code == 409
     rules["approvals"][0]["approvers"] = {"members": [BOB]}
     assert (await save(AS_BOB)).status_code == 403
-    assert not (await _view(client, project))["approval_delegation"]
-    assert (await save()).status_code == 409
-    app.state.factory_approval_writers_ready = lambda: True
-    assert (await _view(client, project))["approval_delegation"]
-    assert not (await _view(client, project))["approval_label_filters"]
-    assert (await save()).status_code == 409
-    app.state.factory_label_filter_writers_ready = lambda: True
     rules["approvals"][0]["when"][0]["labels"] = [{"key": "waiting"}]
     invalid = await save()
     assert invalid.status_code == 422, invalid.text
@@ -321,11 +314,9 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     configured = await save()
     assert configured.status_code == 200, configured.text
     opened = configured.json()
-    assert opened["approval_label_filters"]
     rules = opened["work_rules"]
     del rules["approvals"][0]["when"][0]["labels"]
     assert (await save()).status_code == 409
-    app.state.factory_label_filter_writers_ready = lambda: False
     rules["approvals"][0]["when"][0]["labels"] = []
     cleared = await save()
     assert cleared.status_code == 200, cleared.text
@@ -339,10 +330,6 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     recorded = await client.post(url, json=delegated, headers=AS_BOB)
     assert recorded.status_code == 200, recorded.text
     assert recorded.json()["approvals"][0]["approved_by"] == BOB
-    app.state.factory_approval_writers_ready = lambda: False
-    assert (await client.get(url, headers=AS_BOB)).status_code == 409
-    assert (await client.post(url, json=delegated, headers=AS_BOB)).status_code == 409
-    app.state.factory_approval_writers_ready = lambda: True
     assert (await view())["approvals"][0]["recorded"]
 
     # Simulate a pre-delegation writer removing the share without rotating the revision.

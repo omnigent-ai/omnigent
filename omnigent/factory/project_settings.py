@@ -378,8 +378,7 @@ def _check_approvers(
     config: dict[str, Any],
     settings: dict[str, Any],
     previous: dict[str, Any],
-    enabled: Callable[[], bool],
-    filters_enabled: Callable[[], bool],
+    uses_sql_sharing: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
@@ -389,12 +388,7 @@ def _check_approvers(
 
     work = project_work_rules(settings)
     selected = selections(work) if isinstance(work, WorkRules) else {}
-    has_filters = isinstance(work, WorkRules) and any(
-        condition.labels is not None for rule in work.approvals for condition in rule.when
-    )
-    if has_filters and not filters_enabled():
-        raise OmnigentError("Approval label filters are unavailable", code=ErrorCode.CONFLICT)
-    if selected and not enabled():
+    if selected and not uses_sql_sharing():
         raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
@@ -522,11 +516,9 @@ class SqlAlchemyFactorySettingsStore:
         storage_location: str,
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
-        approval_delegation_enabled: Callable[[], bool] | None = None,
-        approval_label_filters_enabled: Callable[[], bool] | None = None,
+        uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
-        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
-        self._approval_label_filters_enabled = approval_label_filters_enabled or (lambda: False)
+        self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -741,8 +733,7 @@ class SqlAlchemyFactorySettingsStore:
                             config,
                             settings,
                             unchanged,
-                            self._approval_delegation_enabled,
-                            self._approval_label_filters_enabled,
+                            self._uses_sql_sharing,
                         )
                     continue
                 if value is None:

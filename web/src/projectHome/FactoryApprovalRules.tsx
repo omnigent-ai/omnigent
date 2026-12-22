@@ -366,7 +366,6 @@ function ApproverSelector({
 }
 
 export function FactoryApprovalRules({
-  labelFilters,
   people,
   projectId,
   work,
@@ -376,7 +375,6 @@ export function FactoryApprovalRules({
   fingerprint,
 }: {
   projectId: string;
-  labelFilters: boolean;
   work: FactoryWorkRules;
   template?: FactoryWorkRules;
   people: People;
@@ -452,7 +450,6 @@ export function FactoryApprovalRules({
         ) : (
           <ApprovalForm
             projectId={projectId}
-            labelFilters={labelFilters}
             people={people}
             rule={rule}
             work={work}
@@ -616,7 +613,6 @@ export function FactoryApprovalRules({
 
 function ApprovalForm({
   projectId,
-  labelFilters,
   people,
   rule,
   work,
@@ -624,7 +620,6 @@ function ApprovalForm({
 }: {
   rule: DraftRule;
   projectId: string;
-  labelFilters: boolean;
   work: FactoryWorkRules;
   people: People;
   update: (fields: Partial<DraftRule>) => void;
@@ -649,7 +644,6 @@ function ApprovalForm({
           groups={rule.when}
           projectId={projectId}
           work={work}
-          labelFilters={labelFilters}
           change={(when) => update({ when })}
         />
       </div>

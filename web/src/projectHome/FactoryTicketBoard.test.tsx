@@ -12884,7 +12884,6 @@ describe("Config contents", () => {
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
       server.delegation = true;
-      server.labelFilters = true;
       server.saved = {
         ...template,
         approvals: [
@@ -13104,7 +13103,6 @@ describe("Config contents", () => {
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
         delegation: undefined as boolean | undefined,
-        labelFilters: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
@@ -13116,7 +13114,6 @@ describe("Config contents", () => {
         betaAvailable: true,
         extraSettings: () => ({
           approval_delegation: server.delegation,
-          approval_label_filters: server.labelFilters,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -13192,7 +13189,6 @@ describe("Config contents", () => {
                 stages: { stages: [] },
                 mandate: "",
                 approval_delegation: server.delegation,
-                approval_label_filters: server.labelFilters,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
