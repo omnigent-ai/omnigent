@@ -1502,10 +1502,16 @@ async def test_queued_input_preserves_identity_and_rechecks_access(
     assert entry.created_by == user_id
 
 
-@pytest.mark.parametrize("with_first", [True, False])
+@pytest.mark.parametrize(
+    "with_first,question_wake",
+    [(True, False), (False, False), (True, True)],
+    ids=["True", "False", "question_wake_disabled"],
+)
 async def test_accepts_followups_before_provisioning_and_delivers_in_order(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, with_first: bool
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, with_first: bool, question_wake: bool
 ) -> None:
+    from omnigent.errors import OmnigentError
+
     env = startup_env
     session_id = await _create(env, initial_input=_INPUT if with_first else None)
     texts = [_TEXT] if with_first else []
@@ -1524,8 +1530,42 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
         retry = await env.client.post(f"/v1/sessions/{session_id}/events", json=event)
         assert retry.json() == response.json()
         texts.append(text)
-    from starlette.datastructures import Headers
+    queued_texts = list(texts)
+    wake_rejection: OmnigentError | None = None
+    if question_wake:
+        from omnigent.server import feature_flags
+        from omnigent.server.schemas import ChildQuestionWake
 
+        enabled = env.app.state.feature_flags.enabled_features
+        env.app.state.feature_flags = feature_flags.FeatureFlags(
+            enabled_features=enabled | {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+        )
+        feature_flags.serve_feature_flags(lambda: env.app.state.feature_flags)
+        wake_text = "A child question needs a parent answer."
+        try:
+            await env.app.state.startup_inputs.enqueue(
+                session_id,
+                SessionEventInput(
+                    type="message",
+                    data={"role": "user", "content": [{"type": "input_text", "text": wake_text}]},
+                    question_wake=ChildQuestionWake(
+                        conversation_id="question-child",
+                        elicitation_id="question",
+                        generation=uuid4().hex,
+                        expires_at=time.time() + 60,
+                    ),
+                ),
+                user_id="local",
+                headers=Headers(),
+                first=False,
+            )
+        except OmnigentError as error:
+            wake_rejection = error
+        else:
+            queued_texts.append(wake_text)
+        env.app.state.feature_flags = feature_flags.FeatureFlags(
+            enabled_features=enabled - {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+        )
     stable_id = "a" * 32
     automatic_text = "Automatic ticket activity"
     automatic = SessionEventInput(
@@ -1546,13 +1586,14 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
             automatic="ticket_update",
         )
     texts.append(automatic_text)
+    queued_texts.append(automatic_text)
     pending = env.conv_store.list_pending_inputs(session_id)
-    assert len(pending) == len(texts)
+    assert len(pending) == len(queued_texts)
     assert pending[-1].id == stable_id and pending[-1].created_by == "local"
     assert pending[-1].data.startup_options.automatic == "ticket_update"
     snapshot = (await env.client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["host_id"] is None and snapshot["runner_id"] is None
-    assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == texts
+    assert [item["content"][-1]["text"] for item in snapshot["pending_inputs"]] == queued_texts
     _bind(env, session_id)
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
@@ -1564,6 +1605,10 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
     assert env.conv_store.list_pending_inputs(session_id) == []
+    if question_wake:
+        assert wake_rejection is not None
+        assert wake_rejection.http_status == 409
+        assert wake_rejection.fields["question_wake_not_run"] is True
 
 
 async def test_native_mirror_retry_does_not_consume_next_identical_input(

@@ -829,6 +829,13 @@ class ManagedStartupInputs:
             Allowlisted automatic kinds are counted into a catch-up note;
             other kinds fail visibly.
         """
+        # Older startup drainers cannot revalidate a saved question wake.
+        if event.question_wake is not None:
+            raise OmnigentError(
+                "A child question wake cannot wait for session startup.",
+                code=ErrorCode.CONFLICT,
+                fields={"question_wake_not_run": True},
+            )
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
             _build_new_item,
