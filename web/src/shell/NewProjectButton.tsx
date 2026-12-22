@@ -38,7 +38,11 @@ import {
   FactorySetupError,
   useCreateFactoryProject,
 } from "@/hooks/useCreateFactoryProject";
-import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
+import {
+  checkHostDirectory,
+  useCloneHostRepository,
+  useCreateHostDirectory,
+} from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
 import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -55,6 +59,10 @@ import {
 import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
 import type { Project } from "@/lib/projectsApi";
 import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
+import {
+  readLastProjectWorkspace,
+  writeLastProjectWorkspace,
+} from "@/lib/projectWorkspacePreferences";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
   deriveRepoName,
@@ -252,6 +260,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runOnPicked = useRef(false);
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
+  const rememberedWorkspaces = useRef(new Map<string, Promise<string | null>>());
+  const workspaceEdit = useRef(0);
   const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
@@ -360,6 +370,28 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
+  useEffect(() => {
+    if (!open || !folderMode || hostTarget === null) return;
+    let checked = rememberedWorkspaces.current.get(hostTarget);
+    if (!checked) {
+      const path = readLastProjectWorkspace(hostTarget);
+      checked = path
+        ? checkHostDirectory(hostTarget, path).then((error) => (error === null ? path : null))
+        : Promise.resolve(null);
+      rememberedWorkspaces.current.set(hostTarget, checked);
+    }
+    let current = true;
+    const edit = workspaceEdit.current;
+    void checked.then((path) => {
+      if (!current || path === null || edit !== workspaceEdit.current) return;
+      setWorkspace((selected) => selected ?? { hostId: hostTarget, path });
+      setWorkingDirectoryOpen(true);
+    });
+    return () => {
+      current = false;
+    };
+  }, [open, folderMode, hostTarget]);
+
   useEffect(
     () => () => {
       submissionGeneration.current += 1;
@@ -424,6 +456,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
     const trimmed = name.trim();
     if (trimmed === "") return;
+    workspaceEdit.current += 1;
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
@@ -566,6 +599,10 @@ export const NewProjectButton = memo(function NewProjectButton({
         {
           isCurrent,
           onCreated: (project, factory) => {
+            // Remember a folder the user picked, not one made for this project's name.
+            if (folderMode && !createWorkspaceFolder && selectedWorkspace && config.workspace) {
+              writeLastProjectWorkspace(selectedWorkspace.hostId, selectedWorkspace.path);
+            }
             if (factory) setFactoryProject(project);
           },
         },
@@ -600,6 +637,8 @@ export const NewProjectButton = memo(function NewProjectButton({
     )
       return;
     submissionGeneration.current += 1;
+    rememberedWorkspaces.current.clear();
+    workspaceEdit.current += 1;
     setName("");
     setFactoryEnabledChoice(null);
     setFactoryProject(null);
@@ -987,6 +1026,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                     id="new-project-create-workspace"
                     checked={createWorkspaceFolder}
                     onCheckedChange={(checked) => {
+                      workspaceEdit.current += 1;
                       setCreateWorkspaceFolder(checked === true);
                       setSubmitError(null);
                       setRuntimeIssue(null);
@@ -1023,6 +1063,7 @@ export const NewProjectButton = memo(function NewProjectButton({
                   initialPath={workspace?.path}
                   onConfirm={(path) => {
                     if (hostTarget !== null) {
+                      workspaceEdit.current += 1;
                       setWorkspace({ hostId: hostTarget, path });
                       setRuntimeIssue(null);
                     }
