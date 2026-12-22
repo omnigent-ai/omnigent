@@ -1,3 +1,4 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // A Factory project's team beside its board: the Lead and the active roles, each opening
 // its session. Editing the team opens the full editor, which keeps its own permissions.
 
@@ -18,7 +19,7 @@ import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
 import { getSessionState } from "@/hooks/useSessionState";
-import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
 import { latestErrorFromLabels } from "@/lib/sessionError";
@@ -250,8 +251,7 @@ export function FactoryTeamPanel({
   onOpenSession: (identity: ProjectIdentity) => void;
 }) {
   const identities = useQuery({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
+    ...factoryIdentitiesOptions(projectId),
   });
   const heading = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(focusOnOpen);

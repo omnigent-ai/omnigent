@@ -134,6 +134,27 @@ class TestPromptExtraction(unittest.TestCase):
             "Second question",
         )
 
+    def test_skill_invocation_args_reach_the_prompt_intact(self):
+        """A skill's slash-command args, such as a project brief, reach Claude as typed."""
+        from omnigent.spec.types import SkillSpec
+        from omnigent.tools.builtins.load_skill import format_skill_meta_text
+
+        executor = self._make_executor()
+        brief = "Triage support escalations.\nAsk me for the repos."
+        skill = SkillSpec(name="setup-project", description="Set up.", content="Draft it.")
+        meta_text = format_skill_meta_text(skill, brief)
+        self.assertIn(f"<user_request>\n{brief}\n</user_request>", meta_text)
+        # The runner gets the skill's meta text as the user message's only block.
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "user", "content": [{"type": "input_text", "text": meta_text}]},
+        ]
+        for resume_session in (False, True):
+            with self.subTest(resume_session=resume_session):
+                prompt = executor._build_prompt(messages, resume_session=resume_session)
+                self.assertEqual(prompt[-1], {"type": "text", "text": meta_text})
+
     def test_tool_history_replays_only_into_a_fresh_session(self):
         executor = self._make_executor()
         messages = [

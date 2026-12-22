@@ -4658,6 +4658,142 @@ describe("automation trigger type", () => {
       expect(screen.getByTestId("task-prompt-input")).toBeInTheDocument();
     });
   });
+
+  describe("Omnigent events", () => {
+    const events = {
+      features: { automations_v2: true, session_orchestration: true, session_triggers: true },
+    };
+
+    async function triggerTypeOptions() {
+      fireEvent.keyDown(screen.getByTestId("task-trigger-type"), { key: "Enter" });
+      const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+      return options;
+    }
+
+    it("creates an automation that runs on the picked events, without a schedule", async () => {
+      // Offered only with the server's session_triggers feature on.
+      const { unmount } = render(dialog());
+      expect(await triggerTypeOptions()).not.toContain("Omnigent events");
+      unmount();
+      render(dialog({}, events));
+      await choose("Omnigent events");
+      expect(screen.queryByTestId("schedule-preset-trigger")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      type("task-name-input", "Watch my turns");
+      type("task-prompt-input", "Summarize what happened.");
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeDisabled();
+      fireEvent.click(screen.getByTestId("task-event-turn-failed"));
+      fireEvent.click(screen.getByTestId("task-event-turn-completed"));
+      type("task-event-title-contains", "deploy");
+      fireEvent.click(submit);
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      const input = mutateAsync.mock.calls[0][0];
+      expect(input).toMatchObject({
+        name: "Watch my turns",
+        prompt: "Summarize what happened.",
+        sessionMode: "continue",
+        triggerConfig: {
+          provider: "omnigent",
+          events: ["turn.completed", "turn.failed"],
+          title_contains: "deploy",
+        },
+      });
+      expect(input.rrule).toBeUndefined();
+      expect(input).not.toHaveProperty("templateId");
+    });
+
+    it("continues one session on a sandbox, where a new session per run can't be saved", async () => {
+      render(dialog({}, { ...events, managed_sandboxes_enabled: true }));
+      expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Sandbox");
+      await choose("Omnigent events");
+      type("task-name-input", "Watch my turns");
+      type("task-prompt-input", "Summarize what happened.");
+      fireEvent.click(screen.getByTestId("task-event-turn-failed"));
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeEnabled();
+      openAutomationSection("Controls");
+      fireEvent.keyDown(screen.getByTestId("task-session-mode-trigger"), { key: "Enter" });
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "New session each run" }));
+      expect(submit).toBeDisabled();
+      await userEvent.hover(screen.getByRole("group", { name: "Create" }));
+      await waitFor(() =>
+        expect(screen.getByRole("tooltip")).toHaveTextContent(
+          "On a sandbox, an event trigger continues one session.",
+        ),
+      );
+    });
+
+    // The server keeps a weekly rule for servers without event triggers.
+    const eventTask = scheduledTask({
+      rrule: "FREQ=WEEKLY",
+      sessionMode: "continue",
+      triggerConfig: { provider: "omnigent", events: ["turn.failed"], agent_ids: ["ag_2"] },
+    });
+
+    it("reopens a saved trigger on its events and saves other edits without resending it", async () => {
+      // A prompt that reads like a template's still opens on the events.
+      const task = {
+        ...eventTask,
+        prompt: "This automation watches Jira and starts one Omnigent session for each new item.",
+      };
+      render(dialog({ editingTask: task }, events));
+      expect(screen.queryByTestId("task-trigger-type")).not.toBeInTheDocument();
+      expect(screen.getByTestId("task-prompt-input")).toBeInTheDocument();
+      expect(screen.getByTestId("task-event-turn-failed")).toBeChecked();
+      expect(screen.getByTestId("task-event-kept-filters")).toHaveTextContent("agent_ids");
+      expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      type("task-name-input", "Renamed");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Renamed");
+      expect(input).not.toHaveProperty("triggerConfig");
+      expect(input.rrule).toBeUndefined();
+    });
+
+    it("keeps a saved trigger's events fixed while the server has event triggers off", async () => {
+      // An edit made while the feature was on isn't sent once it turns off.
+      const view = render(dialog({ editingTask: eventTask }, events));
+      fireEvent.click(screen.getByTestId("task-event-input-requested"));
+      view.rerender(dialog({ editingTask: eventTask }));
+      expect(screen.getByTestId("task-event-unavailable")).toBeInTheDocument();
+      expect(screen.getByTestId("task-event-turn-failed")).toBeDisabled();
+      expect(screen.getByTestId("task-event-input-requested")).not.toBeChecked();
+      type("task-name-input", "Renamed");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Renamed");
+      // The server checks a saved trigger again when any of these is sent.
+      for (const field of ["triggerConfig", "sessionMode", "executionTarget"]) {
+        expect(input).not.toHaveProperty(field);
+      }
+      expect(input.rrule).toBeUndefined();
+    });
+
+    it("saves changed events with the filters and events the form doesn't show", async () => {
+      const task = {
+        ...eventTask,
+        triggerConfig: { ...eventTask.triggerConfig!, events: ["turn.failed", "turn.someday"] },
+      };
+      render(dialog({ editingTask: task }, events));
+      expect(screen.getByTestId("task-event-kept-events")).toHaveTextContent("turn.someday");
+      type("task-name-input", "Unblock my sessions");
+      fireEvent.click(screen.getByTestId("task-event-input-requested"));
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Unblock my sessions");
+      expect(input.triggerConfig).toEqual({
+        provider: "omnigent",
+        events: ["turn.failed", "input.requested", "turn.someday"],
+        agent_ids: ["ag_2"],
+      });
+      expect(input.rrule).toBeUndefined();
+    });
+  });
 });
 
 describe("CreateScheduledTaskDialog trigger template", () => {
@@ -6775,7 +6911,7 @@ describe("automation harness settings", () => {
     ["codex-native", true, true, true],
     ["pi-native", true, true, false],
     ["devin-native", true, true, true],
-    ["cursor-native", false, false, true],
+    ["cursor-native", true, false, true],
     ["antigravity-native", false, false, true],
     ["opencode-native", false, false, false],
   ])("shows independent settings for %s", (harness, model, effort, permission) => {
@@ -6961,9 +7097,11 @@ describe("automation harness settings", () => {
 
   it("clears Codex overrides when switching to a permission-only harness", async () => {
     const codex = mockHarness("codex-native");
-    const cursor = testAgent("cursor-agent", "cursor-native-ui", { harness: "cursor-native" });
+    const antigravity = testAgent("antigravity-agent", "antigravity-native-ui", {
+      harness: "antigravity-native",
+    });
     vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
-      data: [codex, cursor],
+      data: [codex, antigravity],
     } as ReturnType<typeof agentsHook.useAvailableAgents>);
     render(
       <CreateScheduledTaskDialog
@@ -6977,15 +7115,15 @@ describe("automation harness settings", () => {
         })}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "pick cursor-native" }));
+    fireEvent.click(screen.getByRole("button", { name: "pick antigravity-native" }));
     expect(screen.queryByTestId("task-model-trigger")).not.toBeInTheDocument();
     expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Default");
-    await choose("permission", "Auto-review");
+    await choose("permission", "Skip permissions");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
-      agentId: cursor.id,
-      permissionMode: "auto-review",
+      agentId: antigravity.id,
+      permissionMode: "skip",
     });
     expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("modelOverride");
   });
@@ -7129,7 +7267,7 @@ describe("automation harness settings", () => {
   );
 
   it("clears sandbox model settings when the connected-host harness has no model controls", async () => {
-    const agent = mockHarness("cursor-native");
+    const agent = mockHarness("antigravity-native");
     vi.mocked(sandboxModelsHook.useSandboxModelOptions).mockReturnValue({
       data: { models, configured: false, status: "ready" },
     } as ReturnType<typeof sandboxModelsHook.useSandboxModelOptions>);

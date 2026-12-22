@@ -4073,6 +4073,67 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
       expect(useChatStore.getState().activeResponse).toBeNull();
     });
+
+    it("ignores a stop that names an older turn while a newer turn is active", () => {
+      // Stop A's ack arrived after turn B started: it must not cancel B.
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_a",
+      });
+
+      expect(useChatStore.getState().activeResponse).toEqual({
+        responseId: "resp_b",
+        state: "streaming",
+        error: null,
+      });
+      expect(useChatStore.getState().interruptedResponseIds).toEqual(["resp_a"]);
+    });
+
+    it("cancels the active turn when the stop names it", () => {
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_b",
+      });
+
+      expect(useChatStore.getState().activeResponse?.state).toBe("cancelled");
+    });
+
+    it.each([
+      {
+        case: "names no turn",
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null } as const,
+        responseId: undefined,
+        expectedResponseId: "resp_b",
+      },
+      {
+        case: "finds no active turn",
+        activeResponse: null,
+        responseId: "resp_a",
+        expectedResponseId: "resp_a",
+      },
+    ])(
+      "keeps the event's meaning when the stop $case",
+      ({ activeResponse, responseId, expectedResponseId }) => {
+        useChatStore.setState({ activeResponse });
+
+        handleSessionEvent({ type: "session_interrupted", requestedAt: 0, responseId });
+
+        expect(useChatStore.getState().activeResponse).toMatchObject({
+          responseId: expectedResponseId,
+          state: "cancelled",
+        });
+      },
+    );
   });
 
   describe("response.completed / response.failed (context ring)", () => {

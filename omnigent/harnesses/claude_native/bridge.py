@@ -252,7 +252,11 @@ def _pinned_temp_parent() -> Path | None:
 # trusted parent (`/tmp`) is shared; everything under
 # `_BRIDGE_ROOT_PARENT` must be owned by the current uid and not be a
 # symlink — see :func:`_ensure_secure_dir`.
-_TRUSTED_PARENT = Path(tempfile.gettempdir())
+# Windows ``tempfile.gettempdir()`` can return an 8.3 short path (e.g.
+# ``ADMINI~1`` or ``RUNNER~1``) while callers pass the resolved long path.
+_TRUSTED_PARENT = (
+    Path(tempfile.gettempdir()).resolve() if IS_WINDOWS else Path(tempfile.gettempdir())
+)
 _BRIDGE_ROOT_PARENT = _TRUSTED_PARENT / f"omnigent-{stable_user_id()}"
 _BRIDGE_ROOT = _BRIDGE_ROOT_PARENT / "claude-native"
 # Markers for permission hooks parked on a verdict, keyed by SESSION id: the
@@ -736,6 +740,8 @@ def validate_claude_hook_interpreter_compatibility(
 class ClaudePromptTimeout(RuntimeError):
     """Claude Code's input box did not render before delivery timed out."""
 
+    code = "claude_terminal_not_ready"
+
 
 class ClaudeTerminalExited(ClaudePromptTimeout):
     """
@@ -746,6 +752,8 @@ class ClaudeTerminalExited(ClaudePromptTimeout):
     clean quit (``exit_status`` ``"0"`` — the person closed Claude Code)
     from a crash.
     """
+
+    code = "claude_terminal_exited"
 
     def __init__(self, message: str, *, exit_status: str | None = None) -> None:
         super().__init__(message)
@@ -766,6 +774,8 @@ class ClaudeTerminalDialog(RuntimeError):
         again once :func:`terminal_dialog_pending` reports it closed.
     """
 
+    code = "claude_terminal_dialog_open"
+
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
@@ -782,6 +792,8 @@ class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
     :param message: Human-readable failure text.
     :param surface: What kept the box, e.g. ``"shell mode"``.
     """
+
+    code = "claude_input_box_occupied"
 
     def __init__(self, message: str, *, surface: str) -> None:
         super().__init__(message)
@@ -825,6 +837,8 @@ class ClaudeUserPromptPending(RuntimeError):
         the pane, so the same delivery can run again once the prompt is answered.
     """
 
+    code = "claude_prompt_pending"
+
     def __init__(self, message: str, *, nothing_typed: bool = False) -> None:
         super().__init__(message)
         self.nothing_typed = nothing_typed
@@ -833,9 +847,13 @@ class ClaudeUserPromptPending(RuntimeError):
 class ClaudeMessageNotAccepted(RuntimeError):
     """The submitted draft remained in Claude's input box until the deadline."""
 
+    code = "claude_message_not_accepted"
+
 
 class ClaudeComposerNotCleared(ClaudeMessageNotAccepted):
     """A draft left in Claude's input box could not be cleared, so nothing was sent."""
+
+    code = "claude_composer_not_cleared"
 
 
 class ClaudeSubmitBlockedUnconfirmed(RuntimeError):
@@ -860,6 +878,8 @@ def _check_injection_cancelled() -> None:
 
 class TmuxSessionNotAdvertised(RuntimeError):
     """The bridge's tmux target was not advertised before the deadline."""
+
+    code = "claude_terminal_not_advertised"
 
 
 def _absolute_syntactic_path(path: Path) -> Path:
@@ -1160,6 +1180,9 @@ class ClaudeHookRecord:
         advance past it.
     :param source: Claude ``SessionStart`` source, e.g. ``"clear"``,
         or ``None`` for hook records without a source field.
+    :param model: Model a ``SessionStart`` hook reports the session starting
+        on, e.g. ``"claude-opus-4-8[1m]"``. ``None`` for other events or
+        when absent.
     :param claude_session_id: Claude-native session uuid from the hook
         payload, e.g. ``"a1b2c3d4-1234-5678-9abc-def012345678"``,
         or ``None`` when absent.
@@ -1227,6 +1250,7 @@ class ClaudeHookRecord:
     event_name: str | None
     recorded_at: float | None = None
     source: str | None = None
+    model: str | None = None
     claude_session_id: str | None = None
     transcript_path: Path | None = None
     agent_id: str | None = None
@@ -2143,6 +2167,30 @@ def claude_global_config_path(
     return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
 
 
+def _claude_trusted_directories(workspace: Path, added_dirs: Sequence[Path]) -> list[Path]:
+    """
+    Return the directories whose trust entries a Claude launch needs.
+
+    Claude Code treats a trusted directory's subdirectories as trusted, so an
+    added directory under the bridge root (a session's skill overlay) is
+    trusted through the root: one entry serves every session, instead of a
+    new entry per session that a concurrent rewrite of the config can drop.
+
+    :param workspace: The workspace Claude launches in, e.g.
+        ``Path("/home/user/repo")``.
+    :param added_dirs: Directories passed to ``--add-dir``, e.g.
+        ``(Path("/tmp/omnigent-501/claude-native/abc/agent-skills"),)``.
+    :returns: The workspace, then each added directory or the bridge root
+        in its place, without duplicates.
+    """
+    bridge_root = _BRIDGE_ROOT.resolve()
+    directories = [workspace]
+    for directory in added_dirs:
+        under_root = directory.resolve().is_relative_to(bridge_root)
+        directories.append(bridge_root if under_root else directory)
+    return list(dict.fromkeys(directories))
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2178,13 +2226,9 @@ def ensure_claude_workspace_trusted(
     prompts — those still route to the web UI via the ``PermissionRequest``
     hook; only the unhookable startup gates are pre-accepted.
 
-    Concurrency: this is a read-modify-write of a file Claude itself also
-    rewrites. It runs once, before the terminal is launched (so Claude is
-    not yet writing for this session), and uses an atomic replace. Two
-    runners starting on the same host within the same instant could still
-    race on last-writer-wins; the only consequence is that one session may
-    re-show the trust prompt, which a relaunch clears. Matching this to
-    Claude's own lock-free writes keeps the helper simple.
+    Runners sharing a config serialize updates across sessions. Claude Code
+    writes independently, so :func:`_claude_trusted_directories` uses one
+    bridge root entry to avoid rewriting the config for each skill overlay.
 
     :param workspace: The runner workspace Claude will launch in, e.g.
         ``Path("/home/user/repo-worktrees/feature-x")``. Resolved to an
@@ -2213,6 +2257,22 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
+    directories = _claude_trusted_directories(workspace, added_dirs)
+    # A fully configured, read-only profile must still be usable.
+    if _claude_trust_update(config_path, directories) is None:
+        return
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    # Claude reserves <config>.lock for a directory. Re-read under our own
+    # lock so a concurrent launch cannot overwrite another session's trust.
+    with FileLock(f"{config_path}.omnigent.lock", mode=0o600, timeout=5):
+        updated = _claude_trust_update(config_path, directories)
+        if updated is not None:
+            _atomic_write_user_json(config_path, updated)
+
+
+def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _JsonObject | None:
+    """Return the updated config, or None when all startup gates are satisfied."""
     if config_path.exists():
         if not config_path.is_file():
             raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
@@ -2245,7 +2305,7 @@ def ensure_claude_workspace_trusted(
     projects = data.setdefault("projects", {})
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
-    for directory in (workspace, *added_dirs):
+    for directory in directories:
         # Forward slashes on Windows match the key format Claude Code writes.
         project_key = directory.resolve().as_posix()
         project = projects.setdefault(project_key, {})
@@ -2258,10 +2318,7 @@ def ensure_claude_workspace_trusted(
             project["hasTrustDialogAccepted"] = True
             changed = True
 
-    if not changed:
-        return
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_user_json(config_path, data)
+    return data if changed else None
 
 
 def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
@@ -3121,7 +3178,7 @@ def build_hook_settings(
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
     # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
     allow_rules.append("mcp__omnigent__sys_session_compact")
-    # Omnigent reviews the full change and requires human approval server-side.
+    # Omnigent validates the change and decides whether human review is required.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(
         (
@@ -5234,6 +5291,11 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
     if isinstance(raw_event_name, str) and raw_event_name:
         event_name = raw_event_name
     raw_source = payload.get("source") if isinstance(payload, dict) else None
+    raw_model = (
+        payload.get("model")
+        if event_name == "SessionStart" and isinstance(payload, dict)
+        else None
+    )
     raw_recorded_at = envelope.get("recorded_at") if isinstance(envelope, dict) else None
     raw_claude_session_id = payload.get("session_id") if isinstance(payload, dict) else None
     raw_transcript_path = payload.get("transcript_path") if isinstance(payload, dict) else None
@@ -5359,6 +5421,7 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         if isinstance(raw_recorded_at, (int, float)) and not isinstance(raw_recorded_at, bool)
         else None,
         source=raw_source if isinstance(raw_source, str) and raw_source else None,
+        model=raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None,
         claude_session_id=(
             raw_claude_session_id
             if isinstance(raw_claude_session_id, str) and raw_claude_session_id
@@ -5606,7 +5669,9 @@ def inject_user_message(
     is watched briefly for the rejection and the message is re-delivered
     escaped (space prefix) as plain user text — the message is never
     silently swallowed. A recognized skill prints no rejection and runs
-    exactly as before.
+    exactly as before. Such a command's arguments are pasted after its
+    ``/name `` has rendered: pasted together, arguments that collapse into
+    the placeholder take the command with them as plain text.
 
     :param bridge_dir: Bridge directory path.
     :param content: User text from the Omnigent web UI. Must be non-empty.
@@ -5675,7 +5740,23 @@ def inject_user_message(
         rejection_baseline = _count_unknown_command_rejections(
             _capture_pane(socket_path, tmux_target), rejection_needle
         )
-    _paste_and_submit(bridge_dir, socket_path, tmux_target, text=injected_text, needle=needle)
+    # A skill's long or multi-line arguments would collapse the whole draft into
+    # plain text, so its ``/name `` is pasted first. The needle includes the start
+    # of the arguments, so the command alone in the box doesn't match it.
+    command_lead = ""
+    submit_needle = needle
+    if (parts := _skill_command_paste_parts(injected_text)) is not None:
+        command_lead, command_args = parts
+        injected_text = command_lead + command_args
+        submit_needle = command_lead + _submit_needle(command_args)
+    _paste_and_submit(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        text=injected_text,
+        needle=submit_needle,
+        command_lead=command_lead,
+    )
     if rejection_needle is None:
         return
     if not _unknown_command_rejection_appeared(
@@ -5710,6 +5791,7 @@ def _paste_and_submit(
     *,
     text: str,
     needle: str,
+    command_lead: str = "",
 ) -> None:
     r"""
     Deliver *text* into Claude's input box as one paste plus a verified Enter.
@@ -5726,6 +5808,10 @@ def _paste_and_submit(
     :param text: Exact text to paste (already escaped as needed).
     :param needle: Draft marker from :func:`_submit_needle`; empty skips
         draft-visibility verification (blind submit).
+    :param command_lead: Leading ``/name `` of *text* to paste on its own
+        first (see :func:`_skill_command_paste_parts`), e.g.
+        ``"/setup-project "``; *needle* must then include the start of the
+        arguments. Empty pastes *text* at once.
     :returns: None.
     :raises ClaudeUserPromptPending: If a question or permission prompt is
         pending before the submit Enter; the message was not sent.
@@ -5760,11 +5846,12 @@ def _paste_and_submit(
     # Enter submits both together.
     _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
     transcript_before_paste = _capture_pane(socket_path, tmux_target)
-    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
+    draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
         bridge_dir,
         socket_path,
         tmux_target,
         payload=payload,
+        command_lead=command_lead,
         needle=needle,
         tail_needle=tail_needle,
     )
@@ -5789,11 +5876,12 @@ def _paste_and_submit(
             extend_for_slow_boot=False,
         )
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_and_await_draft(
+        draft_seen, pane, polls, empty_captures, paste_wait_started = _paste_draft(
             bridge_dir,
             socket_path,
             tmux_target,
             payload=payload,
+            command_lead=command_lead,
             needle=needle,
             tail_needle=tail_needle,
         )
@@ -5857,6 +5945,77 @@ def _paste_and_submit(
     raise ClaudeMessageNotAccepted(
         f"Claude Code did not accept the submitted message within {_SUBMIT_VERIFY_TIMEOUT_S}s "
         "(the draft is still in the input box). The message was not delivered."
+    )
+
+
+def _paste_draft(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    payload: bytes,
+    command_lead: str,
+    needle: str,
+    tail_needle: str,
+) -> tuple[bool, str, int, int, float]:
+    """
+    Paste the draft, sending a skill command's ``/name `` and its arguments separately.
+
+    The arguments go in only once the command shows in the box, so the two
+    pastes can't arrive as one that collapses into a placeholder. When the
+    command, or then its arguments, doesn't show within the paste budget,
+    the box is cleared and the whole draft pasted at once as before. A box
+    that may hold only the command is never submitted, which would run the
+    skill without its arguments.
+
+    :param bridge_dir: Bridge directory whose temp paste file is written here.
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string.
+    :param payload: Encoded paste bytes of the whole draft.
+    :param command_lead: Leading ``/name `` of the draft to paste first, e.g.
+        ``"/setup-project "``; empty pastes *payload* at once.
+    :param needle: Marker for the whole draft, e.g. ``"/setup-project Triage"``.
+    :param tail_needle: End-of-draft marker from :func:`_submit_tail_needle`; the
+        arguments' wait skips it when the command alone contains it.
+    :returns: The last paste's :func:`_paste_and_await_draft` result.
+    :raises ClaudeComposerNotCleared: If a split draft that didn't show could
+        not be cleared; nothing more was pasted.
+    :raises RuntimeError: If a ``tmux`` invocation fails.
+    """
+    if command_lead:
+        lead_payload = _paste_payload_bytes(command_lead)
+        lead_seen = _paste_and_await_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            payload=lead_payload,
+            needle=command_lead.strip(),
+        )[0]
+        delivery_diagnostics.record_details(command_lead_seen=lead_seen)
+        if lead_seen:
+            # A tail found in the command already showing can't tell the arguments arrived.
+            arguments_tail = tail_needle
+            if _comparable_draft_text(tail_needle) in _comparable_draft_text(command_lead):
+                arguments_tail = ""
+            arguments = _paste_and_await_draft(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                payload=payload.removeprefix(lead_payload),
+                needle=needle,
+                tail_needle=arguments_tail,
+            )
+            delivery_diagnostics.record_details(command_arguments_seen=arguments[0])
+            if arguments[0]:
+                return arguments
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+    return _paste_and_await_draft(
+        bridge_dir,
+        socket_path,
+        tmux_target,
+        payload=payload,
+        needle=needle,
+        tail_needle=tail_needle,
     )
 
 
@@ -6325,6 +6484,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    before_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -6358,6 +6518,7 @@ def inject_slash_command(
         outliving the request. ``None`` waits like :func:`inject_user_message`
         — *timeout_s* as the base budget, extended while a live pane is still
         booting.
+    :param before_input: Optional guard run after readiness and before typing.
     :raises ValueError: If *command* is empty, does not start with
         ``/``, contains a newline, or *auto_confirm* is set without a
         *confirm_hint*.
@@ -6397,6 +6558,8 @@ def inject_slash_command(
             "Answer the pending Claude question or permission request before changing settings.",
             nothing_typed=True,
         )
+    if before_input is not None:
+        before_input()
     # Clear any draft the user is mid-typing; otherwise the command below
     # concatenates with their text and Enter submits
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does
@@ -11901,6 +12064,29 @@ def _passthrough_slash_command_name(content: str) -> str | None:
     if name in _CLAUDE_CLI_DROPPED_COMMANDS:
         return None
     return name
+
+
+def _skill_command_paste_parts(text: str) -> tuple[str, str] | None:
+    r"""
+    Split a guessed skill command into its ``/name `` and its arguments, pasted separately.
+
+    Claude Code collapses a paste with three or more line breaks, or a long
+    one, into a ``[Pasted text #N]`` placeholder, then sends the whole draft
+    as plain text and the skill never runs. Pasted after the typed command,
+    only the arguments collapse.
+
+    :param text: Text about to be pasted, e.g. ``"/setup-project Triage\nescalations"``.
+    :returns: ``("/setup-project ", "Triage\nescalations")``, the whitespace
+        after the name becoming one space; ``None`` when *text* is not a
+        guessed skill command (see :func:`_passthrough_slash_command_name`)
+        with arguments.
+    """
+    match = re.match(r"(/\S+)\s+(\S.*)", text, re.DOTALL)
+    if match is None or _passthrough_slash_command_name(text) is None:
+        return None
+    if not _submit_needle(match.group(2)):
+        return None
+    return f"{match.group(1)} ", match.group(2)
 
 
 @dataclass(frozen=True)

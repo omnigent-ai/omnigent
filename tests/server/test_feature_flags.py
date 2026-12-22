@@ -44,6 +44,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
+            Feature.SIDEBAR_WINDOWED_ROWS,
             Feature.SPACE_SHARING,
             Feature.USER_INBOX,
             Feature.WORKFLOWS,
@@ -62,11 +63,12 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "automations_v2": True,
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
-        "sidebar_windowed_rows": False,
+        "sidebar_windowed_rows": True,
         "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,
@@ -78,13 +80,16 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
+        "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
+        "pull_request_metadata_sdk": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
@@ -117,6 +122,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "usage_page",
         "user_inbox",
@@ -149,6 +155,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "user_inbox",
         "workflows",
@@ -176,6 +183,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "usage_page",
         "user_inbox",
@@ -205,6 +213,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "user_inbox",
         "workflows",
@@ -276,6 +285,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "user_inbox",
         "workflows",
@@ -669,11 +679,13 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     assert feature_flags.github_etag_reads_stamp() is False
 
 
-def test_import_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
+def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
     gates = {
+        Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
+        Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:
