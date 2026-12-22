@@ -518,6 +518,7 @@ describe.each([
   "space_copy",
   "space_templates",
   "space_template_links",
+  "managed_host_sandbox_profile",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -671,17 +672,6 @@ describe("resolveServerInfo move_to_managed_sandbox", () => {
   ])("parses %s strictly as %s", async (advertised, expected) => {
     const parsed = await probe({ move_to_managed_sandbox: advertised });
     expect(parsed.move_to_managed_sandbox).toBe(expected);
-  });
-});
-
-describe("resolveServerInfo managed_host_sandbox_profile", () => {
-  it.each([
-    [true, true],
-    [undefined, false],
-    ["true", false],
-  ])("parses %s strictly as %s", async (advertised, expected) => {
-    const parsed = await probe({ managed_host_sandbox_profile: advertised });
-    expect(parsed.managed_host_sandbox_profile).toBe(expected);
   });
 });
 

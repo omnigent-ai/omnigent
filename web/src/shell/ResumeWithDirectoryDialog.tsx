@@ -172,14 +172,15 @@ export function ResumeWithDirectoryDialog({
   const effectiveSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
   // A profile saved by an earlier attach is immutable, so a retry reuses it
-  // rather than offering the provider's default.
+  // rather than offering the provider's default. Until the session is read,
+  // nothing is offered: sending no profile lets the server reuse a saved one.
   const { data: ownSession, isPending: ownSessionPending } = useQuery({
     queryKey: ["session", sessionId],
     queryFn: () => getSessionSlim(sessionId),
     enabled: open && sandboxSelected && profilePickable,
   });
   const savedSandboxProfile = ownSession?.sandboxProfile ?? null;
-  const profileChoosable = sandboxSelected && profilePickable && !ownSessionPending;
+  const profileChoosable = sandboxSelected && profilePickable && ownSession !== undefined;
   const { launchError: sandboxProfileError, selection: selectedSandboxProfile } =
     useSandboxProfileCatalog(
       profileChoosable && savedSandboxProfile === null ? effectiveSandboxProvider : null,

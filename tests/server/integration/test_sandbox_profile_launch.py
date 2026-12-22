@@ -456,17 +456,18 @@ async def test_hostless_session_attaches_with_a_chosen_profile(env):
 async def test_attach_that_fails_to_start_leaves_the_profile_unchosen(env, monkeypatch):
     """A profile is saved for good, so an attach refused before its launch must not save one."""
     session_id = await _hostless_session(env)
-    publish = sessions_routes._publish_sandbox_status
+    set_labels = env.conversations.set_labels
 
-    def refuse_provisioning(target: str, stage: str, *args: Any, **kwargs: Any) -> None:
-        if stage == "provisioning":
-            raise RuntimeError("status stream unavailable")
-        publish(target, stage, *args, **kwargs)
+    def launch_registration_fails(conversation_id: str, labels: dict[str, str], **kwargs: Any):
+        # The launch's own startup write, made while it is being scheduled.
+        if labels == {STARTUP_LABEL: "pending"}:
+            raise RuntimeError("Database call failed")
+        return set_labels(conversation_id, labels, **kwargs)
 
-    monkeypatch.setattr(sessions_routes, "_publish_sandbox_status", refuse_provisioning)
-    with pytest.raises(RuntimeError, match="status stream unavailable"):
+    monkeypatch.setattr(env.conversations, "set_labels", launch_registration_fails)
+    with pytest.raises(RuntimeError, match="Database call failed"):
         await _attach(env, session_id, sandbox_profile_id="build")
-    monkeypatch.setattr(sessions_routes, "_publish_sandbox_status", publish)
+    monkeypatch.setattr(env.conversations, "set_labels", set_labels)
 
     assert env.catalog.get_session_snapshot(session_id) is None
     refused = env.conversations.get_conversation(session_id)
