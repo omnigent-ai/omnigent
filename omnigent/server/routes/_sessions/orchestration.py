@@ -3395,6 +3395,7 @@ async def _resolve_elicitation(
     question_ancestor_ids: tuple[str, ...] | None = None,
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3628,6 +3629,7 @@ async def _resolve_elicitation(
                     runner_router,
                     resolved_by=resolved_by,
                     conversation=conversation,
+                    agents_by_id=agents_by_id,
                 )
                 if not runner_forwarded:
                     raise OmnigentError(
@@ -3714,6 +3716,7 @@ async def _resolve_elicitation(
                     runner_router,
                     resolved_by=resolved_by,
                     conversation=conversation,
+                    agents_by_id=agents_by_id,
                 )
             except Exception:
                 if question_claim is None or not verdict_delivered_to_hook:

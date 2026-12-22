@@ -808,6 +808,7 @@ async def answer_child_question(
     runner_router: RunnerRouter | None = None,
     *,
     family: tuple[Conversation, Conversation] | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> dict[str, Any]:
     """Authorize a direct parent's answer or pass-up, then use the shared resolver."""
     child_id = arguments.get("conversation_id")
@@ -878,7 +879,7 @@ async def answer_child_question(
         if handoff.source == "claude-sdk":
             try:
                 runner_forwarded = await _forward_approval_to_runner(
-                    child_id, verdict, runner_router, conversation=child
+                    child_id, verdict, runner_router, conversation=child, agents_by_id=agents_by_id
                 )
             except OmnigentError:
                 runner_forwarded = False
@@ -897,6 +898,7 @@ async def answer_child_question(
             question_ancestor_ids=handoff.ancestor_ids,
             conversation=child,
             runner_forwarded=runner_forwarded,
+            agents_by_id=agents_by_id,
         )
         return {"status": "answered"}
     except BaseException as error:

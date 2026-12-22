@@ -598,7 +598,9 @@ tools:
             )
             conversation_reads = [sql for sql in statements if "FROM conversations" in sql]
             label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
-            assert len(conversation_reads) == 3, conversation_reads
+            agent_reads = [sql for sql in statements if "FROM agents" in sql]
+            assert len(agent_reads) == 1, agent_reads
+            assert len(conversation_reads) == 2, conversation_reads
             assert (
                 sum(
                     "conversations.id =" in sql.translate(str.maketrans("", "", '"`[]'))

@@ -114,7 +114,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RoutedRunner, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -4323,6 +4323,7 @@ async def _forward_approval_to_runner(
     *,
     resolved_by: str | None = None,
     conversation: Conversation | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4347,7 +4348,11 @@ async def _forward_approval_to_runner(
         (which the client supplies) rather than inside it.
     :returns: Whether a runner confirmed receipt with a successful HTTP response.
     """
-    conversation_arguments = {"conversation": conversation} if conversation is not None else {}
+    conversation_arguments: dict[str, Any] = (
+        {"conversation": conversation} if conversation is not None else {}
+    )
+    if agents_by_id is not None:
+        conversation_arguments["agents_by_id"] = agents_by_id
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(
             session_id, runner_router, for_control=True, **conversation_arguments
@@ -7140,6 +7145,7 @@ async def _get_runner_client_impl(
     label_keys: tuple[str, ...] | None = None,
     raise_wrong_replica: bool = False,
     ancestry: dict[str, Conversation | None] | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -7163,11 +7169,13 @@ async def _get_runner_client_impl(
 
     if runner_router is not None:
         try:
-            resolve = (
+            resolve: Callable[..., RoutedRunner] = (
                 runner_router.client_for_session_control
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if not for_control and agents_by_id is not None:
+                resolve = partial(resolve, agents_by_id=agents_by_id)
             if for_control:
                 if ancestry is not None:
                     resolve = partial(resolve, ancestry=ancestry)
@@ -8965,7 +8973,7 @@ async def _get_runner_client_for_resource_access_impl(
 
     runner_router = get_runner_router()
     if runner_router is not None:
-        resolve = (
+        resolve: Callable[..., RoutedRunner] = (
             runner_router.client_for_session_control
             if for_control
             else runner_router.client_for_session_resources
