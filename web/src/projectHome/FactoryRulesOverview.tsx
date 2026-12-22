@@ -2,6 +2,8 @@ import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FACTORY_SHARE_LEVEL_LABELS, sharingUnsupported } from "./FactoryShareDialog";
 import { Button } from "@/components/ui/button";
+import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
+import { MANDATE_PREVIEW_CLASS } from "./mandateText";
 import {
   factoryKeys,
   factorySharesKey,
@@ -185,11 +187,24 @@ export function FactoryRulesOverview({
             <FileTextIcon aria-hidden className="size-5 text-brand-accent" />
             Agent instructions
           </h4>
-          <p className="whitespace-pre-wrap break-words">
-            {typeof settings.mandate !== "string"
-              ? "Not available yet"
-              : settings.mandate || "No mandate configured."}
-          </p>
+          <div className="max-h-[55dvh] overflow-y-auto break-words">
+            {settings.mandate ? (
+              <FilePathAwareMessageResponse
+                mode="static"
+                breaks
+                literalHtml
+                className={MANDATE_PREVIEW_CLASS}
+              >
+                {settings.mandate}
+              </FilePathAwareMessageResponse>
+            ) : (
+              <p>
+                {typeof settings.mandate !== "string"
+                  ? "Not available yet"
+                  : "No mandate configured."}
+              </p>
+            )}
+          </div>
         </Section>
       </div>
       <div hidden={selected !== "stages"}>

@@ -128,7 +128,7 @@ export function FactoryProjectRules({
                 key={key}
                 to={`?${next}`}
                 aria-current={selected === key ? "page" : undefined}
-                className={`flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:relative @min-[48rem]/rules:mt-5 @min-[48rem]/rules:before:absolute @min-[48rem]/rules:before:inset-x-0 @min-[48rem]/rules:before:-top-3 @min-[48rem]/rules:before:border-t @min-[48rem]/rules:before:border-border/60" : ""}`}
+                className={`flex h-8 shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:relative @min-[48rem]/rules:mt-5 @min-[48rem]/rules:before:absolute @min-[48rem]/rules:before:inset-x-0 @min-[48rem]/rules:before:-top-3 @min-[48rem]/rules:before:border-t @min-[48rem]/rules:before:border-border/60" : ""}`}
               >
                 <Icon aria-hidden className="size-4 shrink-0" />
                 {label}

@@ -1,4 +1,4 @@
-// Rules deep links must survive navigation and provide usable clipboard feedback.
+// Guards Rules navigation, settings writes, clipboard feedback and rendered mandate Markdown.
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -168,6 +168,26 @@ function serveSettings(refuseNextWrite: boolean, patchPaths?: string[]) {
 }
 
 const fullBoardReaders = Array.from({ length: 20 }, (_, index) => String(index));
+
+it("renders the read-only mandate as headings, lists and safe links", async () => {
+  renderRules("rules_section=mandate", LEVEL_READ, {
+    mandate: "## Goals\n\n- Ship safely\n- Read the `guide`\n\n[Guide](https://example.com/guide)",
+  });
+  const mandate = screen.getByRole("region", { name: "Mandate" });
+  expect(await within(mandate).findByRole("heading", { level: 2, name: "Goals" })).toBeVisible();
+  expect(
+    within(mandate)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Ship safely", "Read the guide"]);
+  expect(mandate).not.toHaveTextContent("## Goals");
+  expect(within(mandate).getByText("guide", { selector: "code" })).toBeVisible();
+  const link = within(mandate).getByRole("link", { name: "Guide" });
+  expect(link).toHaveAttribute("href", "https://example.com/guide");
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+});
+
 it.each([
   [["unknown", "first"], "add", "next", ["unknown", "first", "next"]],
   [["first"], "add", "first", ["first"]],
