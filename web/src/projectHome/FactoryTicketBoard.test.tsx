@@ -12769,6 +12769,8 @@ describe("Config contents", () => {
         work_rules: { approvals: [{ key: "approved", enabled: true }] },
       });
       fireEvent.click(section.getByText("Add approval"));
+      expect(section.getByRole("heading", { name: "Approvers" })).toBeVisible();
+      expect(section.queryByText("Only one approval is needed.")).toBeNull();
       fireEvent.change(section.getByLabelText("Approval name"), {
         target: { value: "Legal" },
       });
@@ -12782,6 +12784,7 @@ describe("Config contents", () => {
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      expect(section.getByText("Only one approval is needed.")).toBeVisible();
       await chooseRule(section.getByRole("button", { name: "Risk label" }), "Without risk");
       await chooseRule(section.getByRole("button", { name: "Action" }), "Ask before starting");
       fireEvent.pointerDown(section.getByRole("button", { name: "Ticket kinds" }), {

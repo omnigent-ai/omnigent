@@ -284,12 +284,10 @@ function ApproverSelector({
     members: [],
   };
   const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
-  if (!people.supported)
-    return <p>Approvers · {signer(rule)}. Approval delegation is unavailable.</p>;
+  if (!people.supported) return <p>{signer(rule)}. Approval delegation is unavailable.</p>;
   const options = [...new Set([...members, ...people.members])];
   return (
     <div className="space-y-1.5">
-      <div className="font-medium">Approvers</div>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <ComposerHarnessTrigger
@@ -349,10 +347,9 @@ function ApproverSelector({
       {rule.approvers && !roles.length && !members.length && (
         <p role="alert">Select at least one approver.</p>
       )}
-      <p className="text-muted-foreground">
-        Any one selection can approve. Roles are separate. Named members need Editor or Manager
-        access.
-      </p>
+      {(roles.length + members.length > 1 || roles.some((role) => role !== "owner")) && (
+        <p className="text-muted-foreground">Only one approval is needed.</p>
+      )}
       {rule.key === "approved" && (
         <p className="text-muted-foreground">
           Selecting people or roles replaces reviewer agents for this rule.
@@ -456,7 +453,6 @@ export function FactoryApprovalRules({
             people={people}
             rule={rule}
             work={work}
-            adding={mode === "add"}
             update={(fields) => {
               if (save.isError) save.reset();
               setDraft({ ...draft, rule: { ...rule, ...fields } });
@@ -616,24 +612,21 @@ function ApprovalForm({
   people,
   rule,
   work,
-  adding,
   update,
 }: {
   rule: DraftRule;
   work: FactoryWorkRules;
   people: People;
-  adding: boolean;
   update: (fields: Partial<DraftRule>) => void;
 }) {
   return (
     <>
       <div className="space-y-3">
-        <h4 className="font-medium">{adding ? "New approval" : "Edit approval"}</h4>
         {!rule.enabled && (
           <p className="text-muted-foreground">This approval is paused. Saving will activate it.</p>
         )}
         <label className="grid gap-1.5">
-          Approval name
+          <span className="font-medium">Approval name</span>
           <Input
             autoFocus
             value={rule.name}
@@ -644,14 +637,7 @@ function ApprovalForm({
         </label>
       </div>
       <div className="space-y-3 border-t pt-4">
-        <div className="space-y-1">
-          <h4 className="font-medium">Conditions</h4>
-          <p className="text-muted-foreground">
-            {rule.when.length > 1
-              ? "A ticket matches if it meets all the conditions in any one group."
-              : "All filters below must match. Add a group to match other tickets too."}
-          </p>
-        </div>
+        <h4 className="font-medium">Conditions</h4>
         {rule.when.map((condition, position) => {
           function edit(fields: Partial<ApprovalCondition>) {
             update({
@@ -717,7 +703,7 @@ function ApprovalForm({
       </div>
       <div className="space-y-2 border-t pt-4">
         <h4 className="font-medium">Rule</h4>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-baseline gap-x-2 text-ui leading-5">
           <span className="text-muted-foreground">Action</span>
           <FactoryRuleMenu
             label="Action"
@@ -731,11 +717,9 @@ function ApprovalForm({
             }
           />
         </div>
-        <p className="text-muted-foreground">
-          {rule.required
-            ? "Agents ask for a decision, but tickets can still move to Done."
-            : "Matching tickets show this approval without asking for a decision."}
-        </p>
+      </div>
+      <div className="space-y-2 border-t pt-4">
+        <h4 className="font-medium">Approvers</h4>
         <ApproverSelector
           people={people}
           rule={rule}
