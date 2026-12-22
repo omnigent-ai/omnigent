@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextvars import ContextVar
 from typing import TypeVar
 
@@ -831,6 +832,53 @@ async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
         )
         answer = (await save).json()
     assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())
+
+
+async def test_slow_profile_setup_gate_keeps_other_requests_responsive(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    entered, release = threading.Event(), threading.Event()
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+
+    def profile_setup_enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another request completed")
+        return current in {"slow", "fast"}
+
+    app, _registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+
+    @app.middleware("http")
+    async def workspace_context(request: Request, call_next):
+        token = workspace.set(request.headers["x-workspace"])
+        try:
+            return await call_next(request)
+        finally:
+            workspace.reset(token)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(
+            client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "slow"})
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, budget(2))
+            fast = await asyncio.wait_for(
+                client.get(
+                    _DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "fast"}
+                ),
+                timeout=budget(2),
+            )
+            assert fast.status_code == 200
+            assert fast.json() == {"deployment": setting.to_json_object()}
+            assert not slow.done()
+        finally:
+            release.set()
+            completed = await slow
+        assert completed.status_code == 200
+        assert completed.json() == {"deployment": setting.to_json_object()}
 
 
 async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: str) -> None:

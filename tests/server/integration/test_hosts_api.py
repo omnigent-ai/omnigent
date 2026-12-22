@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -513,8 +514,16 @@ async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
         if has_setting
         else None
     )
+    gate_calls: list[bool] = []
+
+    def profile_setup_enabled() -> bool:
+        gate_calls.append(True)
+        return True
+
     app, registry, _host_store, _conversations = _build_host_api_app(
-        db_uri, chrome_profile_setup=setting
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
     )
     comm = await _connect_host(app, registry, capabilities=capabilities)
 
@@ -525,6 +534,7 @@ async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
         assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
     else:
         assert await comm.receive_nothing(timeout=0.2)
+    assert gate_calls == ([True] if expects_settings else [])
 
 
 @pytest.mark.parametrize(
@@ -557,6 +567,71 @@ async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
         assert frame.profile_setup["needs_setup_patterns"] == [
             r"https://sso\.example\.com/signin.*"
         ]
+
+
+async def test_slow_profile_setup_gate_keeps_other_host_connections_responsive(
+    db_uri: str,
+) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    entered, release = threading.Event(), threading.Event()
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+
+    def profile_setup_enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another host connected")
+        return current in {"slow", "fast"}
+
+    app, registry, _hosts, _conversations = _build_host_api_app(
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
+    )
+    fast_host_id = str(uuid.uuid4())
+
+    class WorkspaceContext:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            token = workspace.set("slow" if _HOST_ID in scope["path"] else "fast")
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                workspace.reset(token)
+
+    app.add_middleware(WorkspaceContext)
+    connections: list[ApplicationCommunicator] = []
+    try:
+        slow = await _connect_host(app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP])
+        connections.append(slow)
+        assert await asyncio.to_thread(entered.wait, budget(2))
+
+        fast = await asyncio.wait_for(
+            _connect_host(
+                app,
+                registry,
+                host_id=fast_host_id,
+                capabilities=[CAP_CHROME_PROFILE_SETUP],
+            ),
+            timeout=budget(2),
+        )
+        connections.append(fast)
+        frame = decode_host_frame((await fast.receive_output(timeout=budget(2)))["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert frame.profile_setup == setting.to_json_object()
+        assert slow.output_queue.empty()
+        release.set()
+        frame = decode_host_frame((await slow.receive_output(timeout=budget(2)))["text"])
+        assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+        assert frame.profile_setup == setting.to_json_object()
+    finally:
+        release.set()
+        for connection in connections:
+            await connection.send_input({"type": "websocket.disconnect", "code": 1000})
+            await connection.wait(timeout=budget(5))
 
 
 async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri: str) -> None:

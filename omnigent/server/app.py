@@ -2749,11 +2749,11 @@ def create_app(
     :param ticket_writes: Optional project-plane writer for agent ticket actions.
     :param ticket_writes_enabled: Live deployment gate; off keeps the existing local actions.
     :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
-        invoked per request and per host connection. The callable must be cheap and
-        non-blocking (no network, database or filesystem work). Errors disable the
-        deployment setting. GET/PUT use the current gate, while connected hosts retain
-        their connection's setting until reconnecting; after a flip, the reported
-        deployment setting and save restriction can differ from what a host applies.
+        invoked in a worker thread per request and per host connection. The callable
+        should return promptly. Errors disable the deployment setting. GET/PUT use the
+        current gate, while connected hosts retain their connection's setting until
+        reconnecting; after a flip, the reported deployment setting and save restriction
+        can differ from what a host applies.
     :param import_save_concurrency: Saves one local-session import runs at once, a value or
         a callable read per request (clamped to 1..32). Takes effect only while the
         ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
