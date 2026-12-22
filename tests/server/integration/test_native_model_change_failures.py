@@ -48,6 +48,9 @@ from tests.runner.native_helpers import _harness_spec
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_codex_model_change_after_idle_reap import _LoopbackCodex
 
+# Allow time for a stalled CI worker to resume.
+_STALLED_WORKER_WAIT_S = 20.0
+
 _QUESTION = """\
 ────────────────────────────────────────────────────────────────────────────────
 Which implementation should we use?
@@ -320,7 +323,7 @@ async def native_session(
                     runner.post(
                         "/v1/sessions", json={"session_id": session_id, "agent_id": agent["id"]}
                     ),
-                    timeout=5,
+                    timeout=_STALLED_WORKER_WAIT_S,
                 )
                 assert initialized.status_code == 201, initialized.text
                 monkeypatch.setattr(
@@ -357,7 +360,7 @@ async def _pick_model(client: httpx.AsyncClient, session: _NativeSession) -> htt
         client.patch(
             f"/v1/sessions/{session.session_id}", json={"model_override": session.requested_model}
         ),
-        timeout=5,
+        timeout=_STALLED_WORKER_WAIT_S,
     )
 
 
@@ -377,7 +380,7 @@ async def _held_model_reply(
     session.runner.event_hooks["response"].append(hold_reply)
     pending = asyncio.create_task(_pick_model(client, session))
     try:
-        await asyncio.wait_for(reply_ready.wait(), timeout=5)
+        await asyncio.wait_for(reply_ready.wait(), timeout=_STALLED_WORKER_WAIT_S)
         yield pending, release_reply
     finally:
         release_reply.set()
@@ -441,7 +444,7 @@ async def test_refused_model_change_preserves_newer_silent_selection(
             session.claude.report_model(newer_model)
         assert session.store.get_conversation(session.session_id).model_override == newer_model
         release_refusal.set()
-        refused = await asyncio.wait_for(first, timeout=5)
+        refused = await asyncio.wait_for(first, timeout=_STALLED_WORKER_WAIT_S)
 
     assert refused.status_code == 503, refused.text
     assert "Please check the current selection and try again" in refused.text
@@ -480,7 +483,7 @@ async def test_refused_model_change_preserves_concurrent_terminal_report(
         reported = await client.post(f"/v1/sessions/{session.session_id}/events", json=event)
         assert reported.status_code == 202, reported.text
         release_refusal.set()
-        refused = await asyncio.wait_for(first, timeout=5)
+        refused = await asyncio.wait_for(first, timeout=_STALLED_WORKER_WAIT_S)
 
     assert refused.status_code == 503, refused.text
     saved = session.store.get_conversation(session.session_id)
@@ -545,7 +548,7 @@ async def test_refused_model_change_keeps_the_new_replicas_same_selection(
             session.session_id, model_override=session.requested_model
         )
         release_refusal.set()
-        refused = await asyncio.wait_for(first, timeout=5)
+        refused = await asyncio.wait_for(first, timeout=_STALLED_WORKER_WAIT_S)
 
     assert refused.status_code == 400, refused.text
     assert "wrong_replica" in refused.text
@@ -625,7 +628,7 @@ async def test_credential_failure_mirroring_applied_codex_effort_keeps_model_cha
     assert ends[0].id == heads[0].id == requests[0].id
     assert session.tunnel.session.in_flight == {}
     assert session.tunnel.dispatch_errors == []
-    health = await asyncio.wait_for(session.runner.get("/health"), timeout=5)
+    health = await asyncio.wait_for(session.runner.get("/health"), timeout=_STALLED_WORKER_WAIT_S)
     assert health.status_code == 200
 
 

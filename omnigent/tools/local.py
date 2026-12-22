@@ -31,14 +31,17 @@ Execution tiers (in priority order):
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import logging
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from types import ModuleType
@@ -49,6 +52,7 @@ from typing import Any
 
 from omnigent_client.tools import ToolMetadata, get_tool_metadata
 
+from omnigent.process_logging import data_dir
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.spec.types import LocalToolInfo, SandboxConfig, ToolRuntime
 from omnigent.tools._pep723 import parse_inline_metadata
@@ -109,6 +113,7 @@ class LocalPythonTool(Tool):
         uv_available: bool,
         sandbox_enabled: bool = True,
         uses_tool_state: bool = False,
+        isolate_from_workspace: bool | None = None,
     ) -> None:
         """
         Initialize from a discovered ``@tool`` function.
@@ -123,6 +128,8 @@ class LocalPythonTool(Tool):
         :param srt_available: Whether ``srt`` is on PATH.
         :param uv_available: Whether ``uv`` is on PATH.
         :param sandbox_enabled: Runtime policy for srt sandboxing.
+        :param isolate_from_workspace: Whether the uv launcher starts outside the agent
+            workspace (isolate_host_tool_processes for a sandboxed agent). ``None`` keeps it.
         """
         self._info = info
         self._metadata = metadata
@@ -141,6 +148,82 @@ class LocalPythonTool(Tool):
         # and ``self._proc.returncode`` reads fail with None.
         self._live_procs: set[subprocess.Popen[bytes]] = set()
         self._procs_lock = threading.Lock()
+        self._isolate_from_workspace = bool(isolate_from_workspace)
+        self._neutral_cwd: Path | None = None
+
+    def _isolates_launcher(self) -> bool:
+        """Whether this tool's launcher starts outside the workspace: the uv tier only.
+
+        uv reads a project, ``.venv``, ``.python-version`` and ``uv.toml`` from its working
+        directory, outside the agent sandbox. The plain, srt and container tiers load nothing from
+        it, so they keep the workspace, and relative ``PYTHONPATH`` entries keep working.
+        """
+        return (
+            self._isolate_from_workspace
+            and self._sandbox_config.container_image is None
+            and self._info.has_inline_deps
+            and self._uv_available
+        )
+
+    def _process_cwd(self) -> str | None:
+        """Working directory for the tool process: a private one when isolated from the workspace.
+
+        Tool processes run outside the agent sandbox, and the inherited working directory is the
+        agent-writable workspace, where uv would discover a placed project. Callers
+        hold ``_procs_lock`` across this call and the spawn, so shutdown() cannot remove the
+        directory in between, and concurrent first calls create only one.
+        """
+        if not self._isolates_launcher():
+            return None
+        if self._neutral_cwd is None:
+            self._neutral_cwd = Path(tempfile.mkdtemp(prefix="omnigent-local-tool-"))
+        return str(self._neutral_cwd)
+
+    def _launcher_cwd(self, env: dict[str, str]) -> str | None:
+        """``_process_cwd``, plus the uv project environment it holds.
+
+        Caller holds ``_procs_lock``.
+
+        A declared ``uv_project`` may be read-only, so uv puts the project's ``.venv`` in a
+        runner-owned directory instead of the project.
+        """
+        cwd = self._process_cwd()
+        if cwd is not None and self._sandbox_config.uv_project is not None:
+            env["UV_PROJECT_ENVIRONMENT"] = str(
+                _uv_project_environment(self._sandbox_config.uv_project, Path(cwd))
+            )
+            env[_UV_PROJECT_ENVIRONMENT_MARKER] = "1"
+        return cwd
+
+    def _set_tool_cwd_env(self, env: dict[str, str], workspace: Path | None) -> None:
+        """Ask the runner to move the tool into the workspace once the launcher has started.
+
+        The launcher (uv) starts in the private directory, so it reads no project or config from
+        the workspace. The tool still runs in the workspace, as it did before isolation, so
+        relative paths and writes keep their meaning. Without a workspace it runs in the runner's
+        own cwd, as an unisolated tool would. Nothing is set for other tiers.
+        """
+        if self._isolates_launcher():
+            env["_AP_TOOL_CWD"] = str(workspace) if workspace is not None else os.getcwd()
+
+    def _uv_project_error(self, workspace: Path | None) -> str | None:
+        """Why the declared ``tools.sandbox.uv_project`` cannot be used, or ``None``.
+
+        uv runs outside the agent sandbox and loads code from the project, so the project must not
+        be agent-writable. The workspace is the write root checked; other sandbox write grants
+        are not resolved.
+        """
+        project = self._sandbox_config.uv_project
+        if project is None or not self._isolates_launcher():
+            return None
+        path = Path(project)
+        if not path.is_dir():
+            return f"tools.sandbox.uv_project {project!r} is not a directory"
+        if workspace is not None:
+            resolved, root = path.resolve(), workspace.resolve()
+            if resolved == root or root in resolved.parents:
+                return f"tools.sandbox.uv_project {project!r} is inside the agent workspace"
+        return None
 
     def name(self) -> str:  # type: ignore[override]
         """
@@ -247,6 +330,8 @@ class LocalPythonTool(Tool):
         # Python process. Use the stdout protocol instead.
         srt_active = self._srt_available and self._sandbox_enabled
         use_stdout = self._sandbox_config.container_image is not None or srt_active
+        if (project_error := self._uv_project_error(ctx.workspace)) is not None:
+            return f"Error: {project_error}"
         cmd = self._build_command(state_root=state_root)
         if use_stdout:
             return self._invoke_stdout(cmd, request, workspace=ctx.workspace)
@@ -275,15 +360,17 @@ class LocalPythonTool(Tool):
             env = {**strip_runner_auth_secrets(os.environ), "_AP_RESPONSE_FD": str(write_fd)}
             if workspace is not None:
                 env["_AP_WORKSPACE"] = str(workspace)
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                pass_fds=(write_fd,),
-                env=env,
-            )
+            self._set_tool_cwd_env(env, workspace)
             with self._procs_lock:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    pass_fds=(write_fd,),
+                    env=env,
+                    cwd=self._launcher_cwd(env),
+                )
                 self._live_procs.add(proc)
             os.close(write_fd)
             write_fd = -1
@@ -324,14 +411,16 @@ class LocalPythonTool(Tool):
         env = {**strip_runner_auth_secrets(os.environ), "_AP_RESPONSE_MODE": "stdout"}
         if workspace is not None:
             env["_AP_WORKSPACE"] = str(workspace)
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
+        self._set_tool_cwd_env(env, workspace)
         with self._procs_lock:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                cwd=self._launcher_cwd(env),
+            )
             self._live_procs.add(proc)
         try:
             stdout, stderr = proc.communicate(input=request)
@@ -381,6 +470,16 @@ class LocalPythonTool(Tool):
         :returns: The uv command list.
         """
         uv_args: list[str] = ["uv", "run"]
+        if self._isolate_from_workspace:
+            # The workspace is agent-writable; uv must not take a project or .venv from it.
+            # The process cwd is the private directory, so uv finds no workspace uv.toml, while
+            # the user and system uv config (internal package index) still applies. An
+            # operator-declared project outside the workspace keeps its dependencies.
+            project = self._sandbox_config.uv_project
+            if project is not None:
+                uv_args.extend(["--project", project])
+            else:
+                uv_args.extend(["--no-project", "--python", sys.executable])
         for dep in self._info.inline_deps or []:
             uv_args.extend(["--with", dep])
         if self._srt_available and self._sandbox_enabled:
@@ -501,6 +600,73 @@ class LocalPythonTool(Tool):
     def shutdown(self) -> None:
         """Kill any remaining in-flight subprocesses on teardown."""
         self.cancel()
+        with self._procs_lock:
+            if self._neutral_cwd is not None:
+                shutil.rmtree(self._neutral_cwd, ignore_errors=True)
+                self._neutral_cwd = None
+
+
+_UV_PROJECT_ENVIRONMENT_MARKER = "_AP_UV_PROJECT_ENVIRONMENT_SET"
+
+
+def _uv_project_environments_root() -> Path | None:
+    """The root of the runner-owned uv environments, shared by this user's runner processes.
+
+    Zygote-forked runners end in ``os._exit``, so a per-process directory removed at exit would
+    leak one copy of every environment per runner process. One directory per project, kept like a
+    cache, is shared instead; uv locks an environment while it updates it. It lives under the
+    Omnigent data directory, not the temp dir: temp cleaners age out individual files, which
+    leaves an environment uv does not repair, and a shared temp dir lets another user take the
+    name first. The data directory is assumed not to be a sandbox write root: bwrap never mounts
+    ``$HOME`` and Seatbelt writes only to granted roots; an ``OMNIGENT_DATA_DIR`` granted to the
+    sandbox would need its own grant review.
+
+    :returns: The root, or ``None`` when it cannot be created or is not a directory this user
+        owns that nobody else can write.
+    """
+    root = data_dir() / "uv-projects"
+    if not root.is_absolute():
+        # uv resolves a relative UV_PROJECT_ENVIRONMENT against the declared project, not the
+        # runner's cwd (the session workspace), so a relative data directory is not used.
+        _warn_uv_root_once(f"uv project environments root {root} is not an absolute path")
+        return None
+    try:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            root.mkdir(mode=0o700)
+        info = os.lstat(root)
+    except OSError as exc:
+        _warn_uv_root_once(f"uv project environments root {root} is unusable: {exc}")
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        _warn_uv_root_once(f"uv project environments root {root} is not an owner-only directory")
+        return None
+    return root
+
+
+_warned_uv_roots: set[str] = set()
+
+
+def _warn_uv_root_once(message: str) -> None:
+    """Log an unusable environments root once per process; it is looked up on every tool call."""
+    if message not in _warned_uv_roots:
+        _warned_uv_roots.add(message)
+        _logger.warning("%s", message)
+
+
+def _uv_project_environment(project: str, private_dir: Path) -> Path:
+    """The uv environment of a declared ``uv_project``, one per project path.
+
+    The runner builds a ToolManager per local tool call and each one's private directory is removed
+    on shutdown, so an environment kept there would be rebuilt on every call. When the shared root
+    is unusable, the environment falls back to this call's private directory and is rebuilt per
+    call rather than failing it.
+    """
+    root = _uv_project_environments_root()
+    if root is None:
+        return private_dir.absolute() / "uv-project-environment"
+    key = hashlib.sha256(str(Path(project).resolve()).encode()).hexdigest()[:16]
+    return root / key
 
 
 def _write_srt_settings_file(state_root: str) -> str:
@@ -623,6 +789,7 @@ def load_local_python_tools(
     *,
     agent_name: str | None = None,
     builtin_tool_names: frozenset[str] | None = None,
+    isolate_from_workspace: bool = False,
 ) -> list[LocalPythonTool]:
     """
     Load and validate local Python tools from the agent image.
@@ -650,6 +817,8 @@ def load_local_python_tools(
         tools enabled for this agent. Used for collision detection
         (G27). ``None`` means skip the builtin-collision check
         (caller already validated, or no builtins active).
+    :param isolate_from_workspace: Whether the agent's uv launchers start outside its
+        workspace (``host_tools_isolated_for_spec``).
     :returns: List of successfully loaded :class:`LocalPythonTool`
         instances, one per ``@tool`` function across all files.
     :raises LocalToolLoadError: If any file fails to load (import
@@ -730,6 +899,7 @@ def load_local_python_tools(
             uv_available=effective_uv,
             sandbox_enabled=sandbox_enabled,
             uses_tool_state=disc.uses_tool_state,
+            isolate_from_workspace=isolate_from_workspace,
         )
         for disc in discovered.values()
     ]

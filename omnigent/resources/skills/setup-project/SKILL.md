@@ -1,6 +1,6 @@
 ---
 name: setup-project
-description: Set up this Factory project with its owner. Read what the project already says, ask a few short questions with ready defaults, propose the mandate for the owner to accept, set up a small team of roles, then end with a summary the chat shows as cards.
+description: Set up this Factory project with its owner. Read what the project already says, ask short questions one at a time with ready defaults, propose the mandate for the owner to accept, set up a small team of roles, then end with a summary the chat shows as cards.
 ---
 
 # Set up the project
@@ -55,24 +55,34 @@ out of date.
 
 ## 2. Ask the owner
 
-Ask in one short message, and keep each question to a line. Under each
-question, give the answer you'd pick from what you read, in a line or two, so
-the owner can reply "looks good" or change only one answer:
+Ask one question per turn, in this order, then end your turn and wait:
 
 1. **Goal:** what the project should achieve, and for whom.
 2. **Scope:** what's in, and what agents should leave alone.
 3. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
 
-With a brief, take the suggested answers from it, and ask only for what it
-leaves out, including anything it says to ask the owner for.
+With a brief, take its answers and skip the questions it answers, but still
+ask anything it says to ask the owner for.
 
 Add one optional **Workflow** question only when the project's purpose suggests
-the default stages don't fit. Give your proposed ordered stage names, each with
-one line of instructions, as the suggested answer. Otherwise keep the stages.
-Ask anything else only if the mandate can't be written without it. If the
-owner says "looks good", use your defaults, including the proposed custom stages
-if you asked about Workflow. Don't ask the same question twice.
+the default stages don't fit, with your proposed ordered stage names, each with
+one line of instructions. Otherwise keep the stages. Ask anything else only if
+the mandate can't be written without it.
+
+End each question's message with this block, and nothing after it. The chat
+shows it as the question, so keep each field to one line and put any detail,
+such as a list of stages, above it. The suggested answer is the one you'd pick
+from what you read:
+
+```factory-question
+Question: <the question>
+Suggested answer: <your answer>
+```
+
+"Looks good" takes the suggested answer. "Use your defaults" takes your answers
+for the rest of this section's questions, so go on to the mandate; it doesn't
+answer section 4's plan. Don't ask the same question twice.
 
 ## 3. Propose the mandate
 
@@ -104,12 +114,13 @@ and reuse one that fits instead of adding another. A typical team is one
 engineer and a reviewer, plus a UI reviewer when the work is something people
 see.
 
-Ask once, in one short message. Say the mandate is drafted, and that you'll
-show it with the team once they reply. Give a short plan: the scope, the
-first tickets you'd file, and each role you'd add or change, with its name
-and a line on what it does. The owner can reply "looks good" or change one.
-Role names must be new to the project, and "Lead" and "Orchestrator" are
-taken. Then end your turn and wait for their reply. Go ahead only once they
+This plan is the last question, asked as in section 2. Say the mandate is
+drafted, and that you'll show it with the team once they reply. Give a short
+plan: the scope, the first tickets you'd file, and each role you'd add or
+change, with its name and a line on what it does. Role names must be new to
+the project, and "Lead" and "Orchestrator" are taken. End with the
+`factory-question` block asking whether to go ahead with this plan, then end
+your turn and wait for their reply. Go ahead only once they
 explicitly agree to the plan; answers to the earlier questions alone aren't
 enough. If their change leaves the plan unclear, confirm it first.
 

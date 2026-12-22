@@ -15,7 +15,6 @@ import {
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { sessionRowsPage } from "@/lib/sidebarData";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { BOOT_PROBE_TIMEOUT_MS } from "@/lib/bootCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type { MatchRange } from "@/components/ui/quick-pick";
@@ -109,10 +108,7 @@ function paletteRows(
             parentTitles?.get(c.family.representative_id) ??
             "Session group")
           : null,
-      project:
-        (c.project_id != null ? projectNamesById.get(c.project_id) : undefined) ??
-        c.labels?.[PROJECT_LABEL_KEY] ??
-        null,
+      project: (c.project_id != null ? projectNamesById.get(c.project_id) : undefined) ?? null,
       conversation: c,
     });
   }
