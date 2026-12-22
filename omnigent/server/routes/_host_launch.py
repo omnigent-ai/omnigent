@@ -216,7 +216,10 @@ def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int 
     Every reader of ``create_app(host_liveness_ttl_s=...)`` goes through here, so
     they agree on one window. A hook that raises, or returns a value that is not
     positive after ``int()`` or is too large for a float, logs a warning and counts
-    as unset, so a bad hook can't fail a request or stop the ping loop.
+    as unset, so a bad hook can't fail a request or stop the ping loop. Set the
+    window only through ``create_app``: it registers the hook on ``app.state`` and
+    process-wide (:func:`configure_host_liveness_ttl`), so a hook assigned to
+    ``app.state`` afterwards wouldn't reach the process-wide readers.
 
     :param resolver: The deployment's hook, e.g. ``app.state.host_liveness_ttl_s``,
         or ``None`` when unset.
