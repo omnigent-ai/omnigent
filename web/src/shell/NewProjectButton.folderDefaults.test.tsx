@@ -194,12 +194,38 @@ describe("NewProjectButton remembered folder defaults", () => {
     );
     openProject();
     fireEvent.click(folderCheckbox());
-    fireEvent.click(folderCheckbox());
     await act(async () => finish(Response.json({ data: [], has_more: false })));
-    expect(folderCheckbox()).toBeChecked();
+    expect(folderCheckbox()).not.toBeChecked();
     expect(screen.getByTestId("new-project-workspace")).toHaveAccessibleName(
-      "Working directory: ~/omnigent-projects/garden",
+      "Working directory: Not selected",
     );
+  });
+
+  it("keeps a newer pick when a preselected folder is accepted as is", async () => {
+    writeLastProjectWorkspace("host_1", "/home/example/repo");
+    let created = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).startsWith("/v1/sessions/projects")) return Response.json([]);
+        if (String(input) === "/v1/projects" && init?.method === "POST") {
+          created = true;
+          return Response.json({ id: "project_1", name: "Garden", config: {} });
+        }
+        return Response.json({ data: [], has_more: false });
+      }),
+    );
+    openProject(true);
+    await waitFor(() =>
+      expect(screen.getByTestId("new-project-workspace")).toHaveAccessibleName(
+        "Working directory: /home/example/repo",
+      ),
+    );
+    // Another tab picks a different folder while this dialog stays open.
+    writeLastProjectWorkspace("host_1", "/home/example/other");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(created).toBe(true));
+    expect(readLastProjectWorkspace("host_1")).toBe("/home/example/other");
   });
 
   it("does not remember a folder created for the project's name", async () => {

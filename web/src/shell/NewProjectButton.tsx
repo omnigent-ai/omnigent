@@ -524,6 +524,9 @@ export const NewProjectButton = memo(function NewProjectButton({
     }
 
     let selectedWorkspace = folderMode ? workspace : null;
+    // Captured now: a folder filled in from memory isn't a new pick to remember.
+    const workspacePicked =
+      selectedWorkspace !== null && selectedWorkspace !== preselectedWorkspace.current;
     if (folderMode && createWorkspaceFolder) {
       if (!workingDirectoryRequired && !isSinglePathComponent(trimmed)) {
         setSubmitError("Use a project name without slashes or dot segments to create a folder.");
@@ -619,6 +622,7 @@ export const NewProjectButton = memo(function NewProjectButton({
             if (
               workingDirectoryRequired &&
               !createWorkspaceFolder &&
+              workspacePicked &&
               selectedWorkspace &&
               config.workspace
             ) {
