@@ -17,7 +17,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import NotRequired, TypedDict
-from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -836,6 +835,8 @@ class _PendingSubagentItem:
     item: ClaudeTranscriptItem
     checkpoint_after: int | None = None
     drop_reason: str | None = None
+    # A message of images alone that the flag-off mirror leaves out; it completes unsent.
+    left_out: bool = False
 
 
 @dataclass
@@ -2494,8 +2495,8 @@ def _partition_subagent_batches(
     current: list[_PendingSubagentItem] = []
     current_bytes = 2  # JSON array brackets.
     for raw_entry in items:
-        entry = _fit_subagent_item(raw_entry)
-        if entry.drop_reason is not None:
+        entry = raw_entry if raw_entry.left_out else _fit_subagent_item(raw_entry)
+        if entry.left_out or entry.drop_reason is not None:
             if current:
                 batches.append(current)
             batches.append([entry])
@@ -2713,13 +2714,12 @@ async def _forward_one_subagent(
                 pending, waiting = pending[:index], pending[index:]
                 break
             _log_images_left_out(entry.child_conversation_id, pending_item.item, exc)
-            referenced = await _reference_user_images(
-                client,
-                session_id=entry.child_conversation_id,
-                item=pending_item.item,
-                leave_images_out=True,
-            )
-        pending[index] = replace(pending_item, item=referenced)
+            referenced = _with_images_left_out(pending_item.item)
+        pending[index] = (
+            replace(pending_item, left_out=True)
+            if referenced is None
+            else replace(pending_item, item=referenced)
+        )
 
     batches = await asyncio.to_thread(_partition_subagent_batches, pending)
     now = time.time()
@@ -2741,7 +2741,10 @@ async def _forward_one_subagent(
         completed_items: list[_PendingSubagentItem] = []
         delivered = False
         stop_after_batch = False
-        if drop_reason is not None:
+        if batch[0].left_out:
+            # In order, so the cursor never passes an earlier item that is still unsent.
+            completed_items.extend(batch)
+        elif drop_reason is not None:
             item = batch[0].item
             _logger.error(
                 "Dropping oversized claude-native sub-agent transcript item; "
@@ -2830,7 +2833,7 @@ async def _forward_one_subagent(
                 completed_items.extend(batch)
                 delivered = True
                 item_retry_tracker.clear(retry_key)
-        if retry_individually and drop_reason is None:
+        if retry_individually and drop_reason is None and not batch[0].left_out:
             for pending_item, item_retry_key in zip(batch, item_retry_keys, strict=True):
                 item = pending_item.item
                 try:
@@ -2917,7 +2920,8 @@ async def _forward_one_subagent(
             seen_source_ids.append(source_id)
         mid_turn = new_entry.mid_turn
         for pending_item in completed_items:
-            mid_turn = _leaves_turn_open(pending_item.item, open_before=mid_turn)
+            if not pending_item.left_out:
+                mid_turn = _leaves_turn_open(pending_item.item, open_before=mid_turn)
         completed_offsets = [
             pending_item.checkpoint_after
             for pending_item in completed_items
@@ -6233,9 +6237,7 @@ async def _forward_available_items(
             await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         mirrored = item
         if item.source_id in dedupe.images_left_out:
-            mirrored = await _reference_user_images(
-                client, session_id=session_id, item=item, leave_images_out=True
-            )
+            mirrored = _with_images_left_out(item)
         try:
             await _post_external_conversation_item(
                 client,
@@ -6779,43 +6781,26 @@ def _inline_image_count(item: ClaudeTranscriptItem) -> int:
     return sum(map(_is_inline_image, content)) if isinstance(content, list) else 0
 
 
-# How long an off answer stands; the off path reads the flag no more often.
-_SERVER_IMAGE_FLAG_OFF_TTL_S = 60.0
-_server_image_flag_off_at: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+# After an unreadable ``/v1/info``, how long the off answer stands before it is read again.
+_SERVER_INFO_RETRY_S = 60.0
 
 
 async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     """
     Read the server's ``claude_native_images`` flag for a message with images.
 
-    An on answer is read again for each message, so turning the flag off stops the
-    mirror at the next one. An off answer stands for a minute. Servers that predate
-    the flag omit it, and an unreadable ``/v1/info`` counts as off.
+    The answer is cached per client until a reconnect, and shared with the other
+    ``/v1/info`` flag checks, so neither state adds a read per message. Servers that
+    predate the flag omit it, and an unreadable ``/v1/info`` counts as off.
     """
-    off_at = _server_image_flag_off_at.get(client)
-    if off_at is not None and time.monotonic() - off_at < _SERVER_IMAGE_FLAG_OFF_TTL_S:
-        return False
-    try:
-        response = await client.get(  # custom-lint: disable=server-call-retry -- fails fast
-            "/v1/info", timeout=5.0
-        )
-        response.raise_for_status()
-        info = response.json()
-    except (httpx.HTTPError, ValueError):
-        _logger.warning(
-            "Claude forwarder could not read server info; images stay out of the mirror",
-            exc_info=True,
-        )
-        info = None
-    features = info.get("features") if isinstance(info, dict) else None
-    enabled = (
-        isinstance(features, dict) and features.get(Feature.CLAUDE_NATIVE_IMAGES.value) is True
+    from omnigent.runner.journal_tools import server_features_all_on
+
+    return await server_features_all_on(
+        client,
+        (Feature.CLAUDE_NATIVE_IMAGES.value,),
+        keep_last_on_failure=False,
+        retry_failed_after_s=_SERVER_INFO_RETRY_S,
     )
-    if enabled:
-        _server_image_flag_off_at.pop(client, None)
-    else:
-        _server_image_flag_off_at[client] = time.monotonic()
-    return enabled
 
 
 def _image_labels(count: int) -> str:
@@ -6837,20 +6822,8 @@ def _log_images_left_out(
     )
 
 
-async def _reference_user_images(
-    client: httpx.AsyncClient,
-    *,
-    session_id: str,
-    item: ClaudeTranscriptItem,
-    leave_images_out: bool = False,
-) -> ClaudeTranscriptItem:
-    """
-    Mirror a user message's images as session files while the server's flag is on.
-
-    Off, the images are dropped and their labels stay in the text, as hosts without
-    this mirroring sent them. *leave_images_out* does the same for a message whose
-    image requests exhausted their retries.
-    """
+def _user_image_content(item: ClaudeTranscriptItem) -> list[object] | None:
+    """The content of a user message that carries inline images, else ``None``."""
     content = item.data.get("content")
     if (
         item.item_type != "message"
@@ -6858,27 +6831,64 @@ async def _reference_user_images(
         or not isinstance(content, list)
         or not any(_is_inline_image(block) for block in content)
     ):
-        return item
+        return None
+    return content
+
+
+def _labelled_content(item: ClaudeTranscriptItem, content: list[object]) -> list[object]:
     # Labels stand in for left-out images; Claude Code records images pasted alone without them.
-    labelled = [block for block in content if not _is_inline_image(block)] or [
+    return [block for block in content if not _is_inline_image(block)] or [
         {"type": "input_text", "text": _image_labels(_inline_image_count(item))}
     ]
-    if leave_images_out or not await _server_attaches_claude_images(client):
-        mirrored = labelled
-    else:
-        referenced = await reference_inline_images(
-            client,
-            session_id=session_id,
-            content=strip_image_labels(content, _inline_image_count(item)),
-        )
-        # With every image refused, its labels are all that is left of them.
-        stored = any(
-            isinstance(block, dict) and block.get("type") == "input_image" for block in referenced
-        )
-        mirrored = referenced if stored else labelled
+
+
+def _with_mirrored_content(
+    item: ClaudeTranscriptItem, content: list[object]
+) -> ClaudeTranscriptItem:
     return replace(
-        item, data={**item.data, "content": mirrored}, native_image_count=_inline_image_count(item)
+        item, data={**item.data, "content": content}, native_image_count=_inline_image_count(item)
     )
+
+
+def _with_images_left_out(item: ClaudeTranscriptItem) -> ClaudeTranscriptItem:
+    """Mirror a user message whose image requests exhausted their retries with its labels."""
+    content = _user_image_content(item)
+    if content is None:
+        return item
+    return _with_mirrored_content(item, _labelled_content(item, content))
+
+
+async def _reference_user_images(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    item: ClaudeTranscriptItem,
+) -> ClaudeTranscriptItem | None:
+    """
+    Mirror a user message's images as session files while the server's flag is on.
+
+    Off, the images are dropped and their labels stay in the text, as hosts without
+    this mirroring sent them, and a message of images alone is not mirrored at all
+    (``None``), as before those messages were read.
+    """
+    content = _user_image_content(item)
+    if content is None:
+        return item
+    labelled = _labelled_content(item, content)
+    if not await _server_attaches_claude_images(client):
+        if all(_is_inline_image(block) for block in content):
+            return None
+        return _with_mirrored_content(item, labelled)
+    referenced = await reference_inline_images(
+        client,
+        session_id=session_id,
+        content=strip_image_labels(content, _inline_image_count(item)),
+    )
+    # With every image refused, its labels are all that is left of them.
+    stored = any(
+        isinstance(block, dict) and block.get("type") == "input_image" for block in referenced
+    )
+    return _with_mirrored_content(item, referenced if stored else labelled)
 
 
 async def _post_external_conversation_item(
@@ -6900,7 +6910,10 @@ async def _post_external_conversation_item(
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
-    item = await _reference_user_images(client, session_id=session_id, item=item)
+    referenced = await _reference_user_images(client, session_id=session_id, item=item)
+    if referenced is None:
+        return
+    item = referenced
     item_data = item.data
     receipt = None
     if (

@@ -173,12 +173,10 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                 ("user", stored * image_count),
             ]
         else:
-            # Labels stand in for the images of the message that held only images.
-            labels = [
-                {"type": "input_text", "text": "[Image #1] [Image #2] [Image #3] [Image #4]"}
-            ]
-            assert contents == [("user", text), reply, ("user", labels)]
-        assert info_reads == (0 if not image_count else 2 if mirrored else 1)
+            # Off, the message that held only images isn't mirrored, as before images were read.
+            assert contents == [("user", text), reply]
+        # One read answers every message with images, on or off.
+        assert info_reads == (1 if image_count else 0)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -18,6 +18,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
     record_hook_event,
 )
+from omnigent.runner import journal_tools
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from tests.harnesses.claude_native.forwarder._support import (
@@ -123,16 +124,19 @@ async def test_large_user_images_reference_existing_uploads(retry: bool) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "info",
+    ("info", "unreadable"),
     [
-        pytest.param(lambda: _server_info(False), id="off"),
-        pytest.param(lambda: _server_info(None), id="older-server"),
-        pytest.param(lambda: httpx.Response(503), id="unreadable"),
+        pytest.param(lambda: _server_info(False), False, id="off"),
+        pytest.param(lambda: _server_info(None), False, id="older-server"),
+        pytest.param(lambda: httpx.Response(503), True, id="unreadable"),
     ],
 )
 @pytest.mark.parametrize("text", ["[Image #1] describe this image", "[Image #1]"])
 async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
-    info: Callable[[], httpx.Response], text: str, monkeypatch: pytest.MonkeyPatch
+    info: Callable[[], httpx.Response],
+    unreadable: bool,
+    text: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     item = ClaudeTranscriptItem(
         source_id="flag-off-image",
@@ -158,18 +162,19 @@ async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
         delivered.append(json.loads(request.content))
         return httpx.Response(202)
 
+    clock = [1_000.0]
+    monkeypatch.setattr(journal_tools.time, "monotonic", lambda: clock[0])
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle), base_url="http://example.test"
     ) as client:
-        for _ in range(2):
+        for _ in range(3):
             await forwarder._post_external_conversation_item(
                 client, session_id="parent", item=item
             )
-        assert reads == 1
-        monkeypatch.setattr(forwarder, "_SERVER_IMAGE_FLAG_OFF_TTL_S", 0.0)
-        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+            clock[0] += 120.0
 
-    assert reads == 2
+    # An off answer stands until a reconnect; an unreadable one is read again a minute on.
+    assert reads == (3 if unreadable else 1)
     assert [event["data"]["item_data"]["content"] for event in delivered] == [
         [{"type": "input_text", "text": text}]
     ] * 3
@@ -177,7 +182,8 @@ async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
 
 
 @pytest.mark.asyncio
-async def test_turning_the_flag_off_stops_the_mirror_at_the_next_message() -> None:
+async def test_turning_the_flag_off_stops_the_mirror_after_a_reconnect() -> None:
+    """An on answer stands until a reconnect, which reads the flag again for the next image."""
     item = ClaudeTranscriptItem(
         source_id="flag-turned-off",
         item_type="message",
@@ -208,6 +214,7 @@ async def test_turning_the_flag_off_stops_the_mirror_at_the_next_message() -> No
     ) as client:
         await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
         flag = False
+        journal_tools.invalidate_server_features(client)
         requests.clear()
         await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
 
@@ -306,6 +313,10 @@ async def test_a_message_of_left_out_images_posts_their_labels(
     ) as client:
         await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
 
+    if flag is None and not labelled:
+        # Off, a message of images alone isn't mirrored, as before images were read.
+        assert delivered == []
+        return
     assert [event["data"]["item_data"]["content"] for event in delivered] == [[label]]
     assert delivered[0]["data"]["native_image_count"] == 1
 
