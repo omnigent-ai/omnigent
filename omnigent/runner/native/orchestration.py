@@ -4817,6 +4817,46 @@ async def _build_qwen_fork_recording(
     return qwen_session_id
 
 
+def _configured_context_window(agent_spec: AgentSpec | ResolvedSpec | None) -> int | None:
+    """Return the agent's own configured context window, or ``None`` when unset.
+
+    The session snapshot's window is inferred (last observed, model metadata, a
+    fallback), so only a window the agent's spec sets is passed to the harness.
+    """
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    window = getattr(getattr(spec, "executor", None), "context_window", None)
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        return window
+    return None
+
+
+def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, str] | None:
+    """Return the Qwen settings variables an unsandboxed Qwen process would inherit.
+
+    With no sandbox spec, or ``type: none``, the terminal copies the runner's whole
+    environment, so the host's settings are the child's. An active sandbox hides
+    host files the host can't enumerate (``/etc/qwen-code`` included), so the
+    launch leaves its Qwen settings alone rather than copy host files out.
+
+    :param agent_os_env: The agent's os_env, or ``None`` when it declares none.
+    :returns: e.g. ``{"QWEN_CODE_SYSTEM_SETTINGS_PATH": "/etc/ci/settings.json"}``, or
+        ``None`` under an active sandbox.
+    """
+    from omnigent.harnesses.qwen_native.bridge import (
+        QWEN_SYSTEM_DEFAULTS_ENV_VAR,
+        QWEN_SYSTEM_SETTINGS_ENV_VAR,
+    )
+
+    sandbox = agent_os_env.sandbox if agent_os_env is not None else None
+    if sandbox is not None and sandbox.type != "none":
+        return None
+    return {
+        name: os.environ[name]
+        for name in (QWEN_SYSTEM_SETTINGS_ENV_VAR, QWEN_SYSTEM_DEFAULTS_ENV_VAR)
+        if os.environ.get(name)
+    }
+
+
 async def _auto_create_qwen_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -4857,9 +4897,11 @@ async def _auto_create_qwen_terminal(
         events_file_path,
         input_file_path,
         prepare_bridge_files,
+        qwen_default_system_settings_path,
         qwen_session_id_for_conversation,
         qwen_session_recording_exists,
         write_mcp_config,
+        write_qwen_system_settings,
         write_tmux_target,
     )
     from omnigent.harnesses.qwen_native.forwarder import clear_qwen_bridge_state
@@ -4970,6 +5012,38 @@ async def _auto_create_qwen_terminal(
         else:
             mcp_args = ["--mcp-config", str(mcp_config)]
 
+    # Qwen Code has no CLI flag for the context window; it reads it from a
+    # System-scope settings file instead (see write_qwen_system_settings). An
+    # absent or zero window leaves qwen on its own model default.
+    agent_os_env = _agent_os_env_from_spec(agent_spec)
+    qwen_env: dict[str, str] = {}
+    context_window = _configured_context_window(agent_spec)
+    inherited_settings = _qwen_settings_env_inherited(agent_os_env)
+    if context_window and inherited_settings is None:
+        _logger.debug(
+            "qwen-native: session %s runs sandboxed; leaving Qwen's own settings and "
+            "context window in place.",
+            session_id,
+        )
+    if context_window and inherited_settings is not None:
+        try:
+            qwen_env.update(
+                write_qwen_system_settings(
+                    bridge_dir,
+                    context_window=context_window,
+                    inherited=inherited_settings,
+                    default_settings_path=qwen_default_system_settings_path(),
+                )
+            )
+        except (RuntimeError, OSError, ValueError):
+            # Keep whatever settings Qwen would load anyway rather than fail the launch.
+            _logger.warning(
+                "qwen-native: could not write the context-window settings for "
+                "session %s; Qwen Code keeps its own default.",
+                session_id,
+                exc_info=True,
+            )
+
     # The dual-output + input-file flags wire qwen to the bridge; any user
     # ``terminal_launch_args`` (e.g. ``-m <model>``) precede them. Approval stays
     # the default in-terminal prompt (the embedded pane shows it) — Omnigent-side
@@ -4984,10 +5058,8 @@ async def _auto_create_qwen_terminal(
         str(out_path),
     ]
     # Inherit the agent's os_env so its declared sandbox (e.g. ``type: none``),
-    # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
-    # and ``parent_os_env`` below, launch_required_terminal falls back to
-    # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
-    agent_os_env = _agent_os_env_from_spec(agent_spec)
+    # egress_rules and env_passthrough are honoured; with no sandbox declared the
+    # terminal runs unsandboxed with the runner's environment.
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
         terminal_name="qwen",
@@ -5002,6 +5074,7 @@ async def _auto_create_qwen_terminal(
             ),
             command=qwen_command,
             args=qwen_args,
+            env=qwen_env,
             scrollback=100_000,
             tmux_allow_passthrough=True,
             tmux_start_on_attach=False,

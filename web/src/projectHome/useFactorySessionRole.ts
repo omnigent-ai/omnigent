@@ -20,7 +20,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import type { Conversation } from "@/hooks/useConversations";
-import { getSessionState } from "@/hooks/useSessionState";
+import { rowSessionState } from "@/hooks/useSessionState";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -67,6 +67,12 @@ function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
   );
 }
 
+/** A role session the sidebar lists beside the Lead: it needs a response or has failed. */
+function needsAttention(row: Conversation) {
+  const kind = rowSessionState(row)?.kind;
+  return kind === "awaiting" || kind === "error";
+}
+
 const factorySessionSummary = Symbol("factory session summary");
 
 export function isFactorySessionSummary(session: Conversation) {
@@ -83,7 +89,8 @@ function identitySessionRow(
     status:
       session.state === "running" || session.state === "waiting for approval"
         ? "running"
-        : session.state === "error" || session.state === "failed"
+        : // The roster's "failed" also covers a disconnected session; only "error" is a failure.
+          session.state === "error"
           ? "failed"
           : "idle",
     pending_elicitations_count:
@@ -203,15 +210,18 @@ function useSidebarRosterSessionUpdates(
             const item = items.get(summary.id);
             if (!item) return role;
             const row = { ...identitySessionRow(summary, projectId, null), ...item };
+            const kind = rowSessionState(row)?.kind;
             return {
               ...role,
               active_session: {
                 id: row.id,
                 title: row.title ?? null,
                 state:
-                  getSessionState(row)?.kind === "awaiting"
+                  kind === "awaiting"
                     ? "waiting for approval"
-                    : (row.status ?? "idle"),
+                    : kind === "error"
+                      ? "error"
+                      : (row.status ?? "idle"),
                 pending_elicitations_count: row.pending_elicitations_count ?? 0,
                 blocked_on: row.blocked_on ?? null,
                 updated_at: row.updated_at,
@@ -299,8 +309,9 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
           (role.is_lead ||
             role.id === LEAD_IDENTITY_ID ||
             (row
-              ? getSessionState(row)?.kind === "awaiting"
-              : identitySessionAwaiting(role.active_session)))
+              ? needsAttention(row)
+              : identitySessionAwaiting(role.active_session) ||
+                role.active_session?.state === "error"))
         ) {
           visible.add(sessionId);
           if (!row && role.active_session?.id === sessionId) {
@@ -382,9 +393,7 @@ export function useSidebarSharedTeamSessions(
       if (
         role.retired ||
         !session ||
-        (!role.is_lead &&
-          role.id !== LEAD_IDENTITY_ID &&
-          getSessionState(session)?.kind !== "awaiting")
+        (!role.is_lead && role.id !== LEAD_IDENTITY_ID && !needsAttention(session))
       )
         continue;
       byId.set(session.id, { ...session, family: undefined, parent_session_id: null });

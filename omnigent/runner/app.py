@@ -7097,6 +7097,8 @@ def create_runner_app(
                         policy_client=server_client,
                         session_id=session_id,
                         file_change_observer=_observe_native_file_changes,
+                        # Its executor is ProxyMcpManager.call_tool.
+                        ask_only_calls=True,
                     )
         except (OSError, RuntimeError):
             _logger.warning(

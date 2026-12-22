@@ -41,6 +41,10 @@ Only project owners can edit **Approvals**.
   Agent & model, Team shows the effective harness and permission mode when
   available. The owner can pick a supported mode, inherit the default, or
   remove an unsupported mode with **Remove permission_mode**.
+  On pi-native, this picker and Project settings' **Default permission mode**
+  offer only **Ask before Pi’s changes** (Omnigent's `ask` mode), and only when
+  `/v1/harnesses` declares Pi's `factory_role_modes` entry. An older server
+  declares none, so they offer no Pi mode and a Pi role doesn't start there.
   Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most
@@ -99,8 +103,9 @@ Only project owners can edit **Approvals**.
 ## How to get to it (user POV)
 
 Open an enabled Factory project and select Config. Choose a section in Config's
-navigation, or use Copy URL in Ownership & access to share that section. A role's
-**Edit** on the Lead's team card in chat opens that role in Agent teams.
+navigation, or use Copy URL in Ownership & access to share that section. A row of
+the Lead's team card in chat opens that role in Agent teams, read-only below Manager,
+with **Back** above the content returning to that chat (its tooltip names it), in any Config section.
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
