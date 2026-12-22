@@ -2823,8 +2823,7 @@ class SessionResponse(BaseModel):
     mcp_startup: dict[str, McpServerStartup] | None = None
     active_response_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
-    # unfiled. Distinct from the legacy ``omni_project`` label (surfaced in
-    # ``labels``); set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
+    # unfiled. Set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
     # The session whose Workspace rail lists this one as a side chat; ``None``
@@ -2948,8 +2947,7 @@ class UpdateSessionRequest(BaseModel):
         field leaves membership unchanged; an explicit ``null`` is rejected
         (400) so it can't silently unfile. Owner-only: because projects are
         owner-private, only the session owner may file it, and only into a
-        project they own — the server verifies both. Independent of the
-        legacy ``omni_project`` label, which is set via ``labels``.
+        project they own — the server verifies both.
     """
 
     runner_id: str | None = None
@@ -4201,7 +4199,7 @@ class SessionListItem(BaseModel):
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
     # unfiled. Lets the sidebar group sessions by project without a follow-up
-    # GET. Distinct from the legacy ``omni_project`` label in ``labels``.
+    # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
     pull_requests_synced: bool | None = None
@@ -6788,22 +6786,15 @@ class ProjectList(BaseModel):
 
 
 class SessionProjectSummary(BaseModel):
-    """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
+    """A first-class project folder in ``GET /v1/sessions/projects``.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
-
-    :param id: First-class project id when one exists, or ``None`` for a
-        label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
-    :param icon: The project's chosen emoji icon (a unicode grapheme), read
-        from its ``config``; ``None`` when unset or for a label-only folder,
-        so the sidebar falls back to the default folder glyph.
-    :param muted: Whether the owner muted notifications for every session in
-        the project, read from its ``config``; ``False`` for a label-only folder.
+    :param id: Required project id.
+    :param name: Project display name.
+    :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
+    :param muted: Whether the owner muted the project's notifications.
     """
 
-    id: str | None = None
+    id: str
     name: str
     icon: str | None = None
     muted: bool = False

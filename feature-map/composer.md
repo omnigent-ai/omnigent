@@ -1239,7 +1239,7 @@ composer with its prompt`).
 - **`new-command`:**
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
   covers Enter, Tab then Enter, and clicking the command, with first-class,
-  legacy-label, off-sidebar, partial-sidebar, and no-project sessions.
+  off-sidebar, partial-sidebar, and no-project sessions.
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_respects_unfiled_sidebar_row`
   covers explicit removal from a project;
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_project_lookup_error_is_visible_and_retryable`
