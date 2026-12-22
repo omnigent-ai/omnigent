@@ -409,6 +409,17 @@ function OwnerSettings({
   const agentFor = (id: string) => agents.find((agent) => agent.id === id);
   const harnessOf = (id: string) =>
     agentFor(id)?.harness || nativeCodingAgentForAvailableAgent(agentFor(id))?.harness;
+  const harnessOverride =
+    typeof overrides.harness === "string" ? canonicalNativeHarness(overrides.harness) : "";
+  const harnessAgent = harnessOverride
+    ? selectableSessionAgents(agents).find(
+        (agent) => canonicalNativeHarness(harnessOf(agent.id) ?? "") === harnessOverride,
+      )
+    : undefined;
+  const selectedAgentId =
+    harnessOverride && canonicalNativeHarness(harnessOf(ownAgent) ?? "") !== harnessOverride
+      ? harnessAgent?.id || ownAgent
+      : ownAgent;
   const effectiveHarness = (id: string) =>
     canonicalNativeHarness(
       (typeof overrides.harness === "string" ? overrides.harness : projectConfig?.harness) ||
@@ -470,15 +481,29 @@ function OwnerSettings({
   );
   function chooseAgent(next: string) {
     if (!resolved || !agentSelectionSupported) return;
-    let changed = overrides;
+    const pickedHarness = next
+      ? nativeCodingAgentForAvailableAgent(agentFor(next))?.harness
+      : undefined;
+    let changed = withOverride(overrides, "harness", pickedHarness);
     onAgentChange(next || null);
     // A mode belongs to its agent's harness, so one the new agent doesn't offer goes.
-    const nextHarness = effectiveHarness(next || projectConfig?.agent_id || "");
+    const nextHarness = canonicalNativeHarness(
+      pickedHarness ||
+        projectConfig?.harness ||
+        harnessOf(next || projectConfig?.agent_id || "") ||
+        "",
+    );
     const offered = identityPermissionModes(nextHarness, roleModes);
     const comparableMode =
       nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode = needsExplicitMode(nextHarness, next);
+      const inheritsProjectMode =
+        !next &&
+        identityPermissionModes(projectConfig?.harness, roleModes).some(
+          (option) => option.value === projectConfig?.permission_mode,
+        );
+      const needsMode =
+        (nextHarness === "cursor-native" || nextHarness === "devin-native") && !inheritsProjectMode;
       changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
     }
     onChange(changed);
@@ -491,7 +516,7 @@ function OwnerSettings({
       <div className="grid gap-3 sm:grid-cols-2">
         <SettingSelect
           label="Agent"
-          value={ownAgent}
+          value={selectedAgentId}
           disabled={!canEdit || !resolved || !agentSelectionSupported}
           onChange={chooseAgent}
           options={agentOptions}

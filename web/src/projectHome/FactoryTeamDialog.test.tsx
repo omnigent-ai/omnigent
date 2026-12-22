@@ -436,6 +436,65 @@ const PLACED = {
 };
 
 describe("a role's session settings", () => {
+  it.each(["Lead", "Designer"])(
+    "saves and clears the owner's harness for %s over a project harness",
+    async (name) => {
+      const recorded = serve({
+        owned: true,
+        projectConfig: { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" },
+        identities: [
+          { ...LEAD, session_overrides: { permission_mode: "plan" } },
+          { ...DESIGNER, session_overrides: { permission_mode: "plan" } },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      if (name !== "Lead") pick(dialog, name);
+      await pickOption(dialog, "Agent", "Codex");
+      expect(await optionsOf(dialog, "Permission mode")).toEqual([
+        "Agent / harness default",
+        ...codexModes.slice(1),
+      ]);
+      expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await within(dialog).findByTestId("factory-team-saved");
+      expect(writes(recorded)).toHaveLength(1);
+      expect(writes(recorded)[0].path).toBe(
+        `${PROJECT}/identities/${name === "Lead" ? "orchestrator" : DESIGNER_ID}`,
+      );
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+        agent_id: "ag_codex",
+        session_overrides: { harness: "codex-native" },
+      });
+      expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Codex");
+      await pickOption(dialog, "Agent", "Project default");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+      expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+        agent_id: null,
+        session_overrides: {},
+      });
+      expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default");
+    },
+  );
+
+  it.each(["Lead", "Designer"])("hides harness editing from a Manager for %s", async (name) => {
+    const recorded = serve({
+      owned: false,
+      level: MANAGER,
+      identities: [
+        { ...LEAD, session_overrides: { harness: "codex-native" }, owner_set: ["harness"] },
+        { ...DESIGNER, session_overrides: { harness: "codex-native" }, owner_set: ["harness"] },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    if (name !== "Lead") pick(dialog, name);
+    expect(within(dialog).queryByRole("combobox", { name: "Agent" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Remove harness" })).toBeNull();
+    expect(writes(recorded)).toEqual([]);
+  });
+
   it("shows decorative agent icons without changing option names or requesting more data", async () => {
     const recorded = serve({
       owned: true,
@@ -729,7 +788,7 @@ describe("a role's session settings", () => {
     const writer = identity({
       id: "writer",
       name: "Writer",
-      agent_id: "ag_claude",
+      agent_id: "ag_codex",
       session_overrides: { harness: "claude-native", permission_mode: "plan" },
       saved_permission_mode: "plan",
       effective_harness: "claude-native",
@@ -740,8 +799,7 @@ describe("a role's session settings", () => {
     renderHome();
     const dialog = await openTeam({ unfold: false });
     pick(dialog, "Writer");
-    await pickOption(dialog, "Agent", "Codex");
-    expect(dialog).not.toHaveTextContent("Harness: claude-native");
+    expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Claude Code");
     expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Plan");
     expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove harness" }));
@@ -790,7 +848,7 @@ describe("a role's session settings", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       agent_id: "ag_codex",
-      session_overrides: { permission_mode: "read-only" },
+      session_overrides: { permission_mode: "read-only", harness: "codex-native" },
     });
     await within(dialog).findByTestId("factory-team-saved");
   });
@@ -835,7 +893,7 @@ describe("a role's session settings", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       agent_id: "ag_claude",
-      session_overrides: { permission_mode: "auto", model: "gpt-5" },
+      session_overrides: { permission_mode: "auto", model: "gpt-5", harness: "claude-native" },
     });
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeEnabled(),
@@ -1145,7 +1203,10 @@ describe("a role's session settings", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       agent_id: agentId,
-      session_overrides: { permission_mode: mode },
+      session_overrides: {
+        permission_mode: mode,
+        harness: label === "Cursor" ? "cursor-native" : "devin-native",
+      },
     });
   });
 

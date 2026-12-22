@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -7,6 +8,7 @@ import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
+import type * as AvailableAgentsModule from "@/hooks/useAvailableAgents";
 import type * as HostFilesystemModule from "@/hooks/useHostFilesystem";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
@@ -24,6 +26,32 @@ const mocks = vi.hoisted(() => ({
   projectPending: false,
   projects: [] as { id: string | null; name: string }[],
   serverInfo: "loading" as unknown,
+}));
+
+vi.mock("@/hooks/useAvailableAgents", async (importOriginal) => ({
+  ...(await importOriginal<typeof AvailableAgentsModule>()),
+  useAvailableAgents: () => ({
+    data: [
+      {
+        id: "ag_claude",
+        name: "claude-native-ui",
+        display_name: "Claude Code",
+        harness: "claude-native",
+        description: null,
+        skills: [],
+      },
+      {
+        id: "ag_codex",
+        name: "codex-native-ui",
+        display_name: "Codex",
+        harness: "codex-native",
+        description: null,
+        skills: [],
+      },
+    ],
+    isPending: false,
+    isError: false,
+  }),
 }));
 
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
@@ -1046,6 +1074,57 @@ describe("New project… in the QuickPick ⌘K palette", () => {
 });
 
 describe("Factory during project creation", () => {
+  it.each([true, false])(
+    "saves the picked Codex agent only with Factory on (%s)",
+    async (factory) => {
+      offerFactory();
+      const picker = screen.getByTestId("new-project-agent");
+      await userEvent.click(within(picker).getByRole("button"));
+      await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
+      expect(within(picker).getByRole("button")).toHaveTextContent("Codex");
+      const milestones: string[] = [];
+      let createdConfig: Record<string, unknown> | undefined;
+      mocks.createProject.mockImplementationOnce((input, options) => {
+        createdConfig = input.config;
+        milestones.push("saved");
+        options.onSuccess({ id: "new-project", name: input.name, config: input.config });
+      });
+      mocks.setFactoryEnabled.mockImplementationOnce(async () => {
+        milestones.push("enabled");
+        return { enabled: true };
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(input), "http://localhost");
+          if (init?.method === "POST" && pathname.endsWith("/identities/orchestrator/session")) {
+            expect(createdConfig?.agent_id).toBe("ag_codex");
+            milestones.push("started");
+            return Response.json({
+              identity_id: "orchestrator",
+              session_id: "conv_lead",
+              created: true,
+            });
+          }
+          return Response.json({ data: [] });
+        }),
+      );
+      if (!factory) {
+        fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+        expect(screen.queryByTestId("new-project-agent")).toBeNull();
+      }
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
+      expect(createdConfig).toEqual({
+        host_id: "host_1",
+        workspace: "/work/repo",
+        ...(factory && { agent_id: "ag_codex" }),
+      });
+      expect(milestones).toEqual(factory ? ["saved", "enabled", "started"] : ["saved"]);
+      if (!factory) expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+    },
+  );
+
   function chooseName() {
     fireEvent.change(screen.getByPlaceholderText("Project name…"), {
       target: { value: "Garden" },

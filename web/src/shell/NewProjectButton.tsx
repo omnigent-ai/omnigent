@@ -31,6 +31,10 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { useProjects } from "@/hooks/useConversations";
+import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { selectableSessionAgents } from "@/lib/agentGrouping";
+import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
+import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import {
   type FactoryProjectPlacement,
   FactoryProjectSettingsError,
@@ -70,6 +74,8 @@ import {
   sandboxRepoProblem,
 } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
+import { AgentHarnessPicker } from "./NewChatDialog";
+import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import type { PaletteCommand } from "@/store/paletteCommands";
@@ -85,6 +91,53 @@ interface WorkspaceSelection {
 const NO_RUN_ON_TARGET = "__none__";
 
 type ProjectSource = "folder" | "repository";
+
+function FactoryProjectAgentPicker({
+  agentId,
+  onChange,
+  host,
+  sandboxSelected,
+  disabled,
+  onOpenChange,
+}: {
+  agentId: string | null;
+  onChange: (id: string) => void;
+  host: Host | undefined;
+  sandboxSelected: boolean;
+  disabled: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const available = useAvailableAgents({ pinnedAgentIds: agentId ? [agentId] : [] });
+  const agents = selectableSessionAgents(available.data ?? []);
+  const selected = agents.find((agent) => agent.id === agentId);
+  return (
+    <div className="flex flex-col gap-1" data-testid="new-project-agent">
+      <span className="text-ui">Agent</span>
+      <AgentHarnessPicker
+        agentEntries={agents.filter((agent) => !isNativeCodingAgent(agent))}
+        harnessEntries={agents.filter(isNativeCodingAgent)}
+        effectiveAgentId={agentId}
+        agentLabel={selected?.display_name ?? "Project default"}
+        hasAgents={agents.length > 0}
+        loading={available.isPending}
+        entriesFailed={available.isError}
+        host={host}
+        disabled={disabled}
+        onSelectAgent={(agent) => onChange(agent.id)}
+        pendingAgent={null}
+        pendingAgentId="__unused_pending_agent__"
+        onSelectPending={() => {}}
+        onCreateCustomAgent={() => {}}
+        allowCreateCustomAgent={false}
+        sandboxSelected={sandboxSelected}
+        dropdownModal
+        onOpenChange={onOpenChange}
+        contentClassName="max-h-80 w-80"
+        contentAlign="start"
+      />
+    </div>
+  );
+}
 
 const PROJECT_SOURCE_OPTIONS: readonly CardRadioOption<ProjectSource>[] = [
   {
@@ -117,67 +170,6 @@ function isSinglePathComponent(name: string): boolean {
     !name.includes("\\") &&
     !name.includes("\0")
   );
-}
-
-/** *otherFolder* says how to pick another folder where this one can't be made. */
-export function friendlyDirectoryError(
-  error: unknown,
-  otherFolder = "Uncheck the box to choose another location.",
-): string {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  if (message.includes("already exists")) {
-    return "That folder already exists. Choose a different folder.";
-  }
-  if (message.includes("permission denied") || message.includes("not your host")) {
-    return "You can’t create folders there. Reconnect your host or choose another location.";
-  }
-  if (
-    message.includes("host not found") ||
-    message.includes("host is offline") ||
-    message.includes("host unavailable") ||
-    message.includes("disconnected")
-  ) {
-    return "The host is offline. Reconnect it and try again.";
-  }
-  if (message.includes("timeout") || message.includes("timed out")) {
-    return "The host didn’t respond. Check its connection and try again.";
-  }
-  if (
-    message.includes("not a directory") ||
-    message.includes("parent is a file") ||
-    message.includes("path must")
-  ) {
-    return `That folder can’t be created. ${otherFolder}`;
-  }
-  return "The folder couldn’t be created. Check the host and try again.";
-}
-
-/** *fallback* is the copy for a failure with no specific advice. */
-export function friendlyProjectError(
-  error: unknown,
-  fallback = "The project couldn’t be created. Try again.",
-): string {
-  const originalMessage = error instanceof Error ? error.message : "";
-  const message = originalMessage.toLowerCase();
-  if (message.includes("already exists")) {
-    return "A project with this name already exists. Use a different name.";
-  }
-  if (message.includes("too long")) {
-    return "The project name is too long. Use a shorter name.";
-  }
-  if (message.includes("unauthorized") || message.includes("sign in")) {
-    return "Your session expired. Sign in and try again.";
-  }
-  if (
-    message.includes("failed to fetch") ||
-    message.includes("network") ||
-    message.includes("connection")
-  ) {
-    return "The project couldn’t be created. Check your connection and try again.";
-  }
-  const runtimeGuidance = factoryRuntimeConfigErrorMessage(error);
-  if (runtimeGuidance) return runtimeGuidance;
-  return fallback;
 }
 
 function friendlyCloneError(error: unknown): string {
@@ -289,6 +281,9 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
   const [factoryProject, setFactoryProject] = useState<Project | null>(null);
+  const [agentId, setAgentId] = useState<string | null>(null);
+  const agentPickerOpen = useRef(false);
+  const agentPickerClosedAt = useRef(0);
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
@@ -613,7 +608,12 @@ export const NewProjectButton = memo(function NewProjectButton({
     const isCurrent = () => submission === submissionGeneration.current;
     try {
       const created = await createFactoryProject.create(
-        { name: trimmed, config, factory: factoryEnabled },
+        {
+          name: trimmed,
+          config,
+          factory: factoryEnabled,
+          ...(factoryAvailable && factoryEnabled && agentId ? { launch: { agentId } } : {}),
+        },
         {
           isCurrent,
           onCreated: (project, factory) => {
@@ -668,6 +668,9 @@ export const NewProjectButton = memo(function NewProjectButton({
     setName("");
     setFactoryEnabledChoice(null);
     setFactoryProject(null);
+    setAgentId(null);
+    agentPickerOpen.current = false;
+    agentPickerClosedAt.current = 0;
     setIcon(undefined);
     setRunOn(hostId);
     runOnPicked.current = false;
@@ -737,6 +740,17 @@ export const NewProjectButton = memo(function NewProjectButton({
     >
       <DialogContent
         className="sm:max-w-lg"
+        onInteractOutside={(event) => {
+          if (
+            factoryAvailable &&
+            factoryEnabled &&
+            shouldGuardDialogDismiss(event.target, {
+              selectOpen: agentPickerOpen.current,
+              msSinceSelectClose: Date.now() - agentPickerClosedAt.current,
+            })
+          )
+            event.preventDefault();
+        }}
         onClick={(e) => e.stopPropagation()}
         // emoji-mart preventDefaults the pointer event, so Radix's own
         // outside-dismissal never fires for clicks elsewhere in the modal.
@@ -1110,6 +1124,19 @@ export const NewProjectButton = memo(function NewProjectButton({
                 setRuntimeIssue(null);
               }}
               saveImmediately={false}
+            />
+          )}
+          {factoryAvailable && factoryEnabled && (
+            <FactoryProjectAgentPicker
+              agentId={agentId}
+              onChange={setAgentId}
+              host={hosts.find((host) => host.host_id === hostTarget)}
+              sandboxSelected={runsOnSandbox}
+              disabled={isPending || configurationDisabled}
+              onOpenChange={(next) => {
+                agentPickerOpen.current = next;
+                if (!next) agentPickerClosedAt.current = Date.now();
+              }}
             />
           )}
           {runtimeIssue && (
