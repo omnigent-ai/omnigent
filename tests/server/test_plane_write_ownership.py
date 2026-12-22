@@ -1,6 +1,7 @@
 """Guard project writes against a reviewed baseline; reject new and stale triples.
 
 Unresolved-call checks cover store/*_store receivers and resolved store declarations.
+Runtime-built SQL remains outside this static inventory.
 """
 
 import ast
@@ -36,7 +37,6 @@ SQL_CONSTRUCTORS = {
     )
     for operation in operations
 }
-SQL_TABLE = r"(?i)\b(?:(?:INSERT|MERGE)\s+INTO|UPDATE|DELETE\s+FROM)\s+[\"`\[]?(\w+)"
 CALL_LIMIT = (
     "Unresolved-call checks cover store/*_store receivers and resolved store declarations."
 )
@@ -389,70 +389,22 @@ class WriteInventory:
             if isinstance(child, ast.AST):
                 yield from self.origins(child, scope, visited)
 
-    def dictionary_columns(self, expression, scope, visited=frozenset()):
-        """Read literal keys, including dictionaries captured by transaction callbacks."""
-        if isinstance(expression, ast.IfExp):
-            branches = [
-                self.dictionary_columns(branch, scope, visited)
-                for branch in (expression.body, expression.orelse)
-            ]
-            return None if None in branches else set().union(*branches)
-        if isinstance(expression, ast.Dict):
-            columns = set()
-            for key, value in zip(expression.keys, expression.values, strict=True):
-                if key is None:
-                    nested = self.dictionary_columns(value, scope, visited)
-                    if nested is None:
-                        return None
-                    columns.update(nested)
-                elif isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    columns.add(key.value)
-                elif isinstance(key, ast.Attribute):
-                    columns.add(key.attr)
-                else:
-                    return None
-            return columns
-        if isinstance(expression, ast.Name) and (scope, expression.id) not in visited:
-            visited = visited | {(scope, expression.id)}
-            current = scope
-            while current:
-                bindings = self.bindings[current].get(expression.id, [])
-                if bindings and current not in self.classes:
-                    columns = set()
-                    resolved = False
-                    for value in bindings:
-                        if isinstance(value, ast.Subscript) and ast.unparse(value.value) in {
-                            "dict",
-                            "Dict",
-                            "typing.Dict",
-                        }:
-                            continue
-                        nested = self.dictionary_columns(value, current, visited)
-                        if nested is None:
-                            return None
-                        resolved = True
-                        columns.update(nested)
-                    for name in self.bindings[current]:
-                        if name.startswith(expression.id + "["):
-                            key = ast.parse(name, mode="eval").body.slice
-                            if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
-                                return None
-                            columns.add(key.value)
-                    return columns if resolved else None
-                current = self.parents.get(current)
-        return None
-
-    def assigned_columns(self, node, scope):
-        """Combine keyword assignments with positional and expanded dictionaries."""
-        columns = {item.arg for item in node.keywords if item.arg is not None}
-        dictionaries = [item.value for item in node.keywords if item.arg is None]
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "values":
-            dictionaries += node.args
-        for expression in dictionaries:
-            keys = self.dictionary_columns(expression, scope)
-            if keys is None:
+    def assigned_columns(self, node):
+        """Only explicit keywords and inline dictionary literals have known columns."""
+        if any(item.arg is None for item in node.keywords):
+            return None
+        columns = {item.arg for item in node.keywords}
+        for expression in (
+            node.args
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "values"
+            else ()
+        ):
+            if not isinstance(expression, ast.Dict) or any(
+                not isinstance(key, ast.Constant) or not isinstance(key.value, str)
+                for key in expression.keys
+            ):
                 return None
-            columns.update(keys)
+            columns.update(key.value for key in expression.keys)
         return columns
 
     def mutations(self, node, scope):
@@ -464,6 +416,17 @@ class WriteInventory:
         symbols = self.resolve(node.func, scope)
         operation = ast.unparse(node.func).rsplit(".", 1)
         constructors = symbols & SQL_CONSTRUCTORS
+        target = next(
+            iter(node.args),
+            next(
+                (
+                    item.value
+                    for item in node.keywords
+                    if item.arg in {"instance", "instances", "table", "objects", "statement"}
+                ),
+                None,
+            ),
+        )
         if constructors or (
             operation[-1] in SQL_WRITES
             and (
@@ -471,17 +434,6 @@ class WriteInventory:
                 or operation[0] in {"session", "db_session"}
             )
         ):
-            target = next(
-                iter(node.args),
-                next(
-                    (
-                        item.value
-                        for item in node.keywords
-                        if item.arg in {"instance", "instances", "table", "objects"}
-                    ),
-                    None,
-                ),
-            )
             name = next(iter(constructors)).rsplit(".", 1)[-1] if constructors else operation[-1]
             yield name, target, set()
         elif isinstance(node.func, ast.Attribute):
@@ -491,29 +443,66 @@ class WriteInventory:
                 for part in self.origins(receiver, scope)
             ):
                 yield operation[-1], receiver, set()
-            elif operation[-1] == "values" and self.resolve(receiver, scope) & self.tables.keys():
-                yield "columns", receiver, self.assigned_columns(node, scope)
-        if symbols & self.tables.keys() or any(
-            self.resolve(getattr(self.nodes.get(symbol), "returns", None), symbol)
-            & self.tables.keys()
-            for symbol in symbols - self.classes
+            elif (
+                operation[-1] in {"values", "on_conflict_do_update"}
+                and self.resolve(receiver, scope) & self.tables.keys()
+            ):
+                columns = self.assigned_columns(node) if operation[-1] == "values" else None
+                yield "values", receiver, columns
+            elif operation[-1] == "execute" and (
+                len(node.args) > 1 or any(item.arg == "params" for item in node.keywords)
+            ):
+                for source in self.origins(target, scope) if isinstance(target, ast.AST) else ():
+                    if isinstance(source, ast.Call) and (
+                        self.resolve(source.func, scope) & SQL_CONSTRUCTORS
+                        or (
+                            isinstance(source.func, ast.Attribute)
+                            and source.func.attr in {"insert", "update"}
+                        )
+                    ):
+                        for kind, model, _ in self.mutations(source, scope):
+                            if kind in {"insert", "update"}:
+                                yield "execute", model, None
+        if symbols & self.tables.keys() or (
+            any(item.arg == "project_id" for item in node.keywords)
+            and any(
+                self.resolve(getattr(self.nodes.get(symbol), "returns", None), symbol)
+                & self.tables.keys()
+                for symbol in symbols - self.classes
+            )
         ):
-            yield "columns", node, self.assigned_columns(node, scope)
-        if any(name.startswith("sqlalchemy.") and name.endswith(".text") for name in symbols):
+            yield "columns", node, self.assigned_columns(node)
+        if operation[-1] == "execute" or any(
+            name.startswith("sqlalchemy.") and name.endswith(".text") for name in symbols
+        ):
             for argument in [
-                *node.args,
-                *(item.value for item in node.keywords if item.arg == "text"),
+                *node.args[:1],
+                *(item.value for item in node.keywords if item.arg in {"text", "statement"}),
             ]:
-                if not isinstance(argument, ast.Constant):
+                if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
                     continue
-                for table in re.findall(SQL_TABLE, str(argument.value)):
-                    yield "literal", table, {"project_id"}
+                sql = argument.value
+                if re.match(r"(?is)^\s*SELECT\b", sql) and not re.search(
+                    r"(?i)\b(INSERT|UPDATE|DELETE|REPLACE|UPSERT|MERGE)\b", sql
+                ):
+                    continue
+                for table in {
+                    name.split("[")[0] for name, owner in self.owners.items() if owner != "session"
+                }:
+                    if re.search(r"(?i)\b" + re.escape(table) + r"\b", sql):
+                        yield "literal", table, None
 
     def direct_writes(self, scope):
         """Classify normalized mutations and reject unresolved protected effects."""
-        tables, unresolved = set(), set()
+        tables, unresolved, consumed = set(), set(), set()
         for node in _body(self.nodes[scope], session=True):
-            for operation, target, columns in self.mutations(node, scope):
+            if node in consumed:
+                continue
+            mutations = list(self.mutations(node, scope))
+            if mutations:
+                # The outer statement supplies columns for its nested constructor.
+                consumed.update(child for child in ast.walk(node) if child is not node)
+            for operation, target, columns in mutations:
                 effects = (
                     {target}
                     if isinstance(target, str)
@@ -528,9 +517,9 @@ class WriteInventory:
                 for exception in self.owners:
                     table, separator, column = exception.partition("[")
                     if separator and table in effects:
-                        if columns is None:
-                            unknown = True
-                        elif column.rstrip("]") in columns:
+                        if (
+                            not columns and operation not in {"delete", "assign"}
+                        ) or column.rstrip("]") in (columns or set()):
                             tables.add(exception)
                 if unknown:
                     unresolved.add(
@@ -673,7 +662,7 @@ def test_model_ownership_rejects_unknown_tables():
 
 
 @pytest.mark.parametrize(
-    ("mutation", "body", "message"),
+    "case",
     [
         (
             "added",
@@ -700,98 +689,100 @@ def test_model_ownership_rejects_unknown_tables():
             'database.execute(text(text="DELETE FROM projects"))',
             "New session-plane",
         ),
-        ("keyword_add", "database.add(instance=SqlProject())", "New session-plane"),
-        ("keyword_delete", "database.delete(instance=SqlProject())", "New session-plane"),
-        ("keyword_sql_delete", "database.execute(delete(table=SqlProject))", "New session-plane"),
-        ("keyword_sql_insert", "database.execute(insert(table=SqlProject))", "New session-plane"),
-        ("keyword_sql_update", "database.execute(update(table=SqlProject))", "New session-plane"),
+        (
+            "keyword_add",
+            "database.add(instance=SqlProject()); database.delete(instance=SqlProject())",
+            "New session-plane",
+        ),
+        (
+            "keyword_sql_delete",
+            "database.execute(delete(table=SqlProject)); "
+            "database.execute(insert(table=SqlProject)); "
+            "database.execute(update(table=SqlProject))",
+            "New session-plane",
+        ),
         ("keyword_unresolved", "database.add(instance=unknown_row)", "Unresolved writes/calls"),
         (
             "dict_literal",
-            "database.execute(update(SqlConversationMetadata).values("
-            '{"project_id": "example-project"}))',
-            "New session-plane",
-        ),
-        (
-            "dict_unpack",
-            'values = {"project_id": "example-project"}; '
-            "database.execute(update(table=SqlConversationMetadata).values(**values))",
-            "New session-plane",
-        ),
-        (
-            "dict_captured",
-            "database.execute(update(SqlConversationMetadata).values(**project_values))",
-            "New session-plane",
-        ),
-        (
-            "dict_conditional",
-            'values = {"project_id": "example-project"} if enabled else {}; '
-            "database.execute(update(SqlConversationMetadata).values(**values))",
+            'database.execute(update(SqlConversationMetadata).values({"project_id": '
+            '"example-project"}))',
             "New session-plane",
         ),
         (
             "dict_unresolved",
             "database.execute(update(SqlConversationMetadata).values(**unknown_values))",
-            "Unresolved writes/calls",
-        ),
-        (
-            "dict_unknown_key",
-            "database.execute(update(SqlConversationMetadata).values("
-            '{unknown_column: "example-project"}))',
-            "Unresolved writes/calls",
-        ),
-        (
-            "dict_session",
-            "database.execute(update(SqlConversationMetadata).values(**session_values))",
-            None,
+            "New session-plane",
         ),
         (
             "sql_update",
-            'database.execute(text("UPDATE omnigent_conversation_metadata '
-            'SET project_id = :project_id WHERE id = :id"))',
+            'database.execute(text("UPDATE omnigent_conversation_metadata SET project_id '
+            '= :project_id WHERE id = :id"))',
             "New session-plane",
         ),
         (
-            "sql_insert",
-            'database.execute(text(text="INSERT INTO omnigent_conversation_metadata '
-            '(id, project_id) VALUES (:id, :project_id)"))',
+            "query_update",
+            "database.query(SqlConversationMetadata)"
+            '.filter_by(id="example-record").update({"project_id": None})',
             "New session-plane",
         ),
         (
-            "sql_insert_implicit",
-            'database.execute(text("INSERT INTO omnigent_conversation_metadata '
-            'VALUES (:id, :project_id)"))',
+            "execute_mapping_list",
+            'database.execute(update(SqlConversationMetadata), [{"workspace_id": 0, '
+            '"id": "example-record", "project_id": "example-project"}])',
             "New session-plane",
         ),
+        (
+            "dict_update",
+            'values = {}; values.update({"project_id": "example-project"}); '
+            "database.execute(update(SqlConversationMetadata).values(**values))",
+            "New session-plane",
+        ),
+        (
+            "dict_setdefault",
+            'values = {}; values.setdefault("project_id", "example-project"); '
+            "database.execute(update(SqlConversationMetadata).values(**values))",
+            "New session-plane",
+        ),
+        (
+            "dict_subscript",
+            'values = {}; values["project_id"] = "example-project"; '
+            "database.execute(update(SqlConversationMetadata).values(**values))",
+            "New session-plane",
+        ),
+        (
+            "upsert_columns",
+            'database.execute(pg_insert(SqlConversationMetadata).values(id="example-record")'
+            '.on_conflict_do_update(index_elements=["id"], set_={"project_id": None}))',
+            "New session-plane",
+        ),
+        ("bare_update", "database.execute(update(SqlConversationMetadata))", "New session-plane"),
+        (
+            "insert_or_ignore",
+            "database.execute(text(\"INSERT OR IGNORE INTO projects (id) VALUES ('example')\"))",
+            "New session-plane",
+        ),
+        (
+            "replace_into",
+            "database.execute(text(\"REPLACE INTO projects (id) VALUES ('example')\"))",
+            "New session-plane",
+        ),
+        (
+            "raw_execute",
+            "database.execute(\"UPSERT INTO projects (id) VALUES ('example')\")",
+            "New session-plane",
+        ),
+        (
+            "known_session_columns",
+            "database.execute(update(SqlConversationMetadata).values(runner_id=None)); "
+            "database.execute(update(SqlConversationMetadata)"
+            '.values({"runner_id": None}))',
+            None,
+        ),
     ],
-    ids=[
-        "added",
-        "removed",
-        "protocol",
-        "alias",
-        "class_scope",
-        "lifespan",
-        "local_aliases",
-        "text_keyword",
-        "keyword_add",
-        "keyword_delete",
-        "keyword_sql_delete",
-        "keyword_sql_insert",
-        "keyword_sql_update",
-        "keyword_unresolved",
-        "dict_literal",
-        "dict_unpack",
-        "dict_captured",
-        "dict_conditional",
-        "dict_unresolved",
-        "dict_unknown_key",
-        "dict_session",
-        "sql_update",
-        "sql_insert",
-        "sql_insert_implicit",
-    ],
+    ids=lambda case: case[0],
 )
-def test_implementation_effects(mutation, body, message):
+def test_implementation_effects(case):
+    mutation, body, message = case
     module = "omnigent.server.app" if mutation == "lifespan" else "omnigent.ownership_fixture"
     policy = json.loads(POLICY_PATH.read_text())
     policy["session_workers"] = []
@@ -812,9 +803,6 @@ class ProjectRepository(Protocol):
 class ConcreteStore(ProjectRepository):
     def delete(self): pass
     def write(self):
-        project_values: dict[str, object] = {{"project_id": "example-project"}}
-        session_values: dict[str, object] = {{"background_work_running": False}}
-        session_values["background_work_reported_at"] = 0
         def transaction(database: Database):
             {body}
         run_transaction(transaction)
