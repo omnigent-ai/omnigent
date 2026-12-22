@@ -260,6 +260,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _same_provider_family,
     _scope_muted_label_seed,
+    _session_change_runner_resolvable,
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
@@ -6141,21 +6142,26 @@ def register_core_routes(
                 _runner_result,
             )
         if requested_permission_mode is not None and live_forward:
-            _mode_result = await _forward_session_change_to_runner(
-                session_id,
-                runner_router,
-                {
-                    "type": "permission_mode_change",
-                    "permission_mode": requested_permission_mode,
-                },
-            )
-            # Raises unless the runner confirms the switch, so the label can
-            # never claim a mode Claude isn't in. Stores the mode it reached.
-            _confirmed_permission_mode = _require_permission_mode_forward(
-                session_id,
-                requested_permission_mode,
-                _mode_result,
-            )
+            if await _session_change_runner_resolvable(session_id, runner_router):
+                _mode_result = await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "permission_mode_change",
+                        "permission_mode": requested_permission_mode,
+                    },
+                )
+                # Raises unless the runner confirms the switch, so the label can
+                # never claim a mode Claude isn't in. Stores the mode it reached.
+                _confirmed_permission_mode = _require_permission_mode_forward(
+                    session_id,
+                    requested_permission_mode,
+                    _mode_result,
+                )
+            else:
+                # No runner bound yet (sandbox still starting): no pane is
+                # running, and the spawn reads the mode pinned into launch args below.
+                _confirmed_permission_mode = requested_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
