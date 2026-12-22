@@ -154,6 +154,10 @@ class TicketActivityForwarder:
             # Only this project's hints are dropped; the peer's other projects still send.
             _logger.debug("Ticket activity peer does not serve project %s", project_id)
         except Exception:
+            if self._stop.is_set():
+                # The peer is closed at shutdown, so a failed send then is expected.
+                _logger.debug("Ticket activity send failed while the forwarder stopped")
+                return
             # Each failure starts one pause, so this logs once per pause, not per send.
             with self._lock:
                 self._failures += 1
