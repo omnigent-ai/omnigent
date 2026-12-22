@@ -12052,11 +12052,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     family = store.get_session_family(first.id)
     assert [member.id for member in family] == [source.id, first.id, second.id]
     assert all(member.family_id == source.id for member in family)
-    assert [member.labels.get(RETIRED_PROJECT_LABEL_KEY) for member in family] == [
-        "Family project",
-        "Other project",
-        None,
-    ]
+    # Joining a family clears the retired project label, filed or not.
+    assert [member.labels.get(RETIRED_PROJECT_LABEL_KEY) for member in family] == [None] * 3
     assert all("unrelated" not in member.labels for member in family[1:])
     assert {
         row.id for row in store.list_conversations(pinned=True, pinned_owner=user_id).data
@@ -12143,10 +12140,7 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     )
     store.add_new_sibling(another.id, another_sibling.id, user_id=user_id)
     assert store.get_conversation(another_sibling.id).project_id is None
-    assert (
-        store.get_conversation(another_sibling.id).labels[RETIRED_PROJECT_LABEL_KEY]
-        == "Other project"
-    )
+    assert RETIRED_PROJECT_LABEL_KEY not in store.get_conversation(another_sibling.id).labels
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store._FAMILY_READ_BATCH_SIZE", 1
     )
