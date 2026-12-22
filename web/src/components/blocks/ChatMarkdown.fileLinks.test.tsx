@@ -27,7 +27,7 @@ import {
   type PersonMentionForm,
   type RoleMentionForm,
 } from "@/lib/mentionPills";
-import { userColor } from "@/lib/userBadge";
+import { roleColor } from "@/lib/userBadge";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -904,9 +904,10 @@ describe("person mention pills", () => {
     expect(pills[2]).toHaveTextContent("@Build/Test-owner");
     expect(pills[0]).toHaveTextContent("@Omnigent Engineer");
     expect(pills[1]).toHaveTextContent("@Omnigent Engineer Lead");
-    expect(pills[0].querySelector('[data-slot="avatar-fallback"]')).toHaveStyle({
-      backgroundColor: userColor("engineer"),
-    });
+    const fallback = pills[0].querySelector<HTMLElement>('[data-slot="avatar-fallback"]')!;
+    expect(fallback.style.backgroundColor).toBe(
+      `color-mix(in oklab, ${roleColor("engineer")} 30%, var(--background))`,
+    );
     expect(pills[0].closest("a")).toBeNull();
     expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann Lee");
     expect(screen.getByRole("link", { name: "linked @Omnigent Engineer" })).toBeVisible();

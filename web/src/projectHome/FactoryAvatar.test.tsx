@@ -33,7 +33,7 @@ it.each(["light", "dark"])("keeps a role's color across surfaces and mounts in %
     const labels = [{ key: "assignee", value: name, identity_id: roleId }];
     return (
       <>
-        <FactoryAvatar name={name} roleId={roleId} />
+        <FactoryAvatar name={name} roleId={roleId} colorKey="lee@example.test" />
         <TicketLabelChips labels={labels} ask={null} viewerId={null} />
         <TicketLabelChips labels={labels} ask={null} viewerId={null} compact />
       </>
@@ -50,7 +50,7 @@ it.each(["light", "dark"])("keeps a role's color across surfaces and mounts in %
   const colors = backgrounds();
   expect(colors).toHaveLength(3);
   expect(colors[0]).toMatch(
-    /^color-mix\(in oklab, var\(--(chart-[1235]|status-purple)\) 30%, var\(--background\)\)$/,
+    /^color-mix\(in oklab, var\(--(chart-[123]|color-(emerald|lime)-600)\) 30%, var\(--background\)\)$/,
   );
   expect(new Set(colors).size).toBe(1);
   view.rerender(<Surfaces name="Renamed engineer" />);

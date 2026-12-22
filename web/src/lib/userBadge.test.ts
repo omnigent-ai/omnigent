@@ -69,8 +69,8 @@ describe("roleColor", () => {
         "var(--chart-1)",
         "var(--chart-2)",
         "var(--chart-3)",
-        "var(--chart-5)",
-        "var(--status-purple)",
+        "var(--color-emerald-600)",
+        "var(--color-lime-600)",
       ]),
     );
   });

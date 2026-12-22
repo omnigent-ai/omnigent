@@ -23,7 +23,7 @@ import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { userColor } from "@/lib/userBadge";
+import { roleColor, userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
@@ -12419,7 +12419,9 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
       .getAllByTestId("factory-avatar")
       .map((chip) => chip.textContent),
   ).toEqual(["B", "PL"]);
-  expect(within(chips).getByText("B")).toHaveStyle({ backgroundColor: userColor(roleId) });
+  expect(within(chips).getByText("B").style.backgroundColor).toBe(
+    `color-mix(in oklab, ${roleColor(roleId)} 30%, var(--background))`,
+  );
   expect(within(chips).getByText("PL")).toHaveStyle({ backgroundColor: userColor("Pat Lee") });
   // A session without a role gets a neutral placeholder, not initials made up from its name.
   expect(within(chips).getAllByTestId("factory-session-placeholder")).toHaveLength(1);

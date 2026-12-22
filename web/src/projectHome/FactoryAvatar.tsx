@@ -15,7 +15,7 @@ export const FactoryAvatar = forwardRef<
     name: string;
     /** A person’s stable identity for their color; defaults to the name. */
     colorKey?: string;
-    /** Stable role id; accepts the stored Lead id as well as its API alias. */
+    /** Overrides colorKey; accepts the stored Lead id as well as its API alias. */
     roleId?: string;
   }
 >(function FactoryAvatar({ name, colorKey, roleId, className, ...props }, ref) {

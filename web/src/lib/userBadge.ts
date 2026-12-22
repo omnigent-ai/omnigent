@@ -35,13 +35,13 @@ const USER_PALETTE = [
   "var(--brand-accent)",
 ] as const;
 
-// Role identity must not look like an error or a request for attention.
+// Chart blues/green and the existing emerald/lime tokens avoid attention and idle colors.
 const ROLE_PALETTE = [
   "var(--chart-1)",
   "var(--chart-2)",
   "var(--chart-3)",
-  "var(--chart-5)",
-  "var(--status-purple)",
+  "var(--color-emerald-600)",
+  "var(--color-lime-600)",
 ] as const;
 
 /** FNV-1a hash of the identity, for stable palette-slot assignment. */
