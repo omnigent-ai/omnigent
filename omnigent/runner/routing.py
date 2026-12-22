@@ -104,8 +104,12 @@ def _read_conversation(
     conversation_store: ConversationStore,
     conversation_id: str,
     label_keys: tuple[str, ...] | None,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Read a conversation, passing a label projection only when one is requested."""
+    if ancestry is not None and conversation_id in ancestry:
+        return ancestry[conversation_id]
     if label_keys is None:
         return conversation_store.get_conversation(conversation_id)
     return conversation_store.get_conversation(conversation_id, label_keys=label_keys)
@@ -117,11 +121,13 @@ def routing_host_session(
     *,
     max_ancestor_reads: int = 16,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Return the session owning the routing host and its workspace together.
 
     :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
         Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
+    :param ancestry: Already loaded rows with at least :data:`ROUTING_LABEL_KEYS`.
     """
     if conv.host_id is not None:
         return conv
@@ -151,7 +157,9 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
+        ancestor = _read_conversation(
+            conversation_store, ancestor_id, label_keys, ancestry=ancestry
+        )
         if ancestor is None:
             break
         if (
@@ -168,7 +176,7 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = _read_conversation(conversation_store, root_id, label_keys)
+        root = _read_conversation(conversation_store, root_id, label_keys, ancestry=ancestry)
         if root is not None:
             return root if root.host_id is not None else None
     return None
@@ -277,10 +285,15 @@ class RunnerRouter:
         *,
         conversation: Conversation | None = None,
         label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> RoutedRunner:
         """Route control and observation without admitting execution."""
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=False, label_keys=label_keys
+            conversation_id,
+            conversation=conversation,
+            check_runtime=False,
+            label_keys=label_keys,
+            ancestry=ancestry,
         )
 
     def _client_for_session(
@@ -290,6 +303,7 @@ class RunnerRouter:
         conversation: Conversation | None,
         check_runtime: bool,
         label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> RoutedRunner:
         conv = conversation
         if conv is not None and conv.id != conversation_id:
@@ -308,6 +322,7 @@ class RunnerRouter:
                     conv.runner_id,
                     f"runner {conv.runner_id!r} is offline for conversation {conversation_id!r}",
                     label_keys=label_keys,
+                    ancestry=ancestry,
                 )
             if check_runtime:
                 self.require_runtime_support(conv)
@@ -471,6 +486,7 @@ class RunnerRouter:
         offline_message: str,
         *,
         label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> OmnigentError:
         """
         Return the error for a bound runner whose tunnel is not on this replica.
@@ -482,7 +498,10 @@ class RunnerRouter:
         :returns: A :class:`WrongReplicaError` naming the routing host, or a
             ``RUNNER_UNAVAILABLE`` error with *offline_message*.
         """
-        host_id = routing_host_id(conv, self._conversation_store, label_keys=label_keys)
+        owner = routing_host_session(
+            conv, self._conversation_store, label_keys=label_keys, ancestry=ancestry
+        )
+        host_id = owner.host_id if owner is not None else None
         code = self._runner_absent_code(host_id)
         if host_id and code == ErrorCode.WRONG_REPLICA:
             return WrongReplicaError(

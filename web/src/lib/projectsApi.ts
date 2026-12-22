@@ -11,6 +11,7 @@
 // (`id`, `name`), so no boundary conversion is needed.
 
 import { authenticatedFetch } from "./identity";
+import { ApiError } from "./apiError";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -154,8 +155,16 @@ export async function createProject(
       ...(factoryEnabled ? { factory_enabled: true } : {}),
     }),
   });
-  if (!res.ok) throw new Error(await readError(res));
+  if (!res.ok) throw new ApiError(await readError(res), res.status, null);
   return (await res.json()) as Project;
+}
+
+/** Reuse a project found after a create conflict; other failures still reject. */
+export async function projectAfterCreateConflict(name: string, error: unknown): Promise<Project> {
+  if (!(error instanceof ApiError) || error.status !== 409) throw error;
+  const existing = (await listProjects()).find((project) => project.name === name);
+  if (!existing) throw error;
+  return existing;
 }
 
 /** Rename a project (O(1) — members reference the id, not the name string). */
@@ -285,12 +294,4 @@ export async function saveProjectOrder(ids: string[] | null): Promise<ProjectOrd
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as ProjectOrder;
-}
-
-/** The project was renamed, but some of its sessions weren't moved to the new name. */
-export class ProjectMembersNotMovedError extends Error {
-  constructor(reason: string) {
-    super(`Renamed the project, but some of its sessions weren't moved: ${reason}`);
-    this.name = "ProjectMembersNotMovedError";
-  }
 }

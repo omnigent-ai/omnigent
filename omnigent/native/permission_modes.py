@@ -1,6 +1,14 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+
+CLAUDE_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+
+
+def claude_sdk_permission_mode(env: Mapping[str, str]) -> str:
+    """The mode the SDK worker reads at startup, including an inherited host setting."""
+    return env.get("HARNESS_CLAUDE_SDK_PERMISSION_MODE", "auto")
+
 
 # Any explicit agent choice, including yolo: false, suppresses automatic defaults.
 SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
@@ -52,6 +60,10 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
         "smart": ["--permission-mode", "smart"],
         "dangerous": ["--permission-mode", "dangerous"],
     },
+    # Omnigent's Pi extension registers this flag. In it the server asks before
+    # terminal commands, new sessions, filing on another board, and Pi's own tools but
+    # reads; other tools follow Omnigent policy. Without it, Pi never asks.
+    "pi-native": {"ask": ["--omnigent-approval=ask"]},
 }
 
 # Shared by every rejection of an automation's permission_mode.

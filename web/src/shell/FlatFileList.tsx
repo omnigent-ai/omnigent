@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import { RunnerOfflineError, type WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
 import { RunnerAsleepHint } from "./RunnerAsleepHint";
@@ -94,7 +94,21 @@ function normalizeSearchQuery(query: string): string {
 // Space between rows, in px (Tailwind `gap-0.5`).
 const ROW_GAP_PX = 2;
 
-function FileListItem({
+const FileListItem = memo(FileListItemImpl, (prev, next) => {
+  // `placement` is rebuilt on every list render; compare what the row draws from it.
+  return (
+    prev.file === next.file &&
+    prev.isDeleted === next.isDeleted &&
+    prev.onFileSelect === next.onFileSelect &&
+    prev.conversationId === next.conversationId &&
+    prev.showModifiedAt === next.showModifiedAt &&
+    prev.placement.index === next.placement.index &&
+    prev.placement.top === next.placement.top &&
+    prev.placement.measureRef === next.placement.measureRef
+  );
+});
+
+function FileListItemImpl({
   file,
   placement,
   isDeleted,
