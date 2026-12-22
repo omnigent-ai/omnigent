@@ -305,7 +305,7 @@ it("saves a Manager's helper limit alone and keeps the draft when a write is ref
   expect(save).toBeDisabled();
 
   fireEvent.change(input, { target: { value: "0" } });
-  expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number from 1 to 20.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Enter a whole number from 1 to 1000.");
   fireEvent.keyDown(input, { key: "Enter" });
   expect(save).toBeDisabled();
   expect(writes).toEqual([]);

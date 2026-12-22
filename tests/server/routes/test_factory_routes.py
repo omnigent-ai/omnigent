@@ -25,6 +25,7 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_CEILING
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -1009,7 +1010,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
     limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
     assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
-    for refused_limit in (0, 21):
+    for refused_limit in (0, MAX_CONCURRENT_HELPERS_CEILING + 1):
         out_of_range = await client.patch(
             url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
         )
