@@ -377,12 +377,17 @@ function serve({
     if (path === `${PROJECT}/connections/rules`) {
       state.ruleQueries.push(new URLSearchParams(requestUrl.search));
       if (state.ruleListMissing) return json({ error: { code: "not_found" } }, 404);
+      const after = requestUrl.searchParams.get("after");
+      if (after !== null && !after.startsWith("cursor:"))
+        return json({ error: { code: "invalid_cursor" } }, 422);
       const rows = state.ruleRows
         .filter((rule) => rule.provider === requestUrl.searchParams.get("provider"))
-        .sort((left, right) => left.id.localeCompare(right.id));
-      const start = Number(requestUrl.searchParams.get("after") ?? 0);
-      const end = start + state.rulePageSize;
-      return json(page(rows.slice(start, end), end < rows.length ? String(end) : null));
+        .sort((left, right) => left.id.localeCompare(right.id))
+        .filter((rule) => after === null || rule.id.localeCompare(after.slice(7)) > 0);
+      const pageRows = rows.slice(0, state.rulePageSize);
+      return json(
+        page(pageRows, rows.length > pageRows.length ? `cursor:${pageRows.at(-1)!.id}` : null),
+      );
     }
     if (path.startsWith(`${PROJECT}/connections/rules/`)) {
       if (state.ruleFailure === "network") throw new TypeError("Connection interrupted");
@@ -398,7 +403,7 @@ function serve({
       const id = decodeURIComponent(path.split("/").at(-1)!);
       const rule = state.ruleRows.find((row) => row.id === id);
       return state.ruleFailure === "not_found" || !rule
-        ? json({ error: { code: "not_found", message: "Unrelated message" } }, 404)
+        ? json({ error: { code: "not_found", message: "Connection rule not found" } }, 404)
         : json(rule);
     }
     if (path === CONNECTIONS) {
@@ -4717,7 +4722,7 @@ it("lists a rule with a missing watcher and pages only on Show more", async () =
   fireEvent.click(within(provider).getByRole("button", { name: "Show more" }));
   expect(await within(provider).findByText("Other rule")).toBeVisible();
   expect(server.ruleQueries).toHaveLength(2);
-  expect(server.ruleQueries[1].get("after")).toBe("1");
+  expect(server.ruleQueries[1].get("after")).toBe("cursor:connection-1");
   expect(server.requests.filter((request) => request.includes("/connections/rules/"))).toHaveLength(
     0,
   );
@@ -4966,7 +4971,7 @@ it.each(
     (["pause", "resume", "delete"] as const).map((action) => ({ surface, action })),
   ),
 )(
-  "explains a refused $action on $surface without ownership metadata",
+  "explains a refused $action on $surface for an unmanaged watcher",
   async ({ surface, action }) => {
     const server = serve();
     const message = "This automation is managed by a connection. Use Connections to manage it.";

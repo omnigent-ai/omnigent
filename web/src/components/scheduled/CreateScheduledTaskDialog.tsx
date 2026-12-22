@@ -154,7 +154,6 @@ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
-import { FactoryWatcherGuidance } from "./FactoryWatcherAction";
 import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
@@ -211,6 +210,8 @@ import { codexApprovalModeFromSession } from "@/lib/codexApprovalMode";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
 import { DEFAULT_AUTOMATION_PROJECT } from "@/lib/automationSessions";
 import type { Session } from "@/lib/types";
+
+import { FactoryWatcherGuidance } from "./FactoryWatcherAction";
 
 const PROVIDER_DEFAULT = "provider-default";
 const PERMISSION_SELECT_DEFAULT = "__agent_default__";

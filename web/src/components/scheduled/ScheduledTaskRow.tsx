@@ -40,7 +40,6 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useNavigate } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
-import { FactoryWatcherAction, FactoryWatcherGuidance } from "./FactoryWatcherAction";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -61,6 +60,8 @@ import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./o
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+
+import { FactoryWatcherAction, FactoryWatcherGuidance } from "./FactoryWatcherAction";
 
 export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
   return (

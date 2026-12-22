@@ -131,6 +131,7 @@ async function watcherLinks(projectId: string, after: string | null = null): Pro
 /** Refresh ownership before a list action so stale markers do not replace ordinary actions. */
 export async function isRestrictedFactoryWatcher(task: ScheduledTask): Promise<boolean> {
   if (task.managedBy !== undefined) return task.managedBy !== null;
+  // Older servers omit managed_by, so fall back to the binding's manager ids.
   const target = factoryWatcherTarget(task.prompt);
   if (!target) return false;
   const binding = (await watcherLinks(target.projectId)).find(
