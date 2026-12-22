@@ -2085,6 +2085,8 @@ def create_runner_app(
     app.state.sign_in_holds = _sign_in_holds
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
+    # Whether each live turn has entered its first harness request.
+    _turn_handoff_state: dict[str, tuple[int, bool]] = {}
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -5608,6 +5610,7 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
         for turn_input in turn_inputs:
@@ -5650,6 +5653,10 @@ def create_runner_app(
         _live_response_id.pop(conv_id, None)
         _live_mcp_turns.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
+        if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+            0
+        ] == _turn_bind_epoch.get(conv_id):
+            _turn_handoff_state.pop(conv_id, None)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
 
@@ -5985,7 +5992,29 @@ def create_runner_app(
                         },
                     )
                 if forward_status == 200:
-                    # The harness confirmed that this turn ended without an interrupt.
+                    # An accepted Antigravity input still in runner setup has not reached
+                    # the executor the harness just confirmed idle. Fence that generation
+                    # before returning success; its pre-handoff guard will drop the message.
+                    handoff = _turn_handoff_state.get(conv_id)
+                    if (
+                        conv_id in _active_turns
+                        and _active_turns.get(conv_id) is target
+                        and not (isinstance(target, asyncio.Task) and target.done())
+                        and _turn_bind_epoch.get(conv_id, 0) == turn_epoch
+                        and handoff is not None
+                        and handoff[0] == turn_epoch
+                    ):
+                        if handoff[1]:
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": "antigravity_native_interrupt_failed",
+                                    "detail": (
+                                        "The accepted message may be reaching agy's harness."
+                                    ),
+                                },
+                            )
+                        _interrupted_sessions.add(conv_id)
                     return Response(status_code=204)
                 if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
                     # A newer turn owns the history; do not attach the old stop to it.
@@ -8553,6 +8582,10 @@ def create_runner_app(
                 if _session_harness_name(conv_id) == _CODEX_NATIVE_HARNESS
                 else None
             )
+            if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+                0
+            ] == stream_turn_epoch:
+                _turn_handoff_state[conv_id] = (stream_turn_epoch, True)
             try:
                 async with client.stream(
                     "POST",
@@ -8560,6 +8593,10 @@ def create_runner_app(
                     json=event_body,
                     timeout=None,
                 ) as harness_resp:
+                    if (handoff := _turn_handoff_state.get(conv_id)) is not None and handoff[
+                        0
+                    ] == stream_turn_epoch:
+                        _turn_handoff_state.pop(conv_id, None)
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
                             return
