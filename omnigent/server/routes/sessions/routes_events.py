@@ -2893,37 +2893,44 @@ def register_events_routes(
                 # Captured before the forward: by the time the runner answers, a
                 # newer turn may own the session's active response id.
                 stopped_turn_id = _session_active_response_cache.get(session_id)
-            runner_client = await _get_runner_client(
-                target_session_id,
-                runner_router,
-                for_control=True,
-            )
-            interrupt_delivered = False
-            interrupt_refused = False
-            if runner_client is not None:
-                try:
-                    interrupt_resp = await runner_client.post(
-                        f"/v1/sessions/{target_session_id}/events",
-                        json=interrupt_payload,
-                        timeout=5.0,
-                    )
-                    interrupt_delivered = interrupt_resp.status_code < 400
-                    interrupt_refused = not interrupt_delivered
-                except (httpx.HTTPError, ConnectionError):
-                    # WSTunnelTransport raises bare ConnectionError on tunnel close.
-                    _logger.exception(
-                        "Interrupt forward failed for %r",
-                        session_id,
-                    )
-            # A different turn active now owns the session's events: a Stop for
-            # the captured turn is stale for it. Compared by id only, so pane
-            # idle/running pairs for the same turn never suppress a real stop.
-            superseded = (
-                not codex_child
-                and stopped_turn_id is not None
-                and (current_turn_id := _session_active_response_cache.get(session_id)) is not None
-                and current_turn_id != stopped_turn_id
-            )
+            forward_completed = False
+            try:
+                runner_client = await _get_runner_client(
+                    target_session_id,
+                    runner_router,
+                    for_control=True,
+                )
+                interrupt_delivered = False
+                interrupt_refused = False
+                if runner_client is not None:
+                    try:
+                        interrupt_resp = await runner_client.post(
+                            f"/v1/sessions/{target_session_id}/events",
+                            json=interrupt_payload,
+                            timeout=5.0,
+                        )
+                        interrupt_delivered = interrupt_resp.status_code < 400
+                        interrupt_refused = not interrupt_delivered
+                    except (httpx.HTTPError, ConnectionError):
+                        # WSTunnelTransport raises bare ConnectionError on tunnel close.
+                        _logger.exception(
+                            "Interrupt forward failed for %r",
+                            session_id,
+                        )
+                forward_completed = True
+            finally:
+                # A different turn active now owns the session's events: a Stop for
+                # the captured turn is stale for it. Compared by id only, so pane
+                # idle/running pairs for the same turn never suppress a real stop.
+                superseded = (
+                    not codex_child
+                    and stopped_turn_id is not None
+                    and (current_turn_id := _session_active_response_cache.get(session_id))
+                    is not None
+                    and current_turn_id != stopped_turn_id
+                )
+                if not forward_completed and not codex_child and not superseded:
+                    _interrupt_fenced_sessions.discard(session_id)
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(

@@ -19,6 +19,9 @@ from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
+# Let the receiver's 5-second runner timeout finish before the hop times out.
+_CROSS_REPLICA_INTERRUPT_TIMEOUT_S = 10.0
+
 
 def session_in_project(sessions: ConversationStore, session_id: str, project_id: str) -> bool:
     """Check a session's project through its bounded parent and side-chat ancestry."""
@@ -49,7 +52,7 @@ async def interrupt_session(
 ) -> dict[str, Any]:
     """Check the project's router before using the ordinary interrupt handler."""
 
-    def authorize() -> tuple[str, str]:
+    def authorize() -> tuple[str, str, ConversationStore]:
         refusal = OmnigentError(
             "Only the project's router can interrupt its sessions", code=ErrorCode.FORBIDDEN
         )
@@ -62,9 +65,9 @@ async def interrupt_session(
         target_id = normalize_uuid(session_id)
         if target_id is None or not session_in_project(sessions, target_id, project.id):
             raise refusal
-        return target_id, project.id
+        return target_id, project.id, sessions
 
-    target_id, project_id = await asyncio.to_thread(authorize)
+    target_id, project_id, sessions = await asyncio.to_thread(authorize)
     handler = getattr(request.app.state, "session_interrupt", None)
     if handler is None:
         raise OmnigentError(
@@ -86,15 +89,25 @@ async def interrupt_session(
         ):
             raise refusal from exc
         from omnigent.server.agent_session_scope import require_session_events
+        from omnigent.server.auth import LEVEL_EDIT
+        from omnigent.server.routes._auth_helpers import get_user_id, require_access_and_level
         from omnigent.server.schemas import SessionEventInput
 
         await require_session_events(
             request, target_id, [SessionEventInput(type="interrupt", data={})]
         )
+        await require_access_and_level(
+            get_user_id(request, request.app.state.mcp_registry_auth),
+            target_id,
+            LEVEL_EDIT,
+            request.app.state.permission_store,
+            sessions,
+            label_keys=(),
+        )
         if route_only:
             return {}
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(_CROSS_REPLICA_INTERRUPT_TIMEOUT_S):
                 reply = await interrupt(
                     SessionInterruptRequest(
                         workspace_id=current_workspace_id(),

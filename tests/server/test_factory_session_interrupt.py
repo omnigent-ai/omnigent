@@ -25,6 +25,7 @@ from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
 from omnigent.session_host import SessionRoutingTransport, set_session_host
@@ -149,7 +150,9 @@ async def _answer_interrupt(
         "remote-timeout",
         "remote-unsupported",
         "remote-read-denied",
+        "remote-read-only",
         "remote-foreign",
+        "remote-runner-hangs",
         "ask-accept",
         "ask-decline",
         "ask-moved",
@@ -180,11 +183,14 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "remote-timeout",
         "remote-unsupported",
         "remote-read-denied",
+        "remote-read-only",
         "remote-foreign",
+        "remote-runner-hangs",
     )
     refusal_message = {
         "remote-default": "running on another server",
         "remote-read-denied": "Conversation not found",
+        "remote-read-only": "needs edit permission",
         "remote-foreign": "Only the project's router can interrupt its sessions",
     }.get(state)
     target_client = client_for("factory") if remote else client
@@ -192,6 +198,11 @@ async def test_lead_interrupt_matches_a_persons_stop(
     if remote:
         _with_tools(target_client, db_uri)
     plane_calls = []
+    runner_hanging = asyncio.Event()
+    if state in ("remote-timeout", "remote-runner-hangs"):
+        monkeypatch.setattr(
+            "omnigent.factory.session_control._CROSS_REPLICA_INTERRUPT_TIMEOUT_S", 1.0
+        )
 
     async def remote_interrupt(request):
         plane_calls.append(request)
@@ -259,6 +270,10 @@ async def test_lead_interrupt_matches_a_persons_stop(
     async def runner_ingress(request: httpx.Request) -> httpx.Response:
         if state == "remote-unreachable" and request.url.path == f"/v1/sessions/{target}/events":
             raise httpx.ConnectError("runner unreachable", request=request)
+        if state == "remote-runner-hangs" and request.url.path == f"/v1/sessions/{target}/events":
+            assert target in _interrupt_fenced_sessions
+            runner_hanging.set()
+            await asyncio.Event().wait()
         return await httpx.ASGITransport(app=receiver).handle_async_request(request)
 
     try:
@@ -317,11 +332,18 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     headers=client.headers,
                     first=False,
                 )
-                if state == "remote-read-denied":
+                if state in ("remote-read-denied", "remote-read-only"):
                     app.state.factory_sharing_mode = target_app.state.factory_sharing_mode = (
                         lambda: "off"
                     )
-                    assert app.state.permission_store.revoke(HEADERS["X-Forwarded-Email"], target)
+                    if state == "remote-read-only":
+                        app.state.permission_store.grant(
+                            HEADERS["X-Forwarded-Email"], target, LEVEL_READ
+                        )
+                    else:
+                        assert app.state.permission_store.revoke(
+                            HEADERS["X-Forwarded-Email"], target
+                        )
                 elif state == "remote-foreign":
                     store.set_conversation_project(target, await _project(client, db_uri))
                 turn = asyncio.create_task(asyncio.Event().wait())
@@ -331,13 +353,16 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         schemas = await proxy.schemas_for(spec)
                         assert name in schemas.tool_names
                         if refusal_message:
-                            if state == "remote-read-denied":
+                            if state in ("remote-read-denied", "remote-read-only"):
                                 local = await target_client.post(
                                     f"/v1/sessions/{target}/events",
                                     headers=lead,
                                     json={"type": "interrupt", "data": {}},
                                 )
-                                assert local.status_code == 404 and refusal_message in local.text
+                                assert local.status_code == (
+                                    403 if state == "remote-read-only" else 404
+                                )
+                                assert refusal_message in local.text
                             # The added preflight must not introduce unbounded label reads.
                             request = Request(
                                 {
@@ -364,6 +389,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     request,
                                 )
                             assert refusal_message in error
+                            if state in ("remote-read-denied", "remote-read-only"):
+                                assert error in local.text
                             # Key filters bound label work even when a session has many labels.
                             label_reads = [
                                 " ".join(sql.lower().split()).replace('"', "").replace("`", "")
@@ -411,16 +438,23 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                 client, proxy, spec, source, target, accept, before_answer
                             )
                             if no_stop:
-                                if state in ("remote-unreachable", "remote-timeout"):
+                                if state in (
+                                    "remote-unreachable",
+                                    "remote-timeout",
+                                    "remote-runner-hangs",
+                                ):
                                     assert "Couldn't confirm the stop" in result.get("error", "")
                                     assert (
                                         "queued messages may already be cancelled"
                                         in result["error"]
                                     )
                                     assert (target, "session.interrupted") not in published
+                                    if state == "remote-runner-hangs":
+                                        assert runner_hanging.is_set()
+                                        assert target not in _interrupt_fenced_sessions
                                     error_type = (
                                         "TimeoutError"
-                                        if state == "remote-timeout"
+                                        if state in ("remote-timeout", "remote-runner-hangs")
                                         else "OmnigentError"
                                     )
                                     assert any(
@@ -437,13 +471,16 @@ async def test_lead_interrupt_matches_a_persons_stop(
                                     )
                                 assert not turn.done()
                                 assert store.get_item(target, saved.id) == (
-                                    None if state == "remote-unreachable" else saved
+                                    None
+                                    if state in ("remote-unreachable", "remote-runner-hangs")
+                                    else saved
                                 )
                                 assert pending_inputs.has_pending(target)
                                 assert len(plane_calls) == int(
                                     state
                                     in (
                                         "remote-unreachable",
+                                        "remote-runner-hangs",
                                         "remote-timeout",
                                         "remote-unsupported",
                                     )
