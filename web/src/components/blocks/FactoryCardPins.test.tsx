@@ -44,9 +44,9 @@ const fence = (language: string, body: unknown) =>
   `\`\`\`${language}\n${JSON.stringify(body)}\n\`\`\``;
 const proposalText = (id = PROPOSAL) =>
   `Review my draft:\n\n${fence("factory-mandate-proposal", { id })}`;
-const teamText = () =>
+const teamText = (title = "Your team") =>
   `Here's your team:\n\n${fence("factory-team", {
-    title: "Your team",
+    title,
     roles: [
       { id: "orchestrator", summary: "Coordinates the project" },
       { id: ENGINEER, summary: "Builds the interface" },
@@ -252,10 +252,25 @@ describe("the pinned Factory cards", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("Blocked", "SecurityError");
     });
-    renderChat([said("u1"), replied("t1", teamText())]);
+    // Its own team, since the page keeps this unpin for the rest of the run.
+    renderChat([said("u1"), replied("t1", teamText("Kept in memory"))]);
     fireEvent.click(await screen.findByRole("button", { name: "Unpin the team card" }));
     await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
-    expect(screen.getByRole("region", { name: "Your team" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Kept in memory" })).toBeInTheDocument();
+  });
+
+  it("stub only the team they pin when one text lists two", async () => {
+    serve({ pending: [] });
+    const draft = fence("factory-team", {
+      title: "First draft",
+      roles: [{ id: "orchestrator", summary: "Coordinates the project" }],
+    });
+    renderChat([said("u1"), replied("t1", `${draft}\n\n${teamText()}`)]);
+    const tray = await pinned();
+    expect(await within(tray).findByRole("region", { name: "Your team" })).toBeInTheDocument();
+    expect(stubs()).toEqual(["Team, pinned at the end of the chat"]);
+    const inline = await screen.findByRole("region", { name: "First draft" });
+    expect(tray.contains(inline)).toBe(false);
   });
 
   it("leave an older reply's cards in place", async () => {

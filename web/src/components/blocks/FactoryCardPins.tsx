@@ -123,7 +123,7 @@ export function isPinnedFence(
       ? false
       : card.kind === "mandate-proposal"
         ? fence.kind === "mandate-proposal" && fence.proposalId === card.proposalId
-        : fence.kind === "team",
+        : fence.kind === "team" && teamPinKey(fence) === card.key,
   );
 }
 
