@@ -118,9 +118,10 @@ describe("useCanEdit — edit boundary from the session snapshot", () => {
     [2, true],
     [3, true],
     [4, true],
+    [5, false],
   ])("level %i → canEdit %s", (level, expected) => {
     // The session snapshot is authoritative; the sidebar row is ignored
-    // when it's present. Level 2 (edit) is the threshold.
+    // when it's present. Level 2 (edit) is the threshold; Comment (5) ranks below it.
     setHooks({ session: makeSession(level), conversations: [makeConv(1)] });
     const { result } = renderHook(() => useCanEdit("conv_1"));
     expect(result.current).toBe(expected);
