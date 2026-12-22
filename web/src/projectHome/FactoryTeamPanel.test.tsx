@@ -304,6 +304,10 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
     screen.getByRole("heading", { name: "Other roles" }).closest("li")!.nextElementSibling,
   ).toContainElement(pin);
   const chat = screen.getByRole("link", { name: "Open Reviewer chat" });
+  expect(pin).toHaveAttribute("aria-pressed", "false");
+  await userEvent.hover(pin);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Pin to sidebar");
+  await userEvent.unhover(pin);
   act(() => reviewer().focus());
   await userEvent.tab();
   expect(chat).toHaveFocus();
@@ -486,7 +490,7 @@ it("shows Unknown when the session's own read finds no session", async () => {
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
 });
 
-it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {
+it("rebinds the status and session link when a role gets a replacement session", async () => {
   setSession({ status: "running", pending_elicitations_count: 1 });
   detail = (id) => new Response(JSON.stringify({ id, created_at: 1, status: "idle" }));
   renderTeam();

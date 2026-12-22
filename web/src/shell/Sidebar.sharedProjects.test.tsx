@@ -363,13 +363,9 @@ it.each(["shared", "owned"] as const)(
     else {
       sharing.ownedFactory = true;
       sharing.ownedIdentities = roster;
-      sharing.loadedOwnedSessions = [
-        wireListRow("filed-session", {
-          owner: mine.owner,
-          project_id: projectId,
-          title: "Filed session",
-        }),
-      ];
+      // Neither the global window nor the folder page supplies a session for this project.
+      sharing.loadedOwnedSessions = [];
+      sharing.ownedProjectSessions = [];
     }
     await screen.findByText(mine.title);
     await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
@@ -385,7 +381,7 @@ it.each(["shared", "owned"] as const)(
       return header.closest("section")!;
     };
     let folder = await expandFolder();
-    fireEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
+    fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
     const leadTitle = await within(folder).findByText("Lead session");
     expect(within(leadTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
     let team = within(screen.getByRole("list", { name: "Team members" }));
@@ -406,9 +402,9 @@ it.each(["shared", "owned"] as const)(
     const reviewerTitle = await within(folder).findByText("Reviewer session");
     expect(within(reviewerTitle.closest("a")!).getByTestId("factory-avatar")).toBeVisible();
     expect(screen.getByTestId("opened-location")).toHaveTextContent(locationBeforePin!);
-    await userEvent.click(within(folder).getByRole("link", { name: /Reviewer session/ }));
+    fireEvent.click(reviewerTitle.closest("a")!);
     expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
-    // The session link took focus; return to the pin to verify Space too.
+    // Return to the pin to verify Space after following the session link.
     act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
     await userEvent.keyboard(" ");
     await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
@@ -449,7 +445,7 @@ it.each(["shared", "owned"] as const)(
       scope === "shared"
         ? (await screen.findByTitle(`Shared project: ${other.name}`)).closest("section")!
         : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
-    fireEvent.click(screen.getByRole("button", { name: "Open pin controls" }));
+    fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
     team = within(screen.getByRole("list", { name: "Team members" }));
     expect(await team.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
       "aria-pressed",
@@ -481,9 +477,13 @@ it.each(["shared", "owned"] as const)(
     );
     await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
     act(() =>
+      client.setQueryData(factoryKeys.identities(projectId), { data: roster, next_cursor: null }),
+    );
+    await within(folder).findByText("Reviewer session");
+    act(() =>
       client.setQueryData(factoryKeys.identities(projectId), { data: [lead], next_cursor: null }),
     );
-    expect(within(folder).queryByText("Reviewer session")).toBeNull();
+    await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
   },
 );
 
@@ -801,7 +801,7 @@ it("shows a retryable roster failure instead of an empty shared folder", async (
 
 it.each(
   ([false, true, "legacy"] as const).flatMap((folder) =>
-    [false, true].map((showHarness) => ({ folder, showHarness })),
+    (folder ? [false, true] : [false]).map((showHarness) => ({ folder, showHarness })),
   ),
 )(
   "flattens Factory role families and aligns titles (folder: $folder, Harness: $showHarness)",

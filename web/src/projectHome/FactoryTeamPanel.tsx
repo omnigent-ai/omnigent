@@ -339,49 +339,50 @@ export function FactoryTeamPanel({
                   </h3>
                 </li>
               ) : null,
-              ...groupMembers.map((identity) => (
-                <li key={`member:${identity.id}`} className="group/team-member relative">
-                  <TeamMemberRow
-                    identity={identity}
-                    listed={
-                      identity.active_session_id ? rows.get(identity.active_session_id) : undefined
-                    }
-                    hasPinAction={featureOn}
-                    onOpenInTeam={() => onEditTeam(identity.id)}
-                    onOpenSession={() => onOpenSession(identity)}
-                  />
-                  {featureOn && (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type="button"
-                          size="icon-sm"
-                          variant="ghost"
-                          disabled={viewerId === null}
-                          aria-label={`Pin ${identity.name}`}
-                          aria-pressed={isPinned(projectId, identity)}
-                          className={`${ROW_OVERLAY_ACTION_CLASS} right-1`}
-                          onClick={(event) => {
-                            const button = event.currentTarget;
-                            // Moving a focused row can blur its button.
-                            flushSync(() => togglePin(projectId, identity));
-                            button.focus({ preventScroll: true });
-                          }}
-                        >
-                          {isPinned(projectId, identity) ? (
-                            <PinOffIcon aria-hidden />
-                          ) : (
-                            <PinIcon aria-hidden />
-                          )}
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent side="bottom">
-                        {isPinned(projectId, identity) ? "Unpin from sidebar" : "Pin to sidebar"}
-                      </TooltipContent>
-                    </Tooltip>
-                  )}
-                </li>
-              )),
+              ...groupMembers.map((identity) => {
+                const pinned = featureOn && isPinned(projectId, identity);
+                return (
+                  <li key={`member:${identity.id}`} className="group/team-member relative">
+                    <TeamMemberRow
+                      identity={identity}
+                      listed={
+                        identity.active_session_id
+                          ? rows.get(identity.active_session_id)
+                          : undefined
+                      }
+                      hasPinAction={featureOn}
+                      onOpenInTeam={() => onEditTeam(identity.id)}
+                      onOpenSession={() => onOpenSession(identity)}
+                    />
+                    {featureOn && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={viewerId === null}
+                            aria-label={`Pin ${identity.name}`}
+                            aria-pressed={pinned}
+                            className={`${ROW_OVERLAY_ACTION_CLASS} right-1`}
+                            onClick={(event) => {
+                              const button = event.currentTarget;
+                              // Moving a focused row can blur its button.
+                              flushSync(() => togglePin(projectId, identity));
+                              button.focus({ preventScroll: true });
+                            }}
+                          >
+                            {pinned ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">
+                          {pinned ? "Unpin from sidebar" : "Pin to sidebar"}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                  </li>
+                );
+              }),
             ])}
           </ul>
         )}
