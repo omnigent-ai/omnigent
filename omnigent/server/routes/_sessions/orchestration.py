@@ -9132,7 +9132,7 @@ async def _forward_native_terminal_message(
                 acknowledgement = None
             if isinstance(acknowledgement, dict):
                 delivery_acknowledged = (
-                    acknowledgement.get("status") in ("accepted", "duplicate")
+                    acknowledgement.get("status") in ("accepted", "duplicate", "buffered")
                     or acknowledgement.get("queued") is True
                 )
             if context_acknowledged or delivery_acknowledged:

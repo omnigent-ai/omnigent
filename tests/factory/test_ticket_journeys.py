@@ -1864,6 +1864,7 @@ async def test_role_backlog_preserves_codex_control_commands(
         "native-injected",
         "native-dropped",
         "native-unsupported",
+        "native-unconfirmed",
         "native-buffered",
         "native-no-receipt",
         "native-live",
@@ -2084,9 +2085,17 @@ async def test_role_backlog_note_and_router_grace(
                     ),
                     headers={"content-type": "text/event-stream"},
                 )
-            if scenario == "native-buffered":
+            if scenario in ("native-unconfirmed", "native-buffered"):
                 if len(received) == 1:
                     assert request.url.params.get("stream") == "true"
+                if scenario == "native-buffered":
+                    return httpx.Response(
+                        202,
+                        json={
+                            "status": "buffered",
+                            "detail": "Message buffered; active turn will process it.",
+                        },
+                    )
                 return httpx.Response(204)
             if scenario == "native-no-receipt":
                 return httpx.Response(202, json={"status": "accepted"})
@@ -2185,18 +2194,24 @@ async def test_role_backlog_note_and_router_grace(
                         session,
                         conversation,
                         SessionEventInput(
-                            type="message", data={"role": "user", "content": original}
+                            type="message",
+                            data={
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "Read the next waiting ticket"}
+                                ],
+                            },
                         ),
                         factory=factory,
                         waiting_inputs=waiting,
                         native_stream_recovery_supported=True,
                     )
                     assert bool(framework_notices(received[1]["content"])) is (
-                        scenario in ("native-turn-failed", "native-buffered")
+                        scenario in ("native-turn-failed", "native-unconfirmed")
                     )
                 note = factory.backlog.notes[(current_workspace_id(), session)]
                 assert bool(note.accepted_at) is (
-                    scenario not in ("native-live", "native-buffered")
+                    scenario not in ("native-live", "native-unconfirmed")
                 )
                 assert bool(
                     factory.backlog.stalls[
