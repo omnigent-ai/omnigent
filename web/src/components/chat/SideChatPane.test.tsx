@@ -1430,6 +1430,34 @@ describe("side-chat interrupt", () => {
     expect(useChatStore.getState().sessionStatus).toBe("running");
   });
 
+  it("offers Send, not a dead Interrupt, while a generic side chat only waits on its workers", () => {
+    // A reload reads the turn as waiting from the snapshot; the worker it started still runs.
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "claude-sdk",
+      sessionStatus: "waiting",
+      status: "idle",
+      activeResponse: { responseId: "resp_side_done", state: "completed", error: null },
+    });
+    renderPane(<SideChatPane childId={childId} />);
+
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Working…");
+    expect(screen.queryByRole("button", { name: "Interrupt side chat" })).toBeNull();
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(sessionsApi.interrupt).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "Stop the worker, please" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Stop the worker, please",
+      "agent_side",
+      undefined,
+      {
+        pinnedConversationId: childId,
+      },
+    );
+  });
+
   it("interrupts from Escape and keeps the draft", () => {
     renderPane(<SideChatPane childId={childId} />);
     const input = screen.getByTestId("side-chat-input");

@@ -1665,9 +1665,12 @@ shrinks it back on close. It moves left or caps at the screen edge, leaves
 maximized and full-screen windows alone (closing there shrinks once restored),
 and does not apply to the grid's shared panel. Covered by
 `web/electron/e2e/desktop_right_sidebar_widens_window.e2e.js`.
-While a side chat works, typing a follow-up turns Interrupt into Send, which
-queues or steers it as the main composer does; Escape still interrupts. Its queue
-strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or
+While a side chat's own turn runs, typing a follow-up turns Interrupt into Send,
+which queues or steers it as the main composer does; Escape still interrupts.
+After that turn ends with only sub-agents or workers it started still running, a
+generic side chat keeps its working indicator but shows Send, and Escape does not
+interrupt, including after a reload; a native Codex side chat still shows
+Interrupt. Its queue strip offers edit, steer, reorder and delete. Mod+Enter steers them all, or
 queues the draft when Always steer is on.
 Closing the side chat discards the follow-ups queued on that device. Other
 devices keep their tabs and queued work. Closing still stops the chat's running

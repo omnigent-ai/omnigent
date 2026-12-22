@@ -306,12 +306,14 @@ describe("CanvasPage", () => {
     ).toEqual(["Main", "🔥Alpha", "Legacy"]);
     expect(screen.getByTestId("flow-node-conv_loose")).toBeInTheDocument();
     expect(screen.queryByTestId("flow-node-conv_alpha")).toBeNull();
+    expect(document.title).toBe("Canvas");
 
     fireEvent.click(within(tabs).getByRole("tab", { name: "Alpha" }));
     expect(within(tabs).getByRole("tab", { name: "Alpha" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
+    expect(document.title).toBe("Alpha · Canvas");
     expect(screen.getByTestId("flow-node-conv_alpha")).toBeInTheDocument();
     expect(screen.queryByTestId("flow-node-conv_loose")).toBeNull();
     expect(screen.getByText("1 session")).toBeInTheDocument();
@@ -431,6 +433,8 @@ describe("CanvasPage", () => {
     render(pageTree("/canvas"));
     fireEvent.click(screen.getByTestId("flow-node-first"));
     expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "true");
+    // The open conversation titles the tab, so the canvas beside it leaves it.
+    expect(document.title).toBe("Omnigent");
     const onNodesChange = flowProps.current!.onNodesChange as (changes: unknown[]) => void;
     act(() => onNodesChange([{ id: "first", type: "select", selected: false }]));
     expect(screen.getByTestId("flow-node-first")).toHaveAttribute("data-selected", "true");
@@ -439,6 +443,7 @@ describe("CanvasPage", () => {
     expect(screen.getByTestId("flow-node-second")).toHaveAttribute("data-selected", "true");
     fireEvent.click(screen.getByRole("button", { name: "Close session" }));
     expect(screen.getByTestId("flow-node-second")).toHaveAttribute("data-selected", "false");
+    expect(document.title).toBe("Canvas");
   });
 
   it("restores the project and selected card through browser Back and Forward", () => {

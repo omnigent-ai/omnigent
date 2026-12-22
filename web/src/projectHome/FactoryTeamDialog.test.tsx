@@ -543,6 +543,42 @@ describe("a role's session settings", () => {
     ]);
   });
 
+  it("waits for the server's role modes before it refuses a Pi role or offers it a mode", async () => {
+    let answerCatalog: () => void = () => {};
+    const catalog = new Promise<Reply>((resolve) => {
+      answerCatalog = () =>
+        resolve([200, { object: "list", data: [], factory_role_modes: { "pi-native": "ask" } }]);
+    });
+    serve({
+      owned: true,
+      projectConfig: { agent_id: "ag_pi" },
+      override: (_, path) =>
+        path === "/v1/agents"
+          ? [
+              200,
+              { data: [...AGENTS, { id: "ag_pi", name: "pi-native-ui", harness: "pi-native" }] },
+            ]
+          : path === "/v1/harnesses"
+            ? catalog
+            : undefined,
+    });
+    const settings = renderSettings(null, {});
+    // Project default shows Pi's icon once the project and its agents have loaded.
+    const agent = within(settings).getByRole("combobox", { name: "Agent" });
+    await waitFor(() => expect(agent.querySelector('[data-harness-icon="pi"]')).not.toBeNull());
+    expect(within(settings).getByRole("status")).toHaveTextContent(
+      "Loading session defaults and agents…",
+    );
+    expect(within(settings).queryByRole("alert")).toBeNull();
+
+    await act(async () => answerCatalog());
+    expect(await optionsOf(settings, "Permission mode")).toEqual([
+      "Project / agent default",
+      "Ask before Pi’s changes",
+    ]);
+    expect(within(settings).queryByRole("alert")).toBeNull();
+  });
+
   it.each(["modern", "legacy", "redacted"])(
     "keeps owner settings unchanged on a Manager save (response: %s)",
     async (representation) => {
