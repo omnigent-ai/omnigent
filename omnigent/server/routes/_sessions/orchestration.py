@@ -843,6 +843,27 @@ class _JoinedHarnessElicitation:
     verdict: ElicitationResult | None
 
 
+def _open_parked_harness_elicitation(
+    session_id: str, elicitation_id: str
+) -> _ParkedHarnessElicitation | None:
+    """
+    Return the prompt *session_id* has parked under *elicitation_id* while its wait is open.
+
+    :param session_id: Session that parked the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The prompt's id, e.g. ``"elicit_evaluate_0f3a..."``.
+    :returns: The parked state, or ``None`` when no open prompt matches.
+    """
+    parked = _harness_parked_elicitations.get(elicitation_id)
+    if (
+        parked is None
+        or parked.ended.is_set()
+        or parked.session_id != session_id
+        or _harness_elicitation_owners.get(elicitation_id) != session_id
+    ):
+        return None
+    return parked
+
+
 async def _join_parked_harness_elicitation(
     request: Request,
     *,
@@ -869,13 +890,9 @@ async def _join_parked_harness_elicitation(
     """
     if params.target_session_id is not None:
         params = params.model_copy(update={"target_session_id": None})
-    parked = _harness_parked_elicitations.get(elicitation_id)
-    if (
-        parked is None
-        or parked.ended.is_set()
-        or parked.session_id != session_id
-        or _harness_elicitation_owners.get(elicitation_id) != session_id
-        or parked.request_fingerprint != _harness_elicitation_request_fingerprint(params)
+    parked = _open_parked_harness_elicitation(session_id, elicitation_id)
+    if parked is None or parked.request_fingerprint != _harness_elicitation_request_fingerprint(
+        params
     ):
         return None
     parked.joined_retries += 1

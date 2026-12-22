@@ -111,6 +111,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _join_parked_harness_elicitation,
     _native_ask_content_preview,
     _native_ask_elicitation_params,
+    _open_parked_harness_elicitation,
     _publish_and_wait_for_harness_elicitation,
     _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
@@ -1520,12 +1521,17 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
-                # Encoded once: the join and the gate show the same event.
-                content_preview = _native_ask_content_preview(data)
-                if hook_elicitation_id is not None:
+                # Built here only for a retry whose card is up, then reused by the gate.
+                content_preview: str | None = None
+                if (
+                    hook_elicitation_id is not None
+                    and _open_parked_harness_elicitation(session_id, hook_elicitation_id)
+                    is not None
+                ):
                     # A retry of a call whose card is still up waits on that
                     # card. Queuing on the lock behind its own first attempt
                     # would show the card again once the first is answered.
+                    content_preview = _native_ask_content_preview(data)
                     joined = await _join_parked_harness_elicitation(
                         request,
                         session_id=session_id,

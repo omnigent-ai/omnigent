@@ -1295,13 +1295,24 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
 ) -> None:
     """
     One Approve answers a call whose retry joined the card, and the approval's
-    label writes land once.
+    label writes land once. Each attempt encodes the card's preview once.
 
     The first attempt stays a zombie here: a proxy can hold its backend
     connection open, so the server never sees it leave.
     """
     from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_hooks
 
+    previews: list[str] = []
+    content_preview = orchestration._native_ask_content_preview
+
+    def _count_previews(data: dict[str, Any] | str) -> str:
+        previews.append(content_preview(data))
+        return previews[-1]
+
+    for module in (orchestration, routes_hooks):
+        monkeypatch.setattr(module, "_native_ask_content_preview", _count_previews)
     label_writes: list[dict[str, Any]] = []
     apply_label_writes = PolicyEngine.apply_label_writes
 
@@ -1330,6 +1341,7 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     assert stored.labels.get(_APPROVED_BASH_LABEL) == "1"
     assert (await asyncio.wait_for(first, timeout=5.0)).json() == {"result": "POLICY_ACTION_ALLOW"}
     assert label_writes == [{_APPROVED_BASH_LABEL: "1"}]
+    assert len(previews) == 2
     assert _posted_types(capturing, "cost_approval_popup") == 1
     assert _posted_types(capturing, "interrupt") == 0
 
