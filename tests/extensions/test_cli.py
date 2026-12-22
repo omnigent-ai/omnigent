@@ -17,7 +17,7 @@ from omnigent.extensions import (
     ExtensionPluginState,
     check_extension_project,
 )
-from omnigent.extensions.assets import ResolvedBundle
+from omnigent.extensions.assets import ExtensionAssetError, ResolvedBundle
 
 
 def _manifest() -> ExtensionManifest:
@@ -189,7 +189,9 @@ def forget_modules():
         del sys.modules[name]
 
 
-def test_extensions_check_accepts_reference_extension_source_tree() -> None:
+def test_extensions_check_accepts_reference_extension_source_tree(forget_modules) -> None:
+    forget_modules("omnigent_hello_extension")
+
     result = CliRunner().invoke(cli, ["extensions", "check", str(_HELLO_PAGE)])
 
     assert result.exit_code == 0, result.output
@@ -220,7 +222,7 @@ def test_extensions_check_reports_manifest_project_mismatch(forget_modules, tmp_
         ("acme_check_extras", "acme_check_extras.plugin:get_manifest [extra]"),
     ],
 )
-def test_extensions_check_loads_targets_as_the_server_does(
+def test_check_extension_project_loads_targets_as_the_server_does(
     forget_modules, tmp_path, package: str, target: str
 ) -> None:
     forget_modules(package)
@@ -231,10 +233,10 @@ def test_extensions_check_loads_targets_as_the_server_does(
         {"check": target},
     )
 
-    result = CliRunner().invoke(cli, ["extensions", "check", str(project)])
+    [result] = check_extension_project(project)
 
-    assert result.exit_code == 0, result.output
-    assert "ok acme.check 1.0.0: browser bundle not declared" in result.output
+    assert result.error is None
+    assert result.manifest is not None and result.manifest.id == "acme.check"
 
 
 def test_extensions_check_rejects_exiting_factory_and_checks_the_rest(
@@ -306,11 +308,17 @@ def test_check_extension_project_rejects_a_module_imported_from_elsewhere(
     forget_modules, monkeypatch, tmp_path
 ) -> None:
     forget_modules("acme_check_collide")
+    counting_factory = (
+        "\nCALLS = []\n_build = get_manifest\n\n"
+        "def get_manifest(version='1.0.0'):\n"
+        "    CALLS.append(version)\n"
+        "    return _build(version)\n"
+    )
     other = _write_extension_project(
-        tmp_path / "other", "acme_check_collide", _manifest_source(), {"check": "x:y"}
+        tmp_path / "other", "acme_check_collide", _manifest_source() + counting_factory, {}
     )
     monkeypatch.syspath_prepend(str(other / "src"))
-    importlib.import_module("acme_check_collide.plugin")
+    foreign = importlib.import_module("acme_check_collide.plugin")
     project = _write_extension_project(
         tmp_path / "project",
         "acme_check_collide",
@@ -323,3 +331,24 @@ def test_check_extension_project_rejects_a_module_imported_from_elsewhere(
     assert result.error is not None
     assert "acme_check_collide.plugin was already imported from" in result.error
     assert str(other.resolve()) in result.error
+    assert foreign.CALLS == []
+
+
+@pytest.mark.parametrize(
+    ("pyproject", "key"),
+    [
+        ('project = "x"\n', "`project`"),
+        ('[project]\nname = "x"\nentry-points = "x"\n', "`project.entry-points`"),
+        (
+            '[project]\nname = "x"\n\n[project.entry-points]\n"omnigent.extensions" = "x"\n',
+            "`project.entry-points.omnigent.extensions`",
+        ),
+    ],
+)
+def test_check_extension_project_rejects_non_table_metadata(
+    tmp_path, pyproject: str, key: str
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+
+    with pytest.raises(ExtensionAssetError, match=f"{key} in pyproject.toml must be a table"):
+        check_extension_project(tmp_path)

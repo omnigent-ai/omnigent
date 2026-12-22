@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
 import logging
 import sys
@@ -86,8 +87,15 @@ def _project_entry_points(project_root: Path) -> dict[str, str]:
         project = tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ExtensionAssetError(f"could not read pyproject.toml: {exc}") from exc
-    declared = project.get("project", {}).get("entry-points", {}).get(ENTRY_POINT_GROUP, {})
-    if not isinstance(declared, dict) or not declared:
+    declared: dict[str, object] = project
+    keys: list[str] = []
+    for key in ("project", "entry-points", ENTRY_POINT_GROUP):
+        keys.append(key)
+        table = declared.get(key, {})
+        if not isinstance(table, dict):
+            raise ExtensionAssetError(f"`{'.'.join(keys)}` in pyproject.toml must be a table")
+        declared = table
+    if not declared:
         raise ExtensionAssetError(f"pyproject.toml declares no {ENTRY_POINT_GROUP!r} entry points")
     return {str(name): str(target) for name, target in declared.items()}
 
@@ -107,12 +115,17 @@ def _check_project_entry_point(
     source_root = _import_source_root(project_root, package)
     sys.path.insert(0, str(source_root))
     try:
+        module = importlib.import_module(entry_point.module)
+        # A same-named module imported earlier from elsewhere is reused by the import;
+        # reject it before its factory runs.
+        module_file = Path(module.__file__ or "").resolve()
+        if not module_file.is_relative_to(source_root.resolve()):
+            raise ExtensionAssetError(
+                f"{entry_point.module} was already imported from {module_file}"
+            )
         manifest = load_entry_point_manifest(entry_point)
     finally:
         sys.path.remove(str(source_root))
-    module_file = Path(sys.modules[entry_point.module].__file__ or "").resolve()
-    if not module_file.is_relative_to(source_root.resolve()):
-        raise ExtensionAssetError(f"{entry_point.module} was already imported from {module_file}")
     package_root = source_root / package
     # The server serves bundles only from a regular package (see ``assets._resource_root``).
     if manifest.entrypoints.browser is not None and not (package_root / "__init__.py").is_file():
