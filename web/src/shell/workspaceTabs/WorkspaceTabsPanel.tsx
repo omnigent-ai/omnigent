@@ -2084,7 +2084,8 @@ function WorkspaceTabsPanelImpl({
                 </>
               ) : null}
               {fullScreenButton}
-              {onHide && !spaceTabs.fullScreen && (
+              {/* A full screen space leaves closing to the header's toggle, which the tool strip hides. */}
+              {onHide && (!spaceTabs.fullScreen || toolStripHost) && (
                 // A narrow strip leaves its room to "+"; the header's toggle still closes the panel.
                 // Under the tool strip the header has no toggle, so the X stays.
                 <WorkspacePanelCloseButton
