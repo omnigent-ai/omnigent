@@ -31,6 +31,7 @@ from fastapi.responses import Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
@@ -120,6 +121,7 @@ from omnigent.policies.types import (
     EvaluationContext,
     PolicyResult,
 )
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
@@ -143,6 +145,7 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.conversation_events import ConversationEventAccumulator
 from omnigent.runtime.policies.approval import (
     build_elicitation_request_event,
     resolve_ask_timeout,
@@ -241,6 +244,7 @@ from omnigent.server.routes._session_create_validation import (
 # ``__all__`` and the facade's explicit re-exports, preserving its real runtime
 # bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
+    _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
@@ -474,6 +478,7 @@ from omnigent.server.schemas import (
     ErrorDetail,
     NativeModelOption,
     NativeUsageBaseline,
+    SandboxStatus,
     SessionCreateInput,
     SessionCreateMetadata,
     SessionEventInput,
@@ -503,6 +508,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
     awaits_saved_echo,
+    failed_managed_launch_reason,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -1410,6 +1416,9 @@ _VIEWER_FILTERED_LABEL_PREFIXES = (
     f"{PINNED_LABEL_KEY}.",
     f"{MUTED_LABEL_KEY}.",
     f"{MANAGED_REPO_LABEL_KEY}.",
+    # The Chrome browser's server-owned labels: the owner's desktop binding (read
+    # through its own owner-only route) and provenance, which no client reads.
+    SERVER_OWNED_LABEL_PREFIX,
 )
 
 
@@ -1945,6 +1954,14 @@ def _build_session_response(
         _blocked_on_for(conv.id, conv.blocked_on),
     )
     waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
+    sandbox_status = _session_sandbox_status_cache.get(conv.id)
+    if (failure_reason := failed_managed_launch_reason(conv)) is not None:
+        sandbox_status = SandboxStatus(
+            stage="failed",
+            error=failure_reason
+            or "The managed sandbox failed to launch; choose a sandbox to try again.",
+            provider=sandbox_status.provider if sandbox_status is not None else None,
+        )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -2031,8 +2048,8 @@ def _build_session_response(
         # after the non-blocking managed create) sees the provisioning
         # indicator. None for sessions without a managed launch and
         # once the launch succeeds; a failed launch is retained with
-        # its reason. Populated by _publish_sandbox_status.
-        sandbox_status=_session_sandbox_status_cache.get(conv.id),
+        # its reason, including after a restart from the durable startup labels.
+        sandbox_status=sandbox_status,
         # Replay harness MCP-server startup state (codex-native) so a
         # client opening the session mid-startup sees the startup band.
         mcp_startup=_session_mcp_startup_cache.get(conv.id),
@@ -5850,6 +5867,8 @@ async def _wait_for_host_bound_runner_client(
 
 
 _ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
+# The session-row labels a sandbox wake reads: its requested host and recorded repositories.
+WAKE_LABEL_KEYS = (REQUESTED_HOST_ID_LABEL_KEY, MANAGED_REPO_LABEL_KEY, *_ROLE_REPO_KEYS)
 
 
 def _stopped_role_sandbox(
@@ -6738,7 +6757,9 @@ async def _maybe_relaunch_managed_sandbox(
             )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_settled_managed_launch(launch, timeout_s=launch_wait_s)
+        await _await_settled_managed_launch(
+            launch, conv, conversation_store, timeout_s=launch_wait_s
+        )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -7057,7 +7078,10 @@ async def ensure_runner_connected(
     * host online, pinned runner still booting → wait the connect grace
       (``_HOST_BOUND_RUNNER_CONNECT_GRACE_S``, racing a ``host.runner_status``
       query) before treating it as dead, so a booting runner isn't orphaned
-      by an eager relaunch;
+      by an eager relaunch. While the host still reports it ``alive``, keep
+      waiting up to the acknowledged-relaunch budget (the same total as
+      message dispatch); a dead/unknown status or an exit report ends the
+      wait early;
     * host online, runner truly dead → ``_launch_runner_on_host`` + connect wait;
     * host tunnel gone but managed/resumable → ``_maybe_relaunch_managed_sandbox``
       / ``_maybe_wake_stale_resumable_managed_sandbox``.
@@ -7155,6 +7179,10 @@ async def ensure_runner_connected(
                     host_conn=host_conn,
                     host_registry=host_registry,
                     conversation_store=conversation_store,
+                    alive_timeout_s=(
+                        _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+                        * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
+                    ),
                 )
                 if runner_client is not None:
                     return runner_client, await _reread()
@@ -8692,6 +8720,7 @@ async def _forward_native_terminal_message(
     factory_capped_input: bool = False,
     name_sender: bool = False,
     sender: str | None = None,
+    user_authored: bool = False,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8720,6 +8749,7 @@ async def _forward_native_terminal_message(
     :param native_shell_authorized: Owner authorization for this shell delivery.
     :param name_sender: Add the sender beside the typed text, for Claude Code only.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
+    :param user_authored: Trusted dispatch provenance, independent of the stored sender.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8732,6 +8762,7 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    event["user_authored"] = user_authored
     if factory_capped_input:
         event["factory_capped_input"] = True
     if name_sender and isinstance(event.get("content"), list):
@@ -9375,13 +9406,33 @@ def _runner_reject_detail(response: httpx.Response) -> str:
 
 
 async def _record_turn_actor(
-    conversation_store: ConversationStore, session_id: str, created_by: str | None
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    created_by: str | None,
+    *,
+    user_authored: bool,
+    factory_live: bool | None = None,
+    factory: FactoryRuntime | None = None,
 ) -> None:
-    """Record the trusted author before forwarding; system inputs leave it alone."""
-    if created_by is not None:
-        await asyncio.to_thread(
-            conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
+    """Preserve a live Factory turn's actor across non-person inputs."""
+    if created_by is None:
+        return
+    if (
+        not user_authored
+        and _session_status_cache.get(conv.id, conv.live_status) in _MID_TURN_STATUSES
+        and conv.project_id is not None
+        and factory is not None
+        and factory.may_be_enabled()
+        and (
+            factory_live
+            if factory_live is not None
+            else await asyncio.to_thread(factory.session_events_open, conv.project_id)
         )
+    ):
+        return
+    await asyncio.to_thread(
+        conversation_store.set_labels, conv.id, {_TURN_ACTOR_LABEL: created_by}
+    )
 
 
 async def _forward_event_to_runner(
@@ -9399,6 +9450,10 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    *,
+    user_authored: bool,
+    factory: FactoryRuntime | None,
+    factory_live: bool | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9560,18 +9615,16 @@ async def _forward_event_to_runner(
         caller_user_id = RESERVED_USER_LOCAL
     if caller_user_id is not None:
         runner_body["caller_user_id"] = caller_user_id
-    # Persist the turn-initiating actor so /policies/evaluate and MCP
-    # tools/call can read it back on any server replica.  Skip system-driven
-    # forwards (sub-agent results, parent-wake carry created_by=None) — they
-    # must not stomp the in-flight turn's actor.
-    # Known gap: a queued message from user B can overwrite this label while
-    # user A's turn is still executing tool calls on a shared session.  The
-    # runner's _active_turns guard prevents two turns from running on the same
-    # session concurrently, but the label is written at server-forward time
-    # (before the runner queues the message), not at runner-turn-start time.
-    # For the common case (sequential users or single-user sessions) this is
-    # correct; strictly concurrent shared-session use is an accepted gap.
-    await _record_turn_actor(conversation_store, session_id, created_by)
+    # Queued person inputs can still change the fallback label before acceptance;
+    # verified opener proof takes precedence over it while the previous turn runs.
+    await _record_turn_actor(
+        conversation_store,
+        conv,
+        created_by,
+        user_authored=user_authored,
+        factory=factory,
+        factory_live=factory_live,
+    )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -10241,15 +10294,17 @@ def _list_status_with_starting(
     return status
 
 
-async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
+async def _dispatch_session_event_to_runner(
+    *args: Any, factory: FactoryRuntime | None, **kwargs: Any
+) -> Any:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
 
     session_id = kwargs.get("session_id", args[0] if args else None)
     if not isinstance(session_id, str):
-        return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
+        return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
     with _mark_dispatch_in_flight(session_id):
-        return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
+        return await _facade._dispatch_session_event_to_runner(*args, factory=factory, **kwargs)
 
 
 def _codex_side_chat_thread_id(conv: Conversation) -> str | None:
@@ -10364,8 +10419,11 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
-    factory: FactoryRuntime | None = None,
+    factory: FactoryRuntime | None,
     sender_context: bool = False,
+    user_authored: bool = False,
+    factory_live: bool | None = None,
+    factory_project: Project | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10428,6 +10486,8 @@ async def _dispatch_session_event_to_runner_impl(
         to the item when the forwarder mirrors it back (see
         :func:`_persist_external_conversation_item`).
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param user_authored: Trusted person-input provenance from the entry point;
+        an attributed agent or automatic message still leaves this false.
     :param runner_router: Router used to resolve the runner for the
         native-terminal parent-wake forward when a sub-agent fails to
         boot (see :func:`_persist_native_terminal_failure`). ``None``
@@ -10581,6 +10641,11 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+        user_authored = (
+            user_authored
+            and created_by is not None
+            and (startup_input is None or startup_input.user_authored)
+        )
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10727,16 +10792,32 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
-            # Native delivery bypasses the ordinary forwarder's actor recording.
+            # A non-person input changes the actor only when no turn is live.
             # Recheck Factory live before adding its per-input label write.
             if (
                 created_by is not None
                 and factory is not None
                 and conv.project_id is not None
                 and factory.may_be_enabled()
-                and await asyncio.to_thread(factory.session_events_open, conv.project_id)
+                and factory_live is not False
+                and (
+                    factory_project is not None
+                    or (
+                        factory_project := await asyncio.to_thread(
+                            factory.session_events_project, conv.project_id
+                        )
+                    )
+                    is not None
+                )
             ):
-                await _record_turn_actor(conversation_store, session_id, created_by)
+                await _record_turn_actor(
+                    conversation_store,
+                    conv,
+                    created_by,
+                    user_authored=user_authored,
+                    factory_live=True,
+                    factory=factory,
+                )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
@@ -10755,6 +10836,7 @@ async def _dispatch_session_event_to_runner_impl(
                 agent_revision=agent_revision,
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
+                user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
@@ -10852,6 +10934,9 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        user_authored=user_authored and (startup_input is None or startup_input.user_authored),
+        factory=factory,
+        factory_live=factory_live,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -11787,24 +11872,14 @@ async def _relay_runner_stream_once(
         ``session.heartbeat``. The supervisor uses it for one recovery row;
         it is synchronous and does not create a helper task.
     """
-    text_acc: list[str] = []
-    current_response_id: str | None = None
+    conversation_events = ConversationEventAccumulator()
     turn_last_item_id: str | None = None
     pending_subagent_return_id: str | None = None
     pending_subagent_return_status = "completed"
-    # Model/agent label from the turn header, stamped on text segments
-    # flushed at tool-call boundaries (the boundary event carries no model).
-    current_model: str | None = None
     failure_agent_name: str | None = None
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
-    # Map tool call_id → response_id so a function_call_output that
-    # arrives after a new response.in_progress (different response_id)
-    # still pairs with its matching function_call. Without this, the
-    # web UI's block stream clears its pending-tool state on the
-    # response_id transition and the tool card spinner never resolves.
-    tool_call_response_ids: dict[str, str] = {}
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -11961,14 +12036,14 @@ async def _relay_runner_stream_once(
 
                     if evt_type == "session.created":
                         child_id = event.get("child_session_id")
-                        if isinstance(child_id, str) and child_id:
+                        if "child" in conversation_events.text_boundaries(event):
                             turn_last_item_id = (
                                 await _flush_relay_text(
                                     conversation_store,
                                     session_id,
-                                    text_acc,
-                                    current_response_id,
-                                    current_model,
+                                    conversation_events.text,
+                                    conversation_events.response_id,
+                                    conversation_events.model_id,
                                 )
                             ) or turn_last_item_id
                             await record_subagent_activity(
@@ -11976,7 +12051,7 @@ async def _relay_runner_stream_once(
                             )
 
                     # Stopped turn: drop its trailing response.* output (no
-                    # forward, no persist) but keep text_acc — the pre-stop
+                    # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
                     if session_id in _interrupt_fenced_sessions:
                         if evt_type == "session.status" and event.get("status") == "running":
@@ -12133,7 +12208,7 @@ async def _relay_runner_stream_once(
                                 ),
                             )
                         if status == "running":
-                            text_acc.clear()
+                            conversation_events.observe(event)
                             # A new turn invalidates any deny marker a prior
                             # turn left un-consumed (e.g. its terminal event
                             # never reached the relay across a reconnect).
@@ -12154,6 +12229,10 @@ async def _relay_runner_stream_once(
                         )
                         continue
 
+                    # A new response id starts a new turn's last-item tracking.
+                    _prior_response_id = conversation_events.response_id
+                    conversation_events.observe(event)
+
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
@@ -12162,9 +12241,8 @@ async def _relay_runner_stream_once(
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
                         if isinstance(_rid, str) and _rid:
-                            if current_response_id != _rid:
+                            if _prior_response_id != _rid:
                                 turn_last_item_id = None
-                            current_response_id = _rid
                             # Keep the turn identity across transport retries until final status.
                             _session_active_response_cache[session_id] = _rid
                             opener = _session_response_opener_cache.get(session_id)
@@ -12185,62 +12263,16 @@ async def _relay_runner_stream_once(
                                 _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
-                        if isinstance(_model, str) and _model:
-                            current_model = _model
-
-                    # Accumulate response-scoped (scaffold) text deltas for
-                    # persistence. Native message-scoped deltas (with a
-                    # message_id) persist via their own output_item.done(message),
-                    # so buffering them here would double-persist. Guard on
-                    # non-empty str (like inflight_text.record_publish) so a
-                    # malformed delta can't break the later "".join(text_acc).
-                    if evt_type == "response.output_text.delta" and not event.get("message_id"):
-                        _delta = event.get("delta")
-                        if isinstance(_delta, str) and _delta:
-                            text_acc.append(_delta)
-
-                    # Track tool call_id → response_id so a
-                    # function_call_output that arrives under a later
-                    # response still pairs with its call.  Done
-                    # before _extract_persistent_item_from_sse because
-                    # the parse may fail (serialization alias mismatch)
-                    # while the mapping is still needed for the live
-                    # event patch below.
-                    _raw_item = event.get("item")
-                    _item = _raw_item if isinstance(_raw_item, dict) else {}
-                    _item_type = _item.get("type")
-                    _item_call_id = _item.get("call_id")
-                    _persist_rid: str | None
-                    if (
-                        _item_type == "function_call"
-                        and _item.get("status") == "completed"
-                        and isinstance(_item_call_id, str)
-                        and current_response_id is not None
-                    ):
-                        tool_call_response_ids[_item_call_id] = current_response_id
-
-                    # For function_call_output, use the response_id
-                    # of the matching function_call so the web UI
-                    # pairs them in the same bubble even when a new
-                    # response.in_progress has already overwritten
-                    # current_response_id.
-                    if (
-                        _item_type == "function_call_output"
-                        and isinstance(_item_call_id, str)
-                        and _item_call_id in tool_call_response_ids
-                    ):
-                        _persist_rid = tool_call_response_ids[_item_call_id]
-                    else:
-                        _persist_rid = current_response_id
+                    # A late tool output keeps the response id of its own call.
+                    _persist_rid = conversation_events.item_response_id(event)
 
                     # Flush buffered narration as its own message BEFORE the
                     # function_call it preceded, so the transcript interleaves
                     # [text, tool, text, tool] instead of pooling a turn's text
                     # after its tool calls (tools-above-text + run-on on reload).
                     if (
-                        _item_type == "function_call"
-                        and _item.get("status") == "completed"
-                        and text_acc
+                        "tool" in conversation_events.text_boundaries(event)
+                        and conversation_events.text
                     ):
                         # A deny recorded by a mid-turn LLM_RESPONSE evaluation
                         # (harnesses that gate per LLM call) marks this segment
@@ -12251,9 +12283,9 @@ async def _relay_runner_stream_once(
                             await _flush_relay_text(
                                 conversation_store,
                                 session_id,
-                                text_acc,
-                                current_response_id,
-                                current_model,
+                                conversation_events.text,
+                                conversation_events.response_id,
+                                conversation_events.model_id,
                                 deny_reason=_boundary_deny,
                                 # Gate each segment as it becomes durable: without
                                 # this a RESPONSE-phase policy is bypassed whenever
@@ -12265,9 +12297,9 @@ async def _relay_runner_stream_once(
                                 turn_final=False,
                             )
                         ) or turn_last_item_id
-                        # A failed append leaves text_acc for retry — re-arm
+                        # A failed append leaves the buffered text for retry — re-arm
                         # the marker so the retry persists the sentinel.
-                        if _boundary_deny is not None and text_acc:
+                        if _boundary_deny is not None and conversation_events.text:
                             _llm_response_denied_turns[session_id] = _boundary_deny
 
                     conv_item = _extract_persistent_item_from_sse(
@@ -12288,19 +12320,11 @@ async def _relay_runner_stream_once(
                     # cancel must survive reload too, ordered BEFORE the error
                     # item below and before the publish pops the in-flight
                     # replay entry (flush → publish keeps reload == live).
-                    # NB: fenced deltas never reached text_acc (the fence's
+                    # NB: fenced deltas never reached the buffered text (the fence's
                     # continue precedes accumulation), so a post-Stop flush
                     # carries pre-stop narration only.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
-                        _resp_obj = event.get("response")
-                        _resp_model = (
-                            _resp_obj.get("model") if isinstance(_resp_obj, dict) else None
-                        )
-                        _final_model = (
-                            _resp_model
-                            if isinstance(_resp_model, str) and _resp_model
-                            else current_model
-                        )
+                        _final_model = conversation_events.final_model(event)
                         # An LLM_RESPONSE DENY recorded by the policy-evaluate
                         # route means this buffered text is the denied content;
                         # the flush persists the deny sentinel instead. Popped
@@ -12319,8 +12343,8 @@ async def _relay_runner_stream_once(
                             await _flush_relay_text(
                                 conversation_store,
                                 session_id,
-                                text_acc,
-                                current_response_id,
+                                conversation_events.text,
+                                conversation_events.response_id,
                                 _final_model,
                                 deny_reason=_deny_reason,
                                 # Gate any remaining text before persistence.
@@ -12329,12 +12353,12 @@ async def _relay_runner_stream_once(
                                 turn_final=evt_type == "response.completed",
                             )
                         ) or turn_last_item_id
-                        # A failed append leaves text_acc intact for a retry
+                        # A failed append leaves the buffered text intact for a retry
                         # at a later flush — re-arm the marker so the retry
                         # still persists the sentinel, not the denied text.
-                        if _deny_reason is not None and text_acc:
+                        if _deny_reason is not None and conversation_events.text:
                             _llm_response_denied_turns[session_id] = _deny_reason
-                        pending_subagent_return_id = current_response_id
+                        pending_subagent_return_id = conversation_events.response_id
                         pending_subagent_return_status = {
                             "response.failed": "failed",
                             "response.cancelled": "cancelled",
@@ -12347,7 +12371,7 @@ async def _relay_runner_stream_once(
                         await _settle_undelivered_native_input(
                             conversation_store,
                             session_id,
-                            current_response_id,
+                            conversation_events.response_id,
                             event.get("input_stable_id"),
                             reason_code=_native_input_reason_code(event),
                             pending_id=event.get("pending_id"),
@@ -12355,7 +12379,7 @@ async def _relay_runner_stream_once(
                         )
                     error_item = _error_item_from_sse(
                         event,
-                        response_id=current_response_id,
+                        response_id=conversation_events.response_id,
                     )
                     if error_item is not None:
                         await _relay_persist_error_once(
@@ -12492,7 +12516,9 @@ async def _relay_runner_stream_once(
                         _turn_in = _resp_usage.get("input_tokens")
                         _turn_out = _resp_usage.get("output_tokens")
                         _turn_cost = _resp_usage.get("cost_usd")
-                        _turn_model: str | None = _resp_usage.get("model") or current_model or None
+                        _turn_model: str | None = (
+                            _resp_usage.get("model") or conversation_events.model_id or None
+                        )
                         _tel_emit(
                             _TelTurnEndEvent(
                                 installation_id=_get_installation_id(),
@@ -12614,7 +12640,7 @@ async def _relay_runner_stream_once(
                     failed_response = event.get("response")
                     if (
                         evt_type == "response.failed"
-                        and current_response_id is None
+                        and conversation_events.response_id is None
                         and not (isinstance(failed_response, dict) and failed_response.get("id"))
                         and _failed_event_undelivered(event)
                     ):
@@ -12626,10 +12652,10 @@ async def _relay_runner_stream_once(
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         opener = _session_response_opener_cache.get(session_id)
                         if opener is not None and opener[0] == (
-                            turn_response_id or current_response_id
+                            turn_response_id or conversation_events.response_id
                         ):
                             _session_response_opener_cache.pop(session_id, None)
-                        current_response_id = None
+                        conversation_events.response_id = None
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps
@@ -12642,12 +12668,17 @@ async def _relay_runner_stream_once(
                         and event["item"].get("type") == "function_call_output"
                     ):
                         _live_cid = event["item"].get("call_id")
-                        if isinstance(_live_cid, str) and _live_cid in tool_call_response_ids:
+                        if (
+                            isinstance(_live_cid, str)
+                            and _live_cid in conversation_events.tool_response_ids
+                        ):
                             event = {
                                 **event,
                                 "item": {
                                     **event["item"],
-                                    "response_id": tool_call_response_ids[_live_cid],
+                                    "response_id": conversation_events.tool_response_ids[
+                                        _live_cid
+                                    ],
                                 },
                             }
                     if evt_type == "response.elicitation_request":
@@ -13402,6 +13433,7 @@ async def _wake_parent_for_blocked_child(
             agent_revision=mcp_selection_revision(parent_agent.bundle_location, parent_conv.labels)
             if parent_agent is not None
             else None,
+            factory=None,
         )
     except (httpx.HTTPError, OmnigentError):
         _logger.warning(
@@ -14692,7 +14724,10 @@ async def _create_session_from_existing_agent(
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
+    from omnigent.server.routes._mac_chrome_input import stamp_provenance_tracking
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
+
+    stamp_provenance_tracking(request, body.labels, parent_session_id=body.parent_session_id)
 
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
 
@@ -15559,6 +15594,44 @@ async def _create_session_from_existing_agent(
         ]
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+    from omnigent.server.routes._mac_chrome_input import (
+        foreign_child_labels,
+        launched_session_labels,
+        tree_tracked,
+    )
+
+    # Marks follow the new session's tree's stamp, not this request's ``chrome_browser``:
+    # its parent's tree, or the stamp its own creation labels carry.
+    if (created_by is not None or _parent_for_routing is not None) and (
+        await asyncio.to_thread(tree_tracked, _parent_for_routing, conversation_store)
+        if _parent_for_routing is not None
+        else PROVENANCE_TRACKED_LABEL_KEY in initial_labels
+    ):
+        # A session launched by an agent others can steer is reached by them too, and a
+        # child's input reaches its parents, so a foreign child marks its tree.
+        foreign = (
+            await launched_session_labels(
+                created_by,
+                user_id,
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                source_reads=getattr(request.state, "orchestration_source_reads", None),
+            )
+            if created_by is not None
+            else {}
+        )
+        if _parent_for_routing is not None:
+            foreign = await foreign_child_labels(
+                _parent_for_routing,
+                user_id,
+                foreign,
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+        initial_labels.update(foreign)
     if launched_by_scheduled_task_id is not None:
         initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
     if mute_launched_session:
@@ -15930,7 +16003,14 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
-            sender_context = await session_sender_context(request.app, target)
+            factory_project = (
+                await asyncio.to_thread(factory.session_events_project, target.project_id)
+                if factory is not None
+                and target.project_id is not None
+                and factory.may_be_enabled()
+                else None
+            )
+            sender_context = factory_project is not None
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -15950,7 +16030,20 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
+                        user_authored=(
+                            created_by is None
+                            and created_by_session_id is None
+                            and identity_source_session_id is None
+                            and role_session is None
+                            and created_by_scheduled_task_id is None
+                            and launched_by_scheduled_task_id is None
+                            and item.workflow_run_id is None
+                            and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+                            and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        ),
                         sender_context=sender_context,
+                        factory_live=sender_context,
+                        factory_project=factory_project,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(
@@ -16427,6 +16520,102 @@ def _mcp_ok_text_json_response(
     return Response(content=body, media_type="application/json")
 
 
+_TASK_REVIEW_POLICIES = frozenset(
+    {"__ask_on_scheduled_task_change", "__check_scheduled_task_change"}
+)
+
+
+async def _can_guard_task_change(
+    request: Request,
+    tool_name: str,
+    arguments: dict[str, Any],
+    caller: Conversation,
+    user_id: str | None,
+    conversations: ConversationStore,
+) -> bool:
+    """Check eligibility only. The write independently enforces scope and rechecks the target."""
+    from omnigent.server.agent_session_scope import require_automation_scope
+    from omnigent.server.proactive_agent import is_proactive_task
+    from omnigent.server.routes.scheduled_task_permissions import (
+        owns_scheduled_task,
+        scheduled_task_owner_id,
+    )
+    from omnigent.server.scheduled.harness_settings import (
+        owned_project_continuation,
+        owned_task_update_allowed,
+    )
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    owner = scheduled_task_owner_id(user_id)
+    permissions = getattr(request.app.state, "permission_store", None)
+    try:
+        if tool_name == "sys_scheduled_task_create":
+            target = arguments.get("session_id")
+            if (
+                arguments.get("session_mode") != "continue"
+                or not isinstance(target, str)
+                or target == caller.id
+                or "project_name" in arguments
+            ):
+                return False
+            project = arguments.get("project_id")
+            rule = arguments.get("rrule")
+            if (project is not None and not isinstance(project, str)) or (
+                rule is not None and not isinstance(rule, str)
+            ):
+                return False
+            await require_automation_scope(request, target, project, rrule=rule)
+            return await asyncio.to_thread(
+                owned_project_continuation,
+                caller.id,
+                target,
+                loaded_caller=caller,
+                owner=owner,
+                project_id=project,
+                agent_id=arguments.get("agent_id"),
+                conversations=conversations,
+                permissions=permissions,
+            )
+
+        task_id = canonical_scheduled_task_id(arguments.get("scheduled_task_id"))
+        store = getattr(request.app.state, "scheduled_task_store", None)
+        if store is None or task_id is None:
+            return False
+
+        def owned_task():
+            task = store.get(task_id)
+            return (
+                task
+                if task and not is_proactive_task(task) and owns_scheduled_task(task, owner)
+                else None
+            )
+
+        task = await asyncio.to_thread(owned_task)
+        if task is None:
+            return False
+        await require_automation_scope(request, task.session_id, task.project_id, rrule=task.rrule)
+        target = arguments.get("session_id", task.session_id)
+        rule = arguments.get("rrule", task.rrule)
+        if (arguments.get("session_mode") or task.session_mode) == "new":
+            target = None
+        if (target is not None and not isinstance(target, str)) or not isinstance(rule, str):
+            return False
+        if target != task.session_id or rule != task.rrule:
+            await require_automation_scope(request, target, task.project_id, rrule=rule)
+        return await asyncio.to_thread(
+            owned_task_update_allowed,
+            task,
+            arguments,
+            caller.id,
+            loaded_caller=caller,
+            conversations=conversations,
+            permissions=permissions,
+        )
+    except OmnigentError:
+        # Keep policy evaluation and JSON-RPC errors intact for out-of-scope calls.
+        return False
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -16546,6 +16735,48 @@ async def _handle_mcp_tools_call(
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 
+    scheduled_change = namespaced_name in (
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    )
+
+    from omnigent.runner.identity import (
+        GUARDED_TASK_CHANGE_HEADER,
+        GUARDED_TASK_CHANGE_SDK_V1,
+        GUARDED_TASK_CHANGE_V1,
+        ORCHESTRATION_SOURCE_HEADER,
+    )
+    from omnigent.server.mcp_identity import runner_authorized
+
+    # Only the bound runner advertises the private envelope and its active SDK mode.
+    # A replaced or downgraded runner cannot execute an envelope it does not recognize.
+    task_protocol = (
+        request.headers.get(GUARDED_TASK_CHANGE_HEADER)
+        if scheduled_change
+        and request is not None
+        and execute_tool is None
+        and (actor or {}).get("run_as") == credential_user
+        and request.headers.get(ORCHESTRATION_SOURCE_HEADER) == session_id
+        and runner_authorized(request, conv, bound_only=True)
+        else None
+    )
+
+    async def can_guard_change() -> bool:
+        # Only runner dispatch supports the second check at the point of mutation.
+        return (
+            task_protocol in (GUARDED_TASK_CHANGE_V1, GUARDED_TASK_CHANGE_SDK_V1)
+            and request is not None
+            and isinstance(arguments, dict)
+            and await _can_guard_task_change(
+                request,
+                namespaced_name,
+                arguments,
+                conv,
+                credential_user,
+                conversation_store,
+            )
+        )
+
     if is_retry:
         # ── Retry path: user has responded to the elicitation ────────
         # Verify the opaque requestState.
@@ -16608,8 +16839,11 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
+        guarded_change = await can_guard_change()
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16637,6 +16871,16 @@ async def _handle_mcp_tools_call(
         # Recheck after policy evaluation yields: another retry may have consumed it.
         if _pending_policy_ask_writes.pop(elicitation_id_from_state, None) is not pending:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        # A person may have approved a different target or a more permissive mode.
+        # An unrelated policy's approval still needs the locked target check.
+        if scheduled_change and (
+            _TASK_REVIEW_POLICIES.intersection(retry_result.deciding_policies or ())
+        ):
+            if not pending.reviewed_task_change:
+                return _mcp_error_response(
+                    rpc_id, -32000, "The task or its policy changed. Retry for review."
+                )
+            guarded_change = False
         # Approval never overrides transforms required by the current policy.
         if retry_result.data is not None:
             arguments = cast("dict[str, object]", retry_result.data)
@@ -16653,8 +16897,11 @@ async def _handle_mcp_tools_call(
         # Fall through to execution.
     else:
         # ── First call: evaluate TOOL_CALL policy ────────────────────
+        guarded_change = await can_guard_change()
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
+            guarded_task_change=guarded_change,
+            claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
@@ -16696,6 +16943,8 @@ async def _handle_mcp_tools_call(
                 state_updates=call_result.state_updates,
                 set_labels=call_result.set_labels,
                 from_mcp=True,
+                reviewed_task_change=scheduled_change
+                and bool(_TASK_REVIEW_POLICIES.intersection(call_result.deciding_policies or ())),
                 reviewed_arguments=arguments,
                 transformed_arguments=cast("dict[str, object] | None", call_result.data),
                 mcp_call_identity=(
@@ -16782,10 +17031,16 @@ async def _handle_mcp_tools_call(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
         try:
+            exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
+            if namespaced_name == "sys_watch_set":
+                exec_params["watchApprovalChecked"] = True
+            if guarded_change:
+                # An older runner sees no arguments and cannot write.
+                exec_params["guardedTaskChange"] = exec_params.pop("arguments")
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(
-                    {"name": namespaced_name, "arguments": arguments},
+                    exec_params,
                     step="initial",
                 ),
                 # ``sys_session_send`` returns a launch handle immediately; this
@@ -17811,9 +18066,6 @@ async def _get_session_snapshot(
             and response.family.representative_id == conv.id
         ):
             response.labels[PINNED_LABEL_KEY] = response.family.pinned_at or "1"
-    response.side_chat_settings_supported = await _runner_supports_side_chat_settings(
-        conv, conv_store, getattr(request.app.state, "tunnel_registry", None) if request else None
-    )
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 
     if (
@@ -17822,6 +18074,9 @@ async def _get_session_snapshot(
         and conv.parent_conversation_id is not None
     ):
         parent = await asyncio.to_thread(conv_store.get_conversation, conv.parent_conversation_id)
+        response.side_chat_settings_supported = _runner_supports_side_chat_settings(
+            parent, getattr(request.app.state, "tunnel_registry", None) if request else None
+        )
         supported = _codex_side_chat_resume_supported(
             parent,
             getattr(request.app.state, "runner_router", None) if request else None,

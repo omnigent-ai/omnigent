@@ -1687,8 +1687,8 @@ class SqlConversationLabel(ConversationBase):
     earlier turns have been folded into a summary.
 
     :param conversation_id: The conversation this label belongs
-        to. Composite PK member. Deleted with the conversation
-        via ``ON DELETE CASCADE``.
+        to. Composite PK member. The conversation store deletes
+        these labels when deleting the conversation.
     :param key: The label key, e.g. ``"integrity"``,
         ``"sensitivity"``. Composite PK member.
     :param value: The label value as a string, e.g. ``"0"``,

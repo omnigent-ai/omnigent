@@ -272,10 +272,17 @@ DEFAULT_LIMITS: Final = StoreLimits()
 class WriteOutcome:
     """Set by a document write (``create`` or ``replace``) that wrote its revision.
 
-    A replay of an earlier identical request leaves it unset.
+    A replay of an earlier identical request leaves it unset. *on_created* runs on the writing
+    thread the moment the revision commits, before any bookkeeping after it can fail or stall.
     """
 
     created: bool = False
+    on_created: Callable[[], None] | None = None
+
+    def mark_created(self) -> None:
+        self.created = True
+        if self.on_created is not None:
+            self.on_created()
 
 
 @dataclass(frozen=True)
@@ -509,13 +516,20 @@ class ImmutableDocumentStore:
         limits: StoreLimits = DEFAULT_LIMITS,
         clock: Callable[[], datetime] | None = None,
         track_changes: bool = False,
+        committed: Callable[[str, str, str, bool], None] | None = None,
     ) -> None:
+        """
+        :param committed: Called as ``committed(collection, record_id, version, deleted)`` after
+            each write that commits a revision. A replay of an earlier write commits nothing and
+            calls nothing.
+        """
         self._files = files
         self._root = _normalize_root(root_path)
         self._limits = limits
         self._clock = clock or (lambda: datetime.now(UTC))
         # Set for the roots a space's data is read and written through (see changes.py).
         self._changes = ChangeLog(files, self._root) if track_changes else None
+        self._committed = committed
 
     @property
     def limits(self) -> StoreLimits:
@@ -1131,7 +1145,14 @@ class ImmutableDocumentStore:
             ) from None
         if outcome is not None:
             # Only the create-only write above can make the document; a replay never does.
-            outcome.created = True
+            outcome.mark_created()
+        revision = self._parse_revision(ref, body, number)
+        if self._committed is not None and kind in _CHANGING:
+            # Right after the commit, before the index write: a failure of that write must not
+            # hide a change that already committed.
+            self._committed(
+                ref.collection, ref.doc_id, self._version_of(ref, revision), kind in _GONE
+            )
         # The write is committed: what follows is bookkeeping, run without the write's deadline
         # and ownership fence, so a fence that ends now cannot fail a done write.
         with unfenced():
@@ -1147,7 +1168,7 @@ class ImmutableDocumentStore:
                     _log.warning(
                         "could not note a committed change in %s", ref.collection, exc_info=True
                     )
-        return self._result(ref, self._parse_revision(ref, body, number))
+        return self._result(ref, revision)
 
     @contextlib.contextmanager
     def record_lock(self, collection: str, id: str) -> Iterator[bool]:

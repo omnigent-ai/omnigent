@@ -1174,7 +1174,7 @@ describe("FileViewer URL sync — diff param", () => {
       renderViewer({ open: true, path, initialSearch: "diff=1" });
       await act(async () => {});
       expect(prepareDiffEditor).not.toHaveBeenCalled();
-      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", path, { requested: false });
+      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", null, { requested: false });
     },
   );
 
