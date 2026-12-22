@@ -250,6 +250,8 @@ from omnigent.server.routes._session_create_validation import (
 # bindings so a facade-level monkeypatch is honoured in this module too.
 from omnigent.server.routes._sessions.common import (  # noqa: F401
     _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
+    _CLAUDE_NATIVE_HARNESS,
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_MESSAGE_TIMEOUT_S,
     _CLAUDE_NATIVE_MODEL,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
@@ -334,6 +336,7 @@ from omnigent.server.routes._sessions.helpers import (
     _build_new_item,
     _build_policy_engine_from_spec,
     _child_session_summary_from_conversation,
+    _claude_native_owner_mode_from_args,
     _clear_model_options_hold,
     _codex_side_chat_resume_supported,
     _codex_subagent_labels_from_body,
@@ -369,6 +372,7 @@ from omnigent.server.routes._sessions.helpers import (
     _is_codex_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
+    _labels_with_remembered_launch_mode,
     _last_task_error_from_labels,
     _last_task_error_runner_id_from_labels,
     _latest_assistant_text_from_store,
@@ -14722,6 +14726,21 @@ def _creator_permission_launch_options(
     )
 
 
+def _spec_pins_launch_mode(spec: AgentSpec, launch_args: list[str] | None) -> bool:
+    """Whether *spec* itself selects the owner-controlled mode that *launch_args* carry.
+
+    Both sides can be ``None`` for a spec with no ``permission_mode``, which is no
+    match. Inherited or parent-live args never count, because they name no choice
+    the spec made.
+
+    :param spec: The agent spec the create resolved.
+    :param launch_args: The launch args the create will store.
+    :returns: ``True`` only when the spec declares the mode the args carry.
+    """
+    owner_mode = _claude_native_owner_mode_from_args(launch_args)
+    return owner_mode is not None and owner_mode == spec.executor.config.get("permission_mode")
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -15537,11 +15556,19 @@ async def _create_session_from_existing_agent(
     automation_permission_labels: dict[str, str] = {}
     if automation_launch_options is not None:
         validated_launch_args, automation_permission_labels = automation_launch_options
+        automation_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+        if selected_harness == _CLAUDE_NATIVE_HARNESS and automation_mode is not None:
+            automation_permission_labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = (
+                automation_mode
+            )
 
     # Spec-seeded defaults: a self-resolved agent's stored spec supplies the
     # spec-level reasoning effort and, when the body carried no launch args,
     # its explicit native-bypass opt-ins; one tolerant load serves both.
     own_spec = root_spec if not body.sub_agent_name else None
+    # Trusted provenance: an owner-controlled spec or inherited choice may create launch memory.
+    trusted_spec_launch = False
+    inherited_launch_choice = False
     # A requested or inherited mode, even the harness default, replaces the spec's
     # own opt-ins.
     needs_launch_args_from_spec = (
@@ -15564,6 +15591,7 @@ async def _create_session_from_existing_agent(
                 f"invalid terminal_launch_args in agent spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        trusted_spec_launch = _spec_pins_launch_mode(own_spec, validated_launch_args)
     # A sub-agent nothing above configured starts in its parent's current mode.
     if inherits_modes and needs_launch_args_from_spec and validated_launch_args is None:
         validated_launch_args = await asyncio.to_thread(
@@ -15571,6 +15599,15 @@ async def _create_session_from_existing_agent(
             _parent_for_routing,
             selected_harness,
             own_spec,
+        )
+        inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+        inherited_launch_choice = bool(
+            inherited_mode
+            and _parent_for_routing is not None
+            and _parent_for_routing.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+            == inherited_mode
+            and _claude_native_owner_mode_from_args(_parent_for_routing.terminal_launch_args)
+            == inherited_mode
         )
 
     # Inherit the creator's mode only when the request, automation and readable spec
@@ -15596,6 +15633,18 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+            creator_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+            if (
+                selected_harness == _CLAUDE_NATIVE_HARNESS
+                and creator_mode is not None
+                and created_by.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+                == creator_mode
+                and _claude_native_owner_mode_from_args(created_by.terminal_launch_args)
+                == creator_mode
+            ):
+                creator_permission_labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = (
+                    creator_mode
+                )
             # A creator's mode is refused to a child only in a Factory project, as roles are.
             # A creator filed only through its parent counts as in that parent's project.
             resolved, creator_project_id = True, created_by.project_id
@@ -15717,6 +15766,7 @@ async def _create_session_from_existing_agent(
                 f"invalid terminal_launch_args in sub-agent spec: {exc}",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
+        trusted_spec_launch = _spec_pins_launch_mode(sub_spec, validated_launch_args)
 
     if approval_required or inherits_factory_mode:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -15905,6 +15955,40 @@ async def _create_session_from_existing_agent(
     # without its cap, and no turn ever runs without it.
     if level_cap is not None:
         initial_labels[_TURN_LEVEL_CAP_LABEL] = str(level_cap)
+
+    # Only owner-controlled settings establish launch-mode memory. Pane
+    # observations and ordinary inherited args never establish provenance.
+    if selected_harness == _CLAUDE_NATIVE_HARNESS:
+        owner_launch_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+        trusted_launch_choice = bool(owner_launch_mode) and (
+            trusted_spec_launch
+            or inherited_launch_choice
+            or automation_permission_labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+            == owner_launch_mode
+            or creator_permission_labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+            == owner_launch_mode
+        )
+        initial_labels = (
+            _labels_with_remembered_launch_mode(
+                initial_labels,
+                validated_launch_args,
+                explicitly_selected=(
+                    trusted_launch_choice
+                    # A requested permission_mode was validated above (approval-skipping modes
+                    # are refused), so the create's own request is its creation provenance,
+                    # also for a sourced or child create. Its raw launch args are not.
+                    or body.permission_mode is not None
+                    or (
+                        body.parent_session_id is None
+                        and body.sub_agent_name is None
+                        and created_by_session_id is None
+                        and launched_by_scheduled_task_id is None
+                        and body.terminal_launch_args is not None
+                    )
+                ),
+            )
+            or {}
+        )
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
@@ -16405,6 +16489,22 @@ def _create_session_from_bundle(
     if _spec_harness(spec) == "acp" and not configured_snapshot(inference_snapshot):
         _validate_acp_spec_models(spec, inference_model)
 
+    # Capture request provenance before filling in spec or inherited defaults.
+    if _spec_harness(spec) == _CLAUDE_NATIVE_HARNESS:
+        metadata = metadata.model_copy(
+            update={
+                "labels": _labels_with_remembered_launch_mode(
+                    metadata.labels,
+                    metadata.terminal_launch_args,
+                    explicitly_selected=(
+                        metadata.parent_session_id is None
+                        and metadata.terminal_launch_args is not None
+                    ),
+                )
+                or {}
+            }
+        )
+
     if metadata.reasoning_effort is None and spec.executor.reasoning_effort is not None:
         _, seeded_effort = validate_session_model_metadata(
             model_override=None,
@@ -16466,6 +16566,29 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
+
+    if _spec_harness(spec) == _CLAUDE_NATIVE_HARNESS:
+        mode = _claude_native_owner_mode_from_args(metadata.terminal_launch_args)
+        inherited_choice = bool(
+            mode
+            and parent is not None
+            and parent.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) == mode
+            and _claude_native_owner_mode_from_args(parent.terminal_launch_args) == mode
+        )
+        spec_choice = bool(mode and spec.executor.config.get("permission_mode") == mode)
+        remembered = bool(mode) and (
+            metadata.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) == mode
+        )
+        metadata = metadata.model_copy(
+            update={
+                "labels": _labels_with_remembered_launch_mode(
+                    metadata.labels,
+                    metadata.terminal_launch_args,
+                    explicitly_selected=remembered or inherited_choice or spec_choice,
+                )
+                or {}
+            }
+        )
 
     if agent_store is not None and metadata.parent_session_id is None:
         agent = uploaded_agent_for(

@@ -22,6 +22,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
@@ -327,6 +328,9 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
         ``"full-access"``, or ``None`` when it cannot be told.
     """
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
+    # An unreadable Claude Code pane reports no mode, since its saved args may not be what runs.
+    if harness == "claude-native" and reported == "unknown":
+        return None
     if (
         reported in PERMISSION_LAUNCH_ARGS.get(harness, {})
         and reported not in APPROVAL_SKIPPING_PERMISSION_MODES
@@ -402,6 +406,19 @@ def scheduled_task_review(
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
     if mode is None or (reported is not None and reported != mode):
         return "ask"
+    if harness == "claude-native":
+        from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+            claude_effective_permission_mode,
+        )
+
+        # The runner relaunches a saved mode that the owner's memory does not back at
+        # default, so only the mode it actually runs in can waive review.
+        relaunch_mode = claude_effective_permission_mode(
+            session.terminal_launch_args,
+            session.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY),
+        )
+        if relaunch_mode != mode:
+            return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
     if (
@@ -551,6 +568,14 @@ def creator_session_launch_options(
     ):
         return None
     mode = session_permission_mode(creator, harness)
+    if (
+        mode is None
+        and harness == "claude-native"
+        and creator.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == "unknown"
+    ):
+        # An unreadable Claude Code pane inherits the approval-asking default, not the
+        # agent default that could be more permissive.
+        mode = "default"
     if mode is None or (mode in APPROVAL_SKIPPING_PERMISSION_MODES and not on_creator_host):
         return None
     return permission_mode_launch_options(harness, mode)

@@ -492,6 +492,8 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # The launch choice belongs to the source session, not its fork.
+    "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
     # and neither does the closure of the source's queue during a continuation.
     "omnigent.factory_forwarded_caps",
@@ -2073,6 +2075,20 @@ class ConversationStore(ABC):
         Return false without writing if another runner has taken the session.
         """
         raise NotImplementedError
+
+    @abstractmethod
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+    ) -> bool:
+        """Atomically upsert labels only while selected current values match.
+
+        A ``None`` expected value means the label must be absent. Returns
+        ``False`` without writing when any expected value changed.
+        """
+        ...
 
     @abstractmethod
     def delete_label(

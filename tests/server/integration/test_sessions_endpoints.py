@@ -10364,11 +10364,11 @@ async def test_post_external_permission_mode_transition_persists_for_relaunch(
             # The initial observation leaves the settings default unpinned.
             assert snapshot["terminal_launch_args"] == initial_args
             continue
-        assert snapshot["terminal_launch_args"] == [
-            *(initial_args or []),
-            "--permission-mode",
-            mode,
-        ]
+        assert snapshot["terminal_launch_args"] == (
+            [*(initial_args or []), "--permission-mode", "default"]
+            if mode == "default"
+            else initial_args
+        )
 
 
 @pytest.mark.parametrize(
@@ -10385,12 +10385,12 @@ async def test_post_external_permission_mode_change_rewrites_launch_arg(
     mode_args: list[str],
 ) -> None:
     """
-    A pane switch replaces the create-time ``--permission-mode`` launch arg.
+    A pane switch never rewrites the create-time ``--permission-mode`` launch arg.
 
     A session created in one mode keeps that mode in ``terminal_launch_args``;
-    when the user cycles to another mode with shift+tab, the stored launch args
-    must carry the NEW mode (other args untouched) so a cold resume reopens in
-    it rather than the create-time mode.
+    a pane-observed elevated mode is honored for the live session only,
+    so the stored args keep the owner's explicit selection and a
+    relaunch reopens in it.
     """
     agent = await create_test_agent(client)
     session = await _create_session(
@@ -10409,12 +10409,7 @@ async def test_post_external_permission_mode_change_rewrites_launch_arg(
 
     assert resp.status_code == 202, resp.text
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
-    assert snapshot["terminal_launch_args"] == [
-        "--model",
-        "opus",
-        "--permission-mode",
-        "acceptEdits",
-    ]
+    assert snapshot["terminal_launch_args"] == [*mode_args, "--model", "opus"]
 
 
 @pytest.mark.parametrize("previous_mode", [None, "auto", "default"])
@@ -10440,9 +10435,7 @@ async def test_permission_mode_persistence_uses_provenance_not_saved_label(
     assert response.status_code == 202, response.text
     snapshot = (await client.get(endpoint)).json()
     assert snapshot["labels"][label_key] == "auto"
-    assert snapshot["terminal_launch_args"] == (
-        ["--permission-mode", "auto"] if initial_observation is False else None
-    )
+    assert snapshot["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("initial_observation", [None, "false", 0])
@@ -10562,12 +10555,12 @@ async def test_post_external_permission_mode_change_accepts_launch_only_read_bac
     mode: str,
 ) -> None:
     """
-    A pane reporting a launch-only mode lands on the label and rewrites the launch arg.
+    A pane reporting a launch-only mode lands on the label, not the launch args.
 
-    Bypass and don't-ask stay rejected as PATCH targets, but a session launched
-    into either must read back as that mode, or the picker shows a stale mode
-    and a relaunch reopens in the mode last recorded instead of the one the
-    pane is in.
+    Bypass and don't-ask stay rejected as PATCH targets, and a pane-observed
+    report of either never pins the relaunch flag either: the
+    footer the forwarder read is pane text, so the stored launch args keep the
+    owner's explicit selection and the observation moves the picker only.
     """
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
@@ -10589,7 +10582,7 @@ async def test_post_external_permission_mode_change_accepts_launch_only_read_bac
     assert published[0][1]["permission_mode"] == mode
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
     assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == mode
-    assert snapshot["terminal_launch_args"] == ["--model", "opus", "--permission-mode", mode]
+    assert snapshot["terminal_launch_args"] == ["--model", "opus", "--permission-mode", "auto"]
 
 
 async def test_in_pane_permission_mode_switch_reaches_the_sse_wire_end_to_end(
@@ -10657,7 +10650,7 @@ async def test_in_pane_permission_mode_switch_reaches_the_sse_wire_end_to_end(
     # And it is durable: a reloading client restores the mode from the label.
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
-    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
+    assert snapshot["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("initial_args", [None, [], ["--model", "opus"]])
@@ -10694,11 +10687,15 @@ async def test_permission_mode_restart_keeps_settings_defaults_unpinned(
         snapshot = await poll(pane_mode, fwd._ForwardDedupeState())
         assert snapshot["terminal_launch_args"] == initial_args
 
-    # Explicit in-pane selections, including Manual, survive subsequent launches.
+    # In-pane selections survive relaunch only when they are safe modes.
     dedupe = fwd._ForwardDedupeState()
     assert (await poll("default", dedupe))["terminal_launch_args"] == initial_args
     for pane_mode in ("auto", "default"):
-        expected_args = [*(initial_args or []), "--permission-mode", pane_mode]
+        expected_args = (
+            [*(initial_args or []), "--permission-mode", pane_mode]
+            if pane_mode == "default"
+            else initial_args
+        )
         assert (await poll(pane_mode, dedupe))["terminal_launch_args"] == expected_args
         dedupe = fwd._ForwardDedupeState()
         assert (await poll(pane_mode, dedupe))["terminal_launch_args"] == expected_args
@@ -13524,6 +13521,33 @@ async def test_session_snapshot_reports_its_permission_mode(
 
     assert snapshot.status_code == 200, snapshot.text
     assert snapshot.json()["permission_mode"] == expected
+
+
+async def test_unreadable_claude_pane_reports_no_mode_over_saved_args(
+    client: httpx.AsyncClient,
+) -> None:
+    """A debounced unknown pane report shows no mode, while the saved launch args stay."""
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    session = await _create_session(
+        client, agent["id"], terminal_launch_args=["--permission-mode", "auto"]
+    )
+    endpoint = f"/v1/sessions/{session['id']}"
+    assert (await client.get(endpoint)).json()["permission_mode"] == "auto"
+
+    resp = await client.post(
+        f"{endpoint}/events",
+        json={
+            "type": "external_permission_mode_change",
+            "data": {"permission_mode": "unknown", "initial_observation": False},
+        },
+    )
+
+    assert resp.status_code == 202, resp.text
+    snapshot = (await client.get(endpoint)).json()
+    assert snapshot["permission_mode"] is None
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
 
 
 _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]

@@ -946,6 +946,9 @@ async def test_guarded_project_continuation(
 ) -> None:
     """A project manager can schedule a different owned session and edit its effort."""
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+    from omnigent.server.routes._sessions.common import (
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY as CLAUDE_LAUNCH_MODE_LABEL,
+    )
 
     project = await _make_project(auth_client, "Triage")
     _turn_factory_on(db_uri, project)
@@ -960,6 +963,10 @@ async def test_guarded_project_continuation(
         terminal_launch_args=None
         if caller_mode == "sdk"
         else PERMISSION_LAUNCH_ARGS[harness][caller_mode],
+        # An approval-skipping mode runs only when the owner chose it, which leaves memory.
+        labels={CLAUDE_LAUNCH_MODE_LABEL: caller_mode}
+        if caller_mode == "bypassPermissions"
+        else {},
     )
     token = "scheduled-project-token"
     SqlAlchemyConversationStore(db_uri).set_runner_id(source, token_bound_runner_id(token))
