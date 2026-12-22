@@ -35,13 +35,12 @@ const USER_PALETTE = [
   "var(--brand-accent)",
 ] as const;
 
-// Chart blues/green and the existing emerald/lime tokens avoid attention and idle colors.
+// Theme chart and status tokens, excluding red, amber, the idle grey and brand-accent.
 const ROLE_PALETTE = [
   "var(--chart-1)",
-  "var(--chart-2)",
   "var(--chart-3)",
-  "var(--color-emerald-600)",
-  "var(--color-lime-600)",
+  "var(--status-purple)",
+  "var(--chart-2)",
 ] as const;
 
 /** FNV-1a hash of the identity, for stable palette-slot assignment. */
@@ -64,7 +63,10 @@ export function userColor(userId: string): string {
   return USER_PALETTE[userHash(userId) % USER_PALETTE.length]!;
 }
 
-/** Stable role color from the existing categorical palette, excluding red and amber. */
+/**
+ * Stable role color from theme chart and status tokens, excluding red, amber,
+ * the idle grey and brand-accent.
+ */
 export function roleColor(roleId: string): string {
   return ROLE_PALETTE[userHash(roleId) % ROLE_PALETTE.length]!;
 }

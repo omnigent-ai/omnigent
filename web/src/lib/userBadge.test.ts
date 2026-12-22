@@ -65,13 +65,7 @@ describe("roleColor", () => {
   it("distributes role ids across theme colors without error or attention colors", () => {
     const colors = new Set(Array.from({ length: 100 }, (_, index) => roleColor(`role-${index}`)));
     expect(colors).toEqual(
-      new Set([
-        "var(--chart-1)",
-        "var(--chart-2)",
-        "var(--chart-3)",
-        "var(--color-emerald-600)",
-        "var(--color-lime-600)",
-      ]),
+      new Set(["var(--chart-1)", "var(--chart-3)", "var(--status-purple)", "var(--chart-2)"]),
     );
   });
 });

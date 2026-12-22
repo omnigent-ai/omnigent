@@ -50,7 +50,7 @@ it.each(["light", "dark"])("keeps a role's color across surfaces and mounts in %
   const colors = backgrounds();
   expect(colors).toHaveLength(3);
   expect(colors[0]).toMatch(
-    /^color-mix\(in oklab, var\(--(chart-[123]|color-(emerald|lime)-600)\) 30%, var\(--background\)\)$/,
+    /^color-mix\(in oklab, var\(--(chart-[123]|status-purple)\) 30%, var\(--background\)\)$/,
   );
   expect(new Set(colors).size).toBe(1);
   view.rerender(<Surfaces name="Renamed engineer" />);
@@ -58,6 +58,16 @@ it.each(["light", "dark"])("keeps a role's color across surfaces and mounts in %
   view.unmount();
   render(<Surfaces name="Engineer" />);
   expect(backgrounds()).toEqual(colors);
+});
+
+it("uses the role-only purple token in the avatar tint", () => {
+  // FNV-1a of role-2 is 1543535530: slot 2 in the four-color role palette.
+  const roleId = "role-2";
+  expect(userColor(roleId)).toBe("var(--chart-1)");
+  render(<FactoryAvatar name="Engineer" roleId={roleId} />);
+  expect(screen.getByText("E").style.backgroundColor).toBe(
+    "color-mix(in oklab, var(--status-purple) 30%, var(--background))",
+  );
 });
 
 it("keeps the Lead's existing color for both forms of its id", () => {
