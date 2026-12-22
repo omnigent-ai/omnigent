@@ -154,7 +154,11 @@ class MarkAllReadRequest(BaseModel):
     ``dismiss`` closes the batch's open (unread or read) items with the
     ``not_now`` resolution instead of marking them read. The write re-checks
     each item's status, so an item resolved concurrently keeps its resolution,
-    action index, and status.
+    action index, and status. ``newer_than`` bounds the walk below: only rows
+    strictly newer than that key are covered, for a pass that is catching up
+    its newer range after the older range is done. The reply's
+    ``first_cursor`` names the newest row the walk scanned when ``after`` is
+    null — the caller bounds its newer-items walk with it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -162,6 +166,7 @@ class MarkAllReadRequest(BaseModel):
     agent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     after: str | None = Field(default=None, max_length=64)
     dismiss: bool = False
+    newer_than: str | None = Field(default=None, max_length=64)
 
 
 def _item_json(item: InboxItem) -> dict[str, Any]:
@@ -373,16 +378,19 @@ def create_inbox_items_router(
         report the unread total after."""
         owner = _owner(request)
         cursor = _parse_cursor(body.after)
-        marked, next_cursor = await asyncio.to_thread(
+        newer_than_cursor = _parse_cursor(body.newer_than)
+        batch = await asyncio.to_thread(
             lambda: store.mark_read_batch(
                 owner,
                 agent_id=body.agent_id,
                 after=cursor,
                 limit=MARK_READ_BATCH_LIMIT,
                 dismiss=body.dismiss,
+                newer_than=newer_than_cursor,
                 now=int(time.time()),
             )
         )
+        marked, next_cursor = batch.ids, batch.next_cursor
         if marked:
             with contextlib.suppress(Exception):
                 _logger.info(
@@ -403,6 +411,12 @@ def create_inbox_items_router(
         return {
             "marked_ids": marked,
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
+            "first_cursor": (
+                f"{batch.first_cursor[0]}:{batch.first_cursor[1]}"
+                if batch.first_cursor
+                else None
+            ),
+            "open_count": batch.open_count,
             "unread_count": unread,
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }

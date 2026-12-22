@@ -68,6 +68,20 @@ class NewInboxItem:
 
 
 @dataclasses.dataclass(frozen=True)
+class MarkReadBatch:
+    """One bounded batch's outcome: the ids it changed, the cursor for the
+    next batch, and — on a walk that starts at the newest — the newest
+    scanned row's key, which the caller bounds its top-up walk with.
+    ``open_count`` (dismiss mode) counts the owner's still-open items after
+    the batch, bounded: zero means nothing open remains anywhere."""
+
+    ids: list[str]
+    next_cursor: tuple[int, str] | None
+    first_cursor: tuple[int, str] | None
+    open_count: int | None
+
+
+@dataclasses.dataclass(frozen=True)
 class InboxItemCreateResult:
     """Created item and whether its transaction retired an existing key holder."""
 
@@ -187,8 +201,9 @@ class InboxItemStore(ABC):
         after: tuple[int, str] | None = None,
         limit: int,
         dismiss: bool = False,
+        newer_than: tuple[int, str] | None = None,
         now: int | None = None,
-    ) -> tuple[list[str], tuple[int, str] | None]:
+    ) -> MarkReadBatch:
         """Mark read — or, with *dismiss*, close — one bounded batch of the
         owner's items, newest first.
 
@@ -210,10 +225,16 @@ class InboxItemStore(ABC):
         :param limit: Most items to read in this batch.
         :param dismiss: Close open items with the ``not_now`` resolution
             instead of marking them read.
+        :param newer_than: Exclusive lower bound on ``created_at``/``id``:
+            the walk covers only rows strictly newer than this key. Set when
+            a pass's newer items are being caught up after its older range.
         :param now: Current epoch seconds, stamped on dismissed items'
             ``resolved_at``; defaults to the store's clock.
-        :returns: The ids it changed, and the cursor for the next batch or
-            ``None`` once no item is left past this one.
+        :returns: The ids it changed, the cursor for the next batch (``None``
+            once no item is left past this one), the newest scanned row's key
+            as ``first_cursor`` on a walk that starts at the newest, and — in
+            dismiss mode — a bounded count of the owner's still-open items
+            after the batch as ``open_count``.
         """
 
     @abstractmethod

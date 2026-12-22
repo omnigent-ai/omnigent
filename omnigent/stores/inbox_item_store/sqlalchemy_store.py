@@ -43,6 +43,7 @@ from omnigent.stores.inbox_item_store import (
     InboxItemStore,
     InboxItemTooLargeError,
     InboxSessionCapError,
+    MarkReadBatch,
     NewInboxItem,
     is_server_card_key,
 )
@@ -391,8 +392,9 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         after: tuple[int, str] | None = None,
         limit: int,
         dismiss: bool = False,
+        newer_than: tuple[int, str] | None = None,
         now: int | None = None,
-    ) -> tuple[list[str], tuple[int, str] | None]:
+    ) -> MarkReadBatch:
         """See base class.
 
         Mark-read mode: one bounded seek over the owner's unread range of
@@ -405,11 +407,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         meanwhile keeps its resolution, action index, and feedback.
         """
 
-        def write(session: Session) -> tuple[list[str], tuple[int, str] | None]:
+        def write(session: Session) -> MarkReadBatch:
             require_active_account(session, user_id)
             if not dismiss:
-                return self._mark_unread_read_batch(
+                ids, next_cursor = self._mark_unread_read_batch(
                     session, user_id, agent_id=agent_id, after=after, limit=limit
+                )
+                return MarkReadBatch(
+                    ids=ids, next_cursor=next_cursor, first_cursor=None, open_count=None
                 )
             # Dismiss mode: one bounded walk over the owner/creation index.
             # A narrow projection keeps unused content envelopes undecoded.
@@ -430,6 +435,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                         (SqlInboxItem.created_at, SqlInboxItem.id),
                         after,
                         descending=True,
+                    )
+                )
+            if newer_than is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlInboxItem.created_at, SqlInboxItem.id),
+                        newer_than,
                     )
                 )
             stmt = (
@@ -484,9 +497,33 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     .execution_options(synchronize_session=False)
                 )
             # The cursor advances over every scanned row, closed rows
-            # included, so a sparse page just costs more batches.
+            # included, so a sparse page just costs more batches. When the
+            # walk starts at the newest, the page's top row is the pass's
+            # first position: the caller bounds its top-up walk with it.
             next_cursor = (batch[-1].created_at, batch[-1].id) if len(scanned) > limit else None
-            return ids, next_cursor
+            first_cursor = (
+                (scanned[0].created_at, scanned[0].id) if after is None and scanned else None
+            )
+            # The open count is scope-filtered (the agent when the walk is),
+            # so a scoped run's completion means nothing in its scope remains.
+            open_scope = [
+                SqlInboxItem.workspace_id == current_workspace_id(),
+                SqlInboxItem.user_id == user_id,
+                SqlInboxItem.status.in_(open_codes),
+            ]
+            if agent_id is not None:
+                open_scope.append(SqlInboxItem.agent_id == agent_id)
+            open_count = session.execute(
+                select(func.count()).select_from(
+                    select(SqlInboxItem.id).where(*open_scope).limit(100).subquery()
+                )
+            ).scalar_one()
+            return MarkReadBatch(
+                ids=ids,
+                next_cursor=next_cursor,
+                first_cursor=first_cursor,
+                open_count=open_count,
+            )
 
         return run_write_transaction(self._session_immediate, "mark_inbox_items_read", write)
 

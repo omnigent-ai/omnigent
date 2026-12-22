@@ -5610,7 +5610,7 @@
       },
       "MarkAllReadRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.\n\n`dismiss` closes the batch's open (unread or read) items with the\n`not_now` resolution instead of marking them read. The write re-checks\neach item's status, so an item resolved concurrently keeps its resolution,\naction index, and status.",
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.\n\n`dismiss` closes the batch's open (unread or read) items with the\n`not_now` resolution instead of marking them read. The write re-checks\neach item's status, so an item resolved concurrently keeps its resolution,\naction index, and status. `newer_than` bounds the walk below: only rows\nstrictly newer than that key are covered, for a pass that is catching up\nits newer range after the older range is done. The reply's\n`first_cursor` names the newest row the walk scanned when `after` is\nnull \u2014 the caller bounds its newer-items walk with it.",
         "properties": {
           "after": {
             "anyOf": [
@@ -5640,6 +5640,18 @@
             "default": false,
             "title": "Dismiss",
             "type": "boolean"
+          },
+          "newer_than": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Newer Than"
           }
         },
         "title": "MarkAllReadRequest",

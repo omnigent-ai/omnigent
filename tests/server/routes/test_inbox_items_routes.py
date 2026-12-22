@@ -874,6 +874,8 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
     assert other.json() == {
         "marked_ids": [],
         "next_cursor": None,
+        "first_cursor": None,
+        "open_count": None,
         "unread_count": 2,
         "unread_count_capped": False,
     }
@@ -977,6 +979,54 @@ async def test_mark_read_dismisses_open_items_only_when_asked(
     assert plain["marked_ids"] == [again]
     [persisted] = (await client.get("/v1/inbox/items", params={"status": "read"})).json()["data"]
     assert persisted["id"] == again
+
+
+async def test_mark_read_newer_than_bounds_and_first_cursor(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    headers = _from(_session(stores))
+    items = [
+        (await client.post("/v1/inbox/items", json=_body(topic=f"nt{n}"), headers=headers)).json()[
+            "item"
+        ]
+        for n in range(3)
+    ]
+
+    # The walk starts at the newest: the reply names it as the pass's first
+    # position.
+    first = (
+        await client.post("/v1/inbox/items/mark-read", json={"dismiss": True}, headers=headers)
+    ).json()
+    assert sorted(first["marked_ids"]) == sorted(entry["id"] for entry in items)
+    assert first["next_cursor"] is None
+    newest = max(items, key=lambda entry: (entry["created_at"], entry["id"]))
+    assert first["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
+
+    # Post a strictly newer item (a fresh second keeps its key above the
+    # bound), then bound a walk by the first pass's position: it covers only
+    # the newer row; the dismissed originals are untouched.
+    await asyncio.sleep(1.1)
+    newer = (
+        await client.post("/v1/inbox/items", json=_body(topic="nt-newer"), headers=headers)
+    ).json()["item"]["id"]
+
+    bounded = (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={"dismiss": True, "newer_than": first["first_cursor"]},
+            headers=headers,
+        )
+    ).json()
+    assert bounded["marked_ids"] == [newer]
+    assert bounded["first_cursor"] is not None
+
+    # The dismissed originals at or below the bound keep their state; the
+    # newer item was closed by the bounded walk.
+    dismissed = (
+        await client.get("/v1/inbox/items", params={"status": "dismissed"}, headers=headers)
+    ).json()["data"]
+    expected_dismissed = sorted([entry["id"] for entry in items] + [newer])
+    assert sorted(entry["id"] for entry in dismissed) == expected_dismissed
 
 
 async def test_telemetry_failure_does_not_change_successful_writes(

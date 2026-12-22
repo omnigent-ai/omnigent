@@ -128,10 +128,17 @@ export function fakeSuggestionServer(
     const dismiss = body.dismiss === true;
     const all = ordered();
     const after = typeof body.after === "string" ? body.after : null;
-    const start = cursorStart(after, all);
-    // Production limits the scanned page first and filters the open
-    // statuses within it, so the cursor advances over closed rows too.
-    const rows = all.slice(start, start + markReadLimit + 1);
+    const newerThan = typeof body.newer_than === "string" ? body.newer_than : null;
+    // Both bounds are positions in the immutable newest-first ordering: the
+    // walk covers rows strictly older than the `after` cursor and strictly
+    // newer than the `newer_than` bound, then limits — matching the server's
+    // two keyset predicates — before any open-status filtering, so the
+    // cursor advances over closed rows too.
+    const begin = cursorStart(after, all);
+    const end = newerThan !== null ? cursorStart(newerThan, all) - 1 : all.length;
+    const rows = all
+      .slice(begin, Math.max(end, begin))
+      .slice(0, markReadLimit + 1);
     const read = rows.slice(0, markReadLimit);
     const agentId = typeof body.agent_id === "string" ? body.agent_id : null;
     const ids = read
@@ -154,11 +161,24 @@ export function fakeSuggestionServer(
       }
     }
     const nextCursor = rows.length > markReadLimit ? cursorKey(read[read.length - 1]) : null;
+    const firstCursor =
+      after === null && all.length > 0 ? cursorKey(ordered()[0]) : null;
     return respond({
       marked_ids: ids,
       next_cursor: nextCursor,
+      first_cursor: firstCursor,
+      open_count: dismiss
+        ? Math.min(
+            [...state.values()].filter(
+              (record) =>
+                ["unread", "read"].includes(record.status) &&
+                (agentId === null || record.agentId === agentId),
+            ).length,
+            100,
+          )
+        : null,
       unread_count: Math.min(unreadTotal(), 100),
-      unread_count_capped: false,
+      unread_count_capped: unreadTotal() >= 100,
     });
   };
 

@@ -15,6 +15,7 @@ from omnigent.stores.inbox_item_store import (
     DuplicateInboxItemError,
     InboxItemTooLargeError,
     InboxSessionCapError,
+    MarkReadBatch,
     NewInboxItem,
 )
 from omnigent.stores.inbox_item_store.sqlalchemy_store import (
@@ -318,10 +319,9 @@ def _mark_all(
     batches: list[list[str]] = []
     cursor = None
     for _ in range(20):
-        marked, cursor = store.mark_read_batch(
-            user_id, agent_id=agent_id, after=cursor, limit=limit
-        )
-        batches.append(marked)
+        batch = store.mark_read_batch(user_id, agent_id=agent_id, after=cursor, limit=limit)
+        batches.append(batch.ids)
+        cursor = batch.next_cursor
         if cursor is None:
             return batches
     raise AssertionError("mark_read_batch kept returning a cursor")
@@ -337,7 +337,7 @@ def test_mark_read_batches_are_bounded_and_newest_first(
 
     assert batches == [[ids[4], ids[3]], [ids[2], ids[1]], [ids[0]]]
     assert store.count_unread("alice", limit=100) == 0
-    assert store.mark_read_batch("alice", limit=2) == ([], None)
+    assert store.mark_read_batch("alice", limit=2) == MarkReadBatch([], None, None, None)
 
 
 def test_mark_read_batches_reach_a_sparse_agent_match(
@@ -364,7 +364,7 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=100)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
-    assert store.mark_read_batch("alice", limit=10) == ([first.id], None)
+    assert store.mark_read_batch("alice", limit=10) == MarkReadBatch([first.id], None, None, None)
     # Only the unread item moves; a read, resolved, or other-owner item stays.
     assert _status(store, first.id) == "read"
     assert _status(store, already_read.id) == "read"
@@ -441,11 +441,12 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     event.listen(store._engine, "before_cursor_execute", record)
     event.listen(store._engine, "before_cursor_execute", independent_writer)
     try:
-        marked, next_cursor = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+        batch = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
     finally:
         event.remove(store._engine, "before_cursor_execute", record)
         event.remove(store._engine, "before_cursor_execute", independent_writer)
     assert writer_fired
+    marked, next_cursor = batch.ids, batch.next_cursor
 
     # Exactly one page SELECT and one batch UPDATE. The batch's UPDATE is the
     # only UPDATE carrying a CASE (the per-row dismissal envelopes); the
@@ -514,16 +515,18 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
     # One closable row per batch; the cursor walks over the other agent's
     # item and the already-closed item without touching either. The
     # read-open item closes like the unread ones, on the next page.
-    marked, cursor = store.mark_read_batch(
+    batch = store.mark_read_batch(
         "alice", agent_id=agent, after=None, limit=1, dismiss=True, now=200
     )
+    marked, cursor = batch.ids, batch.next_cursor
     assert marked == []
     assert cursor is not None
     expected = [[read_open.id], [], [theirs[2].id], [theirs[1].id], [theirs[0].id]]
     for wanted, tick in zip(expected, (201, 202, 203, 204, 205), strict=True):
-        marked, cursor = store.mark_read_batch(
+        batch = store.mark_read_batch(
             "alice", agent_id=agent, after=cursor, limit=1, dismiss=True, now=tick
         )
+        marked, cursor = batch.ids, batch.next_cursor
         assert marked == wanted
     assert cursor is None
     for item in theirs:
@@ -540,6 +543,42 @@ def test_dismiss_batch_agent_filter_cursor_and_limit(
     assert (closed_back.status, closed_back.resolution) == ("dismissed", "not_now")
     # ...and the other agent's open item is untouched.
     assert _status(store, other_agent_item.id) == "unread"
+
+
+def test_dismiss_batch_newer_than_bounds_and_first_cursor(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    agent = "b" * 32
+    items = [store.create(_new(dedupe_key=f"v1:n{n}", agent_id=agent)) for n in range(4)]
+
+    # The walk starts at the newest: the reply names the newest scanned row as
+    # the pass's first position.
+    batch = store.mark_read_batch("alice", agent_id=agent, after=None, limit=10, dismiss=True)
+    assert batch.first_cursor == (items[3].created_at, items[3].id)
+    assert sorted(batch.ids) == sorted(item.id for item in items)
+
+    # Reset the items (resolution "none" reopens a resolved item) and bound
+    # the walk below the second-newest: only the two strictly newer rows are
+    # covered.
+    for item in items:
+        store.update(item.id, "alice", status="unread", resolution="none", now=300)
+
+    bounded = store.mark_read_batch(
+        "alice",
+        agent_id=agent,
+        after=None,
+        limit=10,
+        dismiss=True,
+        newer_than=(items[1].created_at, items[1].id),
+    )
+    assert sorted(bounded.ids) == sorted([items[2].id, items[3].id])
+    # Items at or below the bound are untouched.
+    assert _status(store, items[0].id) == "unread"
+    assert _status(store, items[1].id) == "unread"
+    # The bound row itself is excluded.
+    got = store.get(items[1].id, "alice")
+    assert got is not None and got.status == "unread"
 
 
 def test_update_records_the_answer_and_when_it_was_given(

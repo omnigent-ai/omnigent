@@ -202,6 +202,17 @@ export interface MarkReadBatchResult {
   markedIds: string[];
   /** Pass to the next call; `null` once no item is left past this batch. */
   nextCursor: string | null;
+  /**
+   * On a walk that starts at the newest (no `after`), the newest scanned
+   * row's key: the caller bounds its newer-items walk with it. `null`
+   * otherwise.
+   */
+  firstCursor: string | null;
+  /**
+   * Dismiss mode: the owner's still-open items after the batch, bounded
+   * (zero means nothing open remains anywhere). `null` in mark-read mode.
+   */
+  openCount: number | null;
   unreadCount: number;
   unreadCountCapped: boolean;
 }
@@ -218,11 +229,15 @@ export async function markAllSuggestionsRead(
   agentId: string | null,
   after: string | null = null,
   dismiss = false,
+  newerThan: string | null = null,
 ): Promise<MarkReadBatchResult> {
   const body: Record<string, unknown> = {};
   if (agentId !== null) body.agent_id = agentId;
   if (after !== null) body.after = after;
-  if (dismiss) body.dismiss = true;
+  if (dismiss) {
+    body.dismiss = true;
+    if (newerThan !== null) body.newer_than = newerThan;
+  }
   const res = await authenticatedFetch("/v1/inbox/items/mark-read", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -232,12 +247,16 @@ export async function markAllSuggestionsRead(
   const reply = (await res.json()) as {
     marked_ids: string[];
     next_cursor: string | null;
+    first_cursor?: string | null;
+    open_count?: number | null;
     unread_count: number;
     unread_count_capped?: boolean;
   };
   return {
     markedIds: reply.marked_ids,
     nextCursor: reply.next_cursor,
+    firstCursor: reply.first_cursor ?? null,
+    openCount: reply.open_count ?? null,
     unreadCount: reply.unread_count,
     unreadCountCapped: reply.unread_count_capped === true,
   };
