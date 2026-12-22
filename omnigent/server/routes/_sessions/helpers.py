@@ -4314,7 +4314,7 @@ async def _forward_approval_to_runner(
     *,
     resolved_by: str | None = None,
     conversation: Conversation | None = None,
-) -> None:
+) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -4336,6 +4336,7 @@ async def _forward_approval_to_runner(
         ``None`` in in-process setups (forward skipped).
     :param resolved_by: Authenticated user who resolved it, sent beside ``data``
         (which the client supplies) rather than inside it.
+    :returns: Whether a runner confirmed receipt with a successful HTTP response.
     """
     conversation_arguments = {"conversation": conversation} if conversation is not None else {}
     if data.get("action") in ("decline", "cancel"):
@@ -4347,9 +4348,9 @@ async def _forward_approval_to_runner(
             session_id, runner_router, **conversation_arguments
         )
     if runner_client is None:
-        return
+        return False
     try:
-        await runner_client.post(
+        response = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json={
                 "type": _APPROVAL_TYPE,
@@ -4362,12 +4363,14 @@ async def _forward_approval_to_runner(
             },
             timeout=10.0,
         )
+        return 200 <= response.status_code < 300
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
+        return False
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.

@@ -3377,6 +3377,7 @@ async def _resolve_elicitation(
     question_claim: str | None = None,
     question_ancestor_ids: tuple[str, ...] | None = None,
     conversation: Conversation | None = None,
+    runner_forwarded: bool = False,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3609,9 +3610,10 @@ async def _resolve_elicitation(
                 )
         # Runner-side elicitations (policy approvals, scaffold dispatch)
         # resolve when the canonical approval event reaches the runner.
-        await _forward_approval_to_runner(
-            session_id, data, runner_router, resolved_by=resolved_by, conversation=conversation
-        )
+        if not runner_forwarded:
+            await _forward_approval_to_runner(
+                session_id, data, runner_router, resolved_by=resolved_by, conversation=conversation
+            )
     finally:
         from omnigent.server.child_questions import finish_child_question
 

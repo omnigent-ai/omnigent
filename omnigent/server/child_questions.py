@@ -49,6 +49,7 @@ class _Handoff:
     deadline: float
     schema: dict[str, Any]
     ancestor_ids: tuple[str, ...]
+    source: str
     state: str = "active"
     reason: str | None = None
     request_params: dict[str, Any] | None = None
@@ -556,6 +557,7 @@ async def register_child_question(
         time.time() + PARENT_QUESTION_WINDOW_S,
         schema,
         tuple(ancestor_ids or (parent.id,)),
+        source=source,
         request_params=json.loads(fingerprint),
     )
     if not _matches_question(session_id, elicitation_id, handoff):
@@ -659,15 +661,33 @@ async def answer_child_question(
     if failure is not None or action == "pass_up":
         _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure} if failure else {"status": "passed_up"}
+    from omnigent.server.routes._sessions.helpers import _forward_approval_to_runner
     from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+
+    verdict = {"elicitation_id": elicitation_id, "action": "accept", "content": content}
+    runner_forwarded = False
+    # Runner-held questions need confirmed delivery before consuming their human card.
+    if handoff.source == "claude-sdk":
+        try:
+            runner_forwarded = await _forward_approval_to_runner(
+                child_id, verdict, runner_router, conversation=child
+            )
+        except OmnigentError:
+            runner_forwarded = False
+        if not runner_forwarded:
+            if _handoffs.get((child_id, elicitation_id)) is handoff:
+                handoff.state = "unavailable"
+                _publish_assignment(child_id, elicitation_id, handoff)
+            return {"error": "delivery_failed"}
 
     await _resolve_elicitation(
         child_id,
-        {"elicitation_id": elicitation_id, "action": "accept", "content": content},
+        verdict,
         runner_router,
         store,
         question_claim=handoff.generation,
         question_ancestor_ids=handoff.ancestor_ids,
         conversation=child,
+        runner_forwarded=runner_forwarded,
     )
     return {"status": "answered"}

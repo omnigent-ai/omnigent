@@ -6563,6 +6563,7 @@ def create_runner_app(
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.discard(parent_id)
             _stranded_wake_kinds.pop(parent_id, None)
+            _schedule_latest_inbox_wake(parent_id)
             return
         if outcome is WakeOutcome.NOT_RUN and created_by is not None:
             # No turn will start to clear the pending flag, so clear it here, settle the

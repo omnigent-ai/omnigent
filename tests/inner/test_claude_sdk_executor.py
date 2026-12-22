@@ -10110,11 +10110,23 @@ async def test_parent_answer_reaches_sdk_question_hook(db_uri: str, failed_deliv
         try:
             event = await asyncio.wait_for(queue.get(), 3)
             await family.offer(event.model_dump(), "claude-sdk")
-            assert await family.answer() == {"status": "answered"}
+            assert await family.answer() == (
+                {"error": "delivery_failed"} if failed_delivery else {"status": "answered"}
+            )
             if failed_delivery:
+                from omnigent.runtime import pending_elicitations
+
                 assert not request.done()
+                for session_id in (family.child_id, family.parent_id):
+                    pending = pending_elicitations.lookup(
+                        event.elicitation_id, conversation_id=session_id
+                    )
+                    assert pending is not None
+                    assert (
+                        pending[1]["params"]["ask_user_question"] == event.params.ask_user_question
+                    )
+                    assert "assigned_parent" not in pending[1]["params"]
                 family.flags[0] = False
-                await family.offer(event.model_dump(), "claude-sdk")
                 response = await family.client.post(
                     f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
                     json={"action": "accept", "content": {"Color?": "Green"}},

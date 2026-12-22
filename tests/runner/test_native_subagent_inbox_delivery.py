@@ -1424,6 +1424,17 @@ async def test_child_question_queues_and_wakes_without_completing_child(
                 "child_question": payload["generation"],
                 "parent_answerable_questions": True,
             }
+        if delivery_state in ("wake_expired", "wake_disabled"):
+            subagent_work.register_subagent_work(
+                parent_session_id=PARENT_SESSION_ID,
+                child_session_id="conv_other_child",
+                agent="analyst",
+                title="analysis",
+            )
+            completion = app.state.mark_subagent_terminal_and_wake(
+                "conv_other_child", status="completed", output="Analysis complete"
+            )
+            assert completion.delivered_now and notices == []
         delivery_ready.set()
         if delivery_state in ("wake_expired", "wake_disabled"):
             await asyncio.wait_for(rate_limited.wait(), 5)
@@ -1436,18 +1447,21 @@ async def test_child_question_queues_and_wakes_without_completing_child(
             ]
             assert len(wake_tasks) == 1
             await asyncio.wait_for(asyncio.gather(*wake_tasks), 5)
-            assert len(wake_attempts) == 1 and notices == []
-            # A fresh question must wake the parent: the old pending wake was cleared.
-            payload.update(generation=uuid.uuid4().hex, parent_deadline=time.time() + 60)
-            response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=payload)
-            assert response.status_code == 200
             await asyncio.wait_for(posted.wait(), 5)
             assert len(wake_attempts) == 2
             assert wake_attempts[0]["data"]["stable_id"] != wake_attempts[1]["data"]["stable_id"]
+            notice = notices[0]["data"]["content"][0]["text"]
+            assert "analysis" in notice and "asks a question" not in notice
         await asyncio.wait_for(posted.wait(), 3)
         assert len(notices) == 1
         inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
         assert inbox.qsize() == (2 if delivery_state in ("wake_expired", "wake_disabled") else 1)
+        if delivery_state in ("wake_expired", "wake_disabled"):
+            drained = await _drain_inbox(inbox)
+            assert "conv_other_child completed" in drained and "Blue" not in drained
+            assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
+            assert entry.status == "running" and not entry.delivered
+            return
         if delivery_state == "side_chat":
             from omnigent.entities import Conversation
             from omnigent.harnesses.codex_native import app_server, bridge
