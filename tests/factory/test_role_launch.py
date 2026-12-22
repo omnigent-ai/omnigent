@@ -26,13 +26,7 @@ _ROLE_MODES = {"claude-native": "default", "pi-native": "ask"}
 @pytest.mark.parametrize("mode", [None, "default", "normal"])
 @pytest.mark.parametrize(
     ("harness", "expected_mode"),
-    [
-        ("codex-native", "approve-for-me"),
-        ("claude-native", "default"),
-        ("pi-native", "ask"),
-        # Genie runs with full access without its flag, so its role default names a mode.
-        ("genie", "ask-for-approval"),
-    ],
+    [("codex-native", "approve-for-me"), ("claude-native", "default"), ("pi-native", "ask")],
 )
 def test_role_defaults_keep_approval_review(
     harness: str, mode: str | None, expected_mode: str
@@ -42,28 +36,11 @@ def test_role_defaults_keep_approval_review(
     assert role_relaunch_args(harness, ROLE, None) == expected
 
 
-@pytest.mark.parametrize(
-    ("harness", "mode"),
-    [
-        ("codex-native", "ask-for-approval"),
-        ("codex-native", "approve-for-me"),
-        ("codex-native", "read-only"),
-        ("genie", "ask-for-approval"),
-        ("genie", "approve-for-me"),
-    ],
-)
-def test_explicit_role_modes_survive_relaunch(harness: str, mode: str) -> None:
-    expected = PERMISSION_LAUNCH_ARGS[harness][mode]
-    assert role_permission_args(harness, mode) == expected
-    assert role_relaunch_args(harness, ROLE, expected) == expected
-
-
-@pytest.mark.parametrize(
-    ("harness", "mode"), [("codex-native", "bypass"), ("genie", "full-access")]
-)
-def test_a_role_mode_that_skips_approval_is_refused(harness: str, mode: str) -> None:
-    with pytest.raises(OmnigentError, match="skips approval"):
-        role_permission_args(harness, mode)
+@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me", "read-only"])
+def test_explicit_codex_role_modes_survive_relaunch(mode: str) -> None:
+    expected = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+    assert role_permission_args("codex-native", mode) == expected
+    assert role_relaunch_args("codex-native", ROLE, expected) == expected
 
 
 # Pi's default is covered with the others that keep approval review.

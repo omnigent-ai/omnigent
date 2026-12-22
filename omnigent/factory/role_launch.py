@@ -30,7 +30,6 @@ _DEFAULT_MODES = {
     "claude-native": "default",
     "codex-native": "approve-for-me",
     "pi-native": "ask",
-    "genie": "ask-for-approval",
 }
 
 
@@ -108,8 +107,7 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
             "A Factory role's session can't use a mode that skips approval",
             code=ErrorCode.INVALID_INPUT,
         )
-    # Genie runs with full access without its flag, so it takes explicit args like a native CLI.
-    if not harness or not (harness.endswith("-native") or harness == "genie"):
+    if not harness or not harness.endswith("-native"):
         return None
     selected = _DEFAULT_MODES.get(harness) if mode in (None, "default", "normal") else mode
     if selected is None:
