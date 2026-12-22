@@ -133,7 +133,7 @@ function recordOpenings() {
 }
 
 it("keeps the opening screen off an in-app side-by-side sidebar click", async () => {
-  setup({ narrow: true });
+  const { answerSession } = setup({ narrow: true });
   const openings = recordOpenings();
   expect(screen.getByRole("navigation", { name: "Sidebar" })).toHaveAttribute(
     "data-side-by-side",
@@ -144,6 +144,13 @@ it("keeps the opening screen off an in-app side-by-side sidebar click", async ()
   await waitFor(() =>
     expect(transport.fetch).toHaveBeenCalledWith("/v1/spaces/board", expect.anything()),
   );
+  expect(screen.getByRole("navigation", { name: "Sidebar" })).toBeVisible();
+  expect(screen.queryByTestId("space-opening-screen")).toBeNull();
+  await act(async () => answerSession("conv_1"));
+  await waitFor(() =>
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=board"),
+  );
+  expect(screen.getByText("Session page")).toBeVisible();
   expect(screen.getByRole("navigation", { name: "Sidebar" })).toBeVisible();
   expect(screen.queryByTestId("space-opening-screen")).toBeNull();
   expect(openings).toEqual([]);
