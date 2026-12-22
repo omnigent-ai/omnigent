@@ -19,6 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -136,7 +137,10 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.registry import (
+    TunnelRegistry,
+    tenant_scope_workspace_id,
+)
 from omnigent.runtime import (
     disconnect_outcome,
     get_policy_store,
@@ -157,7 +161,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage,
     load_session_usage_and_tree_usage,
 )
-from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -166,6 +170,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
@@ -226,6 +231,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
+from omnigent.server.routes._codex_elicitation import _json_preview
 from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._session_create_validation import (
@@ -418,6 +424,7 @@ from omnigent.server.routes._sessions.helpers import (
     _query_host_runner_status,
     _read_state_entry,
     _record_daily_cost,
+    _refuse_foreign_harness_elicitation,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -456,6 +463,7 @@ from omnigent.server.routes._sessions.helpers import (
     _wait_for_managed_runner_tunnel,
     _wait_for_runner_client,
     cost_display_hidden,
+    deferred_wake_actor_enforced,
     reconcile_orphaned_running_status,
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
@@ -613,6 +621,7 @@ async def _publish_and_wait_for_harness_elicitation(
     elicitation_id: str | None = None,
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
+    effects: _HarnessElicitationEffects | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -656,6 +665,9 @@ async def _publish_and_wait_for_harness_elicitation(
     :param tool_input: Gated tool input, e.g. ``{"command": "ls"}``,
         used with ``tool_name`` to disambiguate the result when several
         same-named prompts are parked at once.
+    :param effects: Where the caller records how it handled the verdict, so a
+        joined retry answers only after that. ``None`` lets joined retries
+        answer when the wait ends.
     :returns: Web verdict, or ``None`` on terminal-side resolution,
         timeout, or disconnect.
     """
@@ -678,7 +690,10 @@ async def _publish_and_wait_for_harness_elicitation(
         tool_input=tool_input,
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
+        effects=effects,
     )
+    # Before any registry write, so a refused call cannot touch another session's entries.
+    _refuse_foreign_harness_elicitation(elicitation_id, session_id)
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
     _harness_parked_elicitations[elicitation_id] = parked
@@ -711,8 +726,10 @@ async def _publish_and_wait_for_harness_elicitation(
                 session_id,
                 event_payload,
             )
+        # A retry joined to this prompt keeps the wait open after this
+        # request's own client leaves (see _join_parked_harness_elicitation).
         disconnect_task = asyncio.create_task(
-            _poll_request_disconnect(request),
+            _wait_for_last_waiter_disconnect(request, parked),
         )
         resolved_elsewhere_task = asyncio.create_task(parked.resolved_elsewhere.wait())
         race_tasks = (disconnect_task, resolved_elsewhere_task)
@@ -724,31 +741,7 @@ async def _publish_and_wait_for_harness_elicitation(
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
-            for race_task in race_tasks:
-                if not race_task.done():
-                    race_task.cancel()
-                    # Bounded: a cancellation swallowed inside the race
-                    # task (e.g. coalesced into an anyio cancel-scope
-                    # unwind) must not convert this cleanup into
-                    # an unbounded wait — that wedged the whole request
-                    # for the gate's timeout. ``asyncio.wait`` absorbs
-                    # the CancelledError outcome; an unreaped task is
-                    # logged and abandoned to die with the request.
-                    # Resolve through the facade so a test's
-                    # monkeypatch of this constant is honored here.
-                    from omnigent.server.routes import sessions as _facade
-
-                    _reaped, still_pending = await asyncio.wait(
-                        {race_task},
-                        timeout=_facade._RACE_TASK_REAP_TIMEOUT_S,
-                    )
-                    if still_pending:
-                        _logger.warning(
-                            "Race task %r for elicitation %s survived its "
-                            "cancellation (swallowed cancel); abandoning it.",
-                            race_task.get_coro(),
-                            elicitation_id,
-                        )
+            await _reap_race_tasks(race_tasks, elicitation_id)
         # Only an actual web verdict yields a result; a terminal-side
         # resolution, disconnect, or timeout returns None (fail-ask).
         # Checking ``future in done`` (not ``future.done()``) avoids
@@ -757,6 +750,7 @@ async def _publish_and_wait_for_harness_elicitation(
             settled = True
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
+            parked.verdict = verdict
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         return None
@@ -768,6 +762,8 @@ async def _publish_and_wait_for_harness_elicitation(
             _harness_elicitation_owners.pop(elicitation_id, None)
         if _harness_parked_elicitations.get(elicitation_id) is parked:
             _harness_parked_elicitations.pop(elicitation_id, None)
+        # Joined retries read ``parked.verdict`` once this is set.
+        parked.ended.set()
         delivery = getattr(params, "native_delivery", None)
         if published_request and (
             not settled or (delivery is not None and settled_action is not None)
@@ -790,6 +786,174 @@ async def _publish_and_wait_for_harness_elicitation(
                     elicitation_id,
                     settled_action,
                 )
+
+
+async def _reap_race_tasks(race_tasks: tuple[asyncio.Task[Any], ...], elicitation_id: str) -> None:
+    """
+    Cancel and reap the tasks an elicitation wait raced against its verdict.
+
+    Bounded: a cancellation swallowed inside a race task (e.g. coalesced
+    into an anyio cancel-scope unwind) must not turn this cleanup into an
+    unbounded wait, which wedged the whole request for the gate's timeout.
+    An unreaped task is logged and abandoned to die with the request.
+
+    :param race_tasks: The wait's race tasks; finished ones are skipped.
+    :param elicitation_id: The prompt's id, for the warning, e.g.
+        ``"elicit_evaluate_0f3a..."``.
+    :returns: None.
+    """
+    # Resolve through the facade so a test's monkeypatch of this constant
+    # is honored here.
+    from omnigent.server.routes import sessions as _facade
+
+    for race_task in race_tasks:
+        if race_task.done():
+            continue
+        race_task.cancel()
+        # ``asyncio.wait`` absorbs the CancelledError outcome.
+        _reaped, still_pending = await asyncio.wait(
+            {race_task},
+            timeout=_facade._RACE_TASK_REAP_TIMEOUT_S,
+        )
+        if still_pending:
+            _logger.warning(
+                "Race task %r for elicitation %s survived its "
+                "cancellation (swallowed cancel); abandoning it.",
+                race_task.get_coro(),
+                elicitation_id,
+            )
+
+
+async def _wait_for_last_waiter_disconnect(
+    request: Request, parked: _ParkedHarnessElicitation
+) -> None:
+    """
+    Return once a parked prompt's request and every retry joined to it have left.
+
+    :param request: The request that parked the prompt.
+    :param parked: The prompt's parked state, whose ``joined_retries`` count
+        the retries still waiting on it.
+    :returns: None.
+    """
+    await _poll_request_disconnect(request)
+    while parked.joined_retries:
+        parked.retry_left.clear()
+        await parked.retry_left.wait()
+
+
+@dataclass(frozen=True)
+class _JoinedHarnessElicitation:
+    """
+    The outcome a hook retry got by joining a prompt already parked for its id.
+
+    :param verdict: The parked prompt's web verdict, e.g.
+        ``ElicitationResult(action="decline")``, or ``None`` when the retry's
+        own client left first.
+    """
+
+    verdict: ElicitationResult | None
+
+
+def _open_parked_harness_elicitation(
+    session_id: str, elicitation_id: str
+) -> _ParkedHarnessElicitation | None:
+    """
+    Return the prompt *session_id* has parked under *elicitation_id* while its wait is open.
+
+    :param session_id: Session that parked the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The prompt's id, e.g. ``"elicit_evaluate_0f3a..."``.
+    :returns: The parked state, or ``None`` when no open prompt matches.
+    """
+    parked = _harness_parked_elicitations.get(elicitation_id)
+    if (
+        parked is None
+        or parked.ended.is_set()
+        or parked.session_id != session_id
+        or _harness_elicitation_owners.get(elicitation_id) != session_id
+    ):
+        return None
+    return parked
+
+
+async def _join_parked_harness_elicitation(
+    request: Request,
+    *,
+    session_id: str,
+    elicitation_id: str,
+    params: ElicitationRequestParams,
+) -> _JoinedHarnessElicitation | None:
+    """
+    Wait on the prompt a hook retry's id already parked, instead of asking again.
+
+    A hook that gives up on a long-poll re-POSTs the same id while its first
+    request may still be parked, holding the ASK gate lock. Joining that
+    prompt lets one answer settle every attempt. The first request keeps
+    applying the verdict's side effects; a joined retry only reads it.
+
+    :param request: The retry's request, to notice its client leaving.
+    :param session_id: Session the retry evaluates for, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The retry's id, e.g. ``"elicit_evaluate_0f3a..."``.
+    :param params: The prompt the retry would publish; it joins only a prompt
+        with the same fingerprint.
+    :returns: The joined outcome once the first request applied the verdict,
+        with no verdict if it stopped before applying it, or ``None`` when
+        nothing joinable is parked or the prompt ended without a verdict, so
+        the caller asks as usual.
+    :raises Exception: The first request's error when applying the verdict
+        failed, e.g. a failed label write, so the retry fails the same way.
+    """
+    if params.target_session_id is not None:
+        params = params.model_copy(update={"target_session_id": None})
+    parked = _open_parked_harness_elicitation(session_id, elicitation_id)
+    if parked is None or parked.request_fingerprint != _harness_elicitation_request_fingerprint(
+        params
+    ):
+        return None
+    effects = parked.effects
+    parked.joined_retries += 1
+    try:
+        settled = await _wait_for_event_unless_disconnected(request, parked.ended, elicitation_id)
+        if settled and parked.verdict is not None and effects is not None:
+            settled = await _wait_for_event_unless_disconnected(
+                request, effects.done, elicitation_id
+            )
+    finally:
+        parked.joined_retries -= 1
+        parked.retry_left.set()
+    if not settled:
+        return _JoinedHarnessElicitation(verdict=None)
+    if parked.verdict is None:
+        return None
+    if effects is not None and not effects.applied:
+        if effects.error is not None:
+            raise effects.error
+        return _JoinedHarnessElicitation(verdict=None)
+    return _JoinedHarnessElicitation(verdict=parked.verdict)
+
+
+async def _wait_for_event_unless_disconnected(
+    request: Request, event: asyncio.Event, elicitation_id: str
+) -> bool:
+    """
+    Wait for an event, or until the request's client leaves.
+
+    :param request: The request whose client may leave.
+    :param event: The event to wait for.
+    :param elicitation_id: The prompt's id, for the reap warning, e.g.
+        ``"elicit_evaluate_0f3a..."``.
+    :returns: ``True`` if the event was set, ``False`` if the client left first.
+    """
+    if event.is_set():
+        return True
+    race_tasks = (
+        asyncio.create_task(_poll_request_disconnect(request)),
+        asyncio.create_task(event.wait()),
+    )
+    try:
+        await asyncio.wait(race_tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await _reap_race_tasks(race_tasks, elicitation_id)
+    return event.is_set()
 
 
 def _schedule_deferred_elicitation_clear(
@@ -2288,6 +2452,7 @@ def _accumulate_session_usage(
     if llm_model:
         if (
             isinstance(provider_cost, (int, float))
+            and not isinstance(provider_cost, bool)
             and math.isfinite(provider_cost)
             and provider_cost >= 0
         ):
@@ -2315,7 +2480,7 @@ def _accumulate_session_usage(
                 # rates. Pass the validated locals, not the raw response usage
                 # — a forged negative / non-finite count must not reach the
                 # cost sum (compute_llm_cost multiplies without a lower bound).
-                cost_delta = compute_llm_cost(
+                computed_cost = compute_llm_cost(
                     {
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
@@ -2324,6 +2489,15 @@ def _accumulate_session_usage(
                     },
                     pricing,
                 )
+                # Never add a negative or non-finite catalog cost; the turn stays unpriced.
+                if math.isfinite(computed_cost) and computed_cost >= 0:
+                    cost_delta = computed_cost
+                else:
+                    priced = False
+                    _logger.warning(
+                        "dropped non-finite or negative computed LLM cost for session %s",
+                        session_id,
+                    )
 
     # Build the delta dict and atomically apply it to the persisted
     # session_usage in a single DB transaction (SELECT FOR UPDATE on
@@ -3153,9 +3327,14 @@ async def _resolve_elicitation(
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore | None = None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
+
+    ``resolved_by`` is the authenticated user who answered; it travels to the
+    runner beside ``data`` so a late answer is posted back as theirs.
 
     Shared by the two entry points that deliver a verdict for a
     parked elicitation: the ``type == "approval"`` branch of
@@ -3359,7 +3538,27 @@ async def _resolve_elicitation(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router)
+    await _forward_approval_to_runner(session_id, data, runner_router, resolved_by=resolved_by)
+
+
+# tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
+# copy; the web card and the stored elicitation keep the full text.
+_POPUP_MESSAGE_LIMIT = 4000
+
+
+def _popup_message(message: str) -> str:
+    """*message* for the native popup, its paths line capped, saying where the full list is."""
+    lines = message.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith(PATHS_NEEDING_APPROVAL_PREFIX) and len(line) > _POPUP_MESSAGE_LIMIT:
+            head = line[:_POPUP_MESSAGE_LIMIT].rsplit(", ", 1)[0]
+            # Each remaining path follows a ", " separator.
+            more = line[len(head) :].count(", ")
+            lines[index] = (
+                f"{head}, ... and {more} more "
+                "(the full list is on the approval card in the session)"
+            )
+    return "\n".join(lines)
 
 
 def _spawn_native_approval_popup_forward(
@@ -3397,7 +3596,7 @@ def _spawn_native_approval_popup_forward(
             {
                 "type": "cost_approval_popup",
                 "elicitation_id": elicitation_id,
-                "message": message,
+                "message": _popup_message(message),
                 "policy_name": policy_name,
             },
         )
@@ -3446,6 +3645,27 @@ def _spawn_native_blocked_notice_forward(
     task.add_done_callback(_native_popup_forward_tasks.discard)
 
 
+def _native_ask_elicitation_params(
+    phase: Phase, result: PolicyResult, *, content_preview: str
+) -> ElicitationRequestParams:
+    """
+    Build the approval prompt a native ASK gate publishes.
+
+    :param phase: Enforcement phase being gated, e.g. :attr:`Phase.TOOL_CALL`.
+    :param result: The ASK result, which carries the reason and deciding policy.
+    :param content_preview: The gated event, from :func:`_json_preview`.
+    :returns: The prompt's params.
+    """
+    return ElicitationRequestParams(
+        mode="form",
+        message=result.reason or "Approval required",
+        requestedSchema={},
+        phase=phase.value,
+        policy_name=result.deciding_policy or "unknown",
+        content_preview=content_preview,
+    )
+
+
 async def _hold_native_ask_gate(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -3463,6 +3683,8 @@ async def _hold_native_ask_gate_impl(
     result: PolicyResult,
     conversation_store: ConversationStore,
     elicitation_id: str | None = None,
+    content_preview: str | None = None,
+    effects: _HarnessElicitationEffects | None = None,
 ) -> bool:
     """
     Hold a server-side ASK gate until a human resolves it.
@@ -3512,6 +3734,13 @@ async def _hold_native_ask_gate_impl(
         used by ``POST /policies/evaluate`` retries so a hook retry after
         a transient 5xx / connect-drop does not prompt the human twice.
         ``None`` mints a fresh id (the default for non-retry callers).
+    :param content_preview: The card's preview of ``data``, from
+        :func:`_json_preview`, when the caller already built it. ``None``
+        builds it here.
+    :param effects: Where the caller records how it handled this gate's
+        verdict, including its own side effects such as a decline's
+        interrupt, so a hook retry joined to the card answers after them.
+        ``None`` for callers no retry can join.
     :returns: ``True`` iff a human accepted; ``False`` on cancel /
         timeout / disconnect (fail closed).
     :raises ElicitationDeclinedError: when the human explicitly
@@ -3520,14 +3749,9 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
-    params = ElicitationRequestParams(
-        mode="form",
-        message=result.reason or "Approval required",
-        requestedSchema={},
-        phase=phase.value,
-        policy_name=result.deciding_policy or "unknown",
-        content_preview=json.dumps(data)[:1024],
-    )
+    if content_preview is None:
+        content_preview = _json_preview(data)
+    params = _native_ask_elicitation_params(phase, result, content_preview=content_preview)
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
     # Use the caller-supplied id when present (hook retries re-attach to
@@ -3547,6 +3771,7 @@ async def _hold_native_ask_gate_impl(
         conversation_store=conversation_store,
         tool_name=tool_name if isinstance(tool_name, str) else None,
         tool_input=tool_input if isinstance(tool_input, dict) else None,
+        effects=effects,
     )
     # Explicit user decline → raise so callers can abort the turn rather
     # than feeding a DENY message to the LLM and letting it continue.
@@ -7232,6 +7457,7 @@ async def ensure_runner_connected(
                         launch_attempt.runner_id,
                         _refusal_message,
                         owner=host_conn.owner,
+                        workspace_id=tenant_scope_workspace_id(host_conn.workspace_id),
                     )
             if _refusal_code is None:
                 relaunched_runner_id = launch_attempt.runner_id
@@ -16707,6 +16933,11 @@ async def _handle_mcp_tools_call(
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if operation_id is not None:
             body["_omnigent_operation"] = {"id": operation_id, "step": step}
+        # the policy actor resolved above is the
+        # actor deferred work started by this call names, so the runner need not read
+        # the session's turn-actor label (and fail when that read does).
+        if actor is not None and actor.get("run_as") and deferred_wake_actor_enforced():
+            body["caller_user_id"] = actor["run_as"]
         return body
 
     _logger.debug(

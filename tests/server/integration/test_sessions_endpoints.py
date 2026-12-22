@@ -157,6 +157,7 @@ def _route_to_runner(monkeypatch: pytest.MonkeyPatch, runner: httpx.AsyncClient)
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient:
         assert conversation is None or conversation.id == session_id
         return runner
@@ -9799,8 +9800,13 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
             approved = await call(retry)
             assert "result" in approved, approved
             assert approved["result"]["content"][0]["text"] == "executed"
+            # A call with a turn actor names it, so deferred work the call starts is theirs.
             assert executions == [
-                {"method": "tools/call", "params": {"name": "mcp__test__echo", "arguments": {}}}
+                {
+                    "method": "tools/call",
+                    "params": {"name": "mcp__test__echo", "arguments": {}},
+                    **({"caller_user_id": alice} if has_turn_actor else {}),
+                }
             ]
             assert (store.get_conversation(parent_session_id).session_state or {}).get(
                 _ASK_APPROVED_KEY
@@ -12214,6 +12220,7 @@ async def _post_interrupt_with_runner(
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient | None:
         """Resolve every session to the fake runner (or to none)."""
         assert conversation is None or conversation.id == session_id
@@ -12883,6 +12890,7 @@ async def test_interrupt_forward_failure_keeps_queued_native_messages_pending(
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient | None:
         """Resolve every session to the failing fake runner (or to none)."""
         del session_id, runner_router, conversation

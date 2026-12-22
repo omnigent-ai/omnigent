@@ -378,6 +378,10 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
 // The setup dialog's copyable command rows call copyText; stub it so a click
 // can be asserted without touching the real clipboard.
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
+// Ids the server declares workspace_trust_preanswered for on /v1/harnesses.
+const workspaceTrustCapability = vi.hoisted(() => ({
+  harnesses: new Set<string>(["claude-native", "codex-native", "cursor-native", "kimi-native"]),
+}));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 // The install flow surfaces its result via a toast; capture the text so the
 // "ready vs. one-more-step" wording can be asserted.
@@ -436,6 +440,7 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
   // Mirrors the real hook: the "auto" sentinel leads the map only when the
   // server enables routing, so the Auto-harness tests exercise the real gate.
+  useWorkspaceTrustPreAnsweredHarnesses: () => workspaceTrustCapability.harnesses,
   useBrainHarnessLabels: (smartRoutingEnabled = false) => ({
     ...(smartRoutingEnabled ? { auto: "Smart Routing" } : {}),
     "claude-sdk": "Claude SDK",
@@ -12452,6 +12457,128 @@ describe("NewChatLandingScreen smart routing", () => {
     expect(body.cost_control_mode_override).toBe("on");
     expect(body.model_override).toBeUndefined();
     expect(body.reasoning_effort).toBeUndefined();
+  });
+});
+
+describe("NewChatLandingScreen workspace-trust notice", () => {
+  beforeEach(() => {
+    setupLandingMocks();
+    workspaceTrustCapability.harnesses = new Set([
+      "claude-native",
+      "codex-native",
+      "cursor-native",
+      "kimi-native",
+    ]);
+  });
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  it("keeps the full disclosure collapsed behind the workspace selector's info icon", () => {
+    renderLanding();
+
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust")).toBeNull();
+    const trigger = screen.getByTestId("new-chat-landing-workspace-trust-trigger");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveAccessibleName(/Claude Code trusts this folder automatically/);
+    // Muted informational styling, not a warning.
+    expect(trigger).toHaveClass("text-muted-foreground");
+    expect(trigger.querySelector("svg")).toHaveClass("lucide-info");
+  });
+
+  it("discloses that the launch pre-answers the selected harness's folder trust", async () => {
+    const user = userEvent.setup();
+    renderLanding();
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    const notice = await screen.findByTestId("new-chat-landing-workspace-trust");
+    expect(notice).toHaveTextContent(
+      "Omnigent automatically trusts this folder for Claude Code and skips its trust prompt",
+    );
+    expect(notice).toHaveTextContent(
+      "the repository's Claude Code config and hooks (including future changes to them) run without asking you first",
+    );
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust")).toBeNull();
+  });
+
+  it("follows the selected harness", async () => {
+    const user = userEvent.setup();
+    renderLanding();
+    selectAgent("a2");
+
+    expect(screen.getByTestId("new-chat-landing-workspace-trust-trigger")).toHaveAccessibleName(
+      /Codex trusts this folder automatically/,
+    );
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+
+    const notice = await screen.findByTestId("new-chat-landing-workspace-trust");
+    expect(notice).toHaveTextContent("trusts this folder for Codex");
+    expect(notice).toHaveTextContent("the repository's Codex config and hooks");
+  });
+
+  it("discloses the pre-answered trust for Kimi", () => {
+    mockAgents([
+      testAgent("k1", "kimi-native-ui", { display_name: "Kimi", harness: "kimi-native" }),
+    ]);
+    renderLanding();
+
+    expect(screen.getByTestId("new-chat-landing-workspace-trust-trigger")).toHaveAccessibleName(
+      /Kimi trusts this folder automatically/,
+    );
+  });
+
+  it.each([
+    ["pi-native-ui", "Pi", "pi-native"],
+    ["goose-native-ui", "Goose", "goose-native"],
+    ["opencode-native-ui", "OpenCode", "opencode-native"],
+  ])("shows no notice for %s, which asks its own trust", (name, displayName, harness) => {
+    mockAgents([testAgent("x1", name, { display_name: displayName, harness })]);
+    renderLanding();
+
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
+  });
+
+  it("hides the notice for the folder after dismissal and keeps it hidden on remount", async () => {
+    const user = userEvent.setup();
+    const first = renderLanding();
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-dismiss"));
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
+    expect(
+      localStorage.getItem("omnigent:workspace-trust:dismissed:host:host_1|/Users/corey/repo"),
+    ).toBe("true");
+
+    first.unmount();
+    renderLanding();
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
+  });
+
+  it("still shows the notice for a different folder", async () => {
+    const user = userEvent.setup();
+    const first = renderLanding();
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-dismiss"));
+    first.unmount();
+
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/Users/other/repo"] }));
+    // Drop the parked draft so the remount seeds the other folder from recents.
+    resetLandingDraft();
+    clearSessionDrafts();
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-workspace-trust-trigger")).toHaveAccessibleName(
+      /Claude Code trusts this folder automatically/,
+    );
+  });
+  it("shows no notice when the server does not declare the capability", () => {
+    workspaceTrustCapability.harnesses = new Set();
+    renderLanding();
+
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
   });
 });
 

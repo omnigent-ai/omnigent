@@ -11385,6 +11385,44 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_only_the_owners_timers_are_saved_on_the_server(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A timer set in an editor's turn is declined, so the runner keeps it as that editor."""
+    session_id = _owned_session(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
+    timers_url = f"/v1/sessions/{session_id}/timers"
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    declined = await auth_client.post(
+        timers_url,
+        json={"seconds": 300, "created_by": "bob@example.com"},
+        headers=_headers("alice@example.com"),
+    )
+    assert declined.status_code == 200, declined.text
+    assert declined.json()["durable"] is False
+    assert store.list(kinds=("timer",)) == []
+
+    own = await auth_client.post(
+        timers_url,
+        json={"seconds": 300, "created_by": "alice@example.com"},
+        headers=_headers("alice@example.com"),
+    )
+    assert own.status_code == 201, own.text
+    unnamed = await auth_client.post(
+        timers_url, json={"seconds": 300}, headers=_headers("alice@example.com")
+    )
+    assert unnamed.status_code == 201, unnamed.text
+    assert len(store.list(kinds=("timer",))) == 2
+
+    bad_type = await auth_client.post(
+        timers_url, json={"seconds": 300, "created_by": 7}, headers=_headers("alice@example.com")
+    )
+    assert bad_type.status_code == 400, bad_type.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
 async def test_a_loop_replaces_the_sessions_loop_and_any_editor_can_stop_it(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import math
+import os
 import re
 import secrets
 import threading
@@ -30,6 +31,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -112,7 +114,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -1287,6 +1289,33 @@ def _client_supplied_hook_elicitation_id(
             code=ErrorCode.INVALID_INPUT,
         )
     return raw
+
+
+def _refuse_foreign_harness_elicitation(elicitation_id: str, session_id: str) -> None:
+    """
+    Refuse a hook call whose ``elicitation_id`` another session has pending.
+
+    Called by the shared harness wait before it registers the id, so every hook
+    route that passes a caller-chosen id is covered. Re-parking under the same
+    session is allowed.
+
+    :param elicitation_id: The id the call would park, e.g. ``"elicit_agy_" + 32 hex``.
+    :param session_id: The calling session, e.g. ``"conv_abc123"``.
+    :raises OmnigentError: 400 when another session owns the id.
+    """
+    owner = _harness_elicitation_owners.get(elicitation_id)
+    if owner is None or owner == session_id:
+        return
+    _logger.warning(
+        "Harness elicitation hook for session %s named elicitation_id %r pending for session %s",
+        session_id,
+        elicitation_id,
+        owner,
+    )
+    raise OmnigentError(
+        "Hook 'elicitation_id' is pending for another session.",
+        code=ErrorCode.INVALID_INPUT,
+    )
 
 
 #: The Claude permission hook mints this id from 128 random bits for each prompt
@@ -4018,10 +4047,23 @@ def _publish_elicitation_resolved(
     session_stream.publish(session_id, payload)
 
 
+# switch for attributing deferred runner wakes to
+# the responsible actor. On unless OMNIGENT_DEFERRED_WAKE_ACTOR is "0" (the runner reads the
+# same variable); "0" restores the owner attribution and drops the forwarded resolver.
+_DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enforced() -> bool:
+    """Whether deferred runner wakes are attributed to the actor responsible for them."""
+    return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
+    *,
+    resolved_by: str | None = None,
 ) -> None:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4042,6 +4084,8 @@ async def _forward_approval_to_runner(
         "action": "accept"}``.
     :param runner_router: Router used to resolve the bound runner, or
         ``None`` in in-process setups (forward skipped).
+    :param resolved_by: Authenticated user who resolved it, sent beside ``data``
+        (which the client supplies) rather than inside it.
     """
     if data.get("action") in ("decline", "cancel"):
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
@@ -4052,7 +4096,15 @@ async def _forward_approval_to_runner(
     try:
         await runner_client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
+            json={
+                "type": _APPROVAL_TYPE,
+                "data": data,
+                **(
+                    {"resolved_by": resolved_by}
+                    if resolved_by and deferred_wake_actor_enforced()
+                    else {}
+                ),
+            },
             timeout=10.0,
         )
     except (httpx.HTTPError, ConnectionError):
@@ -6818,6 +6870,7 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    raise_wrong_replica: bool = False,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -6831,6 +6884,7 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
+    :param raise_wrong_replica: Re-raise wrong-replica errors; bound control ancestor labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -6844,12 +6898,16 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if for_control and raise_wrong_replica:
+                resolve = partial(resolve, label_keys=ROUTING_LABEL_KEYS)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
                 routed = await asyncio.to_thread(resolve, session_id, conversation=conversation)
             return routed.client
         except (LookupError, httpx.HTTPError, OmnigentError) as exc:
+            if raise_wrong_replica and isinstance(exc, WrongReplicaError):
+                raise
             if isinstance(exc, RuntimeSupportError) or (
                 isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
             ):
@@ -9132,6 +9190,54 @@ async def _persist_native_policy_notice(
             ),
         )
         _publish_error_event(session_id, error)
+
+
+_DEFERRED_WAKE_NOT_RUN_CODE = "deferred_wake_not_run"
+_DEFERRED_WAKE_NOT_RUN_MESSAGE = (
+    "A wake-up set earlier in this session (a timer, background task, sub-agent result or "
+    "workflow answer) was not run, because the user it would run as can no longer edit this "
+    "session. Any results it would have announced are still in the session's inbox."
+)
+
+
+async def _persist_deferred_wake_not_run_notice(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist + publish the advisory recorded in place of a deferred wake that was not run.
+
+    Like :func:`_persist_native_policy_notice` it consumes no queued input and fails no
+    turn; it renders as a neutral notice (``level="info"``). It names no one, so other
+    readers of the session don't learn who lost access. Repeats collapse until the next
+    user message (see :func:`_relay_persist_error_once`).
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store used for the durable append.
+    :returns: None.
+    """
+    error = ErrorData(
+        source="execution",
+        code=_DEFERRED_WAKE_NOT_RUN_CODE,
+        message=_DEFERRED_WAKE_NOT_RUN_MESSAGE,
+        # A notice, not a failure: no error card or sidebar error badge.
+        level="info",
+    )
+    persisted = await _relay_persist_error_once(
+        conversation_store,
+        session_id,
+        NewConversationItem(type="error", response_id=generate_task_id(), data=error),
+    )
+    if persisted != "persisted":
+        return
+    # Published as the stored item, like the workspace-recreated notice, so live clients
+    # render it at its info level rather than as a turn error.
+    latest = await asyncio.to_thread(
+        conversation_store.list_items, session_id, limit=1, order="desc"
+    )
+    for item in latest.data:
+        if isinstance(item.data, ErrorData) and item.data.code == _DEFERRED_WAKE_NOT_RUN_CODE:
+            _publish_external_conversation_item(session_id, item)
 
 
 def _extract_claude_native_runner_failure(resp: httpx.Response) -> str | None:

@@ -178,6 +178,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   // The declared set lets the in-process harness below run its slash menu beside "@".
   useFileMentionHarnesses: (enabled = true) => {
     mentionListing.catalogEnabled.push(enabled);

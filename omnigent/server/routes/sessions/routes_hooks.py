@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import os
+import re
 import time
 import weakref
 from collections.abc import Callable
@@ -34,7 +35,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.policies.types import EvaluationContext
+from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
     get_agent_cache,
@@ -56,6 +57,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
@@ -75,7 +77,10 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
-from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+from omnigent.server.routes._codex_elicitation import (
+    _json_preview,
+    parse_codex_elicitation_request,
+)
 from omnigent.server.routes._content_type import (
     require_json_content_type,
 )
@@ -109,6 +114,9 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
+    _join_parked_harness_elicitation,
+    _native_ask_elicitation_params,
+    _open_parked_harness_elicitation,
     _publish_and_wait_for_harness_elicitation,
     _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
@@ -135,6 +143,8 @@ _CLAUDE_MCP_SERVER_FILES = frozenset({".mcp.json", ".claude.json"})
 # A config-edit card waits this long, then resolves to a deny. The usual day-long wait
 # ends in Claude's TUI prompt, which an unattended run never answers.
 _CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S = 600.0
+# The antigravity bridge's ids: "elicit_agy_" + 32 hex chars.
+_ANTIGRAVITY_ELICITATION_ID_RE = re.compile(r"^elicit_agy_[0-9a-f]{32}$")
 _UNANSWERED_CONFIG_EDIT_DENIAL = (
     "Editing Claude Code configuration needs a person's approval, and nobody answered "
     "within 10 minutes. The file was not changed."
@@ -397,6 +407,50 @@ async def _write_policy_state_serialized(
     :param args: Positional arguments for ``write``.
     """
     await _build_policy_engine_serialized(session_id, write, *args)
+
+
+def _native_ask_verdict_response(
+    phase: Phase,
+    result: PolicyResult,
+    *,
+    approved: bool,
+    decline_reason: str | None = None,
+) -> Response:
+    """
+    Return a native hook's ALLOW / DENY for an ASK a human answered.
+
+    :param phase: The gated phase, e.g. :attr:`Phase.TOOL_CALL`.
+    :param result: The ASK result, for the reason and the deciding policy.
+    :param approved: Whether the human accepted.
+    :param decline_reason: The reason for an explicit decline, e.g.
+        ``"Approve running Bash?"`` (``""`` uses a default); ``None`` when
+        the human didn't decline.
+    :returns: The JSON verdict response.
+    """
+    body: dict[str, Any]
+    if decline_reason is not None:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": decline_reason or "Approval was declined.",
+        }
+        gate = "declined"
+    elif approved:
+        body = {"result": "POLICY_ACTION_ALLOW"}
+        gate = "ask"
+    else:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": result.reason or "Approval was not granted.",
+        }
+        gate = "ask"
+    add_audit_attrs(
+        policy_verdict=body["result"],
+        policy_phase=phase.value,
+        policy_reason=body.get("reason"),
+        policy_gate=gate,
+        policy_workspace_id=result.deciding_policy_workspace_id,
+    )
+    return Response(content=json.dumps(body), media_type="application/json")
 
 
 def _no_policy_allow_body(
@@ -1474,6 +1528,41 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                # Built here only for a retry whose card is up, then reused by the gate.
+                content_preview: str | None = None
+                if (
+                    hook_elicitation_id is not None
+                    and _open_parked_harness_elicitation(session_id, hook_elicitation_id)
+                    is not None
+                ):
+                    # A retry of a call whose card is still up waits on that
+                    # card. Queuing on the lock behind its own first attempt
+                    # would show the card again once the first is answered.
+                    content_preview = _json_preview(data)
+                    joined = await _join_parked_harness_elicitation(
+                        request,
+                        session_id=session_id,
+                        elicitation_id=hook_elicitation_id,
+                        params=_native_ask_elicitation_params(
+                            phase, result, content_preview=content_preview
+                        ),
+                    )
+                    if joined is not None:
+                        # The first attempt applies the side effects and the
+                        # decline's interrupt before this one returns the verdict,
+                        # and its failure raises here too.
+                        verdict = joined.verdict
+                        add_audit_attrs(policy_ask_joined=True)
+                        return _native_ask_verdict_response(
+                            phase,
+                            result,
+                            approved=verdict is not None and verdict.action == "accept",
+                            decline_reason=(
+                                result.reason or ""
+                                if verdict is not None and verdict.action == "decline"
+                                else None
+                            ),
+                        )
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
@@ -1486,63 +1575,46 @@ def register_hooks_routes(
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        effects = _HarnessElicitationEffects()
+                        decline_reason: str | None = None
                         try:
-                            approved = await _hold_native_ask_gate(
-                                request,
-                                session_id=session_id,
-                                phase=phase,
-                                data=data,
-                                engine=engine,
-                                result=result,
-                                conversation_store=conversation_store,
-                                elicitation_id=hook_elicitation_id,
-                            )
-                        except ElicitationDeclinedError as exc:
-                            # Explicit user decline: interrupt the native
-                            # harness BEFORE returning the hook deny so the
-                            # Escape key reaches Claude Code's tmux pane first.
-                            # By the time the DENY response reaches the hook
-                            # subprocess, the abort signal is already queued.
-                            # Best-effort: forwarding failures are swallowed.
-                            await _forward_session_change_to_runner(
-                                session_id,
-                                get_server_runner_router(),
-                                {"type": "interrupt"},
-                            )
-                            decline_body = {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": exc.args[0] or "Approval was declined.",
-                            }
-                            add_audit_attrs(
-                                policy_verdict="POLICY_ACTION_DENY",
-                                policy_phase=phase.value,
-                                policy_reason=decline_body["reason"],
-                                policy_gate="declined",
-                                policy_workspace_id=result.deciding_policy_workspace_id,
-                            )
-                            return Response(
-                                content=json.dumps(decline_body),
-                                media_type="application/json",
-                            )
-                        approval_body: dict[str, Any] = (
-                            {"result": "POLICY_ACTION_ALLOW"}
-                            if approved
-                            else {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": result.reason or "Approval was not granted.",
-                            }
-                        )
-                        add_audit_attrs(
-                            policy_verdict=approval_body["result"],
-                            policy_phase=phase.value,
-                            policy_gate="ask",
-                            policy_workspace_id=result.deciding_policy_workspace_id,
-                        )
-                        if approval_body.get("reason"):
-                            add_audit_attrs(policy_reason=approval_body["reason"])
-                        return Response(
-                            content=json.dumps(approval_body),
-                            media_type="application/json",
+                            try:
+                                approved = await _hold_native_ask_gate(
+                                    request,
+                                    session_id=session_id,
+                                    phase=phase,
+                                    data=data,
+                                    engine=engine,
+                                    result=result,
+                                    conversation_store=conversation_store,
+                                    elicitation_id=hook_elicitation_id,
+                                    content_preview=content_preview,
+                                    effects=effects,
+                                )
+                            except ElicitationDeclinedError as exc:
+                                approved, decline_reason = False, exc.args[0]
+                                # Explicit user decline: interrupt the native
+                                # harness BEFORE returning the hook deny so the
+                                # Escape key reaches Claude Code's tmux pane first.
+                                # By the time the DENY response reaches the hook
+                                # subprocess, the abort signal is already queued.
+                                # Best-effort: forwarding failures are swallowed.
+                                await _forward_session_change_to_runner(
+                                    session_id,
+                                    get_server_runner_router(),
+                                    {"type": "interrupt"},
+                                )
+                            effects.applied = True
+                        except Exception as exc:
+                            # A joined retry fails the same way, so a failed
+                            # label write can't ALLOW it.
+                            effects.error = exc
+                            raise
+                        finally:
+                            # Retries joined to the card answer only after this.
+                            effects.done.set()
+                        return _native_ask_verdict_response(
+                            phase, result, approved=approved, decline_reason=decline_reason
                         )
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
@@ -1779,6 +1851,17 @@ def register_hooks_routes(
             raise OmnigentError(
                 "Antigravity elicitation hook body must include a non-empty"
                 " 'elicitation_id' string.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # The bridge always mints this shape; anything else is a caller-chosen id.
+        if not _ANTIGRAVITY_ELICITATION_ID_RE.fullmatch(elicitation_id):
+            _logger.warning(
+                "Antigravity elicitation hook for session %s sent a malformed elicitation_id %r",
+                session_id,
+                elicitation_id,
+            )
+            raise OmnigentError(
+                "Antigravity elicitation hook 'elicitation_id' must be 'elicit_agy_' + 32 hex chars.",
                 code=ErrorCode.INVALID_INPUT,
             )
         raw_params = payload.get("params")
