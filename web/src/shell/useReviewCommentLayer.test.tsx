@@ -198,6 +198,7 @@ describe("useReviewCommentLayer", () => {
       acpHarnesses: new Set(),
       effortFamilies: {},
       fileMentionHarnesses: new Set(["claude-sdk"]),
+      workspaceTrustPreAnsweredHarnesses: new Set(),
     });
     const { send, result } = setup();
     send(selection);

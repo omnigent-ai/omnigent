@@ -1420,17 +1420,19 @@ describe("FileViewer URL sync — comment param", () => {
 });
 
 describe("FileViewer — a selection to comment on, made in the Changes review", () => {
-  const request = {
+  // Each request is applied once, so every test makes its own.
+  const newRequest = () => ({
     id: "r1",
     path: "file1.py",
     start_index: 4,
     end_index: 9,
     anchor_content: "hello",
     text: "old\nhello\n",
-  };
-  const setContent = (content: string) =>
+  });
+  const setContent = (content: string, { isFetching = false } = {}) =>
     vi.mocked(useFileContent).mockReturnValue({
       data: { content, path: "file1.py" },
+      isFetching,
     } as ReturnType<typeof useFileContent>);
   beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
   afterEach(() => setContent(""));
@@ -1441,7 +1443,7 @@ describe("FileViewer — a selection to comment on, made in the Changes review",
     writeFileViewPreferences({ ...DEFAULT_FILE_VIEW_PREFERENCES, diffActive: true });
 
     const position = { line: 2 };
-    renderViewer({ open: true, commentSelection: request, position });
+    renderViewer({ open: true, commentSelection: newRequest(), position });
     await act(async () => {});
 
     const panel = screen.getByTestId("comments-panel");
@@ -1457,13 +1459,43 @@ describe("FileViewer — a selection to comment on, made in the Changes review",
   it("starts no comment when the selected text is no longer in the file", async () => {
     setContent("old\ngoodbye\n");
 
-    renderViewer({ open: true, commentSelection: request });
+    renderViewer({ open: true, commentSelection: newRequest() });
     await act(async () => {});
 
     expect(screen.queryByTestId("comments-panel")).toBeNull();
     expect(toast.error).toHaveBeenCalledWith(
       "The selected text has changed. Select it again to comment.",
     );
+  });
+
+  it("starts the comment only once, so the file shown again doesn't start it over", async () => {
+    setContent("old\nhello\n");
+    const request = newRequest();
+    const first = renderViewer({ open: true, commentSelection: request });
+    await act(async () => {});
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "4");
+
+    first.unmount();
+    renderViewer({ open: true, commentSelection: request });
+    await act(async () => {});
+
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
+  it("waits for a refetch before using a cached copy that differs from the selected text", async () => {
+    setContent("old\ngoodbye\n", { isFetching: true });
+    const request = newRequest();
+    const { rerender } = renderViewer({ open: true, commentSelection: request });
+    await act(async () => {});
+
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    setContent("old\nhello\n");
+    rerender(viewerTree({ open: true, commentSelection: request }));
+    await act(async () => {});
+
+    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "4");
   });
 });
 

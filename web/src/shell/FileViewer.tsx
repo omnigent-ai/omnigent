@@ -16,7 +16,11 @@ import {
   type ProjectFileDraft,
 } from "@/projectHome/projectFileDrafts";
 import { anchorStartIn } from "./commentAnchoring";
-import { type CommentSelectionRequest, resolveCommentSelection } from "./commentSelectionHandoff";
+import {
+  type CommentSelectionRequest,
+  resolveCommentSelection,
+  takeCommentSelection,
+} from "./commentSelectionHandoff";
 // Right-panel file viewer with Shiki syntax highlighting and a comments side panel.
 //
 // Layout:
@@ -1440,13 +1444,14 @@ function FileViewerBody({
     projectPaging?.pageCount,
   ]);
 
-  // A handed-off selection starts its comment once per request, in the text as loaded now. It
-  // bypasses handleSetActiveSelection, which would stop the cited lines scrolling into view.
-  const appliedCommentSelectionRef = useRef<string | null>(null);
+  // A handed-off selection starts its comment once, in the file's current text: a cached copy
+  // that differs waits for its refetch. It bypasses handleSetActiveSelection, which would stop
+  // the cited lines scrolling into view.
+  const fileFetching = fileQuery.isFetching;
   useEffect(() => {
     if (!commentSelection || commentSelection.path !== path || fileQuery.data === undefined) return;
-    if (appliedCommentSelectionRef.current === commentSelection.id) return;
-    appliedCommentSelectionRef.current = commentSelection.id;
+    if (fileContent !== commentSelection.text && fileFetching) return;
+    if (!takeCommentSelection(commentSelection)) return;
     const outcome = resolveCommentSelection(commentSelection, fileContent);
     if (outcome.kind === "moved") {
       toast.error("The selected text has changed. Select it again to comment.");
@@ -1455,7 +1460,7 @@ function FileViewerBody({
     commentsInitializedRef.current = true;
     setCommentsOpen(true);
     setActiveSelection(outcome.selection);
-  }, [commentSelection, path, fileQuery.data, fileContent]);
+  }, [commentSelection, path, fileQuery.data, fileContent, fileFetching]);
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
