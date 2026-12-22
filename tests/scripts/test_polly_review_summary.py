@@ -189,15 +189,16 @@ def test_incomplete_reviews_are_rejected_regardless_of_size(review: str) -> None
 
 def test_split_review_rejects_nonprogress_on_escaped_pipe_whitespace() -> None:
     split = _HELPERS["split_review"]
-    encoded_lengths = []
-    cuts = []
+    encode_calls = 0
+    encode_limit = 64
 
-    # Bound the component fault before an empty slice can reach the parts list.
+    # Bound repeated work without requiring a particular sequence of cuts.
     class ProgressCheckedReview(str):
         def encode(self, encoding="utf-8", errors="strict"):
-            if len(encoded_lengths) >= 2:
-                raise AssertionError("Splitter exceeded the two bounded iterations")
-            encoded_lengths.append(len(self))
+            nonlocal encode_calls
+            if encode_calls >= encode_limit:
+                raise AssertionError("Splitter exceeded bounded component work")
+            encode_calls += 1
             return super().encode(encoding, errors)
 
         def __getitem__(self, key):
@@ -205,14 +206,12 @@ def test_split_review_rejects_nonprogress_on_escaped_pipe_whitespace() -> None:
                 if key.start is None and key.stop is not None:
                     if key.stop <= 0:
                         raise AssertionError("Splitter attempted a nonpositive cut")
-                    cuts.append(key.stop)
                 return type(self)(super().__getitem__(key))
             return super().__getitem__(key)
 
     with pytest.raises(ValueError, match="split cannot make progress"):
         split(ProgressCheckedReview("|aa\\|  \n"), 4)
-    assert encoded_lengths == [8, 5]
-    assert cuts == [3]
+    assert 0 < encode_calls <= encode_limit
 
 
 def _check_context_refusal(
@@ -1755,12 +1754,16 @@ def test_review_comments_preserve_identity_with_bounded_work(
         assert len(small_comments[0].encode("utf-8")) < 52000
         with monkeypatch.context() as render_patch:
             context = _HELPERS["_markdown_context"]
-            visited = set()
+            context_calls = 0
+            context_bytes = 0
+            visited: set[str] = set()
 
             def checked_context(text: str, **kwargs):
+                nonlocal context_calls, context_bytes
+                context_calls += 1
+                context_bytes += len(text.encode("utf-8"))
                 if text != composed and not text.startswith("<!--"):
                     assert text not in visited, "Accepted review prefix was parsed again"
-                    assert len(visited) < 32, "Exceeded bounded component context visits"
                     visited.add(text)
                 return context(text, **kwargs)
 
@@ -1770,6 +1773,16 @@ def test_review_comments_preserve_identity_with_bounded_work(
                 checked_context,
             )
             comments = _HELPERS["review_comments"](composed, **metadata)
+        assert context_calls <= 2 * len(comments) + 1 + 8, (
+            "Context parsing exceeded the part count plus a bounded retry allowance",
+            context_calls,
+            len(comments),
+        )
+        assert context_bytes <= 8 * len(composed.encode("utf-8")), (
+            "Context parsing exceeded eight input passes",
+            context_bytes,
+            len(composed.encode("utf-8")),
+        )
     else:
         comments = _rendered_comments(composed)
     expected = _HELPERS["split_table_row"](row.strip().strip("|"))
@@ -1781,7 +1794,7 @@ def test_review_comments_preserve_identity_with_bounded_work(
         for line in rows:
             cells = _HELPERS["split_table_row"](line.strip().strip("|"))
             fragments.append(cells)
-    assert len(comments) > 1
+    assert 1 < len(comments) <= _HELPERS["MAX_REVIEW_PARTS"]
     _assert_fragments(
         fragments, expected, rationale, minimum=2, ordinary_empty_cell=not large_identity
     )
@@ -1816,7 +1829,34 @@ def test_review_comments_preserve_identity_with_bounded_work(
     return
 
 
-def test_multipart_nested_lists_are_refused(
+@pytest.mark.parametrize(("outer", "inner"), [("-", "  -"), ("7.", "   1.")])
+def test_multipart_keeps_bounded_nested_lists_together(outer: str, inner: str) -> None:
+    from markdown_it import MarkdownIt
+
+    metadata = {"head_sha": "a" * 40, "run_id": "10-1", "run_url": "https://example.test/run"}
+    composed = _HELPERS["compose_review"](
+        _REVIEW, {"markdown": "Computed counts", "test_files": ["tests/test_parser.py"]}
+    )
+    calibration = _HELPERS["review_comments"]("x" * 130000 + "\n\n" + composed, **metadata)
+    capacity = len(_multipart_content(calibration[0]))
+    nested = "".join(
+        f"{outer} Finding {index}\n{inner} Nested `case {index}` [details](https://example.test/finding)\n"
+        for index in range(3)
+    )
+    review = "x" * (capacity - 20) + "\n\n" + nested + "\n" + composed
+
+    comments = _HELPERS["review_comments"](review, **metadata)
+
+    assert len(comments) > 1
+    assert all(len(comment.encode("utf-8")) <= 60000 for comment in comments)
+    assert "".join(_multipart_content(comment) for comment in comments) == review
+    parser = MarkdownIt("commonmark").enable("table")
+    expected = parser.render(nested)
+    assert sum(expected in parser.render(comment) for comment in comments) == 1
+    assert sum(comment.count(nested) for comment in comments) == 1
+
+
+def test_multipart_oversized_nested_list_is_refused_before_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from markdown_it import MarkdownIt
@@ -1852,7 +1892,9 @@ def test_multipart_nested_lists_are_refused(
     )
     with pytest.raises(ValueError) as error:
         _published_comments(review, review_path, receipt)
-    assert str(error.value) == "Polly review nested lists are not supported in multipart comments."
+    assert (
+        str(error.value) == "Polly review Markdown container cannot fit within comment capacity."
+    )
     assert not posts and not receipt.exists()
     assert sorted(path.name for path in tmp_path.iterdir()) == ["review.md"]
     return
@@ -3658,7 +3700,7 @@ def test_unicode_and_wrapper_bytes_are_included_in_comment_limit() -> None:
     for content, refusal in (
         (
             "- Outer assessment\n  - Nested assessment",
-            "Polly review nested lists are not supported in multipart comments.",
+            None,
         ),
         (
             "<div>Assessment details.</div>",
@@ -3676,6 +3718,15 @@ def test_unicode_and_wrapper_bytes_are_included_in_comment_limit() -> None:
         assert len(exact_comments[0].encode("utf-8")) == 60000
         overflow_assessment = assessment + "x"
         assert len(overflow_assessment.encode("utf-8")) + wrapper_bytes == 60001
+        if refusal is None:
+            overflow_comments = _HELPERS["review_comments"](overflow_assessment, **review_metadata)
+            assert len(overflow_comments) > 1
+            assert all(len(comment.encode("utf-8")) <= 60000 for comment in overflow_comments)
+            assert (
+                "".join(_multipart_content(comment) for comment in overflow_comments)
+                == overflow_assessment
+            )
+            continue
         with pytest.raises(ValueError) as error:
             _HELPERS["review_comments"](overflow_assessment, **review_metadata)
         assert str(error.value) == refusal
@@ -3767,6 +3818,43 @@ def test_multipart_publication_is_retryable_and_completes_only_after_primary(
             "body": "Unrelated bot quoting an example:\n```text\n" + primary_header + "```\n",
         },
     ]
+    malformed_comments = [
+        {
+            "user": {"type": "Bot"},
+            "html_url": "https://example.test/malformed-metadata",
+            "body": body,
+        }
+        for body in (
+            "<!-- polly-review-bot -->\n"
+            f"Quoted example: <!-- polly-reviewed-sha: {'a' * 40} -->\n",
+            f"<!-- polly-skipped-sha: {'a' * 40} --> "
+            f"Quoted example: <!-- polly-reviewed-sha: {'a' * 40} -->\n",
+        )
+    ]
+    if failed_call is None:
+        for malformed in malformed_comments:
+            controls.write_text(json.dumps([malformed]))
+            assert not already_reviewed()
+            assert not (tmp_path / "skip.md").exists()
+        completions = [
+            {
+                "user": {"type": "Bot"},
+                "html_url": url,
+                "body": primary_header + "Completed review.\n",
+            }
+            for url in (
+                "https://example.test/first-completion",
+                "https://example.test/second-completion",
+            )
+        ]
+        controls.write_text(json.dumps([*completions, *malformed_comments]))
+        assert already_reviewed()
+        skip = tmp_path / "skip.md"
+        assert re.findall(r"\[review\]\(([^)]+)\)", skip.read_text()) == [
+            "https://example.test/second-completion"
+        ]
+        skip.unlink()
+    lookalikes.extend(malformed_comments)
     controls.write_text(json.dumps(lookalikes))
     assert not already_reviewed()
     assert not (tmp_path / "skip.md").exists()
@@ -3905,6 +3993,9 @@ def test_single_changed_test_file_accepts_case_only_rows(case: str, reference: s
     [
         "test_route[/v1/items]",
         "**test_route[/v1/items]**",
+        "`[dead]`",
+        "`[None]`, `[dead]`",
+        "[sign_in_pending]",
         "test_a, test_b",
         "test_route[/v1/items], test_route[/v2/items]",
     ],
@@ -4000,7 +4091,7 @@ def test_single_file_requires_exact_path_in_tests(reference: str) -> None:
         )
 
 
-@pytest.mark.parametrize("label", ["**", "` `"])
+@pytest.mark.parametrize("label", ["**", "` `", "[]", "`[ ]`"])
 def test_single_file_rejects_empty_case_label(label: str) -> None:
     review = _REVIEW.replace("tests/test_parser.py::test_empty", label).replace(
         "### Tests\n", "### Tests\nChanged file: `tests/test_parser.py`.\n"
@@ -4063,8 +4154,11 @@ def test_workflow_inserts_computed_summary_before_secret_scan_and_publication(
     gh.chmod(0o755)
     for name in ("Build review summary", "Post review comment"):
         step = next(step for step in steps if step["name"] == name)
-        script = step["run"].replace(".github/scripts/polly-review-summary.py", str(_SCRIPT))
+        script = step["run"].replace(
+            ".github/scripts/polly-review-summary.py", "__POLLY_REVIEW_SUMMARY_SCRIPT__"
+        )
         script = script.replace("/tmp/", str(tmp_path) + "/")
+        script = script.replace("__POLLY_REVIEW_SUMMARY_SCRIPT__", str(_SCRIPT))
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", script],
             cwd=tmp_path,
@@ -4241,3 +4335,21 @@ def test_linked_issues_lookup_failure_records_unavailable(
     assert detail in result.stdout
     assert result.stdout.count("\n") == 1
     assert json.loads((tmp_path / "linked_issues.json").read_text()) is None
+
+
+def test_process_logs_skip_links_configs_and_special_files(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "runner").mkdir()
+    (logs / "runner/run.log").write_text("process evidence")
+    secret = tmp_path / "secret"
+    secret.write_text("do not export")
+    (logs / "config.yaml").write_text("private config")
+    (logs / "symlink.log").symlink_to(secret)
+    (logs / "directory-link").symlink_to(tmp_path, target_is_directory=True)
+    os.link(secret, logs / "hardlink.log")
+    os.mkfifo(logs / "pipe.log")
+    assert dict(_HELPERS["process_logs"](logs)) == {"runner/run.log": "process evidence"}
+    alias = tmp_path / "alias"
+    alias.symlink_to(logs, target_is_directory=True)
+    assert dict(_HELPERS["process_logs"](alias)) == {}

@@ -19,12 +19,18 @@ const GLOBAL_SHORTCUTS = Object.freeze({
     defaultEnabled: true,
   }),
 });
-const UNAVAILABLE_ERROR =
-  "Couldn't use that shortcut. It may be invalid or already in use by another app.";
+/** Each names the chord, so the row says which shortcut clashes. */
+const unavailableError = (label) =>
+  `Couldn't use ${label}. It may be invalid or already in use by another app.`;
+const notWorkingError = (label) => `${label} isn't working. Another app may be using it.`;
 const CLAIMED_ERROR = "Another Omnigent shortcut already uses that chord. Choose a different one.";
-const NOT_WORKING_ERROR =
-  "This shortcut isn't working. Another app may be using it, so choose a different one.";
 const SAVE_ERROR = "Couldn't save the shortcut. Try again.";
+
+/**
+ * Replacements offered for a taken chord, in order. Registering can't see the macOS Space
+ * defaults (⌘, ⌥⌘, ⌃, ⌃⌥ Space), so these avoid them.
+ */
+const ALTERNATIVE_CHORDS = ["Control+Alt+Shift+Space", "Control+Alt+Shift+K"];
 
 const NAMED_KEYS = new Map([
   ["Space", "Space"],
@@ -36,11 +42,16 @@ const NAMED_KEYS = new Map([
   ["Tab", "Tab"],
 ]);
 
+/** Keyed by `chordKey`'s names. */
 const MAC_MODIFIER_GLYPHS = new Map([
-  ["Control", "⌃"],
-  ["Alt", "⌥"],
-  ["Shift", "⇧"],
-  ["Command", "⌘"],
+  ["control", "⌃"],
+  ["alt", "⌥"],
+  ["shift", "⇧"],
+  ["command", "⌘"],
+]);
+const OTHER_MODIFIER_LABELS = new Map([
+  ["control", "Ctrl"],
+  ["command", "Super"],
 ]);
 
 const MODIFIER_ALIASES = new Map([
@@ -117,8 +128,11 @@ function acceleratorFromInput(input, isMac) {
  *   isMac: boolean,
  *   claimedElsewhere?: (accelerator: string) => boolean,
  *   outranked?: (accelerator: string) => boolean,
+ *   active?: () => boolean,
  * }} deps `claimedElsewhere` says whether another of the shell's shortcuts uses a chord;
  *   `outranked` whether one that uses it comes first, so this one must not register it.
+ *   While `active` is false the shortcut holds no chord and keeps none from the others;
+ *   call `apply()` when it changes.
  */
 function createGlobalShowShortcut({
   id = "show",
@@ -129,14 +143,15 @@ function createGlobalShowShortcut({
   isMac,
   claimedElsewhere = () => false,
   outranked = () => false,
+  active = () => true,
 }) {
   if (!Object.hasOwn(GLOBAL_SHORTCUTS, id)) throw new Error(`Unknown global shortcut: ${id}`);
   const definition = GLOBAL_SHORTCUTS[id];
   /** @type {string | null} */
   let registeredAccelerator = null;
-  // Why the saved shortcut is on but its chord didn't register at launch, else null.
-  /** @type {string | null} */
-  let launchError = null;
+  // Why the saved shortcut is on but its chord didn't register, else null.
+  /** @type {{ error: string, suggestion?: string } | null} */
+  let launchFailure = null;
 
   /** @returns {{ enabled: boolean, accelerator: string }} */
   function saved() {
@@ -161,7 +176,7 @@ function createGlobalShowShortcut({
   function uses(accelerator) {
     if (sameChord(registeredAccelerator, accelerator)) return true;
     const setting = saved();
-    return setting.enabled && sameChord(setting.accelerator, accelerator);
+    return active() && setting.enabled && sameChord(setting.accelerator, accelerator);
   }
 
   /** Whether the user saved this shortcut on, rather than it running on its default. */
@@ -170,14 +185,15 @@ function createGlobalShowShortcut({
   }
 
   /**
-   * The saved setting, with an error while it is on but not registered.
+   * The saved setting, with an error while it is on but not registered, and a replacement
+   * chord when one is free.
    *
-   * @returns {{ enabled: boolean, accelerator: string, error?: string }}
+   * @returns {{ enabled: boolean, accelerator: string, error?: string, suggestion?: string }}
    */
   function current() {
     const setting = saved();
-    if (launchError === null || !setting.enabled) return setting;
-    return { ...setting, error: launchError };
+    if (launchFailure === null || !setting.enabled) return setting;
+    return { ...setting, ...launchFailure };
   }
 
   function unregister() {
@@ -201,13 +217,41 @@ function createGlobalShowShortcut({
     return true;
   }
 
+  /** Whether Electron takes `accelerator` now, releasing it straight away. */
+  function probeFree(accelerator) {
+    if (!tryRegister(accelerator)) return false;
+    globalShortcut.unregister(accelerator);
+    return true;
+  }
+
+  /** `{ suggestion }` for the first free replacement to `taken`, else `{}`. */
+  function suggestionFor(taken) {
+    const suggestion = ALTERNATIVE_CHORDS.find(
+      (candidate) =>
+        !sameChord(candidate, taken) &&
+        !sameChord(candidate, registeredAccelerator) &&
+        !claimedElsewhere(candidate) &&
+        probeFree(candidate),
+    );
+    return suggestion === undefined ? {} : { suggestion };
+  }
+
   /** Makes the registered chord match the saved setting. */
   function apply() {
     unregister();
     const { enabled, accelerator } = saved();
-    if (!enabled) launchError = null;
-    else if (outranked(accelerator)) launchError = CLAIMED_ERROR;
-    else launchError = register(accelerator) ? null : NOT_WORKING_ERROR;
+    if (!enabled || !active()) launchFailure = null;
+    else if (outranked(accelerator)) launchFailure = { error: CLAIMED_ERROR };
+    else if (register(accelerator)) launchFailure = null;
+    else {
+      const label = acceleratorLabel(accelerator, isMac);
+      launchFailure = { error: notWorkingError(label), ...suggestionFor(accelerator) };
+    }
+  }
+
+  /** Retries the saved chord when it isn't held, in case another app has since released it. */
+  function refresh() {
+    if (registeredAccelerator === null) apply();
   }
 
   /**
@@ -221,7 +265,7 @@ function createGlobalShowShortcut({
    *   registers, since the page asking can't grant itself system-wide keys.
    * @returns {Promise<
    *   | { ok: true, setting: { enabled: boolean, accelerator: string } }
-   *   | { ok: false, error: string }
+   *   | { ok: false, error: string, suggestion?: string }
    * >}
    */
   async function set(change, approve) {
@@ -241,17 +285,21 @@ function createGlobalShowShortcut({
     if (candidate && !needsApproval) return { ok: false, error: "The shortcut wasn't changed." };
     const previous = registeredAccelerator;
     // A new chord registers beside the previous one, which stays until the save succeeds.
-    if (candidate && !tryRegister(accelerator)) return { ok: false, error: UNAVAILABLE_ERROR };
+    if (candidate && !tryRegister(accelerator)) {
+      const label = acceleratorLabel(accelerator, isMac);
+      return { ok: false, error: unavailableError(label), ...suggestionFor(accelerator) };
+    }
     const setting = { enabled: on, accelerator };
     if (!store(setting)) {
       if (candidate) globalShortcut.unregister(accelerator);
       return { ok: false, error: SAVE_ERROR };
     }
     if (previous !== null && (!sameChord(previous, accelerator) || !on)) unregister();
-    // An equivalent spelling keeps the registration it already has.
-    if (on && candidate) registeredAccelerator = accelerator;
+    // An equivalent spelling keeps the registration it already has. While inactive the chord
+    // was only tried, and `apply()` registers it once the shortcut is active.
+    if (on && candidate && active()) registeredAccelerator = accelerator;
     else if (candidate) globalShortcut.unregister(accelerator);
-    launchError = null;
+    launchFailure = null;
     return { ok: true, setting };
   }
 
@@ -263,7 +311,7 @@ function createGlobalShowShortcut({
     const setting = { enabled: false, accelerator: saved().accelerator };
     if (!store(setting)) return { ok: false, error: SAVE_ERROR };
     unregister();
-    launchError = null;
+    launchFailure = null;
     return { ok: true, setting };
   }
 
@@ -334,7 +382,7 @@ function createGlobalShowShortcut({
     stopRecording?.();
   }
 
-  return { current, apply, set, record, cancelRecording, uses, savedOn };
+  return { current, apply, refresh, set, record, cancelRecording, uses, savedOn };
 }
 
 /**
@@ -344,10 +392,13 @@ function createGlobalShowShortcut({
  *
  * @param {Omit<
  *   Parameters<typeof createGlobalShowShortcut>[0],
- *   "id" | "show" | "claimedElsewhere" | "outranked"
- * > & { presses: Partial<Record<keyof typeof GLOBAL_SHORTCUTS, () => void>> }} deps
+ *   "id" | "show" | "claimedElsewhere" | "outranked" | "active"
+ * > & {
+ *   presses: Partial<Record<keyof typeof GLOBAL_SHORTCUTS, () => void>>,
+ *   active?: Partial<Record<keyof typeof GLOBAL_SHORTCUTS, () => boolean>>,
+ * }} deps
  */
-function createGlobalShortcuts({ presses, ...deps }) {
+function createGlobalShortcuts({ presses, active = {}, ...deps }) {
   const ids = Object.keys(GLOBAL_SHORTCUTS).filter((id) => presses[id]);
   /** @type {Record<string, ReturnType<typeof createGlobalShowShortcut>>} */
   const shortcuts = {};
@@ -361,6 +412,7 @@ function createGlobalShortcuts({ presses, ...deps }) {
       ...deps,
       id,
       show: presses[id],
+      active: active[id],
       // Another shortcut's chord is off limits, unless this one already holds it ahead of them.
       claimedElsewhere: (accelerator) =>
         others(id).some(
@@ -388,11 +440,34 @@ function createGlobalShortcuts({ presses, ...deps }) {
   return shortcuts;
 }
 
-/** The chord as the user reads it: ⌃⌥⇧⌘ glyphs on macOS, `Ctrl+Alt+Space` elsewhere. */
+/**
+ * The chord as the user reads it: ⌃⌥⇧⌘ glyphs on macOS, `Ctrl+Alt+Space` elsewhere. Modifiers
+ * come from `chordKey`, so aliases resolve for the platform; the key keeps its own spelling.
+ */
 function acceleratorLabel(accelerator, isMac) {
-  const parts = accelerator.split("+");
-  if (isMac) return parts.map((part) => MAC_MODIFIER_GLYPHS.get(part) ?? part).join("");
-  return parts.map((part) => (part === "Control" ? "Ctrl" : part)).join("+");
+  // `chordKey` lowercases the key, so only its modifiers are read from it.
+  const modifiers = chordKey(accelerator, isMac)
+    .split("+")
+    .slice(0, -1)
+    .map((name) =>
+      isMac
+        ? (MAC_MODIFIER_GLYPHS.get(name) ?? capitalized(name))
+        : (OTHER_MODIFIER_LABELS.get(name) ?? capitalized(name)),
+    );
+  const typed = accelerator.split("+").pop().trim();
+  // A chord with no key, such as one malformed over IPC, reads as sent.
+  if (typed === "") return accelerator;
+  const alias = KEY_ALIASES.get(typed.toLowerCase());
+  const named = [...NAMED_KEYS.values()].find((name) => name.toLowerCase() === typed.toLowerCase());
+  let key = typed;
+  if (alias !== undefined) key = capitalized(alias);
+  else if (named !== undefined) key = named;
+  else if (typed.length === 1) key = typed.toUpperCase();
+  return isMac ? [...modifiers, key].join("") : [...modifiers, key].join("+");
+}
+
+function capitalized(word) {
+  return word.charAt(0).toUpperCase() + word.slice(1);
 }
 
 module.exports = {

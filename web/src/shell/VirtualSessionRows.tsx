@@ -23,14 +23,15 @@ export interface VirtualRowPlacement {
 
 /**
  * Inline style that places a windowed `<li>` inside its sized list. It sets `top`, not a
- * transform, because dnd-kit ignores transforms when it measures drop targets.
+ * transform, because dnd-kit ignores transforms when it measures drop targets. Both edges
+ * are pinned so a row's own left margin (a nested session's indent) narrows it.
  */
 export function virtualRowStyle(top: number) {
   return {
     position: "absolute",
     top,
     left: 0,
-    width: "100%",
+    right: 0,
   } as const;
 }
 
@@ -89,6 +90,7 @@ export function VirtualSessionRows<Item extends { id: string }>({
   scrollElementRef,
   revealId,
   revealReady = true,
+  gap = ROW_GAP,
   className,
   renderRow,
 }: {
@@ -98,6 +100,8 @@ export function VirtualSessionRows<Item extends { id: string }>({
   revealId: string | null;
   /** False while rows are still arriving, so a reveal waits for the row's final position. */
   revealReady?: boolean;
+  /** Space between rows, in pixels. */
+  gap?: number;
   className?: string;
   renderRow: (item: Item, placement: VirtualRowPlacement) => ReactNode;
 }) {
@@ -122,9 +126,13 @@ export function VirtualSessionRows<Item extends { id: string }>({
   const estimateMeasured = useRef(false);
   const virtualizer = useVirtualizer({
     count: items.length,
+    // The virtualizer writes its starting offset to the scroller on attach, so it starts from
+    // the scroller's offset at that point; reading it earlier would undo a scroll restore.
+    enabled: scrollElement !== null,
+    initialOffset: () => scrollElement?.scrollTop ?? 0,
     getScrollElement: () => scrollElement,
     estimateSize: () => rowEstimate,
-    gap: ROW_GAP,
+    gap,
     overscan: OVERSCAN,
     scrollMargin,
     getItemKey,
