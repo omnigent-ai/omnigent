@@ -754,7 +754,7 @@ describe("Expanded Factory ticket", () => {
         const panel = await screen.findByTestId("factory-ticket-panel");
         const roles = await within(panel).findByRole("region", { name: "Roles and sessions" });
         const card = await within(roles).findByRole("link", {
-          name: new RegExp(`${names[index]}.*${index === 1 ? "Respond" : "Open chat"}`),
+          name: new RegExp(`^${names[index]}`),
         });
         await waitFor(() =>
           expect(within(roles).getAllByRole("link")).toHaveLength(sessionIds.length),
@@ -3905,7 +3905,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
       target: { value: "Previous project draft" },
     });
@@ -3925,7 +3925,7 @@ describe("Factory board cursor and draft handling", () => {
       }),
       { button: 0 },
     );
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
   });
 
@@ -4003,7 +4003,7 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
     );
     fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
     const draft = within(panel).getByRole("textbox", { name: "New folder name" });
     fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
     refuseSettings = true;
@@ -7366,7 +7366,7 @@ describe("Factory project tools", () => {
       fireEvent.scroll(laneScroller);
       // A folder draft survives a failed settings refresh.
       fireEvent.pointerDown(within(files).getByRole("button", { name: "New" }), { button: 0 });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder" }));
       const draft = within(files).getByRole("textbox", { name: "New folder name" });
       fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
       refuseSettings = true;
@@ -10170,7 +10170,7 @@ describe("Factory board retained state", () => {
           "1",
         );
         await waitFor(() =>
-          expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
+          expect(within(panel).getByRole("link", { name: /^Lead/ })).toHaveFocus(),
         );
         return;
       }
@@ -10178,9 +10178,7 @@ describe("Factory board retained state", () => {
       expect(panel).toBeVisible();
       expect(screen.getByTestId("location")).toHaveTextContent(`?ticket=${TICKET_ID}`);
       expect(screen.getByTestId("location")).not.toHaveTextContent("chat=");
-      await waitFor(() =>
-        expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
-      );
+      await waitFor(() => expect(within(panel).getByRole("link", { name: /^Lead/ })).toHaveFocus());
       if (view === "seen" || view === "aborted") {
         fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
         fireEvent.click(await screen.findByRole("link", { name: /Fix the login redirect/ }));
@@ -12841,7 +12839,7 @@ describe("Config contents", () => {
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(
+      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
         owner,
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
@@ -12881,9 +12879,9 @@ describe("Config contents", () => {
       select("Approvals");
       expect(within(rules).queryByText(/Router:/)).toBeNull();
       select("Ownership & access");
-      expect(within(rules).queryByText(/Board readers:/)?.textContent ?? null).toBe(
-        owner ? "Board readers: reader-project" : null,
-      );
+      const readers = within(rules).queryByRole("list", { name: "Board readers" });
+      if (owner) expect(readers).toHaveTextContent("reader-project");
+      else expect(readers).toBeNull();
       if (level >= LEVEL_MANAGE) {
         if (legacy)
           await within(rules).findByText("Shared access is not available on this server.");
@@ -12924,7 +12922,7 @@ describe("Config contents", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       if (owner) {
         select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults…" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
         fireEvent.keyDown(settings, { key: "Escape" });

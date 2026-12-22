@@ -1,4 +1,4 @@
-// Factory components must complete their main flows together through real hooks and HTTP adapters.
+// Guards Factory component flows, including reported share levels, through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -20,6 +20,7 @@ import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/
 import {
   factoryKeys,
   type FactoryShare,
+  type FactoryShareLevel,
   type FactoryStage,
   type ProjectConnections,
   type ProjectIdentity,
@@ -193,6 +194,7 @@ function serve({
     outputs: [] as { url: string }[],
     statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
+    grantableLevels: undefined as FactoryShareLevel[] | undefined,
     links: [...links],
     connections: {
       object: "project.connections",
@@ -446,7 +448,8 @@ function serve({
       ].includes(path)
     )
       return json(page([]));
-    if (path === `${PROJECT}/factory/shares`) return json(page(state.shares));
+    if (path === `${PROJECT}/factory/shares`)
+      return json({ ...page(state.shares), grantable_levels: state.grantableLevels });
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
       await state.shareGate;
       if (state.refuseShare)
@@ -2495,6 +2498,53 @@ it("keeps ticket search through permission changes and a phone header remount", 
   fireEvent.keyDown(phoneSearch, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
   expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
+});
+
+it.each<{ levels?: FactoryShareLevel[] }>([
+  {},
+  { levels: ["viewer"] },
+  { levels: ["viewer", "editor"] },
+  { levels: ["viewer", "editor", "manager"] },
+  { levels: [] },
+])("offers reported share levels while preserving stored access ($levels)", async ({ levels }) => {
+  const server = serve();
+  server.grantableLevels = levels;
+  server.shares = [{ user_id: PERSON, level: "editor", factory_enabled: true }];
+  await resolveIdentity();
+  mount(<ShareOpener />);
+  fireEvent.click(screen.getByRole("button", { name: "Share" }));
+  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+  await within(dialog).findByText(PERSON);
+  expect(within(dialog).getByLabelText(`Level for ${PERSON}`)).toHaveTextContent("Editor");
+  const selector = within(dialog).getByRole("combobox", { name: "Level for the new share" });
+  if (levels?.length === 0) {
+    expect(selector).toBeDisabled();
+    expect(within(dialog).getByRole("button", { name: "Share" })).toBeDisabled();
+    expect(within(dialog).getByRole("status")).toHaveTextContent(
+      "Sharing is turned off on this server.",
+    );
+  } else {
+    fireEvent.click(selector);
+    expect(
+      screen.getAllByRole("option").map((option) => option.textContent?.toLowerCase()),
+    ).toEqual(levels ?? ["viewer", "editor", "manager"]);
+    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+  }
+  if (levels?.length === 1) {
+    expect(
+      within(dialog).getByText("Only read-only sharing is available for this project."),
+    ).toBeVisible();
+    // A stored Editor share can still be lowered in place to an allowed level.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }));
+    expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+    await waitFor(() =>
+      expect(server.shares).toEqual([{ user_id: PERSON, level: "viewer", factory_enabled: true }]),
+    );
+  }
+  fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
+  await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+  expect(server.shares).toEqual([]);
 });
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
