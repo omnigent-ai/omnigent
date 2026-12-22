@@ -505,12 +505,17 @@ class AntigravityNativeExecutor(Executor):
                     done, _ = await asyncio.wait(
                         (read_task, stop_task), return_when=asyncio.FIRST_COMPLETED
                     )
-                    if stop_task in done or turn_interrupt.requested.is_set():
-                        # Cancelling the await abandons the thread read; the generation guard
-                        # prevents its late result from replacing a newer cached target.
-                        read_task.cancel()
-                    else:
+                    if read_task in done or read_task.done():
                         status = await read_task
+                    elif stop_task in done or turn_interrupt.requested.is_set():
+                        try:
+                            status = await asyncio.wait_for(
+                                asyncio.shield(read_task), _STOP_STATUS_READ_TIMEOUT_S
+                            )
+                        except TimeoutError:
+                            # Cancelling the await abandons the thread read; the generation
+                            # guard prevents its late result from replacing a newer target.
+                            read_task.cancel()
                 finally:
                     for task in (read_task, stop_task):
                         if not task.done():
@@ -536,7 +541,7 @@ class AntigravityNativeExecutor(Executor):
                 if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
                     unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
                     return f"agy's turn status could not be read for {unreadable_s:.0f}s"
-            elif not turn_interrupt.requested.is_set() and status is not None:
+            elif status is not None:
                 last_read = now
                 if (
                     expected_input_at is None
@@ -566,7 +571,7 @@ class AntigravityNativeExecutor(Executor):
                             turn_interrupt.rpc_port = self._status_target[1]
                     idle_reads = idle_reads + 1 if started else 0
                     if turn_interrupt.requested.is_set():
-                        if turn_interrupt.running_observed:
+                        if started:
                             return None
                     elif idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
                         return None

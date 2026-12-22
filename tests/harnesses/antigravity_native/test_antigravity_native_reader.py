@@ -3396,11 +3396,13 @@ async def test_planner_error_is_suppressed_only_for_its_confirmed_interrupt(
     }
     if full_error is not None:
         error_step["error"]["fullError"] = full_error
+    user_input = _load("user_input")
+    user_input["metadata"]["createdAt"] = input_at
     sink = _PostSink()
     await _run_stream(
         bridge_dir=bridge_dir,
         sink=sink,
-        stream=_FrameScript([_frame([_load("user_input")]), _frame([error_step])]),
+        stream=_FrameScript([_frame([user_input]), _frame([error_step])]),
         poll_steps=_StepScript([[]]),
         monkeypatch=monkeypatch,
         iterations=1,
@@ -3530,12 +3532,14 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
             }
         },
     )
+    user_input = _load("user_input")
+    user_input["metadata"]["createdAt"] = input_at
     sink = _PostSink()
     opened = asyncio.Event()
     ended = asyncio.Event()
 
     async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
-        yield _frame([_load("user_input")])
+        yield _frame([user_input])
         if cancelled_tool:
             step = _running_run_command()
             step["status"] = "CORTEX_STEP_STATUS_CANCELED"

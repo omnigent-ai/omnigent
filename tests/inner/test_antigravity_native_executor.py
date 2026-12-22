@@ -1262,7 +1262,7 @@ def test_interrupt_after_natural_completion_before_turn_finalization(
     assert stopped is True
     assert isinstance(events[0], TurnComplete)
     assert cancel_key == []
-    assert agy_status.read_timeouts[-1] == executor_mod._STOP_STATUS_READ_TIMEOUT_S
+    assert 0 < agy_status.read_timeouts[-1] <= executor_mod._STOP_STATUS_READ_TIMEOUT_S
 
 
 @pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
