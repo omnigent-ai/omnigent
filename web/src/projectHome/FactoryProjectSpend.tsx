@@ -37,7 +37,7 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
   }
   const data = spend.data;
   const unreadable = data.approximation_reasons.includes("unreadable_totals");
-  const label = `${data.approximate ? "Approximate spend" : "Spend"}: ${formatMicroUsd(data.total_micros)} · ${SPEND_DAYS} days · Beta`;
+  const label = `Total spend: ${formatMicroUsd(data.total_micros)} · ${SPEND_DAYS} days`;
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -52,7 +52,7 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" aria-label="Project spend">
-        <h2 className="font-medium">Project spend · last {SPEND_DAYS} days · Beta</h2>
+        <h2 className="font-medium">Project spend · last {SPEND_DAYS} days</h2>
         <table className="w-full text-xs tabular-nums">
           <thead>
             <tr>
