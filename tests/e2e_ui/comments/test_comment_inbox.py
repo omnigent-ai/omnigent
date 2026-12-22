@@ -37,6 +37,8 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.e2e_ui.sessions._sidebar_helpers import mark_other_sessions_read
+
 # Dotted local part so the avatar pill derives two initials ("AS") —
 # pinning that the pill renders from the author email, not a default.
 _ALICE = "alice.smith@ui.test"
@@ -116,11 +118,13 @@ def alice_commented_session(
 
 
 def test_comment_surfaces_in_inbox_until_opened_in_file_browser(
+    pytestconfig: pytest.Config,
     page: Page,
     alice_commented_session: tuple[str, str, str],
 ) -> None:
     """Alice's comment shows in the inbox, then clears once its file is opened."""
     base_url, session_id, _comment_id = alice_commented_session
+    mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
 
     page.goto(f"{base_url}/inbox")
 
@@ -136,9 +140,8 @@ def test_comment_surfaces_in_inbox_until_opened_in_file_browser(
     expect(item).to_contain_text("AS")
     expect(item).to_contain_text(_ALICE)
 
-    # The sidebar Inbox badge counts the unseen comment. Exactly one
-    # item exists on this worker's server (sessions are per-test and
-    # torn down), so the singular label is deterministic.
+    # The sidebar Inbox badge counts the unseen comment. On this process's own
+    # server, other sessions were marked read above, so none adds to the count.
     expect(page.get_by_label("1 inbox item waiting")).to_be_visible()
 
     # Opening the file WITHOUT the comment param leaves the comments
@@ -220,6 +223,7 @@ def self_commented_session(
 
 
 def test_own_comment_never_surfaces_in_inbox(
+    pytestconfig: pytest.Config,
     page: Page,
     self_commented_session: tuple[str, str, str],
 ) -> None:
@@ -231,7 +235,8 @@ def test_own_comment_never_surfaces_in_inbox(
     > 0`` and the draft is unseen. Guards the ``collectCommentInboxItems``
     author filter against regressing to showing self-authored comments.
     """
-    base_url, _session_id, _comment_id = self_commented_session
+    base_url, session_id, _comment_id = self_commented_session
+    mark_other_sessions_read(pytestconfig, base_url, keep_id=session_id)
 
     page.goto(f"{base_url}/inbox")
 

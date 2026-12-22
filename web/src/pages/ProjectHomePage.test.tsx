@@ -1,4 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProjectHomePage } from "./ProjectHomePage";
@@ -45,12 +48,16 @@ function LocationProbe() {
 
 function renderPage(entry: string) {
   render(
-    <MemoryRouter initialEntries={[entry]}>
-      <Routes>
-        <Route path="/projects/:projectName" element={<ProjectHomePage />} />
-      </Routes>
-      <LocationProbe />
-    </MemoryRouter>,
+    <QueryClientProvider client={new QueryClient()}>
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <MemoryRouter initialEntries={[entry]}>
+          <Routes>
+            <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+          </Routes>
+          <LocationProbe />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    </QueryClientProvider>,
   );
 }
 

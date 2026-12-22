@@ -417,6 +417,16 @@ def _convert_tools(
 # ── Response translation ──────────────────────────────────
 
 
+def _tool_call_id(fc: dict[str, Any]) -> str:
+    """
+    Deterministic tool-call id for a Gemini ``functionCall`` part.
+
+    Gemini doesn't provide call ids, so derive one from the call's
+    content; the streaming and non-streaming translators must agree.
+    """
+    return hashlib.sha256(json.dumps(fc, sort_keys=True).encode()).hexdigest()[:12]
+
+
 def _gemini_to_chat(
     resp: dict[str, Any],
     model: str,
@@ -444,7 +454,7 @@ def _gemini_to_chat(
         elif "functionCall" in part:
             fc = part["functionCall"]
             # Gemini doesn't provide call IDs — generate deterministic ones
-            call_id = hashlib.md5(json.dumps(fc, sort_keys=True).encode()).hexdigest()[:12]
+            call_id = _tool_call_id(fc)
             tool_calls.append(
                 {
                     "id": f"call_{call_id}",
@@ -532,7 +542,7 @@ def _gemini_stream_chunk_to_chat(
             }
         elif "functionCall" in part:
             fc = part["functionCall"]
-            call_id = hashlib.md5(json.dumps(fc, sort_keys=True).encode()).hexdigest()[:12]
+            call_id = _tool_call_id(fc)
             yield {
                 "id": f"gemini-{int(time.time())}",
                 "object": "chat.completion.chunk",

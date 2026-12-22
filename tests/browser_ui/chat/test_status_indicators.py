@@ -124,45 +124,136 @@ def test_mobile_layout_reveals_timestamps_and_pending_steering(
         }"""
     )
     assert notice_box is not None and timestamp_box is not None
-    assert notice_box["y"] == pytest.approx(timestamp_box["y"], abs=1)
-    assert notice_box["x"] + notice_box["width"] <= timestamp_box["x"] + 1
+    assert notice_box["y"] + notice_box["height"] / 2 == pytest.approx(
+        timestamp_box["y"] + timestamp_box["height"] / 2, abs=1
+    )
+    body = page.get_by_test_id("user-message-body")
+    expect(body).to_have_css("opacity", "0.7")
+    _assert_steering_hint_aligned(notice)
+    body.tap()
+    expect(footer.get_by_test_id("message-timestamp").locator("..")).to_have_css("opacity", "0")
+    expect(notice).to_have_css("opacity", "1")
 
 
-def test_attachment_only_steering_explanation_stays_visible_on_desktop(
-    page: Page, chat_session_contract: ChatSessionContract
+def _assert_steering_hint_aligned(notice: Locator) -> None:
+    """The full hint wraps inside the chat beside the right-aligned actions."""
+    geometry = notice.evaluate(
+        """notice => {
+          const bubble = notice.closest('[data-testid="message-bubble"]');
+          return {
+            hint: notice.getBoundingClientRect().toJSON(),
+            container: bubble.getBoundingClientRect().toJSON(),
+            body: bubble.querySelector('[data-testid="user-message-body"]')
+              .getBoundingClientRect().toJSON(),
+            row: notice.nextElementSibling.getBoundingClientRect().toJSON(),
+            clipped: notice.scrollWidth > notice.clientWidth,
+          };
+        }"""
+    )
+    hint, body, row = geometry["hint"], geometry["body"], geometry["row"]
+    assert hint["right"] <= row["left"]
+    assert row["right"] == pytest.approx(body["right"], abs=1)
+    assert hint["top"] + hint["height"] / 2 == pytest.approx(row["top"] + row["height"] / 2, abs=1)
+    assert hint["left"] >= geometry["container"]["left"] - 1
+    assert not geometry["clipped"]
+
+
+@pytest.mark.parametrize("message", ["short", "long", "attachment"])
+@pytest.mark.parametrize("width", [640, 1280])
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_steering_explanation_reveals_on_hover_and_restores_opacity_when_read(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    message: str,
+    width: int,
+    theme: str,
 ) -> None:
-    """A text-less steer has no focusable footer control, so it must not hide."""
+    """Unread content is faded; hover/focus reveals aligned details without moving it."""
     chat = chat_session_contract
     chat.harness = "codex-native"
     chat.update_session(status="running", labels={"omnigent.wrapper": "codex-native-ui"})
     chat.contract.json(f"/v1/sessions/{chat.session_id}/codex_goal", {"goal": None})
     chat.reject_uploads = False
-    page.set_viewport_size({"width": 1280, "height": 900})
+    if width == 640:
+        # The desktop app retains hover controls in a narrow window.
+        page.add_init_script(
+            """window.omnigentDesktop = {
+              kind: "electron",
+              setBadgeCount() {},
+              notify() { return Promise.resolve(false); },
+              onNotificationActivated() { return () => {}; },
+            };"""
+        )
+    page.emulate_media(color_scheme=theme)
+    page.set_viewport_size({"width": width, "height": 900})
     page.goto(chat.url)
     chat.wait_for_stream()
     chat.emit_busy("current")
     expect(page.get_by_test_id("working-indicator")).to_be_visible()
     page.evaluate("localStorage.setItem('omnigent:always-steer', 'true')")
     chat.event_ack = {"queued": True, "pending_id": "steer"}
-    page.locator('form.chat-composer-form input[type="file"]').set_input_files(
-        [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"Notes"}]
-    )
+    if message != "attachment":
+        text = "floo" if message == "short" else "Read this after your current step. " * 8
+        page.get_by_label("Message the agent").fill(text)
+    else:
+        page.locator('form.chat-composer-form input[type="file"]').set_input_files(
+            [{"name": "notes.txt", "mimeType": "text/plain", "buffer": b"Notes"}]
+        )
     send = page.get_by_role("button", name="Send", exact=True)
     expect(send).to_be_enabled()
-    send.click()
+    with page.expect_response(
+        lambda response: response.url.endswith(f"/{chat.session_id}/events")
+    ):
+        send.click()
     notice = page.get_by_test_id("message-awaiting-agent")
-    expect(notice).to_be_visible()
-    footer = notice.locator("..")
-    expect(footer.get_by_role("button", name="Copy", exact=True)).to_have_count(0)
-    expect(footer.get_by_test_id("copy-message-link")).to_be_disabled()
+    expect(notice).to_have_count(1)
     page.mouse.move(0, 0)
-    opacity = """element => {
-      let value = 1;
-      for (let node = element; node; node = node.parentElement)
-        value *= Number(getComputedStyle(node).opacity);
-      return value;
-    }"""
-    page.wait_for_function(f"element => ({opacity})(element) >= 0.99", arg=notice.element_handle())
+    expect(notice).to_have_css("opacity", "0")
+    body = page.get_by_test_id("user-message-body")
+    expect(body).to_have_css("opacity", "0.7")
+    bubble = page.get_by_test_id("message-bubble").filter(has=notice)
+    page.wait_for_function(
+        "element => element.getAnimations().every(a => a.playState === 'finished')",
+        arg=bubble.element_handle(),
+    )
+    resting_box = bubble.bounding_box()
+    body.hover()
+    expect(notice).to_have_css("opacity", "1")
+    expect(body).to_have_css("opacity", "0.7")
+    expect(page.get_by_test_id("message-timestamp").locator("..")).to_have_css("opacity", "1")
+    assert bubble.bounding_box() == pytest.approx(resting_box, abs=1)
+    _assert_steering_hint_aligned(notice)
+
+    page.mouse.move(0, 0)
+    expect(notice).to_have_css("opacity", "0")
+    focus_target = (
+        notice
+        if message == "attachment"
+        else bubble.get_by_role("button", name="Copy", exact=True)
+    )
+    focus_target.focus()
+    expect(focus_target).to_be_focused()
+    expect(notice).to_have_css("opacity", "1")
+    _assert_steering_hint_aligned(notice)
+
+    content = chat.event_posts[-1]["body"]["data"]["content"]
+    chat.emit(
+        {
+            "event": "session.input.consumed",
+            "data": {
+                "type": "session.input.consumed",
+                "data": {
+                    "item_id": "read-steer",
+                    "type": "message",
+                    "cleared_pending_id": "steer",
+                    "data": {"role": "user", "content": content, "user_authored": True},
+                },
+            },
+        }
+    )
+    expect(notice).to_have_count(0)
+    expect(body).to_have_css("opacity", "1")
+    expect(page.get_by_test_id("copy-message-link")).to_be_enabled()
 
 
 def test_bare_idle_clears_the_live_working_indicator(
