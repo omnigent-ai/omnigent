@@ -78,7 +78,8 @@ import {
   ComposerWorkspaceBar,
   ComposerPermissionPicker,
 } from "@/components/composer/ComposerControls";
-import { useAppName } from "@/lib/branding";
+import { useDocumentTitle } from "@/lib/documentTitle";
+import { useFactoryRoleTabTitle } from "@/projectHome/useFactorySessionRole";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
 import { cn } from "@/lib/utils";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
@@ -559,7 +560,6 @@ export function ChatPage() {
   const sessionConvId = isTempConvId(effectiveConvId) ? undefined : effectiveConvId;
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
-  const appName = useAppName();
   const {
     data: agents,
     error: agentsError,
@@ -935,16 +935,17 @@ export function ChatPage() {
 
   // Browser tab title mirrors the header; "● " flags main-session work in background tabs.
   // Sessions missing from the loaded sidebar rows use their snapshot (sub-agent name for
-  // children), and untitled sessions read "New session" to match their sidebar row.
+  // children). A role session is named after its project, and untitled sessions and the
+  // new-session view read "New session" to match the sidebar.
+  const factoryRoleTabTitle = useFactoryRoleTabTitle(activeSession);
   const sessionTabTitle =
     activeSession?.parentSessionId != null
       ? (boundAgentBySession?.name ?? boundAgentName ?? subAgentLabel ?? null)
       : (activeSession?.title ?? null);
-  useEffect(() => {
-    const fallback = effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName;
-    const base = truncateTitle(activeConv?.title || sessionTabTitle || fallback);
-    document.title = showsWorking ? `● ${base}` : base;
-  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName]);
+  const tabTitle = truncateTitle(
+    factoryRoleTabTitle || activeConv?.title || sessionTabTitle || UNTITLED_CONVERSATION_LABEL,
+  );
+  useDocumentTitle(showsWorking ? `● ${tabTitle}` : tabTitle);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
   const fallbackPickerKind = modelPickerKindForConv({

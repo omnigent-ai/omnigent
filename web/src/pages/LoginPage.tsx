@@ -25,6 +25,7 @@
  * reach the deploy.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useSearchParams } from "@/lib/routing";
 import { useAppName } from "@/lib/branding";
@@ -56,6 +57,7 @@ function rememberUsername(value: string): void {
 }
 
 export function LoginPage() {
+  useDocumentTitle("Sign in");
   const appName = useAppName();
   const loginV2 = useLoginV2();
   const [params] = useSearchParams();

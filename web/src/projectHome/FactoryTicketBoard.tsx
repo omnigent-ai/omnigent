@@ -1,6 +1,7 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
+import { DocumentTitle, joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import {
   useCallback,
   useEffect,
@@ -194,6 +195,9 @@ function FactoryBoardPlaceholder({
     </div>
   );
 }
+/** A project page's views, as its tabs and the browser tab title name them. */
+const PROJECT_VIEW_LABELS = { home: "Home", board: "Board", rules: "Config" } as const;
+
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -210,9 +214,13 @@ export function FactoryProjectGate({
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
+  const placeholderTitle = (
+    <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS.board)} />
+  );
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div className="flex flex-1 justify-center py-10">
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading project" />
         </div>
@@ -222,6 +230,7 @@ export function FactoryProjectGate({
   if (error) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
           <p>
             {error instanceof AmbiguousFactoryProjectError
@@ -421,6 +430,7 @@ function FactoryProjectHome({
     searchParams.get("tab") === "rules" &&
     !composerOpen;
   const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  useDocumentTitle(joinTitle(projectName, PROJECT_VIEW_LABELS[selectedView]));
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
@@ -897,11 +907,11 @@ function FactoryProjectHome({
                   >
                     {(
                       [
-                        ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
-                        ["board", "Board", PanelsTopLeftIcon],
-                        ["rules", "Config", ScrollTextIcon],
+                        ...(homeSpaceId !== null ? ([["home", HouseIcon]] as const) : []),
+                        ["board", PanelsTopLeftIcon],
+                        ["rules", ScrollTextIcon],
                       ] as const
-                    ).map(([view, label, Icon]) => (
+                    ).map(([view, Icon]) => (
                       <Link
                         key={view}
                         to={viewHref(view)}
@@ -911,7 +921,7 @@ function FactoryProjectHome({
                         onClick={() => useProjectComposerStore.getState().setOpen(false)}
                       >
                         <Icon className="size-3.5" aria-hidden="true" />
-                        {label}
+                        {PROJECT_VIEW_LABELS[view]}
                       </Link>
                     ))}
                   </nav>

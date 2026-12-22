@@ -2629,12 +2629,14 @@ describe("Factory project navigation", () => {
     const panel = await screen.findByTestId("factory-ticket-panel");
     const draft = await within(panel).findByRole("textbox", { name: "Comment" });
     fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
+    expect(document.title).toBe("Payments · Board");
     const beforeRules = recorded.length;
     fireEvent.click(projectViews().getByRole("link", { name: "Config" }));
     const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
     const sections = within(rules().getByRole("navigation", { name: "Config sections" }));
     const rulesSections = () => sections;
     expect(rules().getByRole("heading", { name: "Config" })).toBeVisible();
+    expect(document.title).toBe("Payments · Config");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(

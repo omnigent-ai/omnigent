@@ -17,6 +17,7 @@
  * type a mixed-case value that the server then rejects.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useSearchParams } from "@/lib/routing";
 import { useLoginV2 } from "@/lib/useLoginV2";
@@ -30,6 +31,7 @@ import { withBasePath } from "@/lib/basePath";
 const MIN_PASSWORD_LENGTH = 8;
 
 export function RegisterPage() {
+  useDocumentTitle("Create your account");
   const loginV2 = useLoginV2();
   const [params] = useSearchParams();
   const invite = params.get("invite") ?? "";
