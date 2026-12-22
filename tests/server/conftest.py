@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import re
 import sqlite3
 import threading
 from collections.abc import AsyncIterator, Iterator
@@ -52,7 +51,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-from tests._helpers.factory_key import run_factory_decrypt_audit
+from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 
 # ── Controllable mock LLM ─────────────────────────────
 
@@ -776,16 +775,3 @@ async def auth_client(
     """HTTP client wired to the auth-enabled app."""
     async with _app_client(auth_app, mock_llm, tmp_path) as client:
         yield client
-
-
-#: Server test modules that exercise Factory sealed settings, audited for event-loop decrypts.
-_FACTORY_AUDITED_MODULE = re.compile(r"test_(factory_\w+|projects_crud|stuck_tool_calls)\.py")
-
-
-@pytest.fixture(autouse=True)
-def _factory_decrypt_audit(request: pytest.FixtureRequest) -> Iterator[None]:
-    """Fail a Factory server test whose sealed settings decrypt on an event loop's thread."""
-    if _FACTORY_AUDITED_MODULE.fullmatch(request.node.path.name) is None:
-        yield
-        return
-    yield from run_factory_decrypt_audit(request)

@@ -11,11 +11,11 @@ import { SessionStartFields, useSessionStart } from "@/components/sessionStart/S
 import { Button } from "@/components/ui/button";
 import { archiveConversation } from "@/hooks/useConversations";
 import {
-  MainSessionError,
   isMainSessionUnsupported,
   useChooseMainSession,
   useMainSessionVisit,
 } from "@/hooks/useMainSession";
+import { ApiError } from "@/lib/apiError";
 import { randomUUID } from "@/lib/randomUUID";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { MainSessionConversationPreview, MainSessionExplainers } from "@/pages/MainSessionIntro";
@@ -68,12 +68,12 @@ function MainSessionSetup({
       try {
         await choose.mutateAsync(sessionId);
       } catch (refused) {
-        if (refused instanceof MainSessionError && refused.status === 400) {
+        if (refused instanceof ApiError && refused.status === 400) {
           // The started session can't be Main any more (archived or deleted): start over.
           setCreated(null);
           throw refused;
         }
-        if (!(refused instanceof MainSessionError) || refused.status !== 409) throw refused;
+        if (!(refused instanceof ApiError) || refused.status !== 409) throw refused;
         // Another tab made one first. This Start archives its own session, even if the page
         // has since gone, and the page opens the other one once the refreshed state names it.
         setCreated(null);

@@ -13,20 +13,13 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.project_store.factory_seal import (
     _OpenedSettingsCache,
-    clear_opened_settings_cache,
     open_factory_settings,
-    open_factory_settings_batch,
     plain_config_length,
     stored_factory_settings,
 )
 from omnigent.stores.project_store.sqlalchemy_store import (
     _CONFIG_MAX_SERIALIZED_LEN,
     encode_config,
-)
-from tests._helpers.factory_key import (
-    CountingKeyService,
-    register_key_service,
-    unregister_key_service,
 )
 from tests.db.test_envelope import _XorCipher
 
@@ -130,62 +123,3 @@ def test_plain_length_of_a_row_without_a_stored_length_opens_it_once() -> None:
         assert plain_config_length(config) == len(json.dumps(opened, separators=(",", ":")))
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
-
-
-def test_a_batch_open_reads_a_null_seal_as_plain_settings_without_a_key_call() -> None:
-    """A null seal is legacy plain text, as the single open reads it, so a page holding one
-    makes no key call and lists its settings."""
-    set_envelope_cipher(_XorCipher(), domain=FACTORY_ENVELOPE_DOMAIN)
-    try:
-        stored = {"enabled": True, "sealed_settings": None, "mandate": "Legacy plain text."}
-        assert open_factory_settings_batch([stored]) == {}
-        assert open_factory_settings(stored)["mandate"] == "Legacy plain text."
-    finally:
-        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
-
-
-def _sealed_mandates(count: int) -> tuple[list[dict[str, Any]], list[str]]:
-    mandates = [f"Page mandate {number}." for number in range(count)]
-    stored_values = [
-        stored_factory_settings({"enabled": True, "mandate": mandate}) for mandate in mandates
-    ]
-    return stored_values, mandates
-
-
-@pytest.mark.parametrize(
-    ("count", "chunk_sizes"),
-    # A page at the bound opens in one call; past it, each call carries at most the bound.
-    [(200, [200]), (201, [200, 1]), (401, [200, 200, 1])],
-)
-def test_a_cold_batch_opens_in_chunks_of_the_page_bound(
-    count: int, chunk_sizes: list[int]
-) -> None:
-    """A cold batch makes one key call per page-sized chunk, none larger than the bound."""
-    key_service = CountingKeyService()
-    register_key_service(key_service)
-    try:
-        stored_values, mandates = _sealed_mandates(count)
-        clear_opened_settings_cache()
-        key_service.reset()
-        opened = open_factory_settings_batch(stored_values)
-        assert [opened[index]["mandate"] for index in range(count)] == mandates
-        assert key_service.batch_sizes == chunk_sizes and key_service.decrypts == 0
-    finally:
-        unregister_key_service()
-
-
-def test_a_key_outage_on_a_cold_batch_stops_after_its_first_call() -> None:
-    """After one failed chunk, the batch's remaining cold entries fail without another call."""
-    key_service = CountingKeyService()
-    register_key_service(key_service)
-    try:
-        stored_values, _ = _sealed_mandates(401)
-        clear_opened_settings_cache()
-        key_service.reset()
-        key_service.fail_decrypt = True
-        opened = open_factory_settings_batch(stored_values)
-        assert key_service.batch_sizes == [200]
-        assert len(opened) == 401
-        assert all(isinstance(result, Exception) for result in opened.values())
-    finally:
-        unregister_key_service()

@@ -1,4 +1,7 @@
-"""Read-only views of stores owned by the other plane."""
+"""Read-only views of stores owned by the other plane.
+
+See designs/PLANES.md for write ownership and cross-plane calls.
+"""
 
 from typing import Any, TypeVar, cast
 
@@ -30,6 +33,7 @@ CONVERSATION_READS = frozenset(
         "list_project_conversation_ids_page",
         "list_side_chat_ids",
         "get_item",
+        "factory_delivery_saved",
         "transcript_boundary_after_item",
         "list_items",
         "list_latest_message_items_for_conversations",
@@ -45,8 +49,10 @@ CONVERSATION_READS = frozenset(
         "get_daily_cost_state",
         "list_daily_cost_states",
         "get_session_owner",
+        "get_session_owner_bounded",
         "get_session_owner_authority",
         "list_runner_session_statuses",
+        "sessions_with_pending_inputs",
         "can_bind_profile_host",
         "get_runner_host_ids",
         "get_profile_host_binding",
@@ -55,6 +61,7 @@ CONVERSATION_READS = frozenset(
         "list_spawn_tree_usage",
         "list_spawn_tree_usage_page",
         "list_conversations_by_runner_id",
+        "list_host_ids_for_runner",
         "list_session_roots_for_agent",
         "count_sessions_for_agent",
         "has_other_live_session_in_workspace",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import threading
 import uuid
@@ -29,7 +30,11 @@ from omnigent.runner.identity import (
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.routes.inbox_items import MAX_FEEDBACK_CHARS, MAX_ITEMS_PER_SESSION
+from omnigent.server.routes.inbox_items import (
+    MAX_FEEDBACK_CHARS,
+    MAX_ITEMS_PER_SESSION,
+    _item_json,
+)
 from omnigent.spec.types import ToolGroupsConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -39,6 +44,7 @@ from omnigent.stores.inbox_item_store import InboxItemTooLargeError
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 
 _INBOX_AGENT = "1" * 32
@@ -213,12 +219,16 @@ async def test_post_events_follow_the_committed_collision_outcome(
     pending_headers = _from(_session(stores))
     competitor_headers = _from(_session(stores))
     preflight_missed = threading.Event()
+    # Keep the observer off the worker pool used by both requests.
+    preflight_ready = asyncio.Event()
+    loop = asyncio.get_running_loop()
     resume = threading.Event()
 
     def pause_first_preflight(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
         if "inbox_items.dedupe_key =" in statement and not preflight_missed.is_set():
             # The SELECT has executed against an empty key; let the other POST commit.
             preflight_missed.set()
+            loop.call_soon_threadsafe(preflight_ready.set)
             assert resume.wait(timeout=10)
 
     engine = stores.inbox._engine
@@ -229,7 +239,7 @@ async def test_post_events_follow_the_committed_collision_outcome(
                 client.post("/v1/inbox/items", json=_body(), headers=pending_headers)
             )
             try:
-                assert await asyncio.to_thread(preflight_missed.wait, 10)
+                await asyncio.wait_for(preflight_ready.wait(), timeout=10)
                 competitor = await client.post(
                     "/v1/inbox/items",
                     json=_body(expires_at=1 if expired_competitor else None),
@@ -297,6 +307,27 @@ async def test_post_stores_a_chart_block(
     ]
     assert bad.status_code == 422
     assert "one value per x label" in bad.text
+
+    item = stores.inbox.get(ok.json()["item"]["id"], "local")
+    assert item is not None
+    projected = _item_json(item)
+    assert projected == dataclasses.asdict(item) == ok.json()["item"]
+    assert projected is not vars(item)
+    # Stored content is already JSON; projection must not materialize it again.
+    for field in ("links", "actions", "media"):
+        assert projected[field] is getattr(item, field)
+
+    listed = await client.get("/v1/inbox/items")
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["data"] == [projected]
+    updated = await client.patch(f"/v1/inbox/items/{item.id}", json={"status": "read"})
+    assert updated.status_code == 200, updated.text
+    assert updated.json() == {
+        **projected,
+        "status": "read",
+        "unread_count": 0,
+        "unread_count_capped": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -632,6 +663,49 @@ async def test_feedback_the_store_refuses_names_the_stored_size_limit(
         "message": "feedback_text is too large to store "
         f"(at most {INBOX_MAX_STORED_BYTES:,} bytes after compression)",
     }
+
+
+async def test_inbox_poll_reuses_the_unread_page_before_merging_statuses(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "/v1/inbox/items"
+    filters = {"status": ["unread", "read"], "limit": 3}
+    with recorded_statements(db_uri) as statements:
+        empty = (await client.get(url, params=filters)).json()
+    assert (empty["data"], empty["unread_count"], empty["unread_count_capped"]) == ([], 0, False)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 2, statements
+
+    headers = _from(_session(stores))
+    for n in range(4):
+        await client.post(url, json=_body(topic=f"t{n}"), headers=headers)
+    newest = (await client.get(url, params={"limit": 1})).json()["data"][0]
+    await client.patch(f"{url}/{newest['id']}", json={"status": "read"})
+
+    # The newest read item pushes one of the three unread items off the merged page.
+    with recorded_statements(db_uri) as statements:
+        first = (await client.get(url, params=filters)).json()
+    assert [item["status"] for item in first["data"]] == ["read", "unread", "unread"]
+    assert first["next_cursor"] is not None
+    assert (first["unread_count"], first["unread_count_capped"]) == (3, False)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 2, statements
+
+    # A partial or filtered read must still report the owner's whole unread total.
+    for params in (
+        {**filters, "after": first["next_cursor"]},
+        {**filters, "created_after": newest["created_at"] + 1},
+        {**filters, "limit": 1},
+        {"status": "read"},
+    ):
+        assert (await client.get(url, params=params)).json()["unread_count"] == 3, params
+
+    monkeypatch.setattr("omnigent.server.routes.inbox_items.UNREAD_COUNT_LIMIT", 2)
+    with recorded_statements(db_uri) as statements:
+        all_items = (await client.get(url)).json()
+    assert (all_items["unread_count"], all_items["unread_count_capped"]) == (2, True)
+    assert len([sql for sql in statements if "FROM inbox_items" in sql]) == 1, statements
 
 
 async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:

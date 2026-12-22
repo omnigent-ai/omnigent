@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import hashlib
 import json
 import mimetypes
 import ntpath
@@ -41,7 +42,7 @@ from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     session_resource_view_to_dict,
 )
-from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
@@ -50,7 +51,12 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
+from omnigent.runner.transports.ws_tunnel.frames import (
+    BODY_CHUNK_MAX_BYTES,
+    CAP_REQUEST_BODY_CHUNKS,
+)
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -68,7 +74,12 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    github_etag_reads_stamp,
+    github_read_budget_stamp,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -115,6 +126,7 @@ from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
+    _clear_model_options_hold,
     _enforce_filesystem_attachment_policy,
     _file_content_etag,
     _filesystem_attachment_policy,
@@ -133,6 +145,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _stored_file_to_resource,
     require_filesystem_attachment_runtime,
+    tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
@@ -148,8 +161,13 @@ from omnigent.server.schemas import (
     SessionResourcePaginatedList,
     TerminalShellState,
 )
+from omnigent.server.session_instructions import session_init_launch_window
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_REQUEST_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
@@ -239,11 +257,12 @@ class _RunnerJSONForwarded(Exception):
     parsed dicts to every caller that reads fields from them.
 
     :param body: The runner's response body, a JSON object.
+    :param etag: The runner's ``ETag`` for a file read, passed on to the caller.
     """
 
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, etag: str | None = None) -> None:
         super().__init__()
-        self.response = _RunnerJSONResponse(body)
+        self.response = _RunnerJSONResponse(body, headers={"ETag": etag} if etag else None)
 
 
 def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
@@ -525,8 +544,18 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     :returns: The parsed object.
     :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
     """
+    return _parse_json_object(await request.body())
+
+
+def _parse_json_object(raw_body: bytes) -> dict[str, Any]:
+    """Parse a request body that must be a JSON object, refusing anything else.
+
+    :param raw_body: The body as received.
+    :returns: The parsed object.
+    :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
+    """
     try:
-        body = await request.json()
+        body = json.loads(raw_body)
     except (ValueError, RecursionError) as exc:  # ValueError: invalid JSON or text encoding
         raise HTTPException(
             status_code=400, detail=f"Request body must be a JSON object: {exc}"
@@ -534,6 +563,25 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
     return body
+
+
+def _runner_takes_chunked_bodies(conversation: Conversation) -> bool:
+    """Whether the session's runner reads large request bodies as raw chunks.
+
+    Asks the router that resource requests go through, so the answer is about the
+    runner the request will reach.
+
+    :param conversation: The session, bound to its runner.
+    :returns: ``False`` for an older runner, or with no router or runner.
+    """
+    from omnigent.runtime import get_runner_router
+
+    router = get_runner_router()
+    return bool(
+        router is not None
+        and conversation.runner_id
+        and router.runner_has_capability(conversation.runner_id, CAP_REQUEST_BODY_CHUNKS)
+    )
 
 
 def register_resources_routes(
@@ -581,7 +629,7 @@ def register_resources_routes(
         tracker = getattr(request.app.state, "managed_launches", None)
         launch = tracker.get(conv.id) if tracker is not None else None
         if launch is not None and conv.host_id is None and conv.runner_id is None:
-            await _await_settled_managed_launch(launch)
+            await _await_settled_managed_launch(launch, conv, conversation_store)
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
             if refreshed is None:
                 raise _session_not_found()
@@ -935,7 +983,7 @@ def register_resources_routes(
                 detail="runner resource endpoint unavailable",
             ) from exc
         if forward_json and (body := _forwardable_runner_json(resp)) is not None:
-            raise _RunnerJSONForwarded(body)
+            raise _RunnerJSONForwarded(body, resp.headers.get("etag"))
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -1726,10 +1774,14 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
-        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
-        stamp = Feature.GITHUB_READ_BUDGET.value
-        if isinstance(body.get(stamp), bool):
-            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
+        # The runner reads a GitHub request's stamps from its query, for every method.
+        stamps = [
+            f"{name}={'true' if body[name] else 'false'}"
+            for name in (Feature.GITHUB_READ_BUDGET.value, Feature.GITHUB_ETAG_READS.value)
+            if isinstance(body.get(name), bool)
+        ]
+        if stamps:
+            path = f"{path}?{'&'.join(stamps)}"
         try:
             resp = await runner_client.post(
                 path,
@@ -1789,6 +1841,9 @@ def register_resources_routes(
         path: str,
         body: dict[str, Any],
         conversation: Conversation,
+        *,
+        raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a PUT request to the runner.
 
@@ -1796,8 +1851,13 @@ def register_resources_routes(
         :param path: Runner-relative URL path.
         :param body: JSON body to forward.
         :param conversation: Conversation loaded during authorization.
+        :param raw_body: An unparsed JSON body to forward instead of *body*. A runner
+            that takes chunked bodies gets it as is and refuses a bad one itself; any
+            other runner gets it parsed and re-encoded here, as a small body is.
+        :param headers: Request headers to forward, e.g. ``If-Match``.
         :returns: Tuple of (status_code, parsed_json_body).
-        :raises HTTPException: On transport failure or an unreadable runner reply.
+        :raises HTTPException: On transport failure or an unreadable runner reply, or
+            400 when another runner's *raw_body* isn't a JSON object.
         """
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
@@ -1808,12 +1868,27 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        content: bytes | None = None
+        if raw_body is not None:
+            if _runner_takes_chunked_bodies(conversation):
+                content = raw_body
+            else:
+                body = _parse_json_object(raw_body)
         try:
-            resp = await runner_client.put(
-                path,
-                json=body,
-                timeout=10.0,
-            )
+            if content is not None:
+                resp = await runner_client.put(
+                    path,
+                    content=content,
+                    headers={"content-type": "application/json", **(headers or {})},
+                    timeout=10.0,
+                )
+            else:
+                resp = await runner_client.put(
+                    path,
+                    json=body,
+                    headers=headers,
+                    timeout=10.0,
+                )
         except (httpx.HTTPError, ConnectionError) as exc:
             raise HTTPException(
                 status_code=502,
@@ -2181,12 +2256,30 @@ def register_resources_routes(
         router = runner_router or get_server_runner_router()
         if router is not None:
             await asyncio.to_thread(router.require_runtime_support, conv)
+        # The window comes from the server's own read, so a client's value never reaches the runner.
+        # Only an identity session has a window, so other sessions skip the read.
+        launch = (
+            await session_init_launch_window(conv)
+            if PROJECT_IDENTITY_LABEL_KEY in (conv.labels or {})
+            else None
+        )
+        forwarded = {
+            key: value for key, value in body.items() if key != AUTO_COMPACT_WINDOW_REQUEST_KEY
+        }
+        if launch is not None and launch.state is LaunchWindowState.DISABLED:
+            # An explicit null tells the runner the window is off, not merely unknown.
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = None
+        elif launch is not None and launch.auto_compact_window is not None:
+            forwarded[AUTO_COMPACT_WINDOW_REQUEST_KEY] = launch.auto_compact_window
         status, payload = await _proxy_post_to_runner(
             session_id,
             path,
-            body,
+            forwarded,
             conv,
         )
+        if is_native_bootstrap and status < 400:
+            # The native pane is up again, so its catalog is asked for at once.
+            _clear_model_options_hold(session_id)
         timings.mark("runner_launch")
         _logger.info(
             "Terminal create finished",
@@ -2201,11 +2294,18 @@ def register_resources_routes(
         )
         if status >= 400:
             error = payload.get("error", {})
-            # OmnigentError derives http_status from code; pass the runner's code, not a status.
-            raise OmnigentError(
-                error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
-                code=error.get("code", ErrorCode.INTERNAL_ERROR),
+            message = error.get(
+                "message", f"Terminal launch failed (runner returned HTTP {status})"
             )
+            code = error.get("code", ErrorCode.INTERNAL_ERROR)
+            if code == ErrorCode.RATE_LIMITED:
+                # Pass the limit's own wait on, so the 429 says when to retry.
+                hint = error.get("retry_after_s")
+                raise RateLimitedError(
+                    message, retry_after_s=hint if isinstance(hint, int | float) else None
+                )
+            # OmnigentError derives http_status from code; pass the runner's code, not a status.
+            raise OmnigentError(message, code=code)
         await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
@@ -3089,6 +3189,7 @@ def register_resources_routes(
         required_level: int = LEVEL_EDIT,
         environment_id: str = "default",
         publish_invalidation: bool = True,
+        raw_body: bytes | None = None,
     ) -> Any:
         """Proxy a filesystem request to the runner.
 
@@ -3108,6 +3209,7 @@ def register_resources_routes(
             mutation should publish ``session.changed_files.invalidated``.
             False for generic shell commands because read-only commands
             are common and cannot be distinguished cheaply here.
+        :param raw_body: A PUT's unparsed body, sent instead of *body*.
         :returns: Parsed JSON response.
         """
         conv = await _validate_session(session_id, request, required_level)
@@ -3127,11 +3229,14 @@ def register_resources_routes(
                     runner_router=runner_router or get_server_runner_router(),
                     raise_host_refusal=True,
                 )
+            if_match = request.headers.get("if-match") if request is not None else None
             status, payload = await _proxy_put_to_runner(
                 session_id,
                 path,
                 body or {},
                 conv,
+                raw_body=raw_body,
+                headers={"If-Match": if_match} if if_match is not None else None,
             )
         elif method == "PATCH":
             status, payload = await _proxy_patch_to_runner(
@@ -3178,6 +3283,30 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
+    def _file_read_etag(payload: dict[str, Any]) -> str | None:
+        """Strong ``ETag`` over the content bytes of a complete file read, else ``None``.
+
+        A write's ``If-Match`` is compared with the same hash of the file's
+        current bytes, so a truncated read, which never covers the whole file,
+        gets none.
+        """
+        content = payload.get("content")
+        if (
+            payload.get("object") != "session.environment.filesystem.file_content"
+            or payload.get("truncated") is not False
+            or not isinstance(content, str)
+        ):
+            return None
+        try:
+            data = (
+                base64.b64decode(content)
+                if payload.get("encoding") == "base64"
+                else content.encode("utf-8")
+            )
+        except ValueError:
+            return None
+        return f'"{hashlib.sha256(data).hexdigest()}"'
+
     def _skip_gzip_for_binary(
         request: Request,
         response: Response,
@@ -3201,10 +3330,22 @@ def register_resources_routes(
         :returns: *payload*, for direct return by the caller.
         """
         if isinstance(payload, _RunnerJSONResponse):
+            # The runner's ETag moves behind the scope headers to match the
+            # header order of the parsed path below.
+            runner_etag = payload.headers.get("etag")
+            if runner_etag is not None:
+                del payload.headers["etag"]
             payload.headers.raw.extend(response.headers.raw)
+            if runner_etag is not None:
+                payload.headers["ETag"] = runner_etag
             binary = _BASE64_ENCODING_MEMBER in payload.body
         else:
             binary = payload.get("encoding") == "base64"
+            etag = _file_read_etag(payload)
+            if etag is not None:
+                # A host-served read has no runner to issue one; the validator is
+                # the same strong hash of the content bytes the runner computes.
+                response.headers["ETag"] = etag
         if binary:
             skip_gzip(request)
         return payload
@@ -4046,7 +4187,11 @@ def register_resources_routes(
         :param request: JSON body with ``content``.
         :returns: Write result.
         """
-        body = await _json_object_body(request)
+        raw_body = await request.body()
+        # A large file isn't parsed here: a runner that takes chunked bodies gets the
+        # bytes as received and checks them itself (see _proxy_put_to_runner).
+        large = len(raw_body) > BODY_CHUNK_MAX_BYTES
+        body = None if large else _parse_json_object(raw_body)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -4057,6 +4202,7 @@ def register_resources_routes(
             request=request,
             environment_id=environment_id,
             required_level=_browse_level(relative_path, within_workspace=LEVEL_EDIT),
+            raw_body=raw_body if large else None,
         )
 
     @router.patch(
@@ -4175,13 +4321,17 @@ def register_resources_routes(
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
-        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
+        stamp whether ``github_read_budget`` and ``github_etag_reads`` are on, so it reads
+        GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
         vouched = await _vouched_github_params(session_id, params)
-        budget = github_read_budget_stamp()
-        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+        stamps = {
+            Feature.GITHUB_READ_BUDGET.value: github_read_budget_stamp(),
+            Feature.GITHUB_ETAG_READS.value: github_etag_reads_stamp(),
+        }
+        return {**vouched, **{name: on for name, on in stamps.items() if on is not None}}
 
     async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:
@@ -4399,27 +4549,10 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    def _tunnel_is_local(conv: Conversation) -> bool:
-        """Whether this replica holds the session's runner or host tunnel."""
-        from omnigent.runtime import get_runner_router
-
-        routing = get_runner_router()
-        if (
-            conv.runner_id is not None
-            and routing is not None
-            and routing.runner_is_online(conv.runner_id)
-        ):
-            return True
-        return (
-            conv.host_id is not None
-            and host_registry is not None
-            and host_registry.get(conv.host_id) is not None
-        )
-
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
         conv = await _validate_session(session_id)
-        if not _tunnel_is_local(conv):
+        if not tunnel_is_local(conv, host_registry):
             return
         stored = (
             await asyncio.to_thread(pull_request_store.read, session_id)

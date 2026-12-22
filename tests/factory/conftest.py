@@ -17,7 +17,7 @@ from omnigent.factory.beta.kinds import (
     key_format,
 )
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
-from tests._helpers.factory_key import run_factory_decrypt_audit
+from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 from tests.factory._beta_helpers import FakeClock
 
 #: Test kinds' keys: short readable tokens, so the tests read plainly.
@@ -62,9 +62,3 @@ def store(db_uri: str, clock: FakeClock, closed: set[str]) -> Iterator[SqlAlchem
 @pytest.fixture
 def project() -> str:
     return uuid.uuid4().hex
-
-
-@pytest.fixture(autouse=True)
-def _factory_decrypt_audit(request: pytest.FixtureRequest) -> Iterator[None]:
-    """Fail any Factory test whose sealed settings decrypt on an event loop's thread."""
-    yield from run_factory_decrypt_audit(request)
