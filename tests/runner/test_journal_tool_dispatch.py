@@ -622,26 +622,33 @@ _ANSWERED_NOTICE = (
 
 
 @pytest.mark.parametrize(
-    ("action", "content", "notice", "reconnect"),
+    ("action", "content", "notice", "first"),
     [
-        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, False),
+        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, None),
         (
             "decline",
             None,
             '[System: the user dismissed your question on task "deploy"]\n'
             "The task stays waiting for them; don't ask again unless they bring it up.",
-            False,
+            None,
         ),
-        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, True),
+        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, "server_reconnect"),
+        # A stale card can still send its dismissal after the question was withdrawn.
+        ("decline", None, None, "task_moved_on"),
     ],
-    ids=["answered", "dismissed", "answered_after_server_reconnect"],
+    ids=[
+        "answered",
+        "dismissed",
+        "answered_after_server_reconnect",
+        "dismissed_after_the_task_moved_on",
+    ],
 )
 async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_message(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     content: dict | None,
-    notice: str,
-    reconnect: bool,
+    notice: str | None,
+    first: str | None,
 ) -> None:
     from omnigent.runner import create_runner_app
     from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
@@ -677,11 +684,16 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             assert [event["type"] for event in published] == ["session.journal.appended"]
             # No turn waits on it any more, so the session's messages aren't held back.
             assert not pending_approvals.has_pending(SESSION)
-            if reconnect:
+            if first == "server_reconnect":
                 pending_approvals.notify_server_reconnect()
                 await poll_until_async(lambda: len(asked) == 2, timeout_s=5)
                 assert asked[0] == asked[1]
                 assert not pending_approvals.has_pending(SESSION)
+            elif first == "task_moved_on":
+                status = {"step": "deploy", "status": "started", "text": "Answered in chat"}
+                assert "error" not in await _run(
+                    server, "sys_journal_write_status", status, publish_event=lambda *_: None
+                )
             # The server forwards the answer to the runner as it does any other.
             response = await runner_client.post(
                 f"/v1/sessions/{SESSION}/events",
@@ -695,10 +707,11 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
                 },
             )
             assert response.status_code in (200, 204)
-            await poll_until_async(lambda: messages, timeout_s=5)
+            if notice is not None:
+                await poll_until_async(lambda: messages, timeout_s=5)
         finally:
             await journal_tools.cancel_session_questions(SESSION)
-    assert messages == [
+    expected_messages = [
         {
             "type": "message",
             "data": {
@@ -710,11 +723,13 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             },
         }
     ]
+    assert messages == (expected_messages if notice is not None else [])
     # A late dismissal doesn't interrupt what the agent is doing by then.
     assert [event["type"] for event in harness.patched_events] == ["approval"]
     assert published[-1] == {
         "type": "response.elicitation_resolved",
         "elicitation_id": elicitation_id,
+        **({"reason": "unanswered"} if notice is None else {}),
     }
     assert not journal_tools.answer_arrives_as_message(elicitation_id)
     assert not pending_approvals.has_pending(SESSION)
