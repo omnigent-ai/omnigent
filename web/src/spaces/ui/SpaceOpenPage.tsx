@@ -2,6 +2,7 @@
  * A space's link (`/space/:spaceId`). It opens the space in the mode the viewer last chose for it
  * (default full screen), and never changes the sidebar.
  */
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
@@ -34,6 +35,7 @@ export function SpaceOpenPage() {
     [isMobile, spaceId, location.key],
   );
   const space = useSpace(spaceId);
+  useDocumentTitle(joinTitle(space.data?.name, "Spaces"));
   // Showing the space here links it to the session it opens; that session's panel must list it
   // before the page moves there, so the link's answer is kept in the cache.
   useLinkedSpacesSync();

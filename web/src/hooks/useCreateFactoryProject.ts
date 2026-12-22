@@ -115,7 +115,7 @@ export function factoryProjectConfig(
   const harness = launch.harness ? canonicalNativeHarness(launch.harness) : null;
   if (!harness || !identityPermissionModes(harness).some(({ value }) => value === mode)) {
     throw new FactoryProjectSettingsError(
-      "Factory roles can't use this permission mode with this agent. Choose another mode.",
+      "Factory roles can’t use this permission mode with this agent. Choose another mode.",
     );
   }
   saved.harness = harness;
@@ -203,7 +203,7 @@ export function useCreateFactoryProject() {
       const config = factoryProjectConfig(input.config ?? {}, input.launch);
       if (config.permission_mode && !(factory && projectModesSupported())) {
         throw new FactoryProjectSettingsError(
-          "This server can't save a permission mode for this project. Choose no mode.",
+          "This server can’t save a permission mode for this project. Choose no mode.",
         );
       }
       const issue = factory ? factoryRuntimeConfigIssue(config) : null;
