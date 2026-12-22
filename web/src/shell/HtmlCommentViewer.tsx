@@ -53,6 +53,7 @@ interface HtmlCommentViewerProps {
   comments: Comment[];
   activeSelection: ActiveSelection | null;
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
+  selectionActionContainer?: HTMLElement | null;
 }
 
 /** Floating "Add comment" button position + the resolved selection it commits. */
@@ -100,6 +101,7 @@ export function HtmlCommentViewer({
   comments,
   activeSelection,
   onSetActiveSelection,
+  selectionActionContainer,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const isEmbedded = useIsEmbedded();
@@ -377,7 +379,7 @@ export function HtmlCommentViewer({
             <MessageSquarePlusIcon className="size-3.5" />
             Add comment
           </button>,
-          getEmbedRoot() ?? document.body,
+          selectionActionContainer ?? getEmbedRoot() ?? document.body,
         )}
     </div>
   );
