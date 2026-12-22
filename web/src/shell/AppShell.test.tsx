@@ -465,6 +465,7 @@ import {
 } from "@/store/sessionTasksActions";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ErrorBanner } from "@/components/blocks/StatusBlocks";
+import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 
 /**
  * Test-only consumer of the TerminalFirstContext provided by AppShell.
@@ -2997,18 +2998,22 @@ describe("Workspace rail maximize", () => {
     // armed from INSIDE it. Armed from the title-bar trigger (outside), a pointer
     // that never crosses the card leaves it with no pointerenter and therefore no
     // pointerleave, so the card used to sit open indefinitely.
+    vi.useFakeTimers();
     mockConversations([{ id: "conv_abc", permission_level: null }]);
     renderShell("/c/conv_abc");
 
     fireEvent.pointerEnter(screen.getByRole("button", { name: /open sidebar/i }));
-    await waitFor(() => expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true"));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true");
 
-    // Keep moving outside the card, trigger, and poppers. The peek can render
-    // before the effect attaches the document pointermove listener.
-    await waitFor(() => {
-      fireEvent.pointerMove(screen.getByTestId("url-params"));
-      expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "false");
-    });
+    // Continued movement outside the card must not restart the dismissal timer.
+    const outside = screen.getByTestId("url-params");
+    fireEvent.pointerMove(outside);
+    await act(() => vi.advanceTimersByTimeAsync(199));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "true");
+    fireEvent.pointerMove(outside);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByTestId("sidebar")).toHaveAttribute("data-peek", "false");
   });
 
   it("keeps peeking while the pointer is over the card itself", async () => {
@@ -4056,6 +4061,43 @@ describe("FilesPanel visibility", () => {
     expect(screen.queryByTestId("files-panel-drawer")).toBeNull();
   });
 
+  it("keeps a view-only collaborator's absolute chat links unresolved while the environment is unknown", async () => {
+    // Their environment query never runs, so the bound workspace must not stand in for its root.
+    const listings: string[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (/\/sessions\/conv_abc\/(workspace|resources)/.test(url)) listings.push(url);
+      return originalFetch(input, init);
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    mockConversations([{ id: "conv_abc", permission_level: 1 }]);
+    useSessionMock.mockReturnValue({
+      session: sessionSnapshot({
+        id: "conv_abc",
+        permissionLevel: 1,
+        workspace: "/workspace/project",
+        hostResumable: true,
+      }),
+      isLoading: false,
+      error: null,
+    });
+
+    renderShell("/c/conv_abc", undefined, {
+      sessionContent: (
+        <FilePathAwareMessageResponse>
+          {"See `/workspace/project/notes.md`"}
+        </FilePathAwareMessageResponse>
+      ),
+    });
+    await act(async () => {});
+
+    expect(screen.queryByRole("button", { name: "/workspace/project/notes.md" })).toBeNull();
+    expect(listings).toEqual([]);
+  });
+
   it("keeps FilesPanel for an edit-level collaborator", () => {
     // Edit collaborators can already write files and run shell in the shared
     // workspace, so the browsing surfaces stay available.
@@ -4881,6 +4923,19 @@ describe("Right workspace card visibility", () => {
     expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
+  });
+
+  it("closes from the panel's own X and reopens from the header's toggle", () => {
+    writeSessionWorkspaceState("conv_close_x", { open: true });
+    mockConversations([{ id: "conv_close_x", permission_level: null }]);
+    renderShell("/c/conv_close_x");
+    const header = document.querySelector<HTMLElement>("header.chat-header")!;
+
+    const panel = screen.getByRole("complementary", { name: "Workspace" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Close right panel" }));
+    expect(railOpenState()).toBe("closed");
+    fireEvent.click(within(header).getByRole("button", { name: "Expand right panel" }));
+    expect(railOpenState()).toBe("open");
   });
 
   it("keeps the pane mounted and transitions its width target to zero", () => {

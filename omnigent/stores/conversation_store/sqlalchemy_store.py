@@ -118,6 +118,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -151,7 +152,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
-    PROJECT_LABEL_KEY,
+    RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
@@ -173,6 +174,7 @@ from omnigent.stores.conversation_store import (
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
+    ConversationPlacement,
     ConversationStore,
     ConversationUpdateResult,
     CreatedSession,
@@ -2142,6 +2144,43 @@ class SqlAlchemyConversationStore(ConversationStore):
                 sql_agent_to_entity(agent, session_id=parent.id) if agent is not None else None,
             )
 
+    def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
+        """Read the session's root, parent, archived flag and side-chat parent alone.
+
+        Unlike :meth:`get_conversation`, this skips the labels and every other
+        metadata column, including the session state, which can grow.
+        """
+        # As in get_conversation, one pool checkout serves both reads when the metadata,
+        # which can live on another engine, shares this one.
+        with shared_read_scope(), self._conv_session("select_conversation_placement") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.archived,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).first()
+            if row is None:
+                return None
+            with self._session("select_conversation_side_chat_parent") as meta_session:
+                side_chat_parent_id = meta_session.scalar(
+                    select(SqlConversationMetadata.side_chat_parent_id).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
+                )
+        return ConversationPlacement(
+            id=row.id,
+            root_conversation_id=row.root_conversation_id,
+            parent_conversation_id=row.parent_conversation_id,
+            archived=bool(row.archived),
+            side_chat=side_chat_parent_id is not None,
+        )
+
     def has_stored_conversation(self, conversation_id: str) -> bool:
         """Read an AP primary key in the database id form emitted by delete hooks."""
         with self._conv_session("select_stored_conversation_exists") as session:
@@ -3183,6 +3222,29 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "restore_startup_failure", write)
 
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+    ) -> bool:
+        """Write labels only if their current values still match the snapshot."""
+        if not updates:
+            return True
+        stamp = now_epoch()
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            current = _fetch_labels(session, conversation_id, keys=tuple(expected))
+            if any(current.get(key) != value for key, value in expected.items()):
+                return False
+            _upsert_labels(session, conversation_id, updates, stamp)
+            return True
+
+        return bool(
+            run_write_transaction(self._conv_session_immediate, "set_labels_if_match", write)
+        )
+
     def set_session_state(
         self,
         conversation_id: str,
@@ -3500,7 +3562,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
-            project_id: str | None,
         ) -> None:
             if move_existing:
                 labels_session.execute(
@@ -3512,19 +3573,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             clear_departing_pins(labels_session, leaving_ids)
             source_labels = _fetch_labels(
-                labels_session, label_source_id, keys=(PROJECT_LABEL_KEY, pin_key, family_pin_key)
+                labels_session, label_source_id, keys=(pin_key, family_pin_key)
             )
             updates: dict[str, str] = {}
-            if project_id is None and PROJECT_LABEL_KEY in source_labels:
-                updates[PROJECT_LABEL_KEY] = source_labels[PROJECT_LABEL_KEY]
-            else:
-                labels_session.execute(
-                    delete(SqlConversationLabel).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(member_ids),
-                        SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                    )
+            # Older servers still file by this label; joining a family clears it until 0.29.0.
+            labels_session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(member_ids),
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
                 )
+            )
             if promote_pin and pin_key in source_labels:
                 updates[family_pin_key] = source_labels[pin_key]
                 labels_session.execute(
@@ -3623,7 +3682,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
-                        project_id=source_meta.project_id,
                     )
             if self._conv_engine is not self._engine and source_meta.family_id is None:
                 family_lock.value = "pending_initial_labels"
@@ -3654,7 +3712,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if initialize_labels and family_id in members
                         else source_id,
                         promote_pin=initialize_labels,
-                        project_id=source_meta.project_id,
                     )
                 # Clear only after the separate label transaction commits.
                 family_lock.value = "{}"
@@ -3766,8 +3823,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         File a conversation into a first-class project (or unfile it).
 
         Sets ``omnigent_conversation_metadata.project_id``. ``None`` unfiles the
-        session. The first-class counterpart to moving a session between
-        ``omni_project`` labels.
+        session.
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
@@ -3813,11 +3869,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             return self._family_member_ids(session, family_id)
 
         def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
+            # Clear until 0.29.0 because older servers still file sessions by this label.
             labels_session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
                     SqlConversationLabel.conversation_id.in_(ids),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
                 )
             )
 
@@ -3845,7 +3902,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed and self._conv_engine is not self._engine:
-            # Commit filing before deleting the only legacy copy in another database.
+
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)
                 ids = family_members(session)
@@ -4766,24 +4823,40 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: int | None = None,
         limit: int = MAX_PENDING_INPUTS,
     ) -> tuple[list[ConversationItem], int | None]:
-        # The cursor is the last returned position. The response-id index bounds
-        # the read to the conversation's pending rows (append caps them at
-        # MAX_PENDING_INPUTS), so ordering them by position stays small.
         query = select(SqlConversationItem).where(
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
         )
-        if after is not None:
-            query = query.where(SqlConversationItem.position > after)
-        with self._conv_session("list_pending_inputs") as session:
-            rows = list(
-                session.scalars(
-                    query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
-                        limit + 1
+        if bounded_store_reads_enabled():
+            # ix_conversation_items_response_id ends in id, not position; append caps the
+            # queue at MAX_PENDING_INPUTS, so one index-ordered read avoids a filesort.
+            with self._conv_session("list_pending_inputs") as session:
+                rows = list(
+                    session.scalars(
+                        query.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS + 1)
                     )
                 )
+            if len(rows) > MAX_PENDING_INPUTS:
+                raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
+            rows = sorted(
+                (row for row in rows if after is None or row.position > after),
+                key=lambda row: (row.position, row.id),
             )
+        else:
+            # The cursor is the last returned position. The response-id index bounds
+            # the read to the conversation's pending rows (append caps them at
+            # MAX_PENDING_INPUTS), so ordering them by position stays small.
+            if after is not None:
+                query = query.where(SqlConversationItem.position > after)
+            with self._conv_session("list_pending_inputs") as session:
+                rows = list(
+                    session.scalars(
+                        query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
+                            limit + 1
+                        )
+                    )
+                )
         more = len(rows) > limit
         rows = rows[:limit]
         decoded = self._decode_item_data_batch([row.data for row in rows])
@@ -5892,120 +5965,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         if changed:
             _upsert_prepared_labels(session, conversation_id, changed, stamp, skip_pre_read=True)
 
-    def list_projects(
-        self,
-        accessible_by: str | None = None,
-        owned_by: str | None = None,
-    ) -> list[str]:
-        """
-        Return all distinct project names, ordered alphabetically.
-
-        Projects are implicit: they exist as long as at least one
-        *non-archived* ``conversation_labels`` row with ``key="omni_project"``
-        references them. Archived sessions keep their project label (so
-        unarchiving restores a session to its original project), but a project
-        whose every member is archived drops out of this list — that is what
-        makes "Delete project" (which archives all members) remove the folder
-        while leaving the sessions recoverable. The label key is namespaced
-        (``omni_*``) to keep this internal storage key distinct from the
-        user-facing "project" term and from any future reserved keys; it is
-        never surfaced as a label in the UI.
-
-        :param accessible_by: When set, restrict to sessions that
-            ``accessible_by`` has a permission row for (mirrors the
-            ``list_conversations`` ACL filter).
-        :param owned_by: When set, restrict to projects that contain at
-            least one session ``owned_by`` owns (an ``owner``-level grant).
-            Filing into a project is owner-only, so the sidebar renders
-            folders only on "My sessions"; scoping by ownership keeps a
-            project shared *with* the user (but owned by someone else) from
-            surfacing as one of their own folders.
-        :returns: List of project names ordered ascending.
-        """
-        from omnigent.server.auth import LEVEL_OWNER
-
-        # ACL strategy mirrors list_conversations: single-DB pushes the
-        # permission check into the labels query as correlated EXISTS (no
-        # id materialization); split-DB keeps the prefetch fallback since a
-        # cross-DB EXISTS is impossible. Archived lives on the AP
-        # conversations table and is filtered inline below either way.
-        needs_acl = accessible_by is not None or owned_by is not None
-        acl_pushdown = needs_acl and self._conv_engine is self._engine
-
-        permission_ids: list[str] | None = None
-        if needs_acl and not acl_pushdown:
-            with self._session("list_projects") as meta_sess:
-                accessible_set: set[str] | None = None
-                owned_set: set[str] | None = None
-                if accessible_by is not None:
-                    accessible_set = set(
-                        meta_sess.execute(
-                            select(SqlSessionPermission.conversation_id).where(
-                                SqlSessionPermission.workspace_id == current_workspace_id(),
-                                SqlSessionPermission.user_id == accessible_by,
-                            )
-                        ).scalars()
-                    )
-                if owned_by is not None:
-                    owned_set = set(
-                        meta_sess.execute(
-                            select(SqlSessionPermission.conversation_id).where(
-                                SqlSessionPermission.workspace_id == current_workspace_id(),
-                                SqlSessionPermission.user_id == owned_by,
-                                SqlSessionPermission.level >= LEVEL_OWNER,
-                            )
-                        ).scalars()
-                    )
-                if accessible_set is not None and owned_set is not None:
-                    permission_ids = list(accessible_set & owned_set)
-                else:
-                    permission_ids = list(
-                        accessible_set if accessible_set is not None else owned_set or set()
-                    )
-        with self._conv_session("list_projects") as ap_sess:
-            # Non-archived conversations, resolved on the AP table.
-            non_archived_ids = select(SqlConversation.id).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.archived.is_(False),
-            )
-            stmt = (
-                select(SqlConversationLabel.value)
-                .where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                    SqlConversationLabel.conversation_id.in_(non_archived_ids),
-                )
-                .distinct()
-                .order_by(SqlConversationLabel.value)
-            )
-            if permission_ids is not None:
-                stmt = stmt.where(SqlConversationLabel.conversation_id.in_(permission_ids))
-            if acl_pushdown:
-                if accessible_by is not None:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversationLabel.workspace_id,
-                            SqlSessionPermission.conversation_id
-                            == SqlConversationLabel.conversation_id,
-                            SqlSessionPermission.user_id == accessible_by,
-                        )
-                        .exists()
-                    )
-                if owned_by is not None:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversationLabel.workspace_id,
-                            SqlSessionPermission.conversation_id
-                            == SqlConversationLabel.conversation_id,
-                            SqlSessionPermission.user_id == owned_by,
-                            SqlSessionPermission.level >= LEVEL_OWNER,
-                        )
-                        .exists()
-                    )
-            return [row[0] for row in ap_sess.execute(stmt).all()]
-
     def delete_label(
         self,
         conversation_id: str,
@@ -6017,7 +5976,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         No-op if the label does not exist.
 
         :param conversation_id: The conversation to update.
-        :param key: The label key to remove, e.g. ``"omni_project"``.
+        :param key: The label key to remove, e.g. ``"category"``.
         """
         reject_recovery_labels([key])
 
@@ -6310,14 +6269,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param include_archived: When ``False`` (default), exclude
             rows where ``archived`` is true. When ``True``, include
             archived rows alongside non-archived ones.
-        :param project: Filter by project NAME, dual-reading both storage
-            paths. A non-empty string returns sessions that EITHER have a
-            first-class membership (``metadata.project_id`` → ``owned_by``'s
-            project of this name) OR carry the legacy ``omni_project`` label
-            with this value. ``""`` returns sessions with NEITHER (unfiled).
-            ``None`` disables the filter. The name→id resolution is scoped to
-            ``owned_by`` (projects are owner-private), so pass ``owned_by``
-            alongside a specific name for the first-class half to resolve.
+        :param project: Filter by the owner's project name through ``project_id``.
+            ``""`` returns sessions with no project id (unfiled); ``None``
+            disables the filter. Pass ``owned_by`` for owner-scoped resolution.
         :param pinned: When ``True``, restrict to sessions ``pinned_owner`` has
             pinned (their per-user ``omnigent.pinned.<user>`` label — the
             sidebar's Pinned section). ``False`` (default) disables the filter.
@@ -6580,15 +6534,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else:
                     stmt = stmt.where(or_(title_match, content_match))
             if project is not None:
-                # Dual-read by project NAME: a session is "in <name>" if it has
-                # EITHER the first-class membership (metadata.project_id → the
-                # owner's project of that name) OR the legacy ``omni_project``
-                # label. The label is colocated on the AP DB (inline subquery);
-                # projects + metadata are on the Omnigent DB.
-                label_filed = select(SqlConversationLabel.conversation_id).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.key == PROJECT_LABEL_KEY,
-                )
                 if project == "":
                     # Unfiled: probe each candidate's keys instead of building
                     # exclusion lists for every filed session in the workspace.
@@ -6611,14 +6556,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         with self._session("list_conversations") as meta_sess:
                             filed_ids = list(meta_sess.execute(first_class_stmt).scalars())
                         filed = SqlConversation.id.in_(filed_ids)
-                    labelled = label_filed.where(
-                        SqlConversationLabel.conversation_id == SqlConversation.id
-                    ).exists()
-                    stmt = stmt.where(~filed, ~labelled)
+                    stmt = stmt.where(~filed)
                 else:
-                    # Resolve the owner's project of this name → its member ids
-                    # (one join). No such project yields an empty match, so the
-                    # filter collapses to the label match alone (v1 behaviour).
+                    # Resolve the owner's project name to its member ids.
                     member_stmt = (
                         select(SqlConversationMetadata.id)
                         .join(
@@ -6647,14 +6587,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         with self._session("list_conversations") as meta_sess:
                             member_match = list(meta_sess.execute(member_stmt).scalars())
-                    stmt = stmt.where(
-                        or_(
-                            SqlConversation.id.in_(member_match),
-                            SqlConversation.id.in_(
-                                label_filed.where(SqlConversationLabel.value == project)
-                            ),
-                        )
-                    )
+                    stmt = stmt.where(SqlConversation.id.in_(member_match))
             if pinned:
                 # Restrict to sessions the caller has pinned. Pins are per-user,
                 # so match the caller's own key (``omnigent.pinned.<user>``), not
@@ -9510,7 +9443,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # A legacy closed child's title carries the closed marker,
                 # which would seal the fork as well.
                 else (
-                    f"Fork of {title_without_closed_marker(source.title)}"
+                    "Fork of "
+                    + (title_without_closed_marker(source.title, conversation_id=source.id) or "")
                     if source.title
                     else f"Fork of {source_conversation_id[:16]}…"
                 )

@@ -217,6 +217,8 @@ _UNSUPPORTED_PERMISSION_MODE_STATUSES = frozenset({400, 422})
 # Pause before offering a rejected mode again, so a server upgraded under a
 # live runner picks the observation up without a footer change.
 _REJECTED_PERMISSION_MODE_RETRY_S = 300.0
+# Consecutive unreadable footers before the mode is reported as unknown.
+_UNREADABLE_PERMISSION_MODE_POLLS = 3
 # Bound on the per-session ring of already-relayed /btw exchange keys. The
 # overlay persists (and stacks history) across polls, so a handful of keys
 # covers a session's side chats while keeping the dedupe set small.
@@ -1086,6 +1088,7 @@ class _ForwardDedupeState:
     # survive retries, including a switch back to the last posted mode.
     observed_permission_mode: str | None = None
     permission_mode_change_pending: bool = False
+    unreadable_permission_mode_polls: int = 0
     # Mode the server rejected as unsupported, skipped until the pane shows
     # another mode or the retry deadline passes, so a mixed-version
     # deployment is not re-posted every poll.
@@ -2070,6 +2073,7 @@ async def forward_claude_transcript_to_session(
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
                             response_id=state.current_response_id,
+                            rate_limit_gate=rate_limit_gate,
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -7589,6 +7593,7 @@ async def _forward_pane_signals(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     response_id: str | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Share one throttled Claude pane capture across the pane-signal relays.
@@ -7606,6 +7611,8 @@ async def _forward_pane_signals(
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
     :param response_id: Active turn's response id, or ``None`` when unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate, passed to the
+        permission-mode relay.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
@@ -7615,7 +7622,12 @@ async def _forward_pane_signals(
         _read_pane_observation, bridge_dir, session_id=session_id
     )
     await _relay_permission_mode(
-        client, session_id=session_id, mode=signals.permission_mode, dedupe=dedupe
+        client,
+        session_id=session_id,
+        mode=signals.permission_mode,
+        dedupe=dedupe,
+        decision_dialog=signals.decision_dialog,
+        rate_limit_gate=rate_limit_gate,
     )
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
@@ -7778,6 +7790,8 @@ async def _relay_permission_mode(
     session_id: str,
     mode: str | None,
     dedupe: _ForwardDedupeState,
+    decision_dialog: bool = False,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Mirror the pane's permission-mode footer to the session label.
@@ -7787,10 +7801,10 @@ async def _relay_permission_mode(
     switch. The launch mode is posted too, not just later switches: a session
     started in manual mode carries no ``--permission-mode`` arg and no mode
     label, so with nothing posted the web picker has no mode to render and
-    hides itself. Best-effort and idempotent — an unchanged or unreadable
-    (``None``) mode is a no-op, and a failed POST is retried next poll. A mode
-    the server rejects as unsupported is retried only after a pause, or as
-    soon as the footer changes.
+    hides itself. Best-effort and idempotent. An unreadable footer is reported
+    as ``unknown`` once it stays unreadable for several polls, and a failed POST
+    is retried next poll. A mode the server rejects as unsupported is retried
+    only after a pause, or as soon as the footer changes.
 
     Only a change between readable observations establishes a selection.
     A switch before the first readable footer is indistinguishable from a
@@ -7800,27 +7814,46 @@ async def _relay_permission_mode(
     :param session_id: Omnigent session/conversation id.
     :param mode: The permission-mode footer parsed from the pane, or ``None``.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param decision_dialog: Whether a decision dialog hides the footer. The
+        footer returns when the dialog closes, so a wait for the user's answer
+        does not count toward unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the report waits for a later poll.
     """
-    if mode is None:
+    unreadable = mode is None
+    if unreadable and decision_dialog:
         return
-    if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
-        dedupe.permission_mode_change_pending = True
-        dedupe.rejected_permission_mode = None
-    dedupe.observed_permission_mode = mode
+    if unreadable:
+        dedupe.unreadable_permission_mode_polls += 1
+        if dedupe.unreadable_permission_mode_polls < _UNREADABLE_PERMISSION_MODE_POLLS:
+            return
+        mode = "unknown"
+    else:
+        dedupe.unreadable_permission_mode_polls = 0
+        if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
+            dedupe.permission_mode_change_pending = True
+        dedupe.observed_permission_mode = mode
+        if dedupe.rejected_permission_mode != mode:
+            dedupe.rejected_permission_mode = None
     if mode == dedupe.rejected_permission_mode:
         if time.monotonic() < dedupe.rejected_permission_mode_retry_at:
             return
         dedupe.rejected_permission_mode = None
-    if mode == dedupe.posted_permission_mode and not dedupe.permission_mode_change_pending:
+    if mode == dedupe.posted_permission_mode and (
+        unreadable or not dedupe.permission_mode_change_pending
+    ):
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_permission_mode_change(
             client,
             session_id=session_id,
-            mode=mode,
-            initial_observation=not dedupe.permission_mode_change_pending,
+            mode=mode or "unknown",
+            initial_observation=unreadable or not dedupe.permission_mode_change_pending,
         )
     except httpx.HTTPError as exc:
+        _record_rate_limit(rate_limit_gate, exc)
         if (
             isinstance(exc, httpx.HTTPStatusError)
             and exc.response.status_code in _UNSUPPORTED_PERMISSION_MODE_STATUSES
@@ -7849,7 +7882,10 @@ async def _relay_permission_mode(
         )
         return
     dedupe.posted_permission_mode = mode
-    dedupe.permission_mode_change_pending = False
+    if rate_limit_gate is not None:
+        rate_limit_gate.reset()
+    if not unreadable:
+        dedupe.permission_mode_change_pending = False
 
 
 async def _relay_btw_overlay(

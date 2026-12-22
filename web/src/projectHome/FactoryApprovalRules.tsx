@@ -6,7 +6,6 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
-import { Link, useSearchParams } from "@/lib/routing";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -18,6 +17,8 @@ import {
   factoryKeys,
   updateWorkRules,
   writeErrorMessage,
+  type Approvers,
+  describeApprovers,
   type ApprovalRule,
   type ApprovalCondition,
   type FactoryWorkRules,
@@ -42,7 +43,13 @@ function editable(rule: ApprovalRule): DraftRule {
 
 const any: ApprovalCondition = { kinds: [], risk: null, requester: "any" };
 
-function signer(key: string) {
+function signer({ key, approvers }: Pick<ApprovalRule, "key" | "approvers">) {
+  if (approvers && !approvers.members.length && !approvers.roles.length) return "";
+  if (approvers)
+    return (
+      describeApprovers(approvers) +
+      (key === "approved" || key === "owner-ok" ? " · exact commit" : "")
+    );
   if (key === "approved") return "Owner or reviewer · exact commit";
   if (key === "owner-ok") return "Owner · exact commit";
   if (key === "product-ok" || key === "risk-ok") return "Owner or Manager";
@@ -218,7 +225,7 @@ function SoftwareTemplate({
               </span>
               <span className="block">
                 <span className="text-muted-foreground">Rule · </span>
-                {timing[action(rule)]} · {signer(rule.key)}
+                {timing[action(rule)]} · {signer(rule)}
               </span>
               {conflict(rule) && (
                 <span className="block text-destructive">
@@ -254,7 +261,111 @@ function SoftwareTemplate({
   );
 }
 
+interface People {
+  supported: boolean;
+  members: string[];
+  unavailable: boolean;
+  loading: boolean;
+  loadMore?: () => void;
+}
+
+function ApproverSelector({
+  rule,
+  people,
+  change,
+}: {
+  rule: DraftRule;
+  people: People;
+  change: (value: Approvers) => void;
+}) {
+  const { roles, members }: Approvers = rule.approvers ?? {
+    roles: rule.key === "product-ok" || rule.key === "risk-ok" ? ["owner", "manager"] : ["owner"],
+    members: [],
+  };
+  const labels = { owner: "Project owner", manager: "Managers", editor: "Editors" };
+  if (!people.supported) return <p>{signer(rule)}. Approval delegation is unavailable.</p>;
+  const options = [...new Set([...members, ...people.members])];
+  return (
+    <div className="space-y-1.5">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <ComposerHarnessTrigger
+            label="Approvers"
+            model={signer(rule) || "Select approvers"}
+            className="min-h-9 gap-1.5 text-foreground md:min-h-9"
+          />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-56 max-h-80 overflow-y-auto">
+          {(["owner", "manager", "editor"] as const).map((role) => (
+            <DropdownMenuCheckboxItem
+              key={role}
+              checked={roles.includes(role)}
+              onSelect={(event) => event.preventDefault()}
+              onCheckedChange={(checked) =>
+                change({
+                  roles: checked ? [...roles, role] : roles.filter((entry) => entry !== role),
+                  members,
+                })
+              }
+            >
+              {labels[role]}
+            </DropdownMenuCheckboxItem>
+          ))}
+          <DropdownMenuSeparator />
+          {options.map((id) => (
+            <DropdownMenuCheckboxItem
+              key={id}
+              checked={members.includes(id)}
+              onSelect={(event) => event.preventDefault()}
+              onCheckedChange={(checked) =>
+                change({
+                  roles,
+                  members: checked ? [...members, id] : members.filter((entry) => entry !== id),
+                })
+              }
+            >
+              @{id}
+            </DropdownMenuCheckboxItem>
+          ))}
+          {people.loadMore && (
+            <Button variant="ghost" size="sm" onClick={people.loadMore}>
+              Load more people
+            </Button>
+          )}
+          {(people.loading || people.unavailable || !options.length) && (
+            <p className="p-2 text-xs text-muted-foreground">
+              {people.unavailable
+                ? "Member list unavailable"
+                : people.loading
+                  ? "Loading members…"
+                  : "No Editors or Managers"}
+            </p>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {rule.approvers && !roles.length && !members.length && (
+        <p role="alert">Select at least one approver.</p>
+      )}
+      {(roles.length + members.length > 1 || roles.some((role) => role !== "owner")) && (
+        <p className="text-muted-foreground">Only one approval is needed.</p>
+      )}
+      {rule.key === "approved" && (
+        <p className="text-muted-foreground">
+          Selecting people or roles replaces reviewer agents for this rule.
+        </p>
+      )}
+      {rule.approvers && (
+        <p className="text-muted-foreground">
+          Changing conditions, action or approvers resets this rule’s approvals. Changes to project
+          membership reset all configured approvals.
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function FactoryApprovalRules({
+  people,
   projectId,
   work,
   template,
@@ -265,6 +376,7 @@ export function FactoryApprovalRules({
   projectId: string;
   work: FactoryWorkRules;
   template?: FactoryWorkRules;
+  people: People;
   limits?: FactorySettings["approval_limits"];
   rules: ApprovalRule[];
   fingerprint?: string;
@@ -272,7 +384,6 @@ export function FactoryApprovalRules({
   const client = useQueryClient();
   const [previewRevision, setPreview] = useState<string | null>(null);
 
-  const [search] = useSearchParams();
   const [draft, setDraft] = useState<{
     mode: "add" | "edit" | "delete";
     rule: DraftRule;
@@ -295,9 +406,6 @@ export function FactoryApprovalRules({
     0,
     (limits?.ordinary ?? 20) - rules.filter((rule) => rule.key !== limits?.confirmation_key).length,
   );
-  const kindsLink = new URLSearchParams(search);
-  kindsLink.set("tab", "rules");
-  kindsLink.set("rules_section", "kinds");
 
   function open(mode: "add" | "edit" | "delete", rule: ApprovalRule) {
     if (!fingerprint) return;
@@ -337,9 +445,9 @@ export function FactoryApprovalRules({
           </div>
         ) : (
           <ApprovalForm
+            people={people}
             rule={rule}
             work={work}
-            adding={mode === "add"}
             update={(fields) => {
               if (save.isError) save.reset();
               setDraft({ ...draft, rule: { ...rule, ...fields } });
@@ -363,7 +471,12 @@ export function FactoryApprovalRules({
           <Button
             size="sm"
             variant={deleting ? "destructive" : "default"}
-            disabled={stale || duplicate || (!deleting && !rule.name.trim())}
+            disabled={
+              stale ||
+              duplicate ||
+              (!deleting &&
+                (!rule.name.trim() || (rule.approvers && !describeApprovers(rule.approvers))))
+            }
             onClick={submit}
           >
             {deleting ? "Delete approval" : rule.enabled ? "Save" : "Save and activate"}
@@ -425,7 +538,16 @@ export function FactoryApprovalRules({
             size="sm"
             disabled={remaining <= 0 || save.isPending}
             onClick={() =>
-              open("add", { key: "", name: "", enabled: true, required: false, when: [any] })
+              open("add", {
+                key: "",
+                ...(people.supported
+                  ? { approvers: { roles: ["owner" as const], members: [] } }
+                  : {}),
+                name: "",
+                enabled: true,
+                required: false,
+                when: [any],
+              })
             }
           >
             Add approval
@@ -443,7 +565,7 @@ export function FactoryApprovalRules({
             <p>{rule.when.map((condition) => describe(condition, work)).join(" or ")}</p>
             <p className="text-muted-foreground">
               {!rule.enabled && "Paused · "}
-              {timing[action(rule)]} · {signer(rule.key)}
+              {timing[action(rule)]} · {signer(rule)}
             </p>
           </div>
           {fingerprint && (
@@ -472,35 +594,29 @@ export function FactoryApprovalRules({
       {fingerprint && !remaining && (
         <p className="text-muted-foreground">Approval limit reached.</p>
       )}
-      {!work.kinds.length && fingerprint && (
-        <Link className="block underline" to={`?${kindsLink}`}>
-          Create a ticket kind
-        </Link>
-      )}
     </>
   );
 }
 
 function ApprovalForm({
+  people,
   rule,
   work,
-  adding,
   update,
 }: {
   rule: DraftRule;
   work: FactoryWorkRules;
-  adding: boolean;
+  people: People;
   update: (fields: Partial<DraftRule>) => void;
 }) {
   return (
     <>
       <div className="space-y-3">
-        <h4 className="font-medium">{adding ? "New approval" : "Edit approval"}</h4>
         {!rule.enabled && (
           <p className="text-muted-foreground">This approval is paused. Saving will activate it.</p>
         )}
         <label className="grid gap-1.5">
-          Approval name
+          <span className="font-medium">Approval name</span>
           <Input
             autoFocus
             value={rule.name}
@@ -511,14 +627,7 @@ function ApprovalForm({
         </label>
       </div>
       <div className="space-y-3 border-t pt-4">
-        <div className="space-y-1">
-          <h4 className="font-medium">Conditions</h4>
-          <p className="text-muted-foreground">
-            {rule.when.length > 1
-              ? "A ticket matches if it meets all the conditions in any one group."
-              : "All filters below must match. Add a group to match other tickets too."}
-          </p>
-        </div>
+        <h4 className="font-medium">Conditions</h4>
         {rule.when.map((condition, position) => {
           function edit(fields: Partial<ApprovalCondition>) {
             update({
@@ -584,7 +693,7 @@ function ApprovalForm({
       </div>
       <div className="space-y-2 border-t pt-4">
         <h4 className="font-medium">Rule</h4>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-baseline gap-x-2 text-ui leading-5">
           <span className="text-muted-foreground">Action</span>
           <FactoryRuleMenu
             label="Action"
@@ -598,14 +707,14 @@ function ApprovalForm({
             }
           />
         </div>
-        <p className="text-muted-foreground">
-          {rule.required
-            ? "Agents ask for a decision, but tickets can still move to Done."
-            : "Matching tickets show this approval without asking for a decision."}
-        </p>
-        <p className="text-muted-foreground">
-          <span className="font-medium text-foreground">Approver</span> · {signer(rule.key)}
-        </p>
+      </div>
+      <div className="space-y-2 border-t pt-4">
+        <h4 className="font-medium">Approvers</h4>
+        <ApproverSelector
+          people={people}
+          rule={rule}
+          change={(approvers) => update({ approvers })}
+        />
       </div>
     </>
   );
