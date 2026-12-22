@@ -8,7 +8,7 @@ import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { CardStatusProvider, TicketCardStatusLine } from "./FactoryTicketCardStatus";
 import { TicketCard } from "./FactoryTicketCards";
-import type { ComponentProps } from "react";
+import type { ComponentProps, MouseEvent as ReactMouseEvent } from "react";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
@@ -90,10 +90,16 @@ function renderCard(
   ticket: Ticket,
   {
     canEdit = true,
+    enabled = true,
+    unread = false,
+    cancelled = false,
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
     linkProps,
   }: {
     canEdit?: boolean;
+    enabled?: boolean;
+    unread?: boolean;
+    cancelled?: boolean;
     client?: QueryClient;
     linkProps?: ComponentProps<typeof TicketCard>["linkProps"];
   } = {},
@@ -101,12 +107,12 @@ function renderCard(
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <CardStatusProvider projectId="project" enabled visible canEdit={canEdit}>
+        <CardStatusProvider projectId="project" enabled={enabled} visible canEdit={canEdit}>
           <ul>
             <TicketCard
               ticket={ticket}
-              unread={false}
-              cancelled={false}
+              unread={unread}
+              cancelled={cancelled}
               selected={false}
               linkProps={linkProps}
             />
@@ -141,7 +147,7 @@ describe("ticket card metadata", () => {
       expect(card).not.toHaveAttribute("role");
       expect(card).toHaveClass("relative", "pointer-events-none");
       expect(card.querySelector("a button")).toBeNull();
-      const labels = screen.getByRole("button", { name: "+1 labels" });
+      const labels = screen.getByRole("button", { name: "+1 label" });
       expect(link).not.toContainElement(labels);
       expect(labels).toHaveClass("relative", "z-10", "pointer-events-auto");
       if (modifier === "middle") {
@@ -191,6 +197,7 @@ describe("ticket card metadata", () => {
             { key: "approved", value: "reviewed commit" },
             { key: "gate-ok", value: "checked commit" },
             { key: "needs-human", value: "Pick a layout" },
+            { key: "context", value: "" },
           ],
           ask: { reason: "question", question: "Which layout?", responders: [] },
         },
@@ -223,7 +230,9 @@ describe("ticket card metadata", () => {
       expect(within(list).getByText("assignee: Builder")).toBeVisible();
       expect(within(list).getByText("approved: reviewed commit")).toBeVisible();
       expect(within(list).getByText("gate-ok: checked commit")).toBeVisible();
-      expect(within(list).getByText("needs-human: Pick a layout")).toBeVisible();
+      expect(within(list).queryByText("needs-human: Pick a layout")).toBeNull();
+      expect(within(list).getByText("context", { exact: true })).toBeVisible();
+      expect(within(list).queryByText("context:")).toBeNull();
       expect(within(list).queryByText("kind: bug")).toBeNull();
       for (const target of [trigger, list]) {
         fireEvent.pointerDown(target);
@@ -241,6 +250,150 @@ describe("ticket card metadata", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     },
   );
+
+  it("describes the number, owner, ask, full kind, comments, unread and cancellation", () => {
+    const kind = "A kind with enough text to truncate in a narrow card";
+    renderCard(
+      {
+        ...cardWith(null),
+        owner_id: "lee.park@example.test",
+        labels: [{ key: "kind", value: kind }],
+        ask: { reason: "question", question: "Which layout?", responders: [] },
+        comment_count: 2,
+      },
+      { unread: true, cancelled: true },
+    );
+    const link = screen.getByRole("link", { name: "Inbox filter by project" });
+    expect(link).toHaveAccessibleName("Inbox filter by project");
+    for (const text of [
+      /T-14/,
+      /Owner: Lee Park/,
+      /Response needed/,
+      /2 comments/,
+      /Unread/,
+      /Cancelled/,
+    ])
+      expect(link).toHaveAccessibleDescription(text);
+    expect(link).toHaveAccessibleDescription(new RegExp(`Kind: ${kind}`));
+  });
+
+  it.each([false, true])("keeps the needs-human cue visible with status enabled=%s", (enabled) => {
+    renderCard(
+      {
+        ...cardWith(null),
+        labels: [
+          { key: "needs-human", value: "Choose a layout" },
+          { key: "context", value: "" },
+        ],
+        ask: { reason: "question", question: "Which layout?", responders: [] },
+      },
+      { enabled },
+    );
+    const link = screen.getByRole("link", { name: "Inbox filter by project" });
+    if (enabled) {
+      expect(screen.getByTestId("factory-card-waiting")).toBeVisible();
+      expect(screen.queryByTestId("factory-label-needs")).toBeNull();
+      expect(link).toHaveAccessibleDescription(/Response needed/);
+    } else {
+      expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
+      expect(screen.queryByTestId("factory-card-waiting")).toBeNull();
+      expect(link).toHaveAccessibleDescription(/Needs a person.*Choose a layout/);
+    }
+    const trigger = screen.getByRole("button", { name: "+1 label" });
+    fireEvent.focus(trigger);
+    const list = screen.getByRole("dialog", { name: "Ticket labels" });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(list).getByText("context", { exact: true })).toBeVisible();
+    expect(list).not.toHaveTextContent("needs-human");
+  });
+
+  it.each(["owner", "ask", "activity", "agents"])(
+    "keeps the %s hit area transparent to clicks and drag presses on the card link",
+    (area) => {
+      const press = vi.fn();
+      const click = vi.fn((event: ReactMouseEvent<HTMLAnchorElement>) => event.preventDefault());
+      const ticket = cardWith(null);
+      renderCard(
+        {
+          ...ticket,
+          owner_id: "lee.park@example.test",
+          ask: { reason: "question", question: "Which layout?", responders: [] },
+          card_status: {
+            ...ticket.card_status!,
+            agents: [
+              {
+                session_id: "worker",
+                name: "Builder",
+                state: "running",
+                last_update: nowSeconds(),
+                raised_ask: false,
+                can_respond: false,
+              },
+            ],
+            agents_total: 1,
+          },
+        },
+        {
+          linkProps: {
+            onPointerDown: press,
+            onMouseDown: press,
+            onTouchStart: press,
+            onClick: click,
+          },
+        },
+      );
+      const link = screen.getByRole("link", { name: "Inbox filter by project" });
+      const card = link.parentElement!;
+      const target =
+        area === "owner"
+          ? card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!
+          : screen.getByTestId(area === "ask" ? "factory-card-waiting" : `factory-card-${area}`);
+      expect(card).toHaveClass("pointer-events-none");
+      expect(card.className).not.toContain("[data-slot=tooltip-trigger]");
+      for (
+        let element: HTMLElement | null = target;
+        element !== card;
+        element = element!.parentElement
+      ) {
+        expect(element).not.toHaveClass("pointer-events-auto");
+        expect(element).not.toHaveClass("z-10");
+      }
+      expect(link).toHaveClass("absolute", "inset-0", "pointer-events-auto");
+      if (area === "owner") expect(link).toHaveAccessibleDescription(/Owner: Lee Park/);
+      if (area === "ask") expect(link).toHaveAccessibleDescription(/Response needed/);
+      if (area === "activity") expect(link).toHaveAccessibleDescription(/Builder · working/);
+      if (area === "agents") expect(link).toHaveAccessibleDescription(/1 agent/);
+      // JSDOM cannot hit-test: check the transparent layer, then press its underlying link.
+      fireEvent.pointerDown(link);
+      fireEvent.mouseDown(link);
+      fireEvent.touchStart(link);
+      fireEvent.click(link);
+      expect(press).toHaveBeenCalledTimes(3);
+      expect(click).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("shows +1 label and keeps the list open between trigger and content while scrolling", () => {
+    renderCard({ ...cardWith(null), labels: [{ key: "context", value: "" }] });
+    const trigger = screen.getByRole("button", { name: "+1 label" });
+    fireEvent.mouseEnter(trigger);
+    const list = screen.getByRole("dialog", { name: "Ticket labels" });
+    expect(within(list).getByText("context", { exact: true })).toBeVisible();
+    expect(within(list).queryByText("context:")).toBeNull();
+    fireEvent.mouseLeave(trigger, { relatedTarget: list });
+    fireEvent.mouseEnter(list, { relatedTarget: trigger });
+    fireEvent.wheel(list, { deltaY: 100 });
+    expect(list).toBeVisible();
+    fireEvent.mouseLeave(list, { relatedTarget: trigger });
+    expect(list).toBeVisible();
+    fireEvent.mouseLeave(trigger, { relatedTarget: document.body });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.mouseEnter(trigger);
+    const reopened = screen.getByRole("dialog", { name: "Ticket labels" });
+    fireEvent.mouseLeave(trigger, { relatedTarget: reopened });
+    fireEvent.mouseLeave(reopened, { relatedTarget: document.body });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 
   it("omits the label count when the ticket has only a kind", () => {
     renderCard({ ...cardWith(null), labels: [{ key: "kind", value: "task" }] });

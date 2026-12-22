@@ -103,9 +103,11 @@ it.each([
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  const card = screen.getByTestId("factory-ticket-card").parentElement!;
+  const cardLink = screen.getByTestId("factory-ticket-card");
+  const card = cardLink.parentElement!;
   const detail = screen.getByRole("region", { name: title });
-  expect(card).toHaveTextContent(title);
+  expect(cardLink).toHaveAccessibleName(ticket.title);
+  expect(cardLink).toHaveAccessibleDescription(new RegExp(title));
   expect(within(card).getByRole("img", { name: title })).toBeInTheDocument();
   expect(detail).toHaveTextContent("Which layout?");
   expect(card.classList.contains("border-brand-accent/60!")).toBe(needsViewer);
@@ -335,7 +337,7 @@ it("retains the ask after a comment until the server clears it, then removes att
   );
   rendered.rerender(view(undefined));
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(screen.getByRole("button", { name: "+1 labels" })).toBeVisible();
+  expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
 });
 
 // Following See the full ask links the page to the ask's position, as the ticket panel does.

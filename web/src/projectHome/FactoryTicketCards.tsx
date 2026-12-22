@@ -2,10 +2,13 @@ import {
   createContext,
   useContext,
   useEffect,
+  useId,
+  useRef,
   useMemo,
   useState,
   type ComponentProps,
   type Dispatch,
+  type MouseEvent,
   type ReactNode,
   type SetStateAction,
 } from "react";
@@ -13,7 +16,6 @@ import { useDraggable } from "@dnd-kit/core";
 import { HandIcon, MessageSquareIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket, TicketLabel } from "@/lib/factoryApi";
@@ -27,9 +29,9 @@ import {
 } from "./FactoryTicketCardStatus";
 import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
+import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
-import { personName } from "./factoryTicketLabels";
+import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 export interface TicketCardsProps {
@@ -218,6 +220,25 @@ export function TicketCard({
   desktopPresentation = false,
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
+  const descriptionId = useId();
+  const metadataId = (part: string) => `${descriptionId}-${part}`;
+  const describedBy = [
+    "number",
+    "owner",
+    "cancelled",
+    "activity",
+    "ask",
+    "status",
+    "kind",
+    "needs",
+    "labels",
+    "stall",
+    "updated",
+    "agents",
+    "comments",
+  ]
+    .map(metadataId)
+    .join(" ");
   const statusContext = useCardStatus();
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
   const chipAsk = statusContext.enabled ? ticket.ask : undefined;
@@ -239,7 +260,6 @@ export function TicketCard({
       data-slot="ticket-card"
       className={cn(
         "pointer-events-none relative flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs transition-colors",
-        "[&_[data-slot=tooltip-trigger]]:pointer-events-auto [&_[data-slot=tooltip-trigger]]:relative [&_[data-slot=tooltip-trigger]]:z-10",
         "[&_button]:pointer-events-auto [&_button]:relative [&_button]:z-10",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
         "has-[>a:focus-visible]:border-primary/60 has-[>a:focus-visible]:bg-primary/5",
@@ -256,6 +276,7 @@ export function TicketCard({
         ref={linkRef}
         to={projectTicketPanelSearch(ticket.id, searchParams)}
         aria-label={ticket.title}
+        aria-describedby={describedBy}
         aria-current={selected ? "true" : undefined}
         data-testid="factory-ticket-card"
         data-ticket-id={ticket.id}
@@ -268,15 +289,18 @@ export function TicketCard({
         className="pointer-events-auto absolute inset-0 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
       />
       <span className="flex items-center justify-between gap-2" data-slot="ticket-card-header">
-        <FactoryTicketNumberLabel number={ticket.number} />
+        <span id={metadataId("number")} className="contents">
+          <FactoryTicketNumberLabel number={ticket.number} />
+        </span>
         {ticket.owner_id && (
-          <span className="ml-auto shrink-0" data-slot="ticket-card-owner">
+          <span id={metadataId("owner")} className="ml-auto shrink-0" data-slot="ticket-card-owner">
             <TicketOwner ownerId={ticket.owner_id} />
           </span>
         )}
       </span>
       <span className="flex items-start gap-2">
         <span
+          aria-hidden
           className={cn(
             "min-w-0 flex-1 line-clamp-2 font-medium leading-snug break-words",
             cancelled && "line-through decoration-muted-foreground/60",
@@ -284,34 +308,47 @@ export function TicketCard({
         >
           {ticket.title}
         </span>
-        {cancelled && <span className="sr-only">Cancelled</span>}
-        {!needsYou && <TicketCardActivity status={ticket.card_status} />}
+        <span id={metadataId("cancelled")} className="sr-only">
+          {cancelled && "Cancelled"}
+        </span>
+        <span id={metadataId("activity")} className="contents">
+          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
+        </span>
       </span>
-      {chipAsk && (
-        <AskAttentionMark ask={chipAsk} viewerId={statusContext.viewerId} needsYou={needsYou} />
-      )}
-      <TicketCardStatusLine
-        status={ticket.card_status}
-        ask={ticket.ask}
-        // The attention badge already names the question's audience on every pointer type.
-        waitChip={chipAsk ? "shown" : undefined}
-      />
-      <TicketCardChips ticket={ticket} />
-      <TicketCardStall ticketId={ticket.id} status={ticket.card_status} />
+      <span id={metadataId("ask")} className="contents">
+        {chipAsk && (
+          <AskAttentionMark ask={chipAsk} viewerId={statusContext.viewerId} needsYou={needsYou} />
+        )}
+      </span>
+      <span id={metadataId("status")} className="contents">
+        <TicketCardStatusLine
+          status={ticket.card_status}
+          ask={ticket.ask}
+          // The attention badge already names the question's audience on every pointer type.
+          waitChip={chipAsk ? "shown" : undefined}
+        />
+      </span>
+      <TicketCardChips ticket={ticket} askShown={Boolean(chipAsk)} descriptionId={descriptionId} />
+      <span id={metadataId("stall")} className="contents">
+        <TicketCardStall ticketId={ticket.id} status={ticket.card_status} />
+      </span>
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
-          <span className="shrink-0 whitespace-nowrap">
+          <span id={metadataId("updated")} className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
         </span>
         <span className="flex shrink-0 items-center gap-2">
-          <TicketCardAgents
-            ticketId={ticket.id}
-            status={ticket.card_status}
-            activityMark={!needsYou}
-          />
+          <span id={metadataId("agents")} className="contents">
+            <TicketCardAgents
+              ticketId={ticket.id}
+              status={ticket.card_status}
+              activityMark={!needsYou}
+            />
+          </span>
           {(ticket.comment_count > 0 || unread) && (
             <span
+              id={metadataId("comments")}
               data-testid="factory-card-comments"
               data-unread={unread || undefined}
               // New activity shows only on the comment count, in the theme's accent.
@@ -343,7 +380,9 @@ export function TicketCard({
                 ) : (
                   commentLabel
                 ))}
-              {unread && <span className="sr-only">Unread</span>}
+              {unread && (
+                <span className="sr-only">{ticket.comment_count > 0 ? ", Unread" : "Unread"}</span>
+              )}
             </span>
           )}
         </span>
@@ -353,32 +392,70 @@ export function TicketCard({
 }
 
 /** Card metadata uses only the list row; detail label controls remain independent. */
-function TicketCardChips({ ticket }: { ticket: Ticket }) {
+function TicketCardChips({
+  ticket,
+  askShown,
+  descriptionId,
+}: {
+  ticket: Ticket;
+  askShown: boolean;
+  descriptionId: string;
+}) {
   const kind = ticket.labels.find((label) => label.key === "kind");
-  const labels = ticket.labels.filter((label) => label.key !== "kind");
-  if (!kind && !labels.length) return null;
+  const needsHuman = ticket.labels.find((label) => label.key === NEEDS_HUMAN_LABEL);
+  const labels = ticket.labels.filter(
+    (label) => label.key !== "kind" && label.key !== NEEDS_HUMAN_LABEL,
+  );
+  if (!kind && !labels.length && (!needsHuman || askShown)) return null;
   return (
     <span className="flex min-w-0 items-center gap-1.5" data-slot="ticket-card-chips">
       {kind && (
-        <Badge variant="secondary" title={kind.value} className="min-w-0 max-w-full shrink">
-          <span className="truncate">{kind.value}</span>
+        <Badge
+          id={`${descriptionId}-kind`}
+          variant="secondary"
+          className="min-w-0 max-w-full shrink"
+        >
+          <span className="sr-only">Kind: {kind.value}</span>
+          <span aria-hidden className="truncate">
+            {kind.value}
+          </span>
         </Badge>
       )}
-      {labels.length > 0 && <TicketCardLabels labels={labels} />}
+      {!askShown && needsHuman && (
+        <span id={`${descriptionId}-needs`} className="contents">
+          <TicketLabelChips labels={[needsHuman]} ask={undefined} viewerId={null} />
+          {needsHuman.value && <span className="sr-only">: {needsHuman.value}</span>}
+        </span>
+      )}
+      <span id={`${descriptionId}-labels`} className="contents">
+        {labels.length > 0 && <TicketCardLabels labels={labels} />}
+      </span>
     </span>
   );
 }
 
 function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const contentId = useId();
+  function leave(event: MouseEvent<HTMLElement>) {
+    const next = event.relatedTarget;
+    if (
+      next instanceof Node &&
+      (triggerRef.current?.contains(next) || document.getElementById(contentId)?.contains(next))
+    )
+      return;
+    setOpen(false);
+  }
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <button
+          ref={triggerRef}
           type="button"
           {...CARD_TOOLTIP_GUARDS}
           onMouseEnter={() => setOpen(true)}
-          onMouseLeave={() => setOpen(false)}
+          onMouseLeave={leave}
           onFocus={() => setOpen(true)}
           onKeyDown={(event) => event.stopPropagation()}
           // Focus can open the list before the click; a tap should leave it open.
@@ -389,13 +466,17 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
           }}
           className="pointer-events-auto relative z-10 shrink-0 rounded-full border px-2 py-0.5 text-xs outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
         >
-          +{labels.length} labels
+          +{labels.length} {labels.length === 1 ? "label" : "labels"}
         </button>
       </PopoverTrigger>
       <PopoverContent
         {...CARD_TOOLTIP_GUARDS}
+        id={contentId}
         aria-label="Ticket labels"
         align="start"
+        sideOffset={0}
+        onMouseEnter={() => setOpen(true)}
+        onMouseLeave={leave}
         onOpenAutoFocus={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => event.preventDefault()}
         onKeyDown={(event) => event.stopPropagation()}
@@ -404,7 +485,7 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
         <ul className="space-y-1">
           {labels.map((label) => (
             <li key={label.key} className="whitespace-pre-wrap wrap-anywhere">
-              {label.key}: {label.value}
+              {label.value ? `${label.key}: ${label.value}` : label.key}
             </li>
           ))}
         </ul>
@@ -413,19 +494,14 @@ function TicketCardLabels({ labels }: { labels: TicketLabel[] }) {
   );
 }
 
-/** The ticket's owner, as a small avatar; the name is in its tooltip. */
+/** The ticket's owner, with its name included in the card's description. */
 function TicketOwner({ ownerId }: { ownerId: string }) {
   const label = `Owner: ${personName(ownerId)}`;
   return (
-    <TooltipProvider delayDuration={0}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <FactoryAvatar name={personName(ownerId)} colorKey={ownerId} />
-        </TooltipTrigger>
-        <TooltipContent {...CARD_TOOLTIP_GUARDS}>{label}</TooltipContent>
-      </Tooltip>
+    <>
+      <FactoryAvatar name={personName(ownerId)} colorKey={ownerId} />
       <span className="sr-only">{label}</span>
-    </TooltipProvider>
+    </>
   );
 }
 
@@ -441,26 +517,19 @@ function AskAttentionMark({
 }) {
   const text = askAttentionText(ask, viewerId);
   return (
-    <TooltipProvider delayDuration={0}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span
-            role="img"
-            aria-label={text}
-            data-testid={needsYou ? "factory-card-needs-you" : "factory-card-waiting"}
-            className={cn(
-              "inline-flex max-w-full items-center gap-1.5 self-start rounded-md px-2 py-1 text-xs font-medium",
-              needsYou
-                ? "bg-brand-accent/15 text-brand-accent"
-                : "bg-brand-accent/[0.06] text-foreground dark:bg-brand-accent/10",
-            )}
-          >
-            <HandIcon aria-hidden className="size-3.5 shrink-0" />
-            <span className="min-w-0 break-words">{text}</span>
-          </span>
-        </TooltipTrigger>
-        <TooltipContent {...CARD_TOOLTIP_GUARDS}>{text}</TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <span
+      role="img"
+      aria-label={text}
+      data-testid={needsYou ? "factory-card-needs-you" : "factory-card-waiting"}
+      className={cn(
+        "inline-flex max-w-full items-center gap-1.5 self-start rounded-md px-2 py-1 text-xs font-medium",
+        needsYou
+          ? "bg-brand-accent/15 text-brand-accent"
+          : "bg-brand-accent/[0.06] text-foreground dark:bg-brand-accent/10",
+      )}
+    >
+      <HandIcon aria-hidden className="size-3.5 shrink-0" />
+      <span className="min-w-0 break-words">{text}</span>
+    </span>
   );
 }

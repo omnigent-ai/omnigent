@@ -313,7 +313,7 @@ function StalledNote({
                   : "This router's name can't be mentioned in a comment"
           }
           onClick={(event) => {
-            // The card is a link; the button must not also open the ticket.
+            // Keep this action separate from ticket navigation.
             event.preventDefault();
             event.stopPropagation();
             if (!canEdit || sent.current || routerName === null || !mentionable) return;
@@ -456,6 +456,7 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
             ) : (
               <CircleDashedIcon aria-hidden className="size-3.5 text-muted-foreground" />
             )}
+            <span className="sr-only">{label}</span>
           </span>
         </TooltipTrigger>
         <TooltipContent {...CARD_TOOLTIP_GUARDS}>
