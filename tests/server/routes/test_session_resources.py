@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import json
 import logging
 import ntpath
@@ -374,6 +375,8 @@ class _FakeRunnerClient:
         self.post_json_calls: list[tuple[str, Any]] = []
         # Each PUT's body as sent: ``("json", obj)`` or ``("content", bytes)``.
         self.put_bodies: list[tuple[str, Any]] = []
+        # Headers passed to each PUT, in call order.
+        self.put_headers: list[dict[str, str] | None] = []
         # Query params passed to each GET, in call order. ``None`` when
         # the caller sent no params — lets tests assert that a proxy
         # forwarded (or deliberately dropped) the incoming query string.
@@ -467,7 +470,8 @@ class _FakeRunnerClient:
         timeout: float | None = None,
     ) -> httpx.Response:
         """Record and return a PUT response."""
-        del headers, timeout
+        del timeout
+        self.put_headers.append(headers)
         self.put_bodies.append(("content", content) if content is not None else ("json", json))
         return self._make_response("PUT", url)
 
@@ -6313,6 +6317,44 @@ async def test_a_large_file_write_reaches_the_runner_unparsed_only_if_it_takes_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("large", "runner_takes_chunks"),
+    [(False, False), (True, True), (True, False)],
+    ids=["small", "large_new_runner", "large_old_runner"],
+)
+async def test_a_file_write_forwards_if_match_and_relays_a_412(
+    client: httpx.AsyncClient, app: FastAPI, large: bool, runner_takes_chunks: bool
+) -> None:
+    """A save's ``If-Match`` reaches the runner on every body path, and its 412 comes back."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    refusal: dict[str, object] = {
+        "error": {"code": "precondition_failed", "message": "Path 'big.txt' changed"}
+    }
+    fake_runner = _FakeRunnerClient(payload=refusal, status_code=412)
+    capabilities = (CAP_REQUEST_BODY_CHUNKS,) if runner_takes_chunks else ()
+    set_runner_router(_FakeRunnerRouter(fake_runner, capabilities=capabilities))  # type: ignore[arg-type]
+    size = BODY_CHUNK_MAX_BYTES + 10 if large else 10
+    raw = json.dumps({"content": "x" * size, "encoding": "utf-8"}).encode()
+
+    resp = await client.put(
+        _LARGE_WRITE_PATH,
+        content=raw,
+        headers={"content-type": "application/json", "If-Match": '"abc"'},
+    )
+
+    assert resp.status_code == 412, resp.text
+    assert resp.json()["detail"] == "Path 'big.txt' changed"
+    [sent] = fake_runner.put_headers
+    assert sent is not None
+    assert sent["If-Match"] == '"abc"'
+
+
+@pytest.mark.asyncio
 async def test_a_large_invalid_body_gets_a_400_from_either_runner(
     client: httpx.AsyncClient, app: FastAPI
 ) -> None:
@@ -10772,17 +10814,27 @@ async def test_uncoded_executor_failure_settles_only_a_proven_undelivered_input(
 
 
 @pytest.mark.asyncio
-async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirror(
-    tmp_path: Path,
+@pytest.mark.parametrize("harness", ["claude-native", "antigravity-native"])
+async def test_native_refusal_before_delivery_is_not_reclassified_as_missing_by_later_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
     """A pre-delivery refusal must not be reported again as a missing message.
 
-    Claude refuses web ``/login`` before touching the terminal. If that failure
-    is not marked undelivered, the input stays pending. The next successful
-    message's transcript mirror skips it and persists a second error with code
+    Claude refuses web ``/login`` before touching the terminal; agy's workspace
+    trust menu stops delivery before anything is typed. If that failure is not
+    marked undelivered, the input stays pending. The next successful message's
+    transcript mirror skips it and persists a second error with code
     ``native_prompt_not_recorded``.
     """
+    import omnigent.inner.antigravity_native_executor as antigravity_executor
+    from omnigent.harnesses.antigravity_native.bridge import (
+        ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
+        AgyMessageNotSentError,
+        AntigravityNativeBridgeState,
+        write_bridge_state,
+    )
     from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+    from omnigent.inner.executor import Executor
     from omnigent.runtime import pending_inputs
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
@@ -10799,7 +10851,22 @@ async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirro
     assert conversation is not None
     first_stable_id = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
     later_stable_id = "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
-    auth_content = [{"type": "input_text", "text": "/login"}]
+    executor: Executor
+    if harness == "claude-native":
+        auth_content = [{"type": "input_text", "text": "/login"}]
+        executor = ClaudeNativeExecutor(tmp_path)
+    else:
+        auth_content = [{"type": "input_text", "text": "set up the worktree"}]
+
+        def _trust_menu_up(_bridge_dir: Path, *, content: str) -> None:
+            raise AgyMessageNotSentError(f"agy is asking whether to trust /work/repo: {content}")
+
+        write_bridge_state(
+            tmp_path, AntigravityNativeBridgeState(session_id=session_id, conversation_id="c1")
+        )
+        monkeypatch.delenv(ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR, raising=False)
+        monkeypatch.setattr(antigravity_executor, "inject_user_message_via_tui", _trust_menu_up)
+        executor = antigravity_executor.AntigravityNativeExecutor(bridge_dir=tmp_path)
     later_content = [{"type": "input_text", "text": "continue after login"}]
     first_pending = pending_inputs.record(
         session_id,
@@ -10807,7 +10874,7 @@ async def test_claude_auth_refusal_is_not_reclassified_as_missing_by_later_mirro
         created_by="alice@example.com",
         stable_id=first_stable_id,
     )
-    adapter = ExecutorAdapter(executor_factory=lambda: ClaudeNativeExecutor(tmp_path))
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
     context = TurnContext(
         response_id="resp_login_refused",
         event_queue=asyncio.Queue(),
@@ -12306,7 +12373,18 @@ async def test_large_file_read_forwarded_sends_the_same_response(
     :param accept_encoding: The client's ``Accept-Encoding``.
     :returns: None.
     """
-    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_large_fs_text_read_payload())))  # type: ignore[arg-type]
+    payload = _large_fs_text_read_payload()
+
+    class _EtagRunnerClient(_FakeRunnerClient):
+        """A runner that sends the content ETag a real runner sends with a complete read."""
+
+        def _make_response(self, method: str, url: str) -> httpx.Response:
+            resp = super()._make_response(method, url)
+            digest = hashlib.sha256(str(payload["content"]).encode("utf-8")).hexdigest()
+            resp.headers["ETag"] = f'"{digest}"'
+            return resp
+
+    set_runner_router(_FakeRunnerRouter(_EtagRunnerClient(payload=payload)))  # type: ignore[arg-type]
     off_loop = await _raw_file_read(client, accept_encoding)
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",

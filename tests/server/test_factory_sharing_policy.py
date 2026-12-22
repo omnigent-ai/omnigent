@@ -1,4 +1,4 @@
-"""The sharing mode caps whichever project access provider the server registers."""
+"""Guard live sharing caps and the grantable levels reported by the shares route."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider, Page
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.test_factory_access import AS_BOB, _app, _client, _level, _seed
+from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _client, _level, _seed
 from tests.server.test_project_access_provider import AGENT_ID, ALICE, BOB
 
 CAROL = "carol@example.com"
@@ -132,6 +132,7 @@ async def test_core_access_reads_the_mode_on_every_request(
 async def test_a_deployment_can_lift_the_cap_after_create_app(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
+    """Shares report the same live cap used by grants and project access."""
     app, _ = _app(db_uri, tmp_path, "factory")
     app.state.factory_sharing_mode = MODES["read_only"]
     async with _client(app) as client:
@@ -150,6 +151,7 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
             ]
 
         observed = []
+        reported = []
         for setting in ("unset", False, "false", True, False, "unset"):
             if setting == "unset":
                 if hasattr(app.state, "factory_cap_project_levels"):
@@ -163,9 +165,20 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
                     _granted(app.state.project_access_provider, project, LEVEL_MANAGE),
                 )
             )
+            shares = await client.get(
+                f"/v1/projects/{project_id}/factory/shares", headers=AS_ALICE
+            )
+            assert shares.status_code == 200, shares.text
+            reported.append(shares.json()["grantable_levels"])
+        app.state.factory_sharing_mode = MODES["on"]
+        shares = await client.get(f"/v1/projects/{project_id}/factory/shares", headers=AS_ALICE)
+        assert shares.status_code == 200, shares.text
+        assert shares.json()["grantable_levels"] == ["viewer", "editor", "manager"]
     capped = (LEVEL_READ, (LEVEL_READ, [LEVEL_READ]), False)
     uncapped = (LEVEL_READ, (LEVEL_MANAGE, [LEVEL_MANAGE]), True)
     assert observed == [capped, uncapped, capped, capped, uncapped, capped]
+    all_levels = ["viewer", "editor", "manager"]
+    assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(

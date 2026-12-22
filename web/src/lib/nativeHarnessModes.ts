@@ -200,6 +200,18 @@ export const DEVIN_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
+// Pi has no approval of its own; Omnigent's ask mode (Factory roles only) adds it.
+// Keep aligned with PERMISSION_LAUNCH_ARGS in omnigent/native/permission_modes.py.
+export const PI_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask",
+    label: "Ask before Pi’s changes",
+    description:
+      "Asks before Pi’s tools that change things, every shell command, new sessions and filing on another board; other tools follow Omnigent policy",
+    args: ["--omnigent-approval=ask"],
+  },
+];
+
 // Create-time Codex approval presets. "default" sends no flags, so Codex uses
 // its built-in default or the user's Codex config. The others use the labels of
 // Codex's `/permissions` popup (omnigent/codex_approval_modes.py), so the

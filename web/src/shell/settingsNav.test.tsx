@@ -55,6 +55,7 @@ vi.mock("@/hooks/useIsAdmin", () => ({
 import {
   SettingsSidebarBody,
   settingsNavGroups,
+  settingsSectionTitle,
   useSettingsRoute,
   useTrackSettingsReturn,
 } from "./settingsNav";
@@ -215,6 +216,33 @@ describe("settingsNavGroups", () => {
         .find((i) => i.id === "integrations");
     expect(item(false)).toBeUndefined();
     expect(item(true)).toMatchObject({ id: "integrations", label: "Sandbox Integrations" });
+  });
+});
+
+describe("settingsSectionTitle", () => {
+  it.each([
+    ["general", "General · Settings"],
+    ["appearance", "Appearance · Settings"],
+    ["harnesses", "Harnesses · Settings"],
+    ["custom-agents", "Custom agents · Settings"],
+    ["git", "Git · Settings"],
+    ["integrations", "Sandbox Integrations · Settings"],
+    ["mcp", "MCP · Settings"],
+    ["shortcuts", "Keyboard shortcuts · Settings"],
+    ["import", "Import sessions · Settings"],
+    ["managed-memory", "Manage memory · Settings"],
+    ["account", "Account · Settings"],
+    ["notifications", "Notifications · Settings"],
+    ["cli", "Local CLI · Settings"],
+    ["updates", "Updates · Settings"],
+    // The Admin group has its own General, so its sections say which settings they are.
+    ["admin", "General · Admin settings"],
+    ["members", "Members · Admin settings"],
+    ["policies", "Policies · Admin settings"],
+    ["sharing", "Sharing · Admin settings"],
+    ["archived", "Archived sessions · Settings"],
+  ] as const)("titles %s as %s", (section, title) => {
+    expect(settingsSectionTitle(section)).toBe(title);
   });
 });
 
