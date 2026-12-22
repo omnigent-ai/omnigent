@@ -40,6 +40,10 @@ and the recording protocol for comparing revisions.
 - `changes`: select an existing changed Markdown file, then exit diff to edit it.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.
+- `commenter`: open a session shared with you at Comment level (granted only
+  while the server's `comment_sharing` is on), then a Markdown file. The file
+  is read-only and never saves, but selected text takes comments, and you can
+  edit or delete your own.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
   files to view Preview or Source and comment with project permissions. Document
   editing is deferred; project files never mount the rich-text or code editor.
@@ -187,6 +191,10 @@ These runs do not cover every Markdown shape or establish the limits for every m
   caret mapping are covered by component tests
   (`MarkdownRichTextViewer.integration.test.tsx`,
   `MonacoCodeEditor.autosave.test.tsx`, `TipTapEditorHelpers.test.ts`).
+- `commenter`, `review`:
+  `tests/e2e_ui/collaboration/test_comment_permission_level.py::test_commenter_can_review_but_not_drive_the_agent`
+  comments as a Commenter, then edits and deletes only that comment, on a code
+  file. The Markdown viewer applies the same edit and comment permission checks.
 - `files`, `review`:
   `tests/e2e_ui/comments/test_markdown_editor_comments.py::test_markdown_rich_text_editor_add_comment`
   submits a comment and checks its stored anchor. The heading variant is

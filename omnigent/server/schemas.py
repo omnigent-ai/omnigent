@@ -46,6 +46,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import StartupInputOptions
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.client_capabilities import client_permission_level
 
 # ── Shared ──────────────────────────────────────────────────────
@@ -4555,6 +4556,15 @@ class UsageReport(BaseModel):
 # ── Permissions ────────────────────────────────────────────────────
 
 
+#: Levels a grant request may set. Owner (4) comes only from creating the session.
+GRANTABLE_PERMISSION_LEVELS: tuple[int, ...] = (
+    LEVEL_READ,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_COMMENT,
+)
+
+
 class GrantPermissionRequest(BaseModel):
     """
     Request body for ``PUT /v1/sessions/{id}/permissions``.
@@ -4568,8 +4578,17 @@ class GrantPermissionRequest(BaseModel):
     """
 
     user_id: str
-    level: Literal[1, 2, 3, 5]
+    # A plain int, not a Literal, so a numeric string such as "2" still
+    # coerces the way it did before the comment level existed.
+    level: int = Field(json_schema_extra={"enum": list(GRANTABLE_PERMISSION_LEVELS)})
     ensure_minimum: bool = False
+
+    @field_validator("level")
+    @classmethod
+    def _require_grantable_level(cls, level: int) -> int:
+        if level not in GRANTABLE_PERMISSION_LEVELS:
+            raise ValueError(f"level must be one of {list(GRANTABLE_PERMISSION_LEVELS)}")
+        return level
 
 
 class PermissionObject(BaseModel):

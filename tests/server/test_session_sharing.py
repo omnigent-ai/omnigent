@@ -336,6 +336,34 @@ def test_continuation_public_spelling_variants_hit_public_gate(public_spelling: 
     )
 
 
+@pytest.mark.parametrize("comment_sharing", [False, True])
+def test_continuation_copies_comment_grants_only_while_comment_sharing_is_on(
+    comment_sharing: bool,
+) -> None:
+    """Off, a continuation writes no comment grant, as the share route refuses one."""
+    reads = 0
+
+    def read_comment_sharing() -> bool:
+        nonlocal reads
+        reads += 1
+        return comment_sharing
+
+    state = _state()
+    state.comment_sharing = read_comment_sharing
+    grants = {
+        "owner@example.com": LEVEL_OWNER,
+        "reviewer@example.com": LEVEL_COMMENT,
+        "second-reviewer@example.com": LEVEL_COMMENT,
+        "reader@example.com": LEVEL_READ,
+    }
+    kept = _kept_continuation_grants(state, grants)
+    if comment_sharing:
+        assert kept == grants
+    else:
+        assert kept == {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
+    assert reads == 1
+
+
 def test_continuation_hand_built_state_defaults_to_allowing_grants() -> None:
     grants = {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
     assert (

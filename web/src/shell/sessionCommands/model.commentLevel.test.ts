@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { LEVEL_COMMENT, LEVEL_OWNER } from "@/lib/permissionsApi";

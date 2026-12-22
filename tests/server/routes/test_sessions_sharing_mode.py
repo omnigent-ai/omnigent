@@ -1379,14 +1379,41 @@ async def test_public_comment_grant_rejected(
         assert "Public access is limited to" in resp.text
 
 
-@pytest.mark.parametrize("level", [0, LEVEL_OWNER, 6])
-async def test_grant_rejects_levels_outside_the_grantable_set(
-    db_uri: str, tmp_path: Path, level: int
+@pytest.mark.parametrize(
+    ("level", "stored"),
+    [
+        pytest.param(LEVEL_READ, LEVEL_READ, id="read"),
+        pytest.param(LEVEL_EDIT, LEVEL_EDIT, id="edit"),
+        pytest.param(LEVEL_MANAGE, LEVEL_MANAGE, id="manage"),
+        pytest.param(LEVEL_COMMENT, LEVEL_COMMENT, id="comment"),
+        pytest.param("2", LEVEL_EDIT, id="edit-as-string"),
+        pytest.param("5", LEVEL_COMMENT, id="comment-as-string"),
+        pytest.param(2.0, LEVEL_EDIT, id="edit-as-whole-float"),
+        pytest.param(0, None, id="zero"),
+        pytest.param(LEVEL_OWNER, None, id="owner"),
+        pytest.param(6, None, id="six"),
+        pytest.param(-1, None, id="negative"),
+        pytest.param(2.5, None, id="fraction"),
+        pytest.param("two", None, id="word"),
+        pytest.param(None, None, id="null"),
+    ],
+)
+async def test_grant_accepts_only_the_grantable_set(
+    db_uri: str, tmp_path: Path, level: object, stored: int | None
 ) -> None:
+    """Numeric strings still coerce as they did before the comment level; owner
+    and unknown levels are refused before any store write."""
     app, sid = _seed_owned_session(db_uri, tmp_path, comment_sharing=True)
     async with _client(app, _OWNER) as c:
         resp = await c.put(
             f"/v1/sessions/{sid}/permissions",
             json={"user_id": _GRANTEE, "level": level},
+            headers={PERMISSION_LEVELS_HEADER: "comment"},
         )
-        assert resp.status_code == 422, resp.text
+        if stored is None:
+            assert resp.status_code == 422, resp.text
+            listed = await c.get(f"/v1/sessions/{sid}/permissions")
+            assert _GRANTEE not in {p["user_id"] for p in listed.json()["permissions"]}
+        else:
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["level"] == stored

@@ -94,7 +94,7 @@ when people should be able to try it before it ramps;
 | `import_progress` | Off | Server | 0.34.0 | Local session imports from a host ask it for progress: a heartbeat every 10 s and a progress frame before each session, which the server streams as `{"event": "progress", "done", "total"}` lines, so the import shows how far it got and a silent host is noticed sooner. Read on each import request and as the host's frames arrive; turning it off sends the host `host.import_local_progress_stop`, which ends that import's heartbeats and its progress lines. Off, a host sends neither, and the stream has no progress lines. Server-only; not exposed to the frontend. |
 | `import_concurrent_saves` | Off | Server | 0.34.0 | Lets a local session import save up to the deployment's `import_save_concurrency` sessions at once, within an estimated memory bound (`create_app(import_save_concurrency=...)`, clamped to 1..32). Off, sessions save one at a time whatever is configured. Turning it off admits no new overlapping save while saves already running finish. Server-only; not exposed to the frontend. |
 | `import_skip_known` | Off | Server | 0.34.0 | A re-run of an interrupted local import probes the sessions it remembers against the store, at most 200 `LIMIT 1` probes, and a host that advertises `import_skip_known` leaves the ones still recorded unread. Off, the re-run reads every session and the server dedupes them, and the store is not probed for remembered ids. Server-only; not exposed to the frontend. |
-| `comment_sharing` | Off | Sharing | 0.27.0 | Allows granting the comment-only session level (read plus writing your own review comments; no editing or messaging the agent). Reported as `/v1/info` `comment_sharing_enabled`; `create_app(comment_sharing=...)` overrides it per request. |
+| `comment_sharing` | Off | Sharing | 0.27.0 | Allows granting the comment-only session level (read plus writing your own review comments; no editing or messaging the agent). Off, no server writes level 5: the share route refuses it and continuations drop copied Commenter grants. Existing Commenter grants are still read and enforced. Reported as `/v1/info` `comment_sharing_enabled`; `create_app(comment_sharing=...)` overrides it with a bool, or with a callable read on each use. Leave it unset until every serving and rollback build ranks levels; see [comment sharing](#comment-sharing). |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -107,6 +107,35 @@ not change a separate host's runners. Restart the host and affected runners
 after changing their feature set; existing terminals keep their launch
 configuration. See the [native-harness feature map](../feature-map/native-harnesses.md#driving-it-with-the-repro-environment)
 for Claude working-status acceptance and kill-switch verification.
+
+## Comment sharing
+
+The comment-level migration, the servers that rank permission levels, and the
+`comment_sharing` gate on new Commenter (level 5) grants ship in one release.
+Servers before it compare levels as plain numbers and read a level-5 grant as
+more than owner (4), so writes wait for a later step.
+
+1. **Reader release:** leave `comment_sharing` out of `OMNIGENT_FEATURES`.
+   Older servers reject unknown flag names, even with a minus sign. Upgrading
+   applies the migration. From then on, builds without it refuse to start
+   against the database (`omnigent/db/utils.py`), but replicas that started
+   before the upgrade keep serving until they are replaced. While the flag is
+   off no server writes level 5: the share route refuses it, a continuation
+   drops copied Commenter grants, and the UI doesn't offer the level.
+2. **Separate write rollout:** defer until every serving replica and the
+   oldest rollback build for this database run the reader release or later.
+   Then enable `comment_sharing`. The share route checks the serving flag
+   provider on each grant. Servers with the flag off still read and enforce
+   existing Commenter grants. Unlike a format a reader can't parse, an early
+   flip doesn't fail closed: a pre-ranking replica still serving gives the
+   Commenter edit, manage and owner access.
+3. **Rollback:** disable writes or return to the reader release. Neither
+   changes stored Commenter grants. To go back past the reader release, first
+   disable writes and stop identity migrations
+   (`omnigent debug migrate-accounts-to-oidc`), then run the migration's
+   downgrade. It rewrites every level-5 grant as Read (1) and restores the old
+   level constraint, which fails if a level-5 grant was moved in behind it.
+   Older builds refuse to start until the downgrade has finished.
 
 ## Rollout and rollback
 

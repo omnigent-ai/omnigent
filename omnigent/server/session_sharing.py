@@ -162,6 +162,22 @@ def _is_public_grantee(user_id: str) -> bool:
     return user_id.strip().casefold() == RESERVED_USER_PUBLIC
 
 
+def require_comment_sharing_allows_grant(state: Any, *, level: int) -> None:
+    """Raise if *level* is the comment level and comment sharing is off.
+
+    Reads ``state.comment_sharing`` on each call; a state without it refuses.
+
+    :param state: ``app.state``, which carries the live ``comment_sharing`` callable.
+    :param level: The level to grant, e.g. ``LEVEL_COMMENT``.
+    :raises OmnigentError: ``FORBIDDEN`` when a comment grant is not enabled.
+    """
+    if level == LEVEL_COMMENT and not getattr(state, "comment_sharing", lambda: False)():
+        raise OmnigentError(
+            "Comment access is not enabled on this Omnigent server.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 def drop_disallowed_continuation_grants(
     state: Any,
     grants: dict[str, int],
@@ -170,11 +186,12 @@ def drop_disallowed_continuation_grants(
 ) -> dict[str, int]:
     """Return the *grants* a continuation may keep under the current sharing policy.
 
-    Each non-owner grant passes the checks a new share does: the sharing mode and,
-    for ``__public__`` (including case/whitespace variants), the public switch and
-    ceiling. A grant a check refuses is dropped rather than failing the continuation.
-    The owner's grant is kept so the continuation stays owned. Policy callables and
-    *load_workspace* are read at most once per continuation.
+    Each non-owner grant passes the checks a new share does: the sharing mode, the
+    comment-sharing switch for a comment grant and, for ``__public__`` (including
+    case/whitespace variants), the public switch and ceiling. A grant a check
+    refuses is dropped rather than failing the continuation. The owner's grant is
+    kept so the continuation stays owned. Policy callables and *load_workspace* are
+    read at most once per continuation.
 
     :param state: ``app.state``, which carries the live policy callables.
     :param grants: The source session's grants, as grantee to level.
@@ -196,10 +213,13 @@ def drop_disallowed_continuation_grants(
         if need_public and public_enabled
         else PublicSharingMaxLevel.READ
     )
+    has_comment = any(level == LEVEL_COMMENT for level in grants.values())
+    comment_enabled = getattr(state, "comment_sharing", lambda: False)() if has_comment else False
     snapshot = SimpleNamespace(
         sharing_mode=lambda: mode,
         public_sharing=lambda: public_enabled,
         public_sharing_max_level=lambda: public_ceiling,
+        comment_sharing=lambda: comment_enabled,
     )
 
     kept: dict[str, int] = {}
@@ -232,5 +252,6 @@ def _require_continuation_grant_allowed(
 ) -> None:
     """Raise unless a new grant of *level* to *grantee* passes the session share route's checks."""
     require_sharing_mode_allows_grant(state, level=level, load_workspace=load_workspace)
+    require_comment_sharing_allows_grant(state, level=level)
     if _is_public_grantee(grantee):
         require_public_grant_allowed(state, level=level)

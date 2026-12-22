@@ -262,7 +262,7 @@ A server or client without event triggers sees an ordinary weekly automation who
  "project_ids": ["..."], "muted_session_ids": ["..."]}
 ```
 
-- Session events: `session.created`, `session.renamed`, `session.archived`, `session.unarchived`, `turn.completed`, `turn.failed`, `input.requested` (an approval or question), `input.resolved`, and `comment.created`.
+- Session events: `session.created`, `session.renamed`, `session.archived`, `session.unarchived`, `turn.completed`, `turn.failed`, `input.requested` (an approval or question), `input.resolved`, and `comment.created`. A comment by anyone who may comment on the session starts a `comment.created` run, a Commenter included. The automation runs its owner's prompt, so a comment it reads is input from the comment's author.
 - Project ticket events (Factory): `ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
 - Optional filters: `agent_id`/`agent_ids`, `project_id`/`project_ids`, `session_ids`, `created_by_session_id`, `labels`, `title_contains`, and `muted_session_ids`. A muted session no longer starts runs for routine events; `input.requested`, `turn.failed` and `ticket.ask` are never muted. `include_own_sessions` (default `false`) keeps the task's own sessions from triggering it.
 - Only events on sessions the owner holds a grant on, and tickets in projects the owner can read, start runs. An automation that continues a session filed in a project hears only that project. Both are checked again when a run starts: an event whose session has moved out of the trigger's projects, or out of the project of the session the automation continues, is skipped (`event_out_of_scope`) instead of delivered.
