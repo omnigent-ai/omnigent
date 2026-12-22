@@ -162,13 +162,14 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     requests.filter(({ method, url }) => method === "GET" && url === entryUrl(sharedPath)).length,
   ).toBeGreaterThan(1);
   const search = screen.getByRole("textbox", { name: "Search memories" });
-  fireEvent.change(search, { target: { value: "/identities/reviewer" } });
+  fireEvent.change(search, { target: { value: "/identities/reviewer/" } });
   await waitFor(() =>
     expect(requests).toContainEqual({
       url: `${base}/entries?path_prefix=%2Fidentities%2Freviewer&page_size=50`,
       method: "GET",
     }),
   );
+  expect(await screen.findByRole("heading", { name: rolePath })).toBeVisible();
   fireEvent.change(search, { target: { value: "SHARED" } });
   await screen.findByText("No memories on this page.");
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
@@ -219,7 +220,12 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
   expect(creator.getByLabelText("Path")).not.toHaveAttribute("readonly");
   fireEvent.change(creator.getByLabelText("Path"), { target: { value: "/project/new-note" } });
   fireEvent.change(creator.getByLabelText("Text"), { target: { value: "New note" } });
-  fireEvent.click(creator.getByRole("button", { name: "Save memory" }));
+  const saveButton = creator.getByRole("button", { name: "Save memory" });
+  const form = saveButton.closest("form")!;
+  expect(
+    Array.from(form.querySelectorAll("button")).filter((button) => button.type === "submit"),
+  ).toEqual([saveButton]);
+  fireEvent.submit(form);
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests).toContainEqual({
     url: `${base}/entry`,
@@ -232,6 +238,20 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
       method === "PUT" && (body as { path: string }).path === "/project/new-note",
   );
   expect(requests[createIndex - 1]).toEqual({ url: entryUrl("/project/new-note"), method: "GET" });
+});
+
+it("shows the selected memory even when its list fails", async () => {
+  vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+    if (String(input) === entryUrl(sharedPath)) {
+      return Response.json({ path: sharedPath, text: "Selected memory content" });
+    }
+    expect(String(input)).toBe(`${base}/entries?path_prefix=%2F&page_size=50`);
+    return Response.json({}, { status: 503 });
+  });
+  mount(true, sharedPath);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load memories.");
+  expect(screen.getByRole("button", { name: "Retry loading memories" })).toBeVisible();
+  expect(await screen.findByText("Selected memory content", { selector: "pre" })).toBeVisible();
 });
 
 it.each([200, 403, 503, "network"] as const)(

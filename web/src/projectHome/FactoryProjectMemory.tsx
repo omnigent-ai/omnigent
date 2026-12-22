@@ -31,7 +31,12 @@ function memoryPage(
 function projectMemoryOperations(projectId: string): MemoryOperations {
   return {
     list: async ({ prefix, pageToken, signal }) => {
-      const page = await listFactoryMemoryEntries(projectId, pageToken, signal, prefix || "/");
+      const page = await listFactoryMemoryEntries(
+        projectId,
+        pageToken,
+        signal,
+        prefix.replace(/\/+$/, "") || "/",
+      );
       return memoryPage(page.entries, page.next_page_token);
     },
     read: async (path, signal) => {

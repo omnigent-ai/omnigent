@@ -187,7 +187,7 @@ export function MemoryManager({
   const entries = sortByPath
     ? [...(page.data?.entries ?? [])].sort(comparePaths)
     : (page.data?.entries ?? []);
-  const displayEntries = [...entries];
+  const displayEntries = settled ? [...entries] : [];
   if (viewed && selectedPath !== undefined && !entries.some((entry) => entry.path === viewed)) {
     displayEntries.push({ path: viewed });
   }
@@ -337,12 +337,12 @@ export function MemoryManager({
           </Button>
         </div>
       )}
-      {settled && page.data && (
+      {((settled && page.data) || displayEntries.length > 0) && (
         <div className="mt-4">
-          {searching && !paginateSearch && (
+          {settled && page.data && searching && !paginateSearch && (
             <p className="mb-2 text-sm text-muted-foreground">Top matches</p>
           )}
-          {canEdit && (
+          {settled && page.data && canEdit && (
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-2 text-sm">
                 <input
@@ -368,7 +368,7 @@ export function MemoryManager({
               </Button>
             </div>
           )}
-          {entries.length === 0 && (
+          {settled && page.data && entries.length === 0 && (
             <p className="mt-3 text-sm text-muted-foreground">No memories on this page.</p>
           )}
           <div {...attributes?.entries} className="mt-3 divide-y divide-border">
@@ -463,7 +463,7 @@ export function MemoryManager({
               </div>
             ))}
           </div>
-          {(!searching || paginateSearch) && (
+          {settled && page.data && (!searching || paginateSearch) && (
             <div className="mt-3 flex flex-wrap gap-2">
               <Button
                 variant="outline"
@@ -601,7 +601,12 @@ export function MemoryManager({
             {editing?.existing && edit.isError && (
               <p role="alert">
                 Could not load memory.{" "}
-                <Button variant="ghost" size="sm" onClick={() => edit.mutate(editing.path)}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => edit.mutate(editing.path)}
+                >
                   Retry
                 </Button>
               </p>
@@ -623,7 +628,12 @@ export function MemoryManager({
               </p>
             )}
             <DialogFooter>
-              <Button variant="ghost" disabled={save.isPending} onClick={() => setEditing(null)}>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={save.isPending}
+                onClick={() => setEditing(null)}
+              >
                 Cancel
               </Button>
               <Button
