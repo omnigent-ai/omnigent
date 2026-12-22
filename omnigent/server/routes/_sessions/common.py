@@ -46,7 +46,7 @@ from omnigent.harness_plugins import (
     harness_capabilities,
 )
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runtime.conversation_events import (
     TERMINAL_RESPONSE_EVENT_TYPES as _TERMINAL_RESPONSE_EVENT_TYPES,
 )
@@ -378,6 +378,11 @@ _EXTERNAL_SESSION_TODOS_TYPE: str = "external_session_todos"
 
 
 _CLAUDE_NATIVE_WRAPPER_LABEL_KEY = WRAPPER_LABEL_KEY
+_INTERRUPT_LABEL_KEYS = (
+    *ROUTING_LABEL_KEYS,
+    WRAPPER_LABEL_KEY,
+    _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+)
 
 
 _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE = CLAUDE_NATIVE_CODING_AGENT.wrapper_label
@@ -1360,6 +1365,7 @@ __all__ = [
     "_HOST_RECONNECT_GRACE_S",
     "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S",
     "_HOST_RUNNER_STATUS_TIMEOUT_S",
+    "_INTERRUPT_LABEL_KEYS",
     "_INTERRUPT_TYPE",
     "_KIMI_NATIVE_HARNESS",
     "_KIRO_NATIVE_WRAPPER_LABEL_VALUE",

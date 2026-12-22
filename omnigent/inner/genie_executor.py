@@ -31,21 +31,16 @@ import os
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
-from omnigent._platform import resolve_cli_binary
 from omnigent.inner.codex_executor import (
     CodexElicitationHandler,
     CodexExecutor,
     _CodexAppServerSession,
 )
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
+from omnigent.onboarding.genie_app_server import GENIE_PATH_ENV, find_genie_cli
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 
 logger = logging.getLogger(__name__)
-
-# Env override for an explicit genie binary, mirroring codex's
-# ``OMNIGENT_CODEX_PATH``. Set this when genie lives on a PATH the host daemon
-# doesn't inherit.
-_GENIE_PATH_ENV = "OMNIGENT_GENIE_PATH"
 
 # Genie's ``thread/start`` sandbox and approval params per mode, the same as codex-native's
 # args for the mode. Hard-coded so a missing preset can't start a mode on the wrong settings.
@@ -91,11 +86,6 @@ _GENIE_OWNED_SETTINGS: dict[str, Any] = {
 # Non-secret selectors genie's onboarded ``databricks auth token`` command needs
 # to read the same CLI config and token store that onboarding used.
 _GENIE_AUTH_SELECTOR_ENV = ("DATABRICKS_CONFIG_FILE", "DATABRICKS_AUTH_STORAGE")
-
-
-def _find_genie_cli() -> str | None:
-    """Resolve the ``genie`` CLI binary (override → ``PATH`` → global dirs)."""
-    return resolve_cli_binary("genie", env_var=_GENIE_PATH_ENV)
 
 
 _AUTO_REVIEW_CHECK_TIMEOUT_S = 10.0
@@ -398,11 +388,11 @@ class GenieExecutor(CodexExecutor):
             yield event
 
     def _find_cli(self) -> str | None:
-        return _find_genie_cli()
+        return find_genie_cli()
 
     def _cli_missing_message(self) -> str:
         return (
             "GenieExecutor requires the 'genie' CLI on PATH. If genie is "
             "installed on a PATH the host daemon didn't inherit, set "
-            f"{_GENIE_PATH_ENV}=/path/to/genie."
+            f"{GENIE_PATH_ENV}=/path/to/genie."
         )

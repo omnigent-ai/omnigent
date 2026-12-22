@@ -4747,10 +4747,14 @@ def _native_input_reason_code(event: Mapping[str, Any]) -> str:
 def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) -> None:
     """Retain an identity-linked runner lifecycle edge or hold report on its queued web input."""
     event_type = event.get("type")
+    stage = _NATIVE_INPUT_LIFECYCLE_STAGES.get(event_type) if isinstance(event_type, str) else None
     if event_type == "response.heartbeat":
         # A running turn keeps its session's queued inputs alive, not only the one it holds.
         pending_inputs.renew_queued(session_id)
-    stage = _NATIVE_INPUT_LIFECYCLE_STAGES.get(event_type) if isinstance(event_type, str) else None
+        if event.get("input_held") is not True:
+            return
+    elif stage is None:
+        return
     identity = input_attributes(event)
     if any(
         key in event and key not in identity
@@ -4760,7 +4764,7 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     stable_id = identity.get("input_stable_id")
     pending_id = identity.get("pending_id")
     delivery_attempt_id = identity.get("delivery_attempt_id")
-    if event_type == "response.heartbeat" and event.get("input_held") is True:
+    if stage is None:  # A heartbeat reporting a held input.
         pending_inputs.mark_delivery_held(
             session_id,
             stable_id if isinstance(stable_id, str) else None,
@@ -4769,8 +4773,6 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
                 delivery_attempt_id if isinstance(delivery_attempt_id, str) else None
             ),
         )
-        return
-    if stage is None:
         return
     raw_response = event.get("response")
     response_id = raw_response.get("id") if isinstance(raw_response, dict) else None
@@ -7218,6 +7220,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host-store liveness row is stale, trust it over those in-memory objects,
     drop the stale entries, and route through the normal managed wake path.
 
+    A local tunnel silent for ``_MANAGED_RESUMABLE_TUNNEL_STALE_S`` counts as
+    stale too. For the host tunnel the wait is at least its ping gap
+    (:attr:`HostConnection.ping_gap_s`), so a healthy host pinged less often than
+    that still reads as connected between its pongs.
+
     :param session_id: Session/conversation identifier.
     :param conv: Current conversation row.
     :param app_state: ``request.app.state`` — supplies stores and registries.
@@ -7243,9 +7250,15 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
+    # A healthy host is quiet between its answers to pings, so its tunnel counts as
+    # stale only once silent past its ping gap. Runner tunnels ping every 30 s.
+    ping_gap_s = getattr(host_conn, "ping_gap_s", None)
+    host_tunnel_stale_s = max(
+        _MANAGED_RESUMABLE_TUNNEL_STALE_S,
+        ping_gap_s if isinstance(ping_gap_s, (int, float)) else 0.0,
+    )
     host_tunnel_stale = (
-        host_conn is not None
-        and time.time() - host_conn.last_frame_at >= _MANAGED_RESUMABLE_TUNNEL_STALE_S
+        host_conn is not None and time.time() - host_conn.last_frame_at >= host_tunnel_stale_s
     )
     runner_session = (
         tunnel_registry.get(conv.runner_id)
@@ -11210,6 +11223,14 @@ _RELAY_RETRY_INTERVAL_S: float = 0.5
 # Version marker for the bounded relay recovery event contract. Keep this on
 # every connected/ready row so rollout queries can separate old and new shapes.
 _RELAY_TELEMETRY_SCHEMA = "runner_stream_recovery.v1"
+_RELAY_DELTA_TYPES = frozenset(
+    {
+        "response.output_text.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.function_call_output.delta",
+    }
+)
 # A tunnel that drops mid-ensure usually belongs to a runner that is alive but
 # stalled and re-registers once it can (observed: 24 s). Hold the message that
 # long before failing it instead of discarding it on a drop the runner outlives.
@@ -12195,8 +12216,12 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
-                    status_intake = _next_status_intake() if evt_type == "session.status" else None
-                    status_at_intake = _session_status_cache.get(session_id)
+                    if evt_type == "session.status":
+                        status_intake = _next_status_intake()
+                        status_at_intake = _session_status_cache.get(session_id)
+                    else:
+                        status_intake = None
+                        status_at_intake = None
                     # The runner emits session.status events
                     # directly.
                     # Re-publish via _publish_status so the event
@@ -12525,6 +12550,12 @@ async def _relay_runner_stream_once(
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
                     # A late tool output keeps the response id of its own call.
                     _persist_rid = conversation_events.item_response_id(event)
+
+                    # Plain deltas need no item conversion after observation. An
+                    # attached item can still introduce a tool boundary.
+                    if evt_type in _RELAY_DELTA_TYPES and "item" not in event:
+                        session_stream.publish(session_id, event)
+                        continue
 
                     # Flush buffered narration as its own message BEFORE the
                     # function_call it preceded, so the transcript interleaves

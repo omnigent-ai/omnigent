@@ -32,7 +32,6 @@ from omnigent.inner.genie_executor import (
     GENIE_HOME_DIR_NAME,
     GENIE_HOME_ENV_VAR,
     GenieExecutor,
-    _find_genie_cli,
 )
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from tests._helpers.polling import poll_until_async
@@ -79,7 +78,7 @@ def _genie_executor(**overrides: object) -> GenieExecutor:
     overrides.setdefault("os_env", OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
     overrides.setdefault("permission_mode", "ask-for-approval")
     with patch(
-        "omnigent.inner.genie_executor._find_genie_cli",
+        "omnigent.inner.genie_executor.find_genie_cli",
         return_value="/usr/bin/genie",
     ):
         return GenieExecutor(**overrides)  # type: ignore[arg-type]
@@ -96,22 +95,16 @@ class TestGenieExecutor:
 
     def test_resolves_genie_binary(self) -> None:
         with patch(
-            "omnigent.inner.genie_executor._find_genie_cli",
+            "omnigent.inner.genie_executor.find_genie_cli",
             return_value="/opt/genie",
         ):
             ex = GenieExecutor(permission_mode="ask-for-approval")
         assert ex._codex_path == "/opt/genie"
 
     def test_missing_binary_raises_with_genie_hint(self) -> None:
-        with patch("omnigent.inner.genie_executor._find_genie_cli", return_value=None):
+        with patch("omnigent.inner.genie_executor.find_genie_cli", return_value=None):
             with pytest.raises(ImportError, match="OMNIGENT_GENIE_PATH"):
                 GenieExecutor(permission_mode="ask-for-approval")
-
-    def test_find_genie_cli_uses_genie_name_and_env(self) -> None:
-        with patch("omnigent.inner.genie_executor.resolve_cli_binary") as resolve:
-            resolve.return_value = "/usr/bin/genie"
-            assert _find_genie_cli() == "/usr/bin/genie"
-        resolve.assert_called_once_with("genie", env_var="OMNIGENT_GENIE_PATH")
 
     def test_sets_no_model_provider_or_gateway(self) -> None:
         # Genie bills and routes through its own provider and model; a caller
@@ -1231,7 +1224,7 @@ def test_the_harness_builds_the_executor_from_the_spawn_env(
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
-    with patch("omnigent.inner.genie_executor._find_genie_cli", return_value="/usr/bin/genie"):
+    with patch("omnigent.inner.genie_executor.find_genie_cli", return_value="/usr/bin/genie"):
         executor = genie_harness._build_genie_executor()
 
     assert isinstance(executor, GenieExecutor)

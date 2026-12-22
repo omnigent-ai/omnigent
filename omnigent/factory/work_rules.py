@@ -50,6 +50,16 @@ class _Rule(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+class LabelFilter(_Rule):
+    key: str = Field(min_length=1, max_length=64)
+    value: str | None = Field(default=None, max_length=256)
+    exclude: bool = False
+
+    def matches(self, values: Mapping[str, str]) -> bool:
+        found = self.key in values and (self.value is None or values[self.key] == self.value)
+        return found != self.exclude
+
+
 class ApprovalCondition(_Rule):
     """All filters in one condition must match. An empty kind list means any kind."""
 
@@ -57,6 +67,23 @@ class ApprovalCondition(_Rule):
     no_kind: bool = False
     requester: Literal["any", "owner", "non_owner", "external"] = "any"
     risk: bool | None = None
+    labels: list[LabelFilter] | None = Field(
+        default=None, max_length=20, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def _label_keys(self) -> ApprovalCondition:
+        from omnigent.factory.signoffs import SIGN_OFFS
+        from omnigent.factory.stall import NEEDS_HUMAN_LABEL, WAITING_LABEL
+
+        keys = [item.key for item in self.labels or ()]
+        if any(key in SIGN_OFFS or key in (NEEDS_HUMAN_LABEL, WAITING_LABEL) for key in keys):
+            raise ValueError("Sign-offs, needs-human and waiting cannot be approval filters")
+        if self.risk is not None:
+            keys.append("risk")
+        if any(key.strip() != key for key in keys) or len(set(keys)) != len(keys):
+            raise ValueError("Choose each label once and trim surrounding whitespace")
+        return self
 
 
 APPROVAL_NAMES = {
@@ -426,6 +453,20 @@ def check_work_rules_change(
     prior = {r.key: r for r in before.approvals} if isinstance(before, WorkRules) else {}
     for candidate, rule in zip(after.approvals, saved["approvals"], strict=True):
         old = prior.get(candidate.key)
+        # Older editors rebuild a condition from known fields. Require an explicit
+        # empty selection when clearing the last label filter on a retained rule.
+        if (
+            old
+            and any(item.labels for item in old.when)
+            and all(item.labels is None for item in candidate.when)
+        ):
+            raise OmnigentError(
+                "Reload the approval editor to change label filters", code=ErrorCode.CONFLICT
+            )
+        # An explicit clear is a write instruction, never persist it on older readers.
+        for condition in rule["when"]:
+            if condition.get("labels") == []:
+                del condition["labels"]
         choices = candidate.approvers
         if old and old.approvers and not choices:
             raise OmnigentError("Select approvers for this rule", code=ErrorCode.INVALID_INPUT)
@@ -436,7 +477,7 @@ def check_work_rules_change(
                 and set(old.approvers.roles) == set(choices.roles)
                 and set(old.approvers.members) == set(choices.members)
                 and old.enabled == candidate.enabled
-                and old.when == candidate.when
+                and [item.model_dump(mode="json") for item in old.when] == rule["when"]
                 and old.required == candidate.required
                 and old.ask_at == candidate.ask_at
             )
