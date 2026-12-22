@@ -12,7 +12,7 @@ import { allowedVideoType } from "@/lib/videoFetch";
 import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 
-export const ActivityMediaProject = createContext<string | null>(null);
+export const ActivityMediaOpensViewer = createContext(false);
 
 /** Metadata and bytes both pass the normal authenticated Factory file routes. */
 export function FactoryTicketMedia({
@@ -24,6 +24,7 @@ export function FactoryTicketMedia({
   fileId: string;
   alt: string;
 }) {
+  const opensViewer = useContext(ActivityMediaOpensViewer);
   const file = useQuery({
     queryKey: factoryKeys.file(projectId, fileId),
     queryFn: () => getProjectFile(projectId, fileId),
@@ -38,10 +39,24 @@ export function FactoryTicketMedia({
         Loading {alt}…
       </span>
     );
-  return <MediaBytes key={file.data.id} file={file.data} alt={alt} />;
+  return (
+    <MediaBytes
+      key={file.data.id}
+      file={file.data}
+      alt={alt}
+      viewerProjectId={opensViewer ? projectId : undefined}
+    />
+  );
 }
-function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
-  const projectId = useContext(ActivityMediaProject);
+function MediaBytes({
+  file,
+  alt,
+  viewerProjectId,
+}: {
+  file: ProjectFile;
+  alt: string;
+  viewerProjectId?: string;
+}) {
   const [source, setSource] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -101,8 +116,8 @@ function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
           aria-label={alt}
           className="max-h-80 max-w-full rounded-lg border bg-black"
         />
-        {projectId && (
-          <FactoryTicketFileLink projectId={projectId} fileId={file.id}>
+        {viewerProjectId && (
+          <FactoryTicketFileLink projectId={viewerProjectId} fileId={file.id}>
             Open {alt}
           </FactoryTicketFileLink>
         )}
@@ -112,8 +127,8 @@ function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
   const image = (
     <img src={source} alt={alt} className="max-h-80 max-w-full rounded-lg border object-contain" />
   );
-  return projectId ? (
-    <FactoryTicketFileLink projectId={projectId} fileId={file.id} imageLabel={alt}>
+  return viewerProjectId ? (
+    <FactoryTicketFileLink projectId={viewerProjectId} fileId={file.id} imageLabel={alt}>
       {image}
     </FactoryTicketFileLink>
   ) : (

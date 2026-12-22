@@ -28,7 +28,7 @@ import { useSearchParams } from "@/lib/routing";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { ActivityMediaProject } from "./FactoryTicketMedia";
+import { ActivityMediaOpensViewer } from "./FactoryTicketMedia";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
 import {
   useLoadedTicketPullRequests,
@@ -449,7 +449,7 @@ function ActivityEntry({
             <SessionUpdatedLabel updatedAt={event.created_at} />
           </span>
         </div>
-        <ActivityMediaProject.Provider value={projectId}>
+        <ActivityMediaOpensViewer.Provider value={true}>
           {event.kind === "output" && (
             <FactoryTicketOutputLink payload={event.payload} projectId={projectId} />
           )}
@@ -464,7 +464,7 @@ function ActivityEntry({
               {body}
             </FoldedTicketMarkdown>
           )}
-        </ActivityMediaProject.Provider>
+        </ActivityMediaOpensViewer.Provider>
       </div>
     </li>
   );

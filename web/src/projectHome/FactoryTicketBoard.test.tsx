@@ -3231,6 +3231,7 @@ describe("Factory ticket board levels", () => {
 
   it.each([
     ["image/png", "chart.png"],
+    ["image/png", "inline.png"],
     ["text/plain", "notes.txt"],
     ["video/mp4", "clip.mp4"],
   ])("opens activity %s in the project viewer", async (contentType, filename) => {
@@ -3245,11 +3246,18 @@ describe("Factory ticket board levels", () => {
       filename,
       content_type: contentType,
     };
+    const preview = `![${filename}](${filePath}/content)`;
     const output =
-      contentType === "video/mp4"
+      contentType === "video/mp4" || filename === "inline.png"
         ? {
             ...events[1],
-            payload: { text: `![${filename}](${filePath}/content)`, audience: "human" },
+            payload: {
+              text:
+                filename === "inline.png"
+                  ? `${preview} [![linked](${filePath}/content)](https://example.test/report)`
+                  : preview,
+              audience: "human",
+            },
           }
         : { ...events[1], kind: "output", payload };
     const missing = {
@@ -3296,6 +3304,11 @@ describe("Factory ticket board levels", () => {
     expect(
       (await activity.findByText("Attachment unavailable: gone.png")).closest("button"),
     ).toBeNull();
+    if (filename === "inline.png") {
+      const linked = await activity.findByRole("img", { name: "linked" });
+      expect(linked.closest("a")).toHaveAttribute("href", "https://example.test/report");
+      expect(linked.closest("button")).toBeNull();
+    }
     fireEvent.click(
       await activity.findByRole("button", {
         name: contentType === "text/plain" ? filename : `Open ${filename}`,
