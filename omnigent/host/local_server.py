@@ -17,6 +17,7 @@ importing ``cli.py`` to keep that dependency direction clean.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import json
 import logging
 import os
@@ -284,11 +285,16 @@ def local_server_still_serves(server_url: str) -> bool:
     """Whether this data dir's recorded local server is alive on *server_url*'s port.
 
     Probe-free: a ``/health`` answer cannot tell our server from another data
-    dir's server that took the port after ours exited.
+    dir's server that took the port after ours exited. The daemon reconnects
+    with the admin bearer token when this returns ``True``, so a live PID is
+    not enough: the listener must be ours too
+    (:func:`_reused_server_listener_is_ours`), since a dead server's PID can
+    be reused while another local user takes the port.
 
     :param server_url: Loopback URL the daemon connected to, e.g.
         ``"http://127.0.0.1:6767"``.
-    :returns: ``True`` while the pidfile names a live process on that port.
+    :returns: ``True`` while the pidfile names a live process on that port and
+        the port's listener belongs to it.
     """
     from urllib.parse import urlsplit
 
@@ -296,14 +302,73 @@ def local_server_still_serves(server_url: str) -> bool:
     if existing is None:
         return False
     pid, port = existing
-    return urlsplit(server_url).port == port and _pid_alive(pid)
+    return (
+        urlsplit(server_url).port == port
+        and _pid_alive(pid)
+        and _reused_server_listener_is_ours(port, pid)
+    )
+
+
+def local_url_has_foreign_listener(server_url: str) -> bool:
+    """Whether a listener on *server_url*'s loopback port may belong to another user.
+
+    Checked before the stored local token is sent to a URL a daemon recorded.
+    An absent listener is not foreign: nothing receives the token, and the
+    request just fails. A listener whose owner can't be read counts as foreign,
+    since the token would otherwise go to an unidentified process.
+
+    :param server_url: Loopback URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when a listener on the port is another uid's or unidentified.
+    """
+    from urllib.parse import urlsplit
+
+    if os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0":
+        return False
+    port = urlsplit(server_url).port
+    if port is None:
+        return False
+    uids = _loopback_listener_uids(port)
+    if uids is None:
+        return True
+    return bool(uids) and uids != {os.getuid()}
+
+
+def local_url_is_recorded_server(server_url: str) -> bool:
+    """Whether *server_url* addresses this data dir's pidfile-recorded local server.
+
+    The recorded server listens on loopback at the pidfile's port, so a loopback host on that port
+    matches. The recorded PID need not be alive: a dead server's port is the one another user can
+    take.
+
+    :param server_url: A server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when the URL's host is loopback and its port is the pidfile's.
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(server_url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if host is None or port is None:
+        return False
+    if host != "localhost" and not host.endswith(".localhost"):
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return False
+        except ValueError:
+            return False
+    existing = _read_local_server_pid_file()
+    return existing is not None and existing[1] == port
 
 
 def local_server_url_if_healthy() -> str | None:
     """Return the URL of a live, reused local server, else ``None``.
 
-    A pidfile alone is not trusted: the recorded PID must still be alive
-    AND the server must answer ``/health`` on the recorded port. A stale
+    A pidfile alone is not trusted: the recorded PID must still be alive,
+    the listener on the recorded port must be ours
+    (:func:`_reused_server_listener_is_ours`), AND the server must answer
+    ``/health`` there. A stale
     or half-dead entry returns ``None`` so the caller spawns a fresh one.
 
     This is config-agnostic on purpose — it answers "is a local server
@@ -320,6 +385,12 @@ def local_server_url_if_healthy() -> str | None:
     pid, port = existing
     if not _pid_alive(pid):
         return None
+    # A live recorded PID does not mean the recorded port is still ours: if
+    # the server died, its PID can be reused and any local user can take the
+    # port, and callers send the admin bearer token to whatever answers here.
+    # Check the listener's owner before anything is sent to it.
+    if not _reused_server_listener_is_ours(port, pid):
+        return None
     base_url = f"http://127.0.0.1:{port}"
     try:
         resp = httpx.get(
@@ -330,6 +401,247 @@ def local_server_url_if_healthy() -> str | None:
     if resp.status_code == 200:
         return base_url
     return None
+
+
+# Set to "0" to trust a pidfile-recorded server on a live PID plus /health alone, as before the
+# listener-owner check. The daemon reads it from its own environment, so set it before the daemon
+# starts.
+_REUSE_OWNER_CHECK_ENV_VAR = "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK"
+
+_PROC_NET_TCP_PATHS = ("/proc/net/tcp", "/proc/net/tcp6")
+
+# ``st`` column value of a listening socket in /proc/net/tcp{,6}.
+_PROC_NET_TCP_LISTEN = "0A"
+
+
+def _reused_server_listener_is_ours(port: int, pid: int) -> bool:
+    """Whether the listener on loopback *port* belongs to this user's recorded server.
+
+    On Linux every socket that can accept a connection to ``127.0.0.1:port``
+    must be owned by our uid, read from ``/proc/net/tcp{,6}`` (which, unlike
+    ``lsof``, also lists other users' sockets). Elsewhere the recorded *pid*
+    must hold the listening socket (psutil). Windows has neither, so it keeps
+    the probe-only check. A mismatch is logged whatever the kill switch says.
+
+    :param port: Loopback port from the pidfile, e.g. ``6767``.
+    :param pid: Server PID from the pidfile.
+    :returns: ``True`` when the listener is ours, or the check is switched off
+        or unavailable on this platform.
+    """
+    owned = _listener_ownership(port, pid)
+    if owned:
+        return True
+    _logger.warning(
+        "Not reusing the recorded local server on port %d (recorded pid %d): %s",
+        port,
+        pid,
+        "the listener is not this user's"
+        if owned is False
+        else "the listener could not be verified",
+    )
+    return os.environ.get(_REUSE_OWNER_CHECK_ENV_VAR, "1").strip() == "0"
+
+
+def _listener_ownership(port: int, pid: int) -> bool | None:
+    """Whether the loopback listener on *port* is the recorded server *pid*'s.
+
+    :param port: Loopback port from the pidfile, e.g. ``6767``.
+    :param pid: Server PID from the pidfile.
+    :returns: ``True`` when ours, ``False`` when another uid or process holds
+        the port (or nothing listens), and ``None`` when the owner can't be
+        read at all.
+    """
+    uids = _loopback_listener_uids(port)
+    if uids is not None:
+        return uids == {os.getuid()}
+    if sys.platform == "win32":
+        return True
+    return _pid_listens_on_port(pid, port)
+
+
+def _pid_listens_on_port(pid: int, port: int) -> bool | None:
+    """Whether *pid* holds a listening TCP socket on *port*, via psutil.
+
+    Unlike ``lsof``, this runs no subprocess and cannot pick another process
+    that shares the port.
+
+    :param pid: Recorded server PID.
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``None`` when the process's sockets can't be read (another
+        user's process, or it exited).
+    """
+    try:
+        connections = psutil.Process(pid).net_connections(kind="tcp")
+    except (psutil.AccessDenied, psutil.NoSuchProcess):
+        return None
+    return any(
+        conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
+        for conn in connections
+    )
+
+
+def _raise_if_recorded_server_unverifiable() -> None:
+    """Refuse to start a second server while the recorded one can't be verified.
+
+    A second server on the same data dir overwrites the pidfile and leaves the
+    first running untracked, and the daemon then refuses every connect to the
+    new one. Only a server that is ours and alive on this data dir is protected;
+    a foreign or dead recorded PID is replaced as before.
+
+    :raises LocalServerStartupError: When the recorded server is running but its
+        listener cannot be verified.
+    """
+    existing = _read_local_server_pid_file()
+    if existing is None:
+        return
+    pid, port = existing
+    if not _pid_alive(pid) or not _process_uses_local_data_dir(pid):
+        return
+    if _listener_ownership(port, pid) is not None:
+        return
+    raise LocalServerStartupError(
+        f"The local Omnigent server (pid {pid}) on port {port} is running, but its listener "
+        "could not be verified, so no second server was started on this data directory. "
+        "Run `omnigent stop` and retry, or set OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0 to "
+        "reuse it without the check."
+    )
+
+
+def _loopback_listener_uids(port: int) -> set[int] | None:
+    """Return the owner uids of the TCP sockets that can accept ``127.0.0.1:port``.
+
+    Counts listeners on ``127.0.0.1``, ``0.0.0.0``, ``::`` and their
+    IPv4-mapped forms, since a connection to ``127.0.0.1`` can land on any
+    of them.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: The set of uids (empty when nothing listens), or ``None`` when
+        ``/proc/net/tcp`` can't be read (non-Linux).
+    """
+    v4_uids: set[int] = set()
+    wildcard_v6_uids: set[int] = set()
+    readable = False
+    for path in _PROC_NET_TCP_PATHS:
+        try:
+            with open(path, encoding="ascii") as fh:
+                rows = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        readable = True
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 8 or fields[3] != _PROC_NET_TCP_LISTEN:
+                continue
+            addr_hex, _, port_hex = fields[1].partition(":")
+            try:
+                if int(port_hex, 16) != port:
+                    continue
+                addr = _decode_proc_net_address(addr_hex)
+                uid = int(fields[7])
+            except ValueError:
+                continue
+            if isinstance(addr, ipaddress.IPv6Address) and addr.is_unspecified:
+                wildcard_v6_uids.add(uid)
+            elif _accepts_ipv4_loopback(addr):
+                v4_uids.add(uid)
+    if not readable:
+        return _darwin_listener_uids(port) if sys.platform == "darwin" else None
+    # An IPv6-only "::" listener can share the port with an IPv4 one and cannot take
+    # 127.0.0.1 traffic, so a co-tenant could force refusals with one. Once our own IPv4
+    # listener exists, a dual-stack "::" listener cannot have bound beside it.
+    if os.getuid() in v4_uids:
+        return v4_uids
+    return v4_uids | wildcard_v6_uids
+
+
+def _darwin_listener_uids(port: int) -> set[int] | None:
+    """Return the owner uids of the loopback listeners on *port* on macOS.
+
+    ``lsof`` run without root omits other users' sockets, so an empty ``lsof``
+    result doesn't prove nothing listens. ``netstat`` lists every socket, so it
+    decides whether anything listens, and a listener ``lsof`` can't attribute
+    is unverifiable rather than absent.
+
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: The owner uids (empty when nothing listens), or ``None`` when the
+        owner can't be determined.
+    """
+    try:
+        netstat = subprocess.run(
+            ["netstat", "-an", "-p", "tcp"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        lsof = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpu"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if netstat.returncode != 0:
+        return None
+    if not any(_netstat_line_listens_on(line, port) for line in netstat.stdout.splitlines()):
+        return set()
+    uids = {
+        int(line[1:])
+        for line in lsof.stdout.splitlines()
+        if line.startswith("u") and line[1:].isdigit()
+    }
+    return uids or None
+
+
+def _netstat_line_listens_on(line: str, port: int) -> bool:
+    """Whether one macOS ``netstat -an -p tcp`` row is a LISTEN socket on *port*.
+
+    :param line: A row, e.g. ``"tcp4 0 0 127.0.0.1.6767 *.* LISTEN"``.
+    :param port: Loopback TCP port, e.g. ``6767``.
+    :returns: ``True`` for a LISTEN row whose local address ends in ``.<port>``.
+    """
+    fields = line.split()
+    return (
+        len(fields) >= 6
+        and fields[0].startswith("tcp")
+        and fields[5] == "LISTEN"
+        and fields[3].rsplit(".", 1)[-1] == str(port)
+    )
+
+
+def _decode_proc_net_address(hex_addr: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Decode a ``/proc/net/tcp{,6}`` address, printed as host-order 32-bit words.
+
+    :param hex_addr: e.g. ``"0100007F"`` (``127.0.0.1`` on little-endian).
+    :returns: The address.
+    :raises ValueError: If *hex_addr* is not a 4- or 16-byte hex address.
+    """
+    raw = bytes.fromhex(hex_addr)
+    if len(raw) not in (4, 16):
+        raise ValueError(hex_addr)
+    words = [raw[i : i + 4] for i in range(0, len(raw), 4)]
+    if sys.byteorder == "little":
+        words = [word[::-1] for word in words]
+    return ipaddress.ip_address(b"".join(words))
+
+
+def _accepts_ipv4_loopback(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether a socket listening on *addr* can accept a connection to ``127.0.0.1``.
+
+    :param addr: A listening socket's local address.
+    :returns: ``True`` for loopback ``127.0.0.1``, the wildcard, and their
+        IPv6 forms (``::`` may be dual-stack).
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.is_unspecified:
+            return True
+        mapped = addr.ipv4_mapped
+        if mapped is None:
+            return False
+        addr = mapped
+    return addr.is_unspecified or addr == ipaddress.IPv4Address("127.0.0.1")
 
 
 def local_server_base_path(server_url: str) -> str:
@@ -702,6 +1014,8 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
         # mode, cookie secret, etc. are baked at boot). Stop it and spawn
         # a fresh one below so the invocation's intent takes effect.
         stop_local_omnigent_server()
+
+    _raise_if_recorded_server_unverifiable()
 
     # Prefer the stable :6767 so the daemon-spawned server lands on the
     # same URL as a manual `omnigent server` (and reuse via the pidfile

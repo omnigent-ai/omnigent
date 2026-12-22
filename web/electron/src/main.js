@@ -6060,9 +6060,9 @@ function registerIpc() {
       throw new Error("get-cli-status is only available to the setup page");
     }
     // Concurrent: the setup page holds its first paint on this.
-    const [status, localUrl] = await Promise.all([
+    const [status, localServerRunning] = await Promise.all([
       omnigentCli.getCliStatus(loadSettings().omnigent_path),
-      omnigentCli.localServerHealthy(),
+      omnigentCli.localServerRunningForSetup(resolvedCliPath()),
     ]);
     return {
       ...status,
@@ -6071,7 +6071,7 @@ function registerIpc() {
       // through an install step on platforms where it can't run.
       installSupported: process.platform === "darwin",
       // start-local's own reuse test, so "Open" vs "Start Omnigent" matches it.
-      localServerRunning: localUrl !== null,
+      localServerRunning,
     };
   });
 
