@@ -1,0 +1,91 @@
+import { describe, expect, it } from "vitest";
+import type { AnyBlock, BlockContext } from "./blocks";
+import { newestReplyFactoryFences, openFactoryQuestion } from "./factoryReply";
+
+const ctx: BlockContext = {
+  agent: null,
+  depth: 0,
+  turn: 0,
+  timestamp: 0,
+  responseId: "r1",
+  itemId: null,
+};
+const user = (text: string): AnyBlock => ({
+  type: "user_message",
+  ctx,
+  content: [{ type: "input_text", text }],
+});
+const text = (fullText: string, extra: object = {}): AnyBlock =>
+  ({
+    type: "text_done",
+    ctx,
+    fullText,
+    hasCodeBlocks: fullText.includes("```"),
+    ...extra,
+  }) as AnyBlock;
+const marker = (type: "response_start" | "response_end"): AnyBlock => ({ type, ctx }) as AnyBlock;
+const toolGroup: AnyBlock = { type: "tool_group", ctx, executions: [], iteration: 0 };
+const ask = (question: string) =>
+  `Next up.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: Owners\n\`\`\`\n`;
+const TEAM = '```factory-team\n{"roles": [{"id": "orchestrator", "summary": "Leads"}]}\n```';
+
+describe("openFactoryQuestion", () => {
+  it("reads the question the newest reply ends on, past its turn markers", () => {
+    const blocks = [user("/setup-project"), marker("response_start"), text(ask("Who is it for?"))];
+    expect(openFactoryQuestion([...blocks, marker("response_end")], 0)).toEqual({
+      kind: "question",
+      question: "Who is it for?",
+      suggestion: "Owners",
+    });
+  });
+
+  it.each<[string, AnyBlock[], number]>([
+    ["the owner's sent answer hasn't posted yet", [text(ask("Who?"))], 1],
+    ["the owner answered", [text(ask("Who?")), user("Owners")], 0],
+    ["a newer reply has no question", [text(ask("Who?")), user("Owners"), text("Thanks.")], 0],
+    ["text follows the block", [text(`${ask("Who?")}\nAny thoughts?`)], 0],
+    ["the agent kept working after it", [text(ask("Who?")), toolGroup], 0],
+    [
+      "the text is still streaming",
+      [{ type: "text_chunk", ctx, text: ask("Who?") } as AnyBlock],
+      0,
+    ],
+    ["the turn was interrupted", [text(ask("Who?"), { interrupted: true })], 0],
+    ["the native preview is missing output", [text(ask("Who?"), { previewInterrupted: true })], 0],
+    ["the reply ends on another block", [text(TEAM)], 0],
+    ["the block doesn't parse", [text("```factory-question\nWho?\n```")], 0],
+    ["there's no reply", [], 0],
+  ])("is null when %s", (_case, blocks, pending) => {
+    expect(openFactoryQuestion(blocks, pending)).toBeNull();
+  });
+});
+
+describe("newestReplyFactoryFences", () => {
+  it("lists the newest reply's blocks in order, with the one it ends on", () => {
+    const blocks = [
+      text(TEAM),
+      user("Go"),
+      text(`Here's the team:\n\n${TEAM}\n\nMore text.`),
+      toolGroup,
+      text(ask("Ship it?")),
+    ];
+    const reply = newestReplyFactoryFences(blocks);
+    expect(reply?.fences.map((fence) => fence.kind)).toEqual(["team", "question"]);
+    expect(reply?.trailing).toEqual({
+      kind: "question",
+      question: "Ship it?",
+      suggestion: "Owners",
+    });
+  });
+
+  it("has no trailing block when the reply's last text doesn't end on one", () => {
+    expect(newestReplyFactoryFences([user("Go"), text(`${TEAM}\nDone.`)])).toMatchObject({
+      fences: [{ kind: "team" }],
+      trailing: null,
+    });
+  });
+
+  it("is null before the reply starts", () => {
+    expect(newestReplyFactoryFences([text(TEAM), user("Go")])).toBeNull();
+  });
+});

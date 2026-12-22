@@ -4152,3 +4152,84 @@ it("reopens a project Home's Reply popover for its own failed upload, not the se
     "Couldn’t send a message",
   );
 });
+
+// The board's side panel shows the Lead's open question above its composer.
+describe("side-chat Factory question tray", () => {
+  const asks = (question: string) =>
+    `Next, scope.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: The billing service\n\`\`\``;
+  const message = (id: string, role: "user" | "assistant", text: string) => ({
+    id,
+    response_id: id,
+    type: "message" as const,
+    role,
+    status: "completed" as const,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  });
+  const FIRST = message("r1", "assistant", asks("What should agents leave alone?"));
+  const tray = () => screen.queryByTestId("composer-factory-question-tray");
+  const composerCard = () => document.querySelector("[data-composer-card]");
+
+  function renderLead({ factory = true, identity = "orchestrator" } = {}) {
+    mockSession.labels = identity ? { "omnigent.project_identity_id": identity } : {};
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({
+      sessionStatus: "idle",
+      abortController: new AbortController(),
+      blocks: itemsToBlocks([FIRST] as Parameters<typeof itemsToBlocks>[0]),
+    });
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+    return entry;
+  }
+
+  it("shows the question and outlines the composer until the owner sends an answer", async () => {
+    const entry = renderLead();
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(composerCard()).toHaveClass("ring-brand-accent");
+
+    useChatStore.setState({ send: initialStoreState.send });
+    vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
+    fireEvent.change(screen.getByTestId("side-chat-input"), {
+      target: { value: "The billing service" },
+    });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(entry.getState().pendingUserMessages).toHaveLength(1));
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it("clears for a newer reply without a question, and shows a newer reply's question", () => {
+    const entry = renderLead();
+    const answered = [
+      FIRST,
+      message("u1", "user", "Billing"),
+      message("r2", "assistant", "Drafting."),
+    ];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(tray()).toBeNull();
+    const next = [
+      ...answered,
+      message("u2", "user", "Go on"),
+      message("r3", "assistant", asks("Who reviews?")),
+    ];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(next as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
+  });
+
+  it.each([
+    ["Factory is off", { factory: false }],
+    ["the session isn't a Factory role", { identity: "" }],
+    ["the session is another role's", { identity: "a".repeat(32) }],
+  ])("shows no tray when %s", (_case, options) => {
+    renderLead(options);
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+});

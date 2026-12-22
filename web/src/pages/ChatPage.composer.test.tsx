@@ -85,6 +85,7 @@ import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
 import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import * as host from "@/lib/host";
@@ -10499,6 +10500,87 @@ describe("Composer sub-agent tray", () => {
       "before:inset-x-4",
       "before:h-px",
     );
+  });
+});
+
+// The Lead's open question peeks above the session page's composer, as in the board's panel.
+describe("Composer Factory question tray", () => {
+  const asks = (question: string) =>
+    `Next, scope.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: Billing\n\`\`\``;
+  const message = (id: string, role: "user" | "assistant", text: string) => ({
+    id,
+    response_id: id,
+    type: "message" as const,
+    role,
+    status: "completed" as const,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  });
+  const blocks = (...items: ReturnType<typeof message>[]) =>
+    itemsToBlocks(items as Parameters<typeof itemsToBlocks>[0]);
+  const tray = () => screen.queryByTestId("composer-factory-question-tray");
+  const composerCard = () => document.querySelector("[data-composer-card]");
+
+  afterEach(() => {
+    cleanup();
+    composerSessionSnapshot.labels = {};
+    useChatStore.setState({ blocks: [], pendingUserMessages: [] });
+  });
+
+  function renderLead({ factory = true, roleId = "orchestrator" } = {}) {
+    composerSessionSnapshot.labels = roleId ? { "omnigent.project_identity_id": roleId } : {};
+    setComposerState({
+      conversationId: "conv_test",
+      skills: [],
+      blocks: blocks(message("r1", "assistant", asks("What should agents leave alone?"))),
+      pendingUserMessages: [],
+    });
+    renderWithTooltips(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+        <Composer {...composerProps()} />
+      </CapabilitiesProvider>,
+    );
+  }
+
+  it("shows the question above the workspace bar and outlines the composer until the owner sends", () => {
+    renderLead();
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(tray()?.nextElementSibling).toBe(screen.getByTestId("composer-workspace-controls"));
+    expect(composerCard()).toHaveClass("ring-brand-accent");
+
+    // A send shows its bubble at once, before the server takes it.
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "Billing" }] },
+        ],
+      }),
+    );
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it("clears for a newer reply without a question", () => {
+    renderLead();
+    act(() =>
+      useChatStore.setState({
+        blocks: blocks(
+          message("r1", "assistant", asks("What should agents leave alone?")),
+          message("u1", "user", "Billing"),
+          message("r2", "assistant", "Drafting the mandate."),
+        ),
+      }),
+    );
+    expect(tray()).toBeNull();
+  });
+
+  it.each([
+    ["Factory is off", { factory: false }],
+    ["the session isn't a Factory role", { roleId: "" }],
+    ["the session is another role's", { roleId: "a".repeat(32) }],
+  ])("shows no tray when %s", (_case, options) => {
+    renderLead(options);
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
   });
 });
 

@@ -24,6 +24,7 @@ import type {
   ComposerPasteEvent,
   ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
+import { openFactoryQuestion } from "@/lib/factoryReply";
 import { cn } from "@/lib/utils";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import {
@@ -114,11 +115,13 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
+  COMPOSER_ACCENT_RING_CLASS,
   nativeShellHarness,
   ownerOnlyShellHarness,
   useComposerHighlight,
   usePublishComposerCommands,
 } from "@/components/composer/composerHighlight";
+import { FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
@@ -162,6 +165,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { interrupt } from "@/lib/sessionsApi";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
 
 /** The block field that marks it as copied into a side chat. */
 interface CopiedBlock {
@@ -519,6 +523,12 @@ export function SideChatPane({
       return !(typeof id === "string" && (id.startsWith(copiedIdPrefix) || inherited?.has(id)));
     });
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
+  // The question the Lead's newest reply ends on, until the owner answers it.
+  const leadSession = useIsFactoryLeadSession(session);
+  const openQuestion = useMemo(
+    () => (leadSession ? openFactoryQuestion(blocks, pendingUserMessages.length) : null),
+    [leadSession, blocks, pendingUserMessages.length],
+  );
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const allQueuedMessages = useChatStore((s) => s.queuedMessages);
@@ -686,6 +696,7 @@ export function SideChatPane({
           onSend={followSentMessage}
           onSubmission={onSubmission}
           gridComposer={gridComposer}
+          openQuestion={openQuestion?.question ?? null}
         />
       )}
     </div>
@@ -1023,6 +1034,7 @@ function SideChatComposer({
   onSend,
   onSubmission,
   gridComposer,
+  openQuestion,
 }: {
   /** The side chat around this composer: typing there after a click comes here. */
   paneRef: RefObject<HTMLElement | null>;
@@ -1044,6 +1056,8 @@ function SideChatComposer({
   /** Told the stable id of each message sent now (not queued). */
   onSubmission?: (stableId: string) => void;
   gridComposer?: GridComposerSlots;
+  /** The Lead's open question, for the tray and outline; `null` when none is open. */
+  openQuestion: string | null;
 }) {
   const send = useChatStore((s) => s.send);
   const sendSlashCommand = useChatStore((s) => s.sendSlashCommand);
@@ -1730,6 +1744,7 @@ function SideChatComposer({
           />
         </TooltipProvider>
       )}
+      {openQuestion !== null && <FactoryQuestionTray question={openQuestion} />}
       <ChatComposer
         engine={composerEngine}
         dictating={dictation.hasInterim}
@@ -1739,7 +1754,7 @@ function SideChatComposer({
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
         keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
-        className={highlight.cardClassName}
+        className={cn(highlight.cardClassName, openQuestion !== null && COMPOSER_ACCENT_RING_CLASS)}
         input={{
           ref: bindTailTextarea,
           value: text,

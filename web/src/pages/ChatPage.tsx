@@ -54,11 +54,13 @@ import {
   ComposerSendButton,
 } from "@/components/composer/ChatComposer";
 import {
+  COMPOSER_ACCENT_RING_CLASS,
   nativeShellHarness,
   ownerOnlyShellHarness,
   useComposerHighlight,
   usePublishComposerCommands,
 } from "@/components/composer/composerHighlight";
+import { ComposerTray, FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import {
   COMPOSER_TAIL_INPUT_ID,
   composerTargetElement,
@@ -81,7 +83,9 @@ import {
 import { useDocumentTitle, useTabAppName } from "@/lib/documentTitle";
 import { useFactoryRoleTabTitle } from "@/projectHome/useFactorySessionRole";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
+import { openFactoryQuestion } from "@/lib/factoryReply";
 import { cn } from "@/lib/utils";
+import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
@@ -2591,23 +2595,15 @@ function ComposerStatusLine() {
   );
 }
 
-/**
- * Sub-agent shelf tucked behind the workspace bar's rounded top.
- * Bottom padding keeps the label above the overlap; opaque surfaces prevent
- * the pink tint from bleeding through the bar.
- */
+/** Sub-agent shelf tucked behind the workspace bar's rounded top. */
 function SubagentComposerTray({ label }: { label: string }) {
   return (
-    <div
+    <ComposerTray
       data-testid="composer-subagent-tray"
-      className="composer-subagent-surface mx-3 -mb-4 flex items-center gap-1.5 rounded-t-2xl px-4 pb-5.5 pt-1.5 text-sm text-brand-accent"
+      icon={<BotIcon className="size-3.5 shrink-0" aria-hidden="true" />}
     >
-      <BotIcon className="size-3.5 shrink-0" aria-hidden="true" />
-      {/* truncate so a long sub-agent name never wraps the tray to two rows */}
-      <span className="min-w-0 truncate">
-        Chatting with sub-agent <strong className="font-semibold">{label}</strong>
-      </span>
-    </div>
+      Chatting with sub-agent <strong className="font-semibold">{label}</strong>
+    </ComposerTray>
   );
 }
 
@@ -2953,6 +2949,14 @@ function ComposerImpl(
   // A send held while the host was offline goes out once the host is back.
   useReleaseHostHeldSends(composerSessionId);
   const { session: composerSession } = useSession(composerSessionId);
+  // The question the Lead's newest reply ends on, as a string so streaming text doesn't
+  // re-render the composer.
+  const leadSession = useIsFactoryLeadSession(composerSession);
+  const openQuestion = useChatStore((s) =>
+    leadSession
+      ? (openFactoryQuestion(s.blocks, s.pendingUserMessages.length)?.question ?? null)
+      : null,
+  );
   const mcpPanelRequested = composerSessionId !== null && value.trim() === "/mcp";
   const inheritedHostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
     composerSessionId === null ? null : getSessionHost(composerSessionId),
@@ -5420,8 +5424,12 @@ function ComposerImpl(
         {/* Sub-agent context tray — peeks above the workspace bar; reserves
             its own layout slot so the bar sits below it (see
             SubagentComposerTray). Truthy (not just non-null) so an empty
-            label never peeks a nameless tray. */}
-        {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+            label never peeks a nameless tray. One tray at a time. */}
+        {subAgentLabel ? (
+          <SubagentComposerTray label={subAgentLabel} />
+        ) : (
+          openQuestion !== null && <FactoryQuestionTray question={openQuestion} />
+        )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
           {(composerGit) =>
@@ -5493,6 +5501,7 @@ function ComposerImpl(
           COMPOSER_COLUMN_WIDTH,
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
+          openQuestion !== null && COMPOSER_ACCENT_RING_CLASS,
         )}
         data-suggestions-open={
           slashCompletion.open || mentionOpen || modelStage.open ? "true" : undefined

@@ -181,6 +181,12 @@ export interface UseComposerHighlightOptions {
   sendContext?: ShellSendContext;
 }
 
+/**
+ * The composer card's outline in the theme's highlight color: a ring, since the surface's
+ * unlayered border color outranks utilities.
+ */
+export const COMPOSER_ACCENT_RING_CLASS = "ring-1 ring-inset ring-brand-accent";
+
 export interface ComposerHighlight {
   kind: ComposerHighlightSplit["kind"] | null;
   /** Why this shell send must be refused, also shown as the hint; null when it can go out. */
@@ -261,8 +267,7 @@ export function useComposerHighlight({
       "data-slash-command": split?.kind === "command" ? "true" : undefined,
       "data-shell-command": shell ? "true" : undefined,
     },
-    // The surface's unlayered border-color outranks utilities; a ring does not.
-    cardClassName: shell ? "ring-1 ring-inset ring-brand-accent" : undefined,
+    cardClassName: shell ? COMPOSER_ACCENT_RING_CLASS : undefined,
     backdrop: mirrorActive && (
       <ComposerMirror ref={mirrorRef}>
         {renderComposerHighlight(value, split, mentionTokens)}
