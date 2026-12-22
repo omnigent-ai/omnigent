@@ -351,20 +351,55 @@ def test_admin_access_alone_does_not_fire(stores: _Stores) -> None:
     assert stores.events(task) == []
 
 
-def test_only_sessions_the_owner_holds_a_grant_on_fire(stores: _Stores) -> None:
+@pytest.mark.parametrize("factory_project", [False, True], ids=["non-project", "factory-project"])
+def test_only_sessions_the_owner_holds_a_grant_on_fire(
+    stores: _Stores, db_uri: str, factory_project: bool
+) -> None:
+    from tests._helpers.statements import recorded_statements
+
+    project_id = None
+    if factory_project:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Work", BOB)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=BOB, changes={"enabled": True}
+        )
     task = stores.task()
+    owner_task = stores.task(owner=BOB)
     bobs = stores.session(owner=BOB)
     public = stores.session(owner=BOB)
     stores.permissions.grant(RESERVED_USER_PUBLIC, public.id, LEVEL_READ)
-    shared = stores.session(owner=BOB)
+    shared = stores.session(owner=BOB, project_id=project_id, title="Project work")
     stores.permissions.grant(ALICE, shared.id, LEVEL_READ)
     child = stores.conversations.create_conversation(
-        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent"
+        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent", title="Child work"
     )
+    project_reads = []
     for conv in (bobs, public, shared, child):
-        _notify("turn.completed", conv.id, occurrence="r")
+        with recorded_statements(db_uri) as statements:
+            _notify("turn.completed", conv.id, occurrence="r")
+        project_reads.append(sum("FROM projects" in sql for sql in statements))
     # A sub-agent is read through its root session's grants.
-    assert {e["session_id"] for e in stores.events(task)} == {shared.id, child.id}
+    assert {e["session_id"] for e in stores.events(task)} == (
+        set() if factory_project else {shared.id, child.id}
+    )
+    assert {e["session_id"] for e in stores.events(owner_task)} == {
+        bobs.id,
+        public.id,
+        shared.id,
+        child.id,
+    }
+    assert project_reads == [0, 0, int(factory_project), int(factory_project)]
+    if factory_project:
+        for session in (shared, child):
+            key = f"event:omnigent:{session.id}:turn.completed:r"
+            assert '"title"' not in render_event_prompt("Review.", key, owner_user_id=ALICE)
+            assert f'"title": "{session.title}"' in render_event_prompt(
+                "Review.", key, owner_user_id=BOB
+            )
 
 
 def test_a_task_without_an_owner_hears_only_the_local_users_sessions(stores: _Stores) -> None:

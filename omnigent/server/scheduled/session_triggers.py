@@ -41,9 +41,9 @@ from pydantic import (
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
-from omnigent.entities import Conversation, ScheduledTask
+from omnigent.entities import Conversation, ResolvedAccess, ScheduledTask
 from omnigent.runtime import pending_elicitations
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.scheduled.schedule import (
     EVENT_TRIGGER_KEY_PREFIX,
     event_trigger_key,
@@ -856,21 +856,34 @@ def _effective_owner(task: ScheduledTask) -> str:
 
 
 def _holds_grant(
-    wiring: _Wiring,
+    permission_store: PermissionStore,
     user_id: str,
     session_id: str,
     cache: dict[tuple[str, str], bool] | None = None,
+    *,
+    load_root: Callable[[], Conversation | None],
 ) -> bool:
-    """Whether *user_id* has its own grant on the session: one indexed row.
+    """Whether the session's own grant counts, retaining the store's inherited access.
 
     :param cache: Answers already read while matching this one event, reused so
         several tasks of one owner read the grant once.
+    :param load_root: Reuse the loaded root, or lazily load it when rendering for a non-owner.
     """
-    assert wiring.permission_store is not None
     key = (user_id, session_id)
     if cache is not None and key in cache:
         return cache[key]
-    held = wiring.permission_store.get(user_id, session_id) is not None
+    grant = permission_store.get(user_id, session_id)
+    held = grant is not None
+    if grant is not None and grant.level != LEVEL_OWNER:
+        root = load_root()
+        if root is not None and root.project_id is not None:
+            access = permission_store.filter_session_access(
+                user_id,
+                session_id,
+                ResolvedAccess(False, grant.level, None),
+                project_id=root.project_id,
+            )
+            held = access.user_grant_level is not None
     if cache is not None:
         cache[key] = held
     return held
@@ -1305,7 +1318,11 @@ def _record_for_task(
         # Checked before the continued session is read, so an owner without access costs
         # no read of it.
         if wiring.permission_store is not None and not _holds_grant(
-            wiring, _effective_owner(task), root_id, held_grants
+            wiring.permission_store,
+            _effective_owner(task),
+            root_id,
+            held_grants,
+            load_root=lambda: root,
         ):
             return False
         # Checked on every try, so a task rebound to another session is checked again.
@@ -1551,11 +1568,14 @@ def _enrich_session_entry(
         return entry
     if permission_store is not None:
         owner = owner_user_id or RESERVED_USER_LOCAL
-        key = (owner, _access_root_id(conv))
-        grants = {} if grant_cache is None else grant_cache
-        if key not in grants:
-            grants[key] = permission_store.get(*key) is not None
-        if not grants[key]:
+        access_root_id = _access_root_id(conv)
+        if not _holds_grant(
+            permission_store,
+            owner,
+            access_root_id,
+            grant_cache,
+            load_root=lambda: _cached_conversation(conversation_store, access_root_id, conv_cache),
+        ):
             return entry
     root = None
     if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
