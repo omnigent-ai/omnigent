@@ -1,0 +1,166 @@
+"""Real question routes and stores with a controllable runner HTTP boundary."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, FastAPI
+
+from omnigent.runtime import _globals, pending_elicitations, session_stream
+from omnigent.server import child_questions, feature_flags
+from omnigent.server._elicitation_registry import reset_for_tests
+from omnigent.server.routes.sessions.routes_elicitations import register_elicitations_routes
+from omnigent.server.routes.sessions.routes_hooks import register_hooks_routes
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+
+def question_event(source: str, question: str, choices: list[str]) -> dict[str, Any]:
+    """Build caller-selected question data for lifecycle and authority scenarios."""
+    params = {
+        "mode": "form",
+        "phase": "pre_tool_use",
+        "policy_name": f"{source.replace('-', '_')}_permission",
+        "tool_name": "AskUserQuestion",
+        "message": question,
+        "ask_user_question": {
+            "questions": [
+                {"question": question, "options": [{"label": choice} for choice in choices]}
+            ]
+        },
+    }
+    if source == "codex-native":
+        params.update(phase="codex_request_user_input", codex_method="item/tool/requestUserInput")
+        params["ask_user_question"]["questions"][0]["id"] = "color"
+    return {"type": "response.elicitation_request", "elicitation_id": "question", "params": params}
+
+
+@dataclass
+class QuestionFamily:
+    store: SqlAlchemyConversationStore
+    parent_id: str
+    child_id: str
+    client: httpx.AsyncClient
+    deliveries: list[dict[str, Any]]
+    delivered: asyncio.Event
+    flags: list[bool]
+
+    async def offer(self, event: dict[str, Any], source: str) -> None:
+        session_stream.publish(self.child_id, event)
+        await child_questions.register_child_question(
+            self.child_id, event, source, self.store, None
+        )
+
+    async def answer(self, **overrides: Any) -> dict[str, Any]:
+        """Send a parent tool call through its real runner dispatch adapter."""
+        from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+        arguments = {
+            **{
+                key: self.deliveries[-1][key]
+                for key in ("conversation_id", "elicitation_id", "generation")
+            },
+            "action": "answer",
+            "content": {"Color?": "Blue"},
+            **overrides,
+        }
+        output = await _execute_session_query_tool(
+            "sys_session_answer_question",
+            json.dumps(arguments),
+            conversation_id=self.parent_id,
+            server_client=self.client,
+        )
+        return json.loads(output)
+
+
+@asynccontextmanager
+async def question_family(
+    db_uri: str, source: str, *, child_app: FastAPI | None = None
+) -> AsyncIterator[QuestionFamily]:
+    """Supply caller-selected harnesses, real routes and a recording runner peer."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_id = uuid.uuid4().hex
+    parent = store.create_conversation(
+        agent_id=agent_id, harness_override="claude-sdk", runner_id=uuid.uuid4().hex
+    )
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="worker:question",
+        parent_conversation_id=parent.id,
+        agent_id=agent_id,
+        harness_override=source,
+    )
+    app = FastAPI()
+    app.state.runner_tunnel_tokens = None
+    router = APIRouter(prefix="/v1")
+    agents = SqlAlchemyAgentStore(db_uri)
+    register_hooks_routes(router, conversation_store=store, agent_store=agents)
+    register_elicitations_routes(router, conversation_store=store, agent_store=agents)
+    app.include_router(router)
+    deliveries: list[dict[str, Any]] = []
+    delivered = asyncio.Event()
+    flags = [True]
+    saved = (
+        _globals._runner_client,
+        _globals._conversation_store,
+        feature_flags._serving_feature_flags,
+    )
+    child_client = (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=child_app), base_url="http://example.com"
+        )
+        if child_app
+        else None
+    )
+
+    async def runner_peer(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if payload.get("type") == "child_question":
+            deliveries.append(payload)
+            delivered.set()
+            return httpx.Response(200, json={"child_question": payload["generation"]})
+        if child_client is not None:
+            return await child_client.post(
+                request.url.path, json={"type": "approval", **payload["data"]}
+            )
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner_peer), base_url="http://example.com"
+    ) as runner:
+        _globals._runner_client = runner
+        _globals._conversation_store = store
+        feature_flags.serve_feature_flags(
+            lambda: feature_flags.FeatureFlags(
+                enabled_features=frozenset({feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT})
+                if flags[0]
+                else frozenset()
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://example.com",
+            headers={"X-Omnigent-Orchestration-Source": parent.id},
+        ) as client:
+            try:
+                yield QuestionFamily(
+                    store, parent.id, child.id, client, deliveries, delivered, flags
+                )
+            finally:
+                (
+                    _globals._runner_client,
+                    _globals._conversation_store,
+                    feature_flags._serving_feature_flags,
+                ) = saved
+                child_questions._handoffs.clear()
+                pending_elicitations.reset_for_tests()
+                reset_for_tests()
+                if child_client:
+                    await child_client.aclose()

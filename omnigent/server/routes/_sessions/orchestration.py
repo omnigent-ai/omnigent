@@ -611,7 +611,9 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
         ``"9f86d081..."``.
     """
     canonical = json.dumps(
-        params.model_dump(mode="json"),
+        params.model_dump(
+            mode="json", exclude={"assigned_parent", "parent_deadline", "parent_pass_up_reason"}
+        ),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -629,6 +631,7 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
     effects: _HarnessElicitationEffects | None = None,
+    question_source: str | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -727,11 +730,21 @@ async def _publish_and_wait_for_harness_elicitation(
         session_stream.publish(session_id, event_payload)
         published_request = True
         if conversation_store is not None:
-            await asyncio.to_thread(
+            ancestor_ids = await asyncio.to_thread(
                 _publish_elicitation_request_to_ancestors,
                 conversation_store,
                 session_id,
                 event_payload,
+            )
+            from omnigent.server.child_questions import register_child_question
+
+            await register_child_question(
+                session_id,
+                event_payload,
+                question_source,
+                conversation_store,
+                get_server_runner_router(),
+                ancestor_ids=ancestor_ids,
             )
         # A retry joined to this prompt keeps the wait open after this
         # request's own client leaves (see _join_parked_harness_elicitation).
@@ -3352,6 +3365,7 @@ async def _resolve_elicitation(
     conversation_store: ConversationStore | None = None,
     *,
     resolved_by: str | None = None,
+    question_claim: str | None = None,
 ) -> None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3407,6 +3421,10 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
+    from omnigent.server.child_questions import claim_question_resolution
+
+    if not claim_question_resolution(session_id, elicitation_id, question_claim, data):
+        return
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)
@@ -13068,11 +13086,21 @@ async def _relay_runner_stream_once(
                         # Only the server's ancestor mirrors may name a resolve target.
                         event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
-                        await asyncio.to_thread(
+                        ancestor_ids = await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
                             conversation_store,
                             session_id,
                             event,
+                        )
+                        from omnigent.server.child_questions import register_child_question
+
+                        await register_child_question(
+                            session_id,
+                            event,
+                            "claude-sdk",
+                            conversation_store,
+                            get_server_runner_router(),
+                            ancestor_ids=ancestor_ids,
                         )
                         continue
                     if evt_type == "response.elicitation_resolved":
@@ -13887,6 +13915,9 @@ def configure_subagent_block_notifier(
     )
 
     def _observe(conversation_id: str, event: dict[str, Any]) -> None:
+        from omnigent.server.child_questions import finish_child_question
+
+        finish_child_question(conversation_id, event)
         notifier.observe(conversation_id, event)
         session_triggers.observe_elicitation(conversation_id, event)
 

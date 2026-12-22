@@ -878,6 +878,9 @@ def register_hooks_routes(
             # (or None when absent).
             tool_name=tool_name,
             tool_input=tool_input if isinstance(tool_input, dict) else None,
+            question_source="claude-native"
+            if is_claude and tool_name == "AskUserQuestion"
+            else None,
         )
         if config_edit and result is not None and elicitation_id is not None:
             _forget_config_edit_card_deadline(session_id, elicitation_id)
@@ -1838,6 +1841,9 @@ def register_hooks_routes(
             request,
             session_id=session_id,
             params=codex_request.params,
+            question_source="codex-native"
+            if codex_request.method == "item/tool/requestUserInput"
+            else None,
             timeout_s=_sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S,
             conversation_store=conversation_store,
             elicitation_id=codex_elicitation_id(

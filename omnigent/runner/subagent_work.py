@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import enum
 import functools
+import json
 import logging
 import math
 import os
@@ -21,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from cachetools import LRUCache
 from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
@@ -32,6 +34,45 @@ from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
 from omnigent.util.json_types import JsonObject as _JsonObject
+
+_question_deliveries: LRUCache[tuple[str, str], bool] = LRUCache(maxsize=4096)
+
+
+def enqueue_child_question(parent_id: str, payload: _JsonObject) -> str | None:
+    """Queue a bounded, nonterminal question once per delivery generation."""
+    inbox = _session_inboxes_ref.get(parent_id)
+    generation = payload.get("generation")
+    deadline = payload.get("parent_deadline")
+    if (
+        inbox is None
+        or not isinstance(generation, str)
+        or not generation
+        or not isinstance(deadline, (int, float))
+        or not math.isfinite(deadline)
+        or deadline <= time.time()
+        or not all(
+            isinstance(payload.get(key), str) and payload[key]
+            for key in ("conversation_id", "elicitation_id")
+        )
+        or not isinstance(payload.get("questions"), list)
+        or not payload["questions"]
+        or len(json.dumps(payload).encode("utf-8")) > 20000
+    ):
+        return None
+    key = (parent_id, generation)
+    if key in _question_deliveries:
+        return "duplicate"
+    bounded_put(
+        inbox,
+        dict(payload),
+        cap=INBOX_CAP,
+        what="child question inbox",
+        session_id=parent_id,
+        on_evict=release_evicted_subagent_completion,
+    )
+    _question_deliveries[key] = True
+    return "queued"
+
 
 if TYPE_CHECKING:
     from omnigent.runner.native.interrupt import MarkSubagentTerminalAndWake

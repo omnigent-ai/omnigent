@@ -10073,3 +10073,43 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
         assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
     finally:
         await executor.close()
+
+
+async def test_parent_answer_reaches_sdk_question_hook(db_uri: str) -> None:
+    from omnigent.harness_plugins import harness_capabilities
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from tests._helpers.child_questions import question_family
+
+    executor = ClaudeSDKExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    child_app = adapter.build()
+    assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
+    async with question_family(db_uri, "claude-sdk", child_app=child_app) as family:
+        child_app.state.conversation_id = family.child_id
+        queue = asyncio.Queue()
+        turn = TurnContext("response", queue, asyncio.Event(), family.child_id)
+        adapter._current_ctx = turn
+        adapter._in_flight[turn.response_id] = turn
+        executor._ask_question_handler = adapter._stable_ask_question_handler
+        options = SimpleNamespace(hooks=None)
+        hooks = TestAskUserQuestionHook()
+        executor._install_ask_user_question_hook(hooks._fake_sdk(), options)
+        callback = hooks._aq_matcher(options).hooks[0]
+        request = asyncio.create_task(
+            callback(
+                {"tool_input": {"questions": [{"question": "Color?", "options": ["Blue"]}]}},
+                None,
+                {},
+            )
+        )
+        try:
+            event = await asyncio.wait_for(queue.get(), 3)
+            await family.offer(event.model_dump(), "claude-sdk")
+            assert await family.answer() == {"status": "answered"}
+            result = await asyncio.wait_for(request, 3)
+            assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {"Color?": "Blue"}
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)

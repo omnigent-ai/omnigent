@@ -2263,7 +2263,7 @@ def _publish_elicitation_request_to_ancestors(
     conv_store: ConversationStore,
     session_id: str,
     event: dict[str, Any],
-) -> None:
+) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
 
@@ -2272,6 +2272,7 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
+    :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
     ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
@@ -2279,7 +2280,7 @@ def _publish_elicitation_request_to_ancestors(
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
     if not ancestor_ids:
-        return
+        return []
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
         if isinstance(elicitation_id, str) and elicitation_id:
@@ -2287,13 +2288,14 @@ def _publish_elicitation_request_to_ancestors(
             # resolution may have landed while this mirror waited for a thread.
             current = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
             if current is None:
-                return
+                return []
             event = current[1]
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
             if ancestor_id in roots:
                 pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
+    return ancestor_ids
 
 
 def _publish_elicitation_resolved_to_ancestors(

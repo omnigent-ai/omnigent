@@ -149,6 +149,43 @@ def register_elicitations_routes(
         )
         return {"queued": False}
 
+    @router.post("/sessions/{session_id}/child-question-answer", include_in_schema=False)
+    async def answer_child_question_route(
+        request: Request, session_id: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.child_questions import (
+            answer_child_question,
+            child_questions_enabled,
+            disable_child_question,
+        )
+        from omnigent.server.routes._agent_origin import require_agent_origin
+
+        if not child_questions_enabled():
+            return disable_child_question(body)
+        user_id = _get_user_id(request, auth_provider)
+        if auth_provider is not None and user_id is None:
+            raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
+        caller = await asyncio.to_thread(
+            require_agent_origin,
+            request,
+            action="Child question answers",
+            owner=user_id or RESERVED_USER_LOCAL,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            required=True,
+        )
+        if caller is None or caller != session_id:
+            raise OmnigentError("The caller must be the parent session.", code=ErrorCode.FORBIDDEN)
+        child_id = body.get("conversation_id")
+        if isinstance(child_id, str):
+            await _require_access_and_level(
+                user_id, child_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+            )
+        return await answer_child_question(caller, body, conversation_store, runner_router)
+
     @router.get(
         "/sessions/{session_id}/elicitations/{elicitation_id}",
         # Internal elicitation flow — hidden from the public API reference.

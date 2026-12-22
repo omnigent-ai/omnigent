@@ -2138,6 +2138,7 @@ def create_runner_app(
     _sign_in_watchers: dict[str, asyncio.Task[None]] = {}
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]] = {}
     _subagent_wake_pending: set[str] = set()
+    _latest_child_questions: dict[str, dict[str, Any]] = {}
     _last_rewake_notice: dict[str, str] = {}
     # Parents whose wake POST exhausted its bounded retries while their inbox
     # still held a sub-agent result (typically: the server was down when the
@@ -5175,6 +5176,7 @@ def create_runner_app(
         _subagent_recovery_done.discard(session_id)
         _subagent_recovery_locks.pop(session_id, None)
         _subagent_wake_pending.discard(session_id)
+        _latest_child_questions.pop(session_id, None)
         _stranded_wake_parents.discard(session_id)
         _wake_not_run_actors.pop(session_id, None)
         _stranded_wake_kinds.pop(session_id, None)
@@ -6618,6 +6620,24 @@ def create_runner_app(
         _wake_task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(_wake_task)
 
+    def _schedule_question_wake(
+        parent_id: str, question: dict[str, Any], *, is_rewake: bool = False
+    ) -> None:
+        if question["parent_deadline"] <= time.time():
+            return
+        _schedule_inbox_wake(
+            parent_id,
+            lambda _pending: (
+                f"[System: child {question['conversation_id']} asks a question. "
+                "Read sys_read_inbox, then use sys_session_answer_question to answer "
+                "or pass_up to the human before parent_deadline.]"
+            ),
+            source_id=question["conversation_id"],
+            trigger_id=f"child_question:{question['generation']}",
+            created_by=None,
+            is_rewake=is_rewake,
+        )
+
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
@@ -6663,7 +6683,16 @@ def create_runner_app(
         items = [inbox.get_nowait() for _ in range(inbox.qsize())]
         for item in items:
             inbox.put_nowait(item)
-        return {handle_id for item in items if isinstance(handle_id := item.get("handle_id"), str)}
+        return {
+            handle_id
+            for item in items
+            if isinstance(
+                handle_id := item.get("generation")
+                if item.get("type") == "child_question"
+                else item.get("handle_id"),
+                str,
+            )
+        }
 
     def _parent_has_running_children(session_id: str) -> bool:
         return any(
@@ -6675,6 +6704,15 @@ def create_runner_app(
     def _schedule_latest_inbox_wake(session_id: str, *, is_rewake: bool = False) -> None:
         # Only a completion still waiting in the inbox is worth announcing.
         unread = _unread_inbox_handle_ids(session_id)
+        question = _latest_child_questions.get(session_id)
+        if (
+            question is not None
+            and question["generation"] in unread
+            and question["parent_deadline"] > time.time()
+        ):
+            _schedule_question_wake(session_id, question, is_rewake=is_rewake)
+            return
+        _latest_child_questions.pop(session_id, None)
         latest_async = _latest_async_results.get(session_id)
         if latest_async is not None and latest_async[1] not in unread:
             _latest_async_results.pop(session_id, None)
@@ -9398,6 +9436,24 @@ def create_runner_app(
             body.get("model_override") if isinstance(body, dict) else None,
             extra={"session_id": conversation_id},
         )
+        if body_type == "child_question":
+            from omnigent.harness_plugins import harness_capabilities
+            from omnigent.runner.subagent_work import enqueue_child_question
+
+            harness = _session_harness_name(conversation_id)
+            if harness is None:
+                return Response(status_code=204)
+            capabilities = harness_capabilities().get(harness)
+            if capabilities is None or not capabilities.parent_answerable_questions:
+                return Response(status_code=204)
+            delivery = enqueue_child_question(conversation_id, body)
+            if delivery is None:
+                return Response(status_code=409)
+            if delivery == "queued":
+                _latest_child_questions[conversation_id] = body
+                _schedule_question_wake(conversation_id, body)
+            return JSONResponse({"child_question": body["generation"]})
+
         if body_type == "codex_side_chat_resume":
             from websockets.exceptions import WebSocketException
 

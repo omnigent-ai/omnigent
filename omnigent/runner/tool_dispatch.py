@@ -404,6 +404,7 @@ _SESSION_QUERY_TOOLS = frozenset(
         "sys_session_close",
         "sys_session_get_info",
         "sys_session_share",
+        "sys_session_answer_question",
     }
 )
 
@@ -745,6 +746,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
     )
     from omnigent.tools.builtins.list_comments import ListCommentsTool
     from omnigent.tools.builtins.spawn import (
+        SysSessionAnswerQuestionTool,
         SysSessionGetHistoryTool,
         SysSessionGetInfoTool,
         SysSessionListTool,
@@ -792,6 +794,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             UpdateCommentTool,
             SysSessionListTool,
             SysSessionGetHistoryTool,
+            SysSessionAnswerQuestionTool,
             SysSessionGetInfoTool,
             SysSessionCompactTool,
             SysSessionRenameTool,
@@ -7034,6 +7037,20 @@ async def _execute_session_query_tool(
         )
     if tool_name == "sys_session_get_history":
         return await _session_get_history_via_rest(args, server_client)
+    if tool_name == "sys_session_answer_question":
+        try:
+            response = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    f"/v1/sessions/{conversation_id}/child-question-answer",
+                    json=args,
+                    headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+                    timeout=30.0,
+                )
+            )
+            response.raise_for_status()
+            return json.dumps(response.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            return json.dumps({"error": f"Child question answer failed: {exc}"})
     if tool_name == "sys_session_get_info":
         return await _session_get_info_via_rest(args, conversation_id, server_client)
     if tool_name == "sys_session_share":
@@ -11412,6 +11429,11 @@ async def _drain_inbox(
                     extra={"session_id": conversation_id},
                 )
                 items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
+            continue
+        if payload.get("type") == "child_question":
+            deadline = payload.get("parent_deadline")
+            if isinstance(deadline, (int, float)) and deadline > time.time():
+                items.append(json.dumps(payload))
             continue
         evaluation = await _evaluate_subagent_inbox_output(
             payload,

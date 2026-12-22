@@ -14,6 +14,7 @@ task row, so the fixture only needs a parent conversation and a child.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
@@ -43,6 +44,91 @@ from omnigent.tools.builtins.spawn import (
     SysSessionSendTool,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.child_questions import question_event, question_family
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "direct",
+        "sibling",
+        "grandchild",
+        "mirror",
+        "stale",
+        "expired",
+        "permission",
+        "generation",
+        "content",
+        "reused",
+    ],
+)
+async def test_answer_question_authority(db_uri: str, scenario: str) -> None:
+    from omnigent.server.child_questions import _handoffs
+    from omnigent.tools.builtins.spawn import SysSessionAnswerQuestionTool
+
+    async with question_family(db_uri, "claude-native") as family:
+        caller_id = family.parent_id
+        if scenario == "sibling":
+            caller_id = family.store.create_conversation(
+                kind="sub_agent", parent_conversation_id=family.parent_id, title="worker:sibling"
+            ).id
+        if scenario == "grandchild":
+            family.child_id = family.store.create_conversation(
+                kind="sub_agent",
+                parent_conversation_id=family.child_id,
+                title="worker:grandchild",
+                agent_id=family.store.get_conversation(family.child_id).agent_id,
+                harness_override="claude-native",
+            ).id
+        event = question_event("claude-native", "Color?", ["Blue"])
+        if scenario == "permission":
+            event["params"]["tool_name"] = "Bash"
+        await family.offer(event, "claude-native")
+        generation = family.deliveries[-1]["generation"] if family.deliveries else "missing"
+        if scenario == "reused":
+            assert await family.answer() == {"status": "answered"}
+            await family.offer(event, "claude-native")
+            assert family.deliveries[-1]["generation"] != generation
+        if scenario == "expired":
+            _handoffs[(family.child_id, "question")].deadline = time.time() - 1
+        if scenario == "mirror":
+            event["params"]["target_session_id"] = family.parent_id
+            pending_elicitations.record_publish(family.child_id, event)
+        if scenario == "stale":
+            pending_elicitations.resolve(family.child_id, "question")
+        result = json.loads(
+            await SysSessionAnswerQuestionTool().dispatch_async(
+                parent_task_id="task",
+                parent_conversation_id=caller_id,
+                agent_id="agent",
+                agent_name="parent",
+                workspace_path=None,
+                arguments=json.dumps(
+                    {
+                        "conversation_id": family.child_id,
+                        "elicitation_id": "question",
+                        "generation": "old" if scenario == "generation" else generation,
+                        "action": "answer",
+                        "content": {"Wrong key" if scenario == "content" else "Color?": "Blue"},
+                    }
+                ),
+            )
+        )
+        if scenario == "direct":
+            assert result == {"status": "answered"}
+            assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        else:
+            expected_error = (
+                "not_direct_child"
+                if scenario in ("sibling", "grandchild")
+                else "expired"
+                if scenario == "expired"
+                else "invalid_content"
+                if scenario == "content"
+                else "stale"
+            )
+            assert result == {"error": expected_error}
 
 
 @dataclass

@@ -1300,3 +1300,131 @@ def test_child_label_falls_back_to_id_for_titleless_session() -> None:
     """
     conv = _make_conv(id="fd996830e1375c7af31f7164fdab4de0", title="")
     assert _child_label(conv) == "fd996830e1375c7af31f7164fdab4de0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ["answer", "pass_up", "expired", "disabled", "human", "unanswered"]
+)
+async def test_child_question_handoff_first_transition_wins(db_uri: str, outcome: str) -> None:
+    import time
+
+    from omnigent.server.child_questions import _handoffs, finish_child_question
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+
+    async with question_family(db_uri, "claude-native") as family:
+        event = question_event("claude-native", "Color?", ["Blue"])
+        await family.offer(event, "claude-native")
+        handoff = _handoffs[(family.child_id, "question")]
+        await family.offer(event, "claude-native")
+        assert len(family.deliveries) == 1
+        assert family.deliveries[-1]["parent_deadline"] == handoff.deadline
+        verdict = {
+            "elicitation_id": "question",
+            "action": "accept",
+            "content": {"Color?": "Green"},
+        }
+        if outcome == "expired":
+            handoff.deadline = time.time() - 1
+        if outcome == "disabled":
+            family.flags[0] = False
+        if outcome == "unanswered":
+            finish_child_question(
+                family.child_id,
+                {
+                    "type": "response.elicitation_resolved",
+                    "elicitation_id": "question",
+                    "reason": "unanswered",
+                },
+            )
+            await family.offer(event, "claude-native")
+        if outcome == "human":
+            await _resolve_elicitation(family.child_id, verdict, None, family.store)
+        result = await family.answer(
+            action="pass_up" if outcome == "pass_up" else "answer",
+            reason="Need the user's preference",
+        )
+        assert result == (
+            {"status": "answered"}
+            if outcome == "answer"
+            else {"status": "passed_up"}
+            if outcome == "pass_up"
+            else {"error": "stale" if outcome in ("human", "unanswered") else outcome}
+        )
+        if outcome not in ("answer", "human"):
+            pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+            assert pending is not None and "assigned_parent" not in pending[1]["params"]
+            if outcome == "pass_up":
+                assert (
+                    pending[1]["params"]["parent_pass_up_reason"] == "Need the user's preference"
+                )
+            family.flags[0] = True
+            await _resolve_elicitation(family.child_id, verdict, None, family.store)
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        assert await family.answer() == {"error": "stale"}
+
+
+@pytest.mark.asyncio
+async def test_child_question_flag_off_adds_no_work(db_uri: str) -> None:
+    from omnigent.server.child_questions import register_child_question
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.statements import recorded_statements
+
+    assert not resolve_feature_flags({}).enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+    assert resolve_feature_flags({"OMNIGENT_FEATURES": "child_questions_to_parent"}).enabled(
+        Feature.CHILD_QUESTIONS_TO_PARENT
+    )
+    async with question_family(db_uri, "codex-native") as family:
+        family.flags[0] = False
+        event = question_event("codex-native", "Color?", ["Blue"])
+        tasks = asyncio.all_tasks()
+        with recorded_statements(db_uri) as statements:
+            await register_child_question(
+                family.child_id, event, "codex-native", family.store, None
+            )
+        assert statements == []
+        assert family.deliveries == []
+        assert asyncio.all_tasks() == tasks
+
+
+@pytest.mark.parametrize(
+    "source,overrides",
+    [
+        ("claude-sdk", {"tool_name": "ExitPlanMode"}),
+        ("codex-native", {"_meta": {"codex_approval_kind": "mcp_tool_call"}}),
+        ("codex-native", {"phase": "codex_mcp_elicitation"}),
+        ("claude-native", {"mode": "url"}),
+        ("codex-native", {"target_session_id": "ancestor"}),
+        ("unknown", {}),
+    ],
+)
+def test_only_trusted_question_ingress_is_parent_answerable(
+    source: str, overrides: dict[str, Any]
+) -> None:
+    from omnigent.server.child_questions import _question_schema
+    from tests._helpers.child_questions import question_event
+
+    params = question_event(source, "Color?", ["Blue"])["params"]
+    params.update(overrides)
+    assert _question_schema(params, source) is None
+
+
+def test_parent_assignment_preserves_repark_fingerprint() -> None:
+    from omnigent.server.routes._sessions.orchestration import (
+        _harness_elicitation_request_fingerprint,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    original = ElicitationRequestParams(message="Color?")
+    assigned = original.model_copy(
+        update={
+            "assigned_parent": "parent",
+            "parent_deadline": 60.0,
+            "parent_pass_up_reason": "Need a preference",
+        }
+    )
+    assert _harness_elicitation_request_fingerprint(
+        original
+    ) == _harness_elicitation_request_fingerprint(assigned)

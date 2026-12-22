@@ -38,6 +38,7 @@ class Feature(StrEnum):
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
+    CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
@@ -160,6 +161,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="runner",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CHILD_QUESTIONS_TO_PARENT,
+        description="Offer informational child questions to their parent agent for 60 seconds",
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

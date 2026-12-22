@@ -42,6 +42,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysSessionAnswerQuestionTool,
     SysSessionCloseTool,
     SysSessionCompactTool,
     SysSessionCreateTool,
@@ -543,6 +544,7 @@ class ToolManager:
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
+        self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
         self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
 
         # Session sharing: opt-in via the dedicated

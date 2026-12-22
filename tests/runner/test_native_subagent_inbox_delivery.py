@@ -1314,3 +1314,69 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
     ]
 
     assert subagent_work.latest_wake_eligible_subagent_work(entries) is None
+
+
+@pytest.mark.asyncio
+async def test_child_question_queues_and_wakes_without_completing_child(
+    _clean_subagent_registry: None,
+) -> None:
+    import time
+    import uuid
+
+    from omnigent.runner.tool_dispatch import _drain_inbox
+
+    posted = asyncio.Event()
+    notices = []
+
+    class QuestionServer(_SnapshotServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                notices.append(kwargs["json"])
+                posted.set()
+            return await super().post(url, **kwargs)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="parent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+        )
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+        spec_resolver=resolver,
+        server_client=QuestionServer(
+            _child_snapshot(sub_agent_name="worker", parent_session_id=PARENT_SESSION_ID)
+        ),
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions", json={"session_id": PARENT_SESSION_ID, "agent_id": "parent"}
+        )
+        assert response.status_code == 201
+        entry = subagent_work.register_subagent_work(
+            parent_session_id=PARENT_SESSION_ID,
+            child_session_id=CHILD_SESSION_ID,
+            agent="worker",
+            title="question",
+        )
+        subagent_work.mark_subagent_work_started(CHILD_SESSION_ID)
+        payload = {
+            "type": "child_question",
+            "generation": uuid.uuid4().hex,
+            "conversation_id": CHILD_SESSION_ID,
+            "elicitation_id": "question",
+            "parent_deadline": time.time() + 60,
+            "questions": [{"question": "Color?", "options": [{"label": "Blue"}]}],
+        }
+        for _ in range(2):
+            response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=payload)
+            assert response.status_code == 200
+            assert response.json() == {"child_question": payload["generation"]}
+        await asyncio.wait_for(posted.wait(), 3)
+        assert len(notices) == 1
+        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+        assert inbox.qsize() == 1
+        assert "Blue" in await _drain_inbox(inbox)
+        assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
+        assert entry.status == "running" and not entry.delivered
