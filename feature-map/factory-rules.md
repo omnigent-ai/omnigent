@@ -78,6 +78,9 @@ Only project owners can edit **Approvals**.
   kinds and their instructions are preserved. Previously paused approvals stay paused
   until the owner explicitly chooses **Save and activate**.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
+  Conditions follow current ticket labels. A filter never changes who can edit
+  a label. If edits make a rule stop matching, its decision stays recorded and
+  applies again when the ticket matches, unless the decision is withdrawn or reset.
   With built-in sharing, owners select **Approvers** by role or named Editor or Manager.
   Remove a selection with its ×. Any selected
   person can sign. Commit rules require the full reviewed SHA. The signer or owner

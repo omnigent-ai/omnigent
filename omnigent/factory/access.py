@@ -133,13 +133,7 @@ def agent_caller(
             )
     principal = credential_owner or factory.owner_of_session(source)
     if principal is None:
-        # Transactional approval checks already loaded the source for this attempt.
-        eligible = (
-            factory.eligible_project_session(project, source)
-            if session is not None
-            else factory.project_session(project, source_session_id)
-        )
-        if eligible is None:
+        if factory.project_session(project, source_session_id) is None:
             raise not_found()
         principal = project.user_id
     level = factory.project_level(project, principal, session=session)

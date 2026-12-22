@@ -649,7 +649,6 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     from omnigent.factory.stages import default_stages
     from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
     from omnigent.stores.project_store.access import DefaultProjectAccessProvider
-    from tests._helpers.statements import recorded_statements
 
     factory, project = board
     owner = _caller(board, OWNER)
@@ -776,28 +775,32 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
     assert not any(row["recorded"] for row in view(EDITOR)["approvals"])
 
-    # A caller loaded before a policy edit must still respect the new filters.
+    # Label filters determine applicability without changing ordinary edit permissions.
     editor = _caller(board, EDITOR)
     risk["when"] = [
         {"labels": [{"key": "priority", "value": "high"}, {"key": "draft", "exclude": True}]}
     ]
     risk["required"] = True
+    risk["approvers"] = {"members": [MANAGER]}
     save()
-    with pytest.raises(OmnigentError, match="Approval filters changed"):
-        tickets.update_ticket(factory, editor, ticket, add_labels=[{"key": "draft"}])
-    editor = _caller(board, EDITOR)
+
+    def release_approval() -> dict:
+        return next(row for row in view(EDITOR)["approvals"] if row["key"] == "risk-ok")
+
+    high = {"key": "priority", "value": "high"}
+    tickets.update_ticket(factory, editor, ticket, add_labels=[high])
+    assert release_approval()["action"] is None
     tickets.update_ticket(
-        factory, editor, ticket, add_labels=[{"key": "priority", "value": "high"}]
+        factory, editor, ticket, add_labels=[{"key": "priority", "value": "low"}]
     )
-    for label in ({"key": "priority", "value": "low"}, {"key": "draft"}):
-        with pytest.raises(OmnigentError, match="remove an approval requirement"):
-            tickets.update_ticket(factory, editor, ticket, add_labels=[label])
-    reviewer = identities.create_identity(factory, _caller(board, OWNER), name="Reviewer")["id"]
-    identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
-    source = _working_as(db_uri, project, reviewer)
-    agent = _caller(board, MANAGER, source)
-    with recorded_statements(db_uri) as statements:
-        tickets.update_ticket(factory, agent, ticket, remove_labels=["priority"])
-    # One coordination check before the write and one fresh read under the project lock.
-    assert sum(" from conversations " in " ".join(sql.lower().split()) for sql in statements) == 2
-    assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["approvals"])
+    assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["pending"])
+    tickets.update_ticket(factory, editor, ticket, add_labels=[high])
+    assert any(row["key"] == "risk-ok" for row in view(EDITOR)["pending"])
+    assert decide(MANAGER, "risk-ok")["approvals"][0]["recorded"]
+    tickets.update_ticket(factory, editor, ticket, add_labels=[{"key": "draft"}])
+    assert not release_approval()["applies"]
+    tickets.update_ticket(factory, editor, ticket, remove_labels=["draft"])
+    restored = release_approval()
+    assert restored["applies"] and restored["approved_by"] == MANAGER
+    tickets.update_ticket(factory, editor, ticket, remove_labels=["priority"])
+    assert not release_approval()["applies"]

@@ -41,7 +41,7 @@ from omnigent.db.envelope import (
     get_envelope_cipher,
 )
 from omnigent.db.envelope_rows import record_unreadable_row
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import redaction
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
@@ -87,9 +87,7 @@ from omnigent.factory.signoffs import (
     NEEDS_HUMAN_LABEL,
     RISK_LABEL,
     SIGN_OFFS,
-    applies,
     given_sign_offs,
-    label_values,
     pending_sign_offs,
 )
 from omnigent.factory.stages import (
@@ -131,7 +129,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.factory.work_rules import WorkRules, project_work_rules
+from omnigent.factory.work_rules import project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -699,8 +697,6 @@ def _reads(
     removed: Collection[str] = (),
     *,
     session: Session | None = None,
-    check_reviewer: bool = False,
-    conversation: Conversation | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
     members: Mapping[str, int] = {}
@@ -709,15 +705,12 @@ def _reads(
         members = factory.project_members(caller.project, limit=ASK_MEMBERS_MAX)
         role_names = tuple(project_roles(factory.identities, caller.project).names.values())
     acting_as = None
-    if (
-        keys & {APPROVED_LABEL, RISK_LABEL, KIND_LABEL} or check_reviewer
-    ) and caller.source_session_id is not None:
+    if keys & {APPROVED_LABEL, RISK_LABEL, KIND_LABEL} and caller.source_session_id is not None:
         acting_as = factory.session_identity(
             caller.source_session_id,
             caller.project.id,
             session=session,
-            lock=session is not None and (APPROVED_LABEL in keys or check_reviewer),
-            conversation=conversation,
+            lock=session is not None and APPROVED_LABEL in keys,
         )
     if acting_as is None:
         return _Reads(members, role_names)
@@ -743,19 +736,13 @@ def _approval_context(
     session: Session,
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
-    *,
-    check_reviewer: bool = False,
 ) -> tuple[FactoryCaller, _Reads]:
     """Recheck approval authority under the project's lock, retaining the turn cap."""
     if not factory.project_active(project):
         raise _ticket_not_found()
-    conversation = None
     if caller.source_session_id is not None:
-        from omnigent.factory.access import agent_caller, not_found
+        from omnigent.factory.access import agent_caller
 
-        conversation = factory.session_conversation(caller.source_session_id)
-        if conversation is None:
-            raise not_found()
         current = agent_caller(
             factory,
             project,
@@ -763,7 +750,6 @@ def _approval_context(
             caller.user_id,
             caller.level_cap,
             session=session,
-            conversation=conversation,
         )
     else:
         level = factory.project_level(project, caller.user_id, session=session) or 0
@@ -771,15 +757,7 @@ def _approval_context(
             level = min(level, caller.level_cap)
         current = replace(caller, project=project, level=level)
     require_level(current, LEVEL_EDIT)
-    return current, _reads(
-        factory,
-        current,
-        labels,
-        removed,
-        session=session,
-        check_reviewer=check_reviewer,
-        conversation=conversation,
-    )
+    return current, _reads(factory, current, labels, removed, session=session)
 
 
 @dataclass(frozen=True)
@@ -1121,42 +1099,17 @@ def update_ticket(
     requested = (new_title, new_description, stage_id, related, posted)
     if all(value is None for value in requested) and not (added or removed or linked):
         return get_ticket(factory, caller, ticket_key)
+    reads = _reads(factory, caller, added, removed)
+    current, current_reads = caller, reads
     approving = any(label["key"] in SIGN_OFFS for label in added)
-    changed_keys = removed | {label["key"] for label in added}
-
-    def filtered_rules(project: Project) -> WorkRules | None:
-        rules = project_work_rules(factory_settings(project.config))
-        if isinstance(rules, WorkRules) and any(
-            label.key in changed_keys
-            for rule in rules.approvals
-            if rule.enabled and rule.required
-            for condition in rule.when
-            for label in condition.labels or ()
-        ):
-            return rules
-        return None
-
-    # Lock project first only for protected edits. A stale caller cannot upgrade
-    # locks after acquiring the ticket, so retry if a new filter covers this edit.
-    protected = approving or (bool(changed_keys) and filtered_rules(caller.project) is not None)
-    current = caller
-    current_reads = _Reads() if protected else _reads(factory, caller, added, removed)
-    policy: WorkRules | None = None
-
-    def check_label_policy(project: Project) -> None:
-        if filtered_rules(project) is not None:
-            raise OmnigentError(
-                "Approval filters changed. Reload the ticket.", code=ErrorCode.CONFLICT
-            )
 
     def check_project(session: Session, project: Project) -> None:
-        nonlocal current, current_reads, policy
-        policy = filtered_rules(project)
+        nonlocal current, current_reads
         current, current_reads = _approval_context(
-            factory, caller, project, session, added, removed, check_reviewer=policy is not None
+            factory, caller, project, session, added, removed
         )
 
-    explicit = NEEDS_HUMAN_LABEL in changed_keys
+    explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
     ask_field = next(
         (
             f"label:{index}"
@@ -1185,29 +1138,6 @@ def update_ticket(
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )
-        if policy and not (
-            current.level >= LEVEL_MANAGE
-            and (
-                current.source_session_id is None
-                or (current_reads.from_reviewer and current.level_cap is None)
-            )
-        ):
-            before = label_values(ticket.labels)
-            after = label_values(settled.labels)
-            for rule in policy.approvals:
-                if (
-                    rule.required
-                    and any(item.labels for item in rule.when)
-                    and applies(policy, rule, before, ticket.requested_by, current.project.user_id)
-                    and not applies(
-                        policy, rule, after, ticket.requested_by, current.project.user_id
-                    )
-                ):
-                    raise OmnigentError(
-                        "Only the project owner, a Manager or the reviewer can "
-                        "remove an approval requirement",
-                        code=ErrorCode.FORBIDDEN,
-                    )
         comment_payload = _marked(posted, settled, audience, caller)
         labels = settled.labels if settled.labels != ticket.labels else None
         # A refreshed ask can be the only write when sanitized labels are unchanged.
@@ -1257,9 +1187,8 @@ def update_ticket(
             ticket_key,
             actor=caller.actor,
             edit=edit,
-            lock_project=stage_id is not None or final or protected,
-            check_label_policy=check_label_policy if changed_keys and not protected else None,
-            check_project=check_project if protected else None,
+            lock_project=stage_id is not None or final or approving,
+            check_project=check_project if approving else None,
             latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
     if written is None:

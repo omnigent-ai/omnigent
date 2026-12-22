@@ -1942,7 +1942,6 @@ class FactoryRuntime:
         *,
         session: Session | None = None,
         lock: bool = False,
-        conversation: Conversation | None = None,
     ) -> str | None:
         """The identity *session_id* works as in project *project_id*, or ``None``.
 
@@ -1951,13 +1950,8 @@ class FactoryRuntime:
         """
         if self._sessions is None:
             return None
-        if conversation is None:
-            conversation = self.session_conversation(session_id)
-        if (
-            conversation is None
-            or conversation.id != session_id
-            or parse_id(conversation.project_id) != parse_id(project_id)
-        ):
+        conversation = self.session_conversation(session_id)
+        if conversation is None or parse_id(conversation.project_id) != parse_id(project_id):
             return None
         identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
         if (
