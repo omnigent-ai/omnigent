@@ -124,6 +124,8 @@ _TURN_UNREADABLE_TIMEOUT_S = 60.0
 _TURN_COMPLETION_TIMEOUT_S = 3000.0
 # The idle watchdog would replay a turn that emitted nothing, re-typing it into agy.
 _IDLE_WATCHDOG_MARGIN_S = 60.0
+# A short watchdog keeps this share of itself as its margin, leaving the turn a window.
+_IDLE_WATCHDOG_MARGIN_FRACTION = 0.25
 
 
 @dataclass(frozen=True)
@@ -143,14 +145,19 @@ def _turn_wait_budget_s() -> float:
     """
     Return how long a turn may wait for agy, staying under the harness idle watchdog.
 
-    :returns: Seconds, e.g. ``3000.0`` under the default one-hour watchdog.
+    The margin is :data:`_IDLE_WATCHDOG_MARGIN_S`, or a quarter of a watchdog
+    shorter than four margins, so a short watchdog still leaves a turn time to finish.
+
+    :returns: Seconds, e.g. ``3000.0`` under the default one-hour watchdog, or
+        ``22.5`` under a 30-second one.
     """
     from omnigent.runtime.harnesses import _scaffold
 
     watchdog_s = _scaffold._TURN_IDLE_TIMEOUT_S
     if watchdog_s <= 0:
         return _TURN_COMPLETION_TIMEOUT_S
-    return max(0.0, min(_TURN_COMPLETION_TIMEOUT_S, watchdog_s - _IDLE_WATCHDOG_MARGIN_S))
+    margin_s = min(_IDLE_WATCHDOG_MARGIN_S, watchdog_s * _IDLE_WATCHDOG_MARGIN_FRACTION)
+    return min(_TURN_COMPLETION_TIMEOUT_S, watchdog_s - margin_s)
 
 
 class AntigravityNativeExecutor(Executor):
@@ -174,6 +181,10 @@ class AntigravityNativeExecutor(Executor):
         self._send_lock = asyncio.Lock()
         # Conversation id used to discover the agy connect-RPC port.
         self._status_target: tuple[str, int] | None = None
+        # How many deliveries began, and when the latest began typing, so a turn's
+        # wait can tell that a steer followed the input it is waiting on.
+        self._deliveries = 0
+        self._last_delivery_typed_at: datetime | None = None
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` — assistant output is emitted by the RPC read driver."""
@@ -338,7 +349,9 @@ class AntigravityNativeExecutor(Executor):
         completion is retained; an exit while the cascade is still running fails.
         A turn still running when the wait budget ends is unconfirmed and fails.
         A permission prompt keeps the cascade running, and a steer being typed holds
-        the turn open.
+        the turn open. While the status cannot be read, the reader's completion
+        record confirms the turn only for its own input: not while a steer is being
+        typed, and once a steer was typed, only for input at or after that steer.
 
         One of agy's own commands, such as ``/clear``, never starts a turn. It is done
         after :data:`_NO_TURN_QUIET_READS` reads that show no turn, both in agy's
@@ -351,6 +364,7 @@ class AntigravityNativeExecutor(Executor):
         :returns: ``None`` once agy finished the turn, or why the wait gave up.
         """
         began = time.monotonic()
+        deliveries = self._deliveries
         budget_s = _turn_wait_budget_s()
         last_read = began
         started = False
@@ -362,13 +376,21 @@ class AntigravityNativeExecutor(Executor):
             now = time.monotonic()
             if status is None:
                 completed_turn = await asyncio.to_thread(read_completed_agy_turn, self._bridge_dir)
-                if completed_turn is not None:
+                # Checked after the read, so a steer that began meanwhile still counts.
+                steered_at = (
+                    self._last_delivery_typed_at if self._deliveries != deliveries else None
+                )
+                if completed_turn is not None and not self._send_lock.locked():
                     completed_input_at = _parse_activity_timestamp(completed_turn[1])
-                    matches_expected_input = (
-                        completed_input_at == expected_input_at
-                        if expected_input_at is not None
-                        else completed_input_at is not None and completed_input_at >= typed_at
-                    )
+                    if completed_input_at is None:
+                        matches_expected_input = False
+                    elif steered_at is not None:
+                        # The steer's own turn, or a later one, closed; not the input before it.
+                        matches_expected_input = completed_input_at >= steered_at
+                    elif expected_input_at is not None:
+                        matches_expected_input = completed_input_at == expected_input_at
+                    else:
+                        matches_expected_input = completed_input_at >= typed_at
                     if matches_expected_input:
                         return None
                 if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
@@ -487,6 +509,8 @@ class AntigravityNativeExecutor(Executor):
             when nothing was submitted, so the server settles the message now.
         """
         async with self._send_lock:
+            self._deliveries += 1
+            self._last_delivery_typed_at = datetime.now(UTC)
             # The runner seeds bridge state before launching the terminal, so a
             # missing file means broken wiring (not a first turn) and is surfaced
             # as such.

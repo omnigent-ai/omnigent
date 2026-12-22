@@ -1083,10 +1083,75 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
     assert isinstance(events[0], TurnComplete)
 
 
+def test_run_turn_ignores_the_pre_steer_completion_while_status_is_unreadable(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The reader's record that agy finished the input before a steer does not end the turn.
+
+    agy finishes the first input and the reader records it, then a steer is typed
+    while agy's status cannot be read. Completing on that record would report the
+    turn done before agy has run the steer, during typing or after it.
+    """
+    _seed_state(tmp_path)
+    clock = [_TYPED_AT]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return clock[0]
+
+    monkeypatch.setattr(executor_mod, "datetime", _Clock)
+    agy_status.entries = [
+        _summary("RUNNING", _FRESH_INPUT_AT),
+        httpx.ConnectError("connection refused"),
+    ]
+    steer_typing = threading.Event()
+    release_steer = threading.Event()
+
+    def _before_read(index: int) -> None:
+        if index == 1:
+            assert steer_typing.wait(timeout=10)
+            record_completed_agy_turn(
+                tmp_path, cascade_id=_CONVERSATION_ID, last_user_input_time=_FRESH_INPUT_AT
+            )
+        elif index == 3:
+            release_steer.set()
+        elif index == 5:
+            # Reads 4 and 5 follow the steer; then agy's terminal goes away.
+            agy_status.alive = False
+
+    def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        if content == "also update the docs":
+            steer_typing.set()
+            assert release_steer.wait(timeout=10)
+
+    agy_status.before_read = _before_read
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        turn = asyncio.create_task(_run(executor, "edit the file"))
+        await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        assert not turn.done(), "the turn completed before agy reported its status"
+        clock[0] = _TYPED_AT + timedelta(seconds=1)
+        steered = await executor.enqueue_session_message("main", "also update the docs")
+        return await turn, steered
+
+    events, steered = asyncio.run(_drive())
+    assert steered is True
+    assert agy_status.reads >= 6
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "terminal exited before" in events[0].message
+
+
 @pytest.mark.parametrize(
     ("watchdog_s", "budget_s"),
-    [(3600.0, 3000.0), (300.0, 240.0), (30.0, 0.0), (0.0, 3000.0)],
-    ids=["default", "lowered", "below-margin", "disabled"],
+    [(3600.0, 3000.0), (300.0, 240.0), (120.0, 90.0), (30.0, 22.5), (0.0, 3000.0)],
+    ids=["default", "lowered", "short", "below-margin", "disabled"],
 )
 def test_turn_wait_budget_stays_under_the_harness_idle_watchdog(
     monkeypatch: pytest.MonkeyPatch, watchdog_s: float, budget_s: float
@@ -1096,6 +1161,23 @@ def test_turn_wait_budget_stays_under_the_harness_idle_watchdog(
     """
     monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", watchdog_s)
     assert executor_mod._turn_wait_budget_s() == budget_s
+
+
+def test_run_turn_completes_a_fast_turn_under_a_short_watchdog(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watchdog shorter than the full margin still leaves a fast turn time to finish."""
+    _seed_state(tmp_path)
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 30.0)
+
+    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+
+    assert len(_injected(injected)) == 1
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
 
 
 # ---------------------------------------------------------------------------
