@@ -51,6 +51,7 @@ import { classifyAndRemapComments } from "@/shell/commentAnchoring";
 import {
   type CommentSelectionRequest,
   FINISH_COMMENT_FIRST,
+  resolveCommentSelection,
   useCommentSelectionRequest,
 } from "@/shell/commentSelectionHandoff";
 import { CommentsPanel } from "@/shell/CommentsPanel";
@@ -384,14 +385,27 @@ function TextFile({
   const comments = dirty ? NO_COMMENTS : fileComments.open;
   // The text a new comment is on, which the comment box beside the editor takes.
   const [selection, setSelection] = useState<ActiveSelection | null>(null);
-  const pendingBodyRef = useRef("");
+  // The comment being typed, as the panel writes it; whether it has text decides the leave guard.
+  const [hasDraft, setHasDraft] = useState(false);
+  const pendingBodyRef = useMemo(() => {
+    let body = "";
+    return {
+      get current() {
+        return body;
+      },
+      set current(next: string) {
+        body = next;
+        setHasDraft(next.trim() !== "");
+      },
+    };
+  }, []);
   // A comment being written stays until it's posted or discarded: what would replace it shows it.
   const keepsDraft = useCallback(() => {
     if (!pendingBodyRef.current.trim()) return false;
     onCommentsOpenChange(true);
     toast.error(FINISH_COMMENT_FIRST);
     return true;
-  }, [onCommentsOpenChange]);
+  }, [onCommentsOpenChange, pendingBodyRef]);
   const startComment = useCallback(
     (next: ActiveSelection) => {
       if (keepsDraft()) return;
@@ -428,16 +442,23 @@ function TextFile({
     if (!active || !commentsOpen) return;
     markCommentsSeen([...fileComments.open, ...fileComments.addressed].map((c) => c.id));
   }, [active, commentsOpen, fileComments.open, fileComments.addressed]);
+  // An outside write can move the words: the highlight follows them; the box keeps its selection,
+  // since changing it would clear the text typed there.
+  const shownSelection = useMemo(() => {
+    if (!selection) return null;
+    const outcome = resolveCommentSelection({ id: "", path, ...selection, text: "" }, content);
+    return outcome.kind === "apply" ? outcome.selection : null;
+  }, [selection, path, content]);
   const commentOptions = useMemo(
     () => ({
       comments,
-      activeSelection: selection,
+      activeSelection: shownSelection,
       pendingBodyRef,
       onSetActiveSelection: (next: ActiveSelection | null) =>
         next ? selectText(next) : setSelection(null),
       canComment: true,
     }),
-    [comments, selection, selectText],
+    [comments, shownSelection, pendingBodyRef, selectText],
   );
   const stickyScroll = useStickyScroll();
   const leave = useLeaveQuestion(UNSAVED_EDITS);
@@ -445,18 +466,21 @@ function TextFile({
   const askToLeaveComment = leaveComment.ask;
   // The file stays as the new comment's offsets found it, so they hold until it's posted.
   const composing = selection !== null;
+  const discardComment = useCallback(() => {
+    pendingBodyRef.current = "";
+    setSelection(null);
+  }, [pendingBodyRef]);
   useEffect(() => {
     if (!registerLeaveGuard) return undefined;
     if (dirty) return registerLeaveGuard(leave.ask);
-    if (!composing) return undefined;
-    return registerLeaveGuard(() =>
-      pendingBodyRef.current.trim() ? askToLeaveComment() : Promise.resolve("leave"),
-    );
-  }, [dirty, composing, registerLeaveGuard, leave.ask, askToLeaveComment]);
-  const discardComment = () => {
-    pendingBodyRef.current = "";
-    setSelection(null);
-  };
+    if (!hasDraft) return undefined;
+    // A move to another line of this file keeps the page, so a discarded comment goes here.
+    return registerLeaveGuard(async () => {
+      const answer = await askToLeaveComment();
+      if (answer === "leave") discardComment();
+      return answer;
+    });
+  }, [dirty, hasDraft, registerLeaveGuard, leave.ask, askToLeaveComment, discardComment]);
   return (
     <>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">

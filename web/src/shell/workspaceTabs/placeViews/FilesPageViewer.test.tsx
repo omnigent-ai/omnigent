@@ -541,26 +541,34 @@ describe("FilesPageViewer", () => {
     expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
   });
 
-  it("keeps a comment being typed, and its selection, when the file changes outside", async () => {
-    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+  it("keeps a comment being typed when the file changes outside, and its highlight on its words", async () => {
+    const { rerender, onClose } = renderViewer("src/app.ts", {
+      data: file("src/app.ts", "const a = 1;\n"),
+    });
     const selection = { start_index: 0, end_index: 5, anchor_content: "const" };
     act(() => captured.editor!.commentOptions!.onSetActiveSelection(selection));
-    await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
-    vi.mocked(useFileContent).mockReturnValue({
-      isFetching: false,
-      data: file("src/app.ts", "// x\nconst a = 1;\n"),
-    } as FileResult);
-    act(() => captured.editor!.onSaveStatusChange!("saved"));
-    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
-    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
-    // Nor when its words go: the draft is the user's to post or clear.
-    vi.mocked(useFileContent).mockReturnValue({
-      isFetching: false,
-      data: file("src/app.ts", "let a = 1;\n"),
-    } as FileResult);
-    act(() => captured.editor!.onSaveStatusChange!("saving"));
-    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
-    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    const box = screen.getByPlaceholderText("Add a comment…");
+    await userEvent.type(box, "Draft");
+    const outsideWrite = (text: string) => {
+      vi.mocked(useFileContent).mockReturnValue({
+        isFetching: false,
+        data: file("src/app.ts", text),
+      } as FileResult);
+      rerender(
+        <FilesPageViewer conversationId="conv_1" path="src/app.ts" active onClose={onClose} />,
+      );
+    };
+    outsideWrite("// x\nconst a = 1;\n");
+    expect(box).toHaveValue("Draft");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual({
+      start_index: 5,
+      end_index: 10,
+      anchor_content: "const",
+    });
+    // With its words gone, nothing is highlighted, and the comment is still the user's to post.
+    outsideWrite("let a = 1;\n");
+    expect(box).toHaveValue("Draft");
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
   });
 
   it("marks the comments read while they're on screen in a shown tab", async () => {
@@ -891,33 +899,47 @@ describe("FilesPageViewer", () => {
       return { registerLeaveGuard, unregister, guard: () => guard!, ...view };
     }
 
-    it("locks the file while a new comment is open, and asks before leaving a typed one", async () => {
-      const { guard, unregister } = renderDirty();
-      act(() =>
-        captured.editor!.commentOptions!.onSetActiveSelection({
-          start_index: 0,
-          end_index: 1,
-          anchor_content: "x",
-        }),
-      );
+    it("locks the file while a new comment is open, and guards only a typed one", async () => {
+      const { registerLeaveGuard, guard, unregister } = renderDirty();
+      const select = () =>
+        act(() =>
+          captured.editor!.commentOptions!.onSetActiveSelection({
+            start_index: 0,
+            end_index: 1,
+            anchor_content: "x",
+          }),
+        );
+      select();
       // Its offsets hold only while the file stays as they found it.
       expect(captured.editor!.lockedReason).toMatch(/comment you're writing/);
+      // An empty box isn't unsaved work.
+      expect(registerLeaveGuard).not.toHaveBeenCalled();
+      const box = screen.getByPlaceholderText("Add a comment…");
+      await userEvent.type(box, "Draft");
+      expect(registerLeaveGuard).toHaveBeenCalledTimes(1);
       let answer: Promise<string>;
-      act(() => {
-        answer = guard()();
-      });
-      await expect(answer!).resolves.toBe("leave");
-      await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
       act(() => {
         answer = guard()();
       });
       await userEvent.click(await screen.findByRole("button", { name: "Keep writing" }));
       await expect(answer!).resolves.toBe("cancel");
-      expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
-      await userEvent.click(screen.getByRole("button", { name: "Discard comment" }));
+      expect(box).toHaveValue("Draft");
+      await userEvent.clear(box);
+      expect(unregister).toHaveBeenCalledTimes(1);
+      await userEvent.type(box, "Again");
+      // Moving to another line of this file keeps the page, so the comment is dropped here.
+      act(() => {
+        answer = guard()();
+      });
+      const dialog = await screen.findByRole("dialog");
+      await userEvent.click(within(dialog).getByRole("button", { name: "Discard comment" }));
+      await expect(answer!).resolves.toBe("leave");
       expect(captured.editor!.lockedReason).toBeUndefined();
       expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
-      expect(unregister).toHaveBeenCalled();
+      // The notice's Discard comment unlocks the file too.
+      select();
+      await userEvent.click(screen.getByRole("button", { name: "Discard comment" }));
+      expect(captured.editor!.lockedReason).toBeUndefined();
     });
 
     it("asks before leaving only while the file has unsaved edits", () => {
