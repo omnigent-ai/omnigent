@@ -32,6 +32,7 @@ from omnigent.factory.role_guidance import (
     home_space_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -63,6 +64,74 @@ def _flat(text: str) -> str:
 
 def _parts(text: str) -> list[str]:
     return [name for name, part in PARTS.items() if part in text]
+
+
+def test_lead_invokes_setup_before_routing_only_for_a_new_project() -> None:
+    setup = _flat(LEAD_SKILL.split("### Project setup\n", 1)[1].split(ROUTING_SECTION, 1)[0])
+    for required in (
+        "On your first turn, before ordinary routing",
+        "`omnigent_factory__project_get`",
+        "`omnigent_factory__identity_list`",
+        "conversation and open tickets",
+        "no mandate, no active role besides the Lead and no existing work",
+        "the `setup-project` skill is available, load and invoke it yourself now",
+        "Don't wait for the owner to type a command or click a setup button",
+        "ordinary message and the project context as the brief",
+        "never re-onboard it automatically",
+        "Change its setup only when the owner asks",
+        "Invoking the skill does not approve its plan or accept its mandate",
+    ):
+        assert required in setup
+    assert LEAD_SKILL.index("### Project setup") < LEAD_SKILL.index(ROUTING_SECTION)
+
+
+def test_lead_continues_setup_and_preserves_owner_agreement() -> None:
+    flat = _flat(LEAD_SKILL)
+    for required in (
+        "If setup is already in progress, continue",
+        "questions, agreed plan or pending mandate proposal",
+        "don't restart it or repeat questions the owner answered",
+        "Preserve any explicit pause or stop",
+        "until the owner agrees to your plan, create no tickets or roles "
+        "and start no role sessions",
+        "When your guidance includes a Home space section",
+        "reuse an existing Home and keep its page and progress data current as work advances",
+    ):
+        assert required in flat
+
+
+def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreement() -> None:
+    skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
+    flat = _flat(skill)
+    for required in (
+        "Run this skill yourself on the first turn",
+        "their ordinary message and the project context",
+        "pending mandate proposal instead of starting again",
+        "Keep answers and approvals already given",
+        "Never re-onboard an established project automatically",
+        "Until the owner explicitly agrees to a short plan",
+        "don't create tickets or roles, or start role sessions",
+        "Never accept the proposal for the owner",
+        "include the progress overview Space you'll build and maintain in this plan",
+    ):
+        assert required in flat
+    home = _flat(skill.split("## 6. Set up the project's Home\n", 1)[1].split("## 7.", 1)[0])
+    for required in (
+        "only when your guidance includes a Home space section, "
+        "after the owner agrees to the plan",
+        "Load the `space` skill before using `sys_space_*` tools",
+        "Reuse the linked Home if one exists",
+        "look for an overview you already made before creating one",
+        "build and publish it, then link it yourself with `omnigent_factory__home_space_set`",
+        "Keep the returned Space id",
+        "don't invent progress",
+        "`sys_space_records` without waiting for the owner to ask",
+        "Publish a revision of the same Space",
+        "don't add polling or timers",
+        "If the tools are missing or refuse",
+        "Don't try another identity or settings write",
+    ):
+        assert required in home
 
 
 @ROLE_TEXTS

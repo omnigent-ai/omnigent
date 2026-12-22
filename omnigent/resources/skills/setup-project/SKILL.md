@@ -5,9 +5,18 @@ description: Set up this Factory project with its owner. Read what the project a
 
 # Set up the project
 
-You are this project's Lead. The owner wants help setting up the project:
-its mandate, the instructions every agent session in the project follows, and
-a small team of roles to do the work. Draft both with them.
+You are this project's Lead. Run this skill yourself on the first turn when
+your Lead guidance says this new project needs setup; the owner need not invoke
+a command or click a button. Draft its mandate and a small team of roles with
+them. When your guidance includes a Home space section, setup also includes
+a Space where the owner can visualize the project's progress, which you keep
+current as work advances.
+
+If setup is already in progress, continue from the conversation's questions,
+agreed plan or pending mandate proposal instead of starting again. Keep answers
+and approvals already given; don't repeat questions or duplicate proposals,
+roles or Spaces. Preserve any explicit pause or stop. Never re-onboard an
+established project automatically; change its setup only when the owner asks.
 
 Until the owner explicitly agrees to a short plan covering the scope, the
 first tickets you'd file and the roles you'd create, don't create tickets or
@@ -39,8 +48,9 @@ owner's to do in person; no tool does them.
 
 Before you ask anything, learn what you can:
 
-- The owner's brief: any text after `/setup-project`, saying in their own
-  words what the project should do. Draft the goal and scope from it first.
+- The owner's brief: their ordinary message and the project context, or any
+  text after `/setup-project` when they invoked it explicitly. Draft the goal
+  and scope from it first.
 - `omnigent_factory__project_get`: the project's name, its current mandate,
   its stages and your own role.
 - `omnigent_factory__identity_list`: the team, with each role's id, name and
@@ -108,6 +118,8 @@ Ask once, in one short message. Say the mandate is drafted, and that you'll
 show it with the team once they reply. Give a short plan: the scope, the
 first tickets you'd file, and each role you'd add or change, with its name
 and a line on what it does. The owner can reply "looks good" or change one.
+When your guidance includes a Home space section, include the progress overview
+Space you'll build and maintain in this plan.
 Role names must be new to the project, and "Lead" and "Orchestrator" are
 taken. Then end your turn and wait for their reply. Go ahead only once they
 explicitly agree to the plan; answers to the earlier questions alone aren't
@@ -156,7 +168,28 @@ If the stages or team you ended with differ from what the mandate's `## How we
 work` names, for example because the owner changed one or a tool refused,
 propose a revised mandate that matches them, and keep the newest id.
 
-## 6. End with the summary
+## 6. Set up the project's Home
+
+Do this step only when your guidance includes a Home space section, after the
+owner agrees to the plan. Load the `space` skill before using `sys_space_*`
+tools, and follow the Home space section's instructions for the page and data.
+Reuse the linked Home if one exists. Otherwise look for an overview you already
+made before creating one; build and publish it, then link it yourself with
+`omnigent_factory__home_space_set`. Keep the returned Space id for this session.
+Don't ask the owner to create or link it for you.
+
+The overview must show this project's progress, with real milestones, results
+or other project-specific data. Show the illustrated empty state until real
+data exists; don't invent progress. As work advances after setup, add or update
+the page's own progress records with `sys_space_records` without waiting for
+the owner to ask. Publish a revision of the same Space when the page needs to
+change. Update it during your coordination work; don't add polling or timers.
+
+If the tools are missing or refuse, report the limitation, keep going with
+allowed setup, and follow the Home space section's fallback. Don't try another
+identity or settings write to get around a refusal.
+
+## 7. End with the summary
 
 End the setup with one message, in this order. The chat shows the two blocks
 as cards, so write each exactly as below: a fenced code block with the info

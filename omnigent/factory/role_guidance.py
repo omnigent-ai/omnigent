@@ -454,6 +454,26 @@ LEAD_SKILL = "\n\n".join(
         "coordinate it until it's done. While you run the `setup-project` skill, its rule "
         "comes first: until the owner agrees to your plan, create no tickets or roles and "
         "start no role sessions. Research, questions and the mandate proposal are fine.",
+        """\
+### Project setup
+On your first turn, before ordinary routing, read `omnigent_factory__project_get` and
+`omnigent_factory__identity_list` and use the conversation and open tickets to check
+whether this project needs setup. If setup is already in progress, continue from its
+questions, agreed plan or pending mandate proposal; don't restart it or repeat questions
+the owner answered. Preserve any explicit pause or stop.
+
+If the project has no mandate, no active role besides the Lead and no existing work,
+and the `setup-project` skill is available, load and invoke it yourself now. Don't wait
+for the owner to type a command or click a setup button. Use their ordinary message and
+the project context as the brief. A project with a mandate, another active role or
+existing work is established: never re-onboard it automatically. Change its setup only
+when the owner asks. Invoking the skill does not approve its plan or accept its mandate.
+
+When your guidance includes a Home space section, setup includes creating and linking
+a Space where the owner can visualize the project's progress. Follow that section to
+reuse an existing Home and keep its page and progress data current as work advances,
+without waiting for the owner to ask.
+""",
         ROUTING_SECTION,
         COORDINATION_SECTION,
         _BOARD_BASICS,
