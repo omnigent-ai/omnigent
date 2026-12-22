@@ -13,6 +13,9 @@ describe("outputFilePathAtOffset", () => {
     ["Set .gitignore", ".gitignore"],
     ['Wrote "/tmp/Design Notes.md" successfully', "/tmp/Design Notes.md"],
     ["Read 'docs/Design Notes.md:12'", "docs/Design Notes.md:12"],
+    // A sentence's closing mark isn't part of an unquoted path.
+    ["Can you check /var/log/app.log?", "/var/log/app.log"],
+    ["Saved to /tmp/report.pdf!", "/tmp/report.pdf"],
   ])("recognizes a path in %s", (text, path) => {
     const start = text.indexOf(path);
     expect(outputFilePathAtOffset(text, start + 1)).toBe(path);

@@ -25,7 +25,7 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   let end = offset;
   while (start > 0 && !boundary.test(text[start - 1])) start--;
   while (end < text.length && !boundary.test(text[end])) end++;
-  let candidate = text.slice(start, end).replace(/[.:]+$/, "");
+  let candidate = text.slice(start, end).replace(/[.:?!]+$/, "");
 
   // Separate grep/compiler messages from path:line[:column]:message or line-range citations.
   const diagnostic = candidate.match(/^(.+?:\d+(?::\d+|-\d+)?):(.+)$/);

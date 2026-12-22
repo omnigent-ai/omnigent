@@ -52,7 +52,11 @@ import {
 } from "@/lib/toolValue";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
-import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
+import {
+  useChatLinkWorkspacePaths,
+  useFileViewer,
+  useWorkspacePaths,
+} from "@/shell/FileViewerContext";
 import {
   FilePathContextMenu,
   useOutputFilePathMenu,
@@ -659,7 +663,8 @@ function ToolTitleBody({
   displayPath: string | null;
   onBodyClick?: () => void;
 }) {
-  const { root } = useWorkspacePaths();
+  // Copies against the pending root too, like a chat link, while the environment loads.
+  const { root } = useChatLinkWorkspacePaths();
   if (title.isShellCommand === true) return <ShellCommandLine command={title.body} />;
   const body = onBodyClick ? (
     // Use <span role="link"> instead of <button> to avoid nesting

@@ -17,7 +17,7 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
-import { useWorkspacePaths } from "../FileViewerContext";
+import { useChatLinkWorkspacePaths } from "../FileViewerContext";
 import {
   DropdownMenuAtPoint,
   DropdownMenuContent,
@@ -87,7 +87,8 @@ function textWithLineBreaks(container: Node, end?: { node: Node; offset: number 
 
 /** A path menu for plain chat text and tool output, resolved only on right-click. */
 export function useOutputFilePathMenu() {
-  const { root, home } = useWorkspacePaths();
+  // The pending root counts, as for chat links, so a cold load still copies host-absolute.
+  const { root, home } = useChatLinkWorkspacePaths();
   const [selected, setSelected] = useState<{ path: string; x: number; y: number } | null>(null);
   // Records each press without re-rendering this container; the handler reads it as the menu opens.
   useEffect(() => subscribeToPress(() => {}), []);

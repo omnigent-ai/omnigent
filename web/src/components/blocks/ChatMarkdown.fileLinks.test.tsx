@@ -1645,6 +1645,43 @@ describe("file path menus across chat output", () => {
     }
   });
 
+  it.each(["output", "tool heading"] as const)(
+    "copies a %s path against the pending root while the environment loads",
+    async (surface) => {
+      copyTextMock.mockClear();
+      const pending = { ...FILE_VIEWER, workspaceRoot: null, pendingWorkspaceRoot: WORKSPACE };
+      if (surface === "output") {
+        renderMarkdown("Created docs/notes.md", [], pending);
+        const output = screen.getByText("Created docs/notes.md");
+        Object.defineProperty(document, "caretPositionFromPoint", {
+          configurable: true,
+          value: () => ({ offsetNode: output.firstChild!, offset: 12 }),
+        });
+        try {
+          fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        } finally {
+          Reflect.deleteProperty(document, "caretPositionFromPoint");
+        }
+      } else {
+        renderMarkdown("", [], pending, "loading", {
+          content: (
+            <ToolCard
+              name="Read"
+              arguments={{ file_path: "docs/notes.md" }}
+              output="file contents"
+              state="output-available"
+            />
+          ),
+        });
+        fireEvent.contextMenu(screen.getByText("docs/notes.md"));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      }
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+      expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`);
+    },
+  );
+
   it("offers only Copy path on a file-tool heading without expanding or opening it", async () => {
     editorHost.local = "local-host";
     renderMarkdown("", [], { ...FILE_VIEWER, sessionHostId: "local-host" }, "loading", {
