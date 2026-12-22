@@ -291,7 +291,12 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname}</output>;
 }
 
-function renderHome(factory = true, showSettings = false, factoryAvailable = factory) {
+function renderHome(
+  factory = true,
+  showSettings = false,
+  factoryAvailable = factory,
+  smartRouting = true,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
@@ -299,6 +304,7 @@ function renderHome(factory = true, showSettings = false, factoryAvailable = fac
         info={{
           ...FALLBACK_SERVER_INFO,
           factory_available: factoryAvailable,
+          smart_routing_enabled: smartRouting,
           features: { factory },
         }}
       >
@@ -427,6 +433,7 @@ async function optionsOf(dialog: HTMLElement, label: string): Promise<string[]> 
 /** A role the owner gave its own agent and placement. */
 const PLACED = {
   ...DESIGNER,
+  effective_harness: "codex-native",
   agent_id: "ag_codex",
   session_overrides: {
     permission_mode: "approve-for-me",
@@ -616,11 +623,9 @@ describe("a role's session settings", () => {
         expect(dialog).toHaveTextContent("Only the project owner can change this.");
       }
       if (redacted) {
-        expect(dialog).toHaveTextContent("Harness: codex-native");
-        expect(dialog).toHaveTextContent("Effective permission mode: approve-for-me");
-        expect(dialog).toHaveTextContent(
-          "Available modes: read-only, ask-for-approval, approve-for-me",
-        );
+        expect(dialog).not.toHaveTextContent("Harness:");
+        expect(dialog).not.toHaveTextContent("Effective permission mode:");
+        expect(dialog).toHaveTextContent("Project default (Codex, Approve for me)");
       }
       expect(dialog).not.toHaveTextContent("ag_codex");
 
@@ -807,7 +812,7 @@ describe("a role's session settings", () => {
     renderHome();
     const dialog = await openTeam({ unfold: false });
     pick(dialog, "Designer");
-    expect(dialog).toHaveTextContent("Harness: codex-native");
+    expect(dialog).not.toHaveTextContent("Harness:");
     expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
     expect(within(dialog).getByText(/workspace: "\/work\/design"/)).toBeInTheDocument();
 
@@ -3212,6 +3217,94 @@ describe("Factory routing and opt-in", () => {
 
 describe("the Team's layout", () => {
   const ENGINEER = ROLE_TEMPLATES.find((template) => template.name === "Engineer")!;
+
+  it("keeps the folded card to one row above session actions and instructions", async () => {
+    serve({ owned: true, identities: [{ ...LEAD, active_session_id: LIVE_SESSION }] });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    const toggle = within(dialog).getByRole("button", { name: /^Agent & model/ });
+    const card = toggle.parentElement!;
+    const content = card.querySelector('[data-slot="collapsible-content"]')!;
+    expect(content).toHaveAttribute("hidden");
+    expect(card.children).toHaveLength(2);
+    const open = within(dialog).getByRole("button", { name: "Open session" });
+    const stop = within(dialog).getByRole("button", { name: "Stop session" });
+    expect(open.parentElement).toBe(stop.parentElement);
+    expect(open.parentElement).toHaveClass("flex", "items-center");
+    expect(open.parentElement).not.toHaveClass("flex-col");
+    expect(toggle.compareDocumentPosition(open) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    unfoldSettings(dialog);
+    const agent = await enabledSelect(dialog, "Agent");
+    expect(Array.from(card.querySelectorAll('[role="combobox"], input')).slice(0, 4)).toEqual([
+      agent,
+      within(card).getByRole("textbox", { name: "Model" }),
+      within(card).getByRole("textbox", { name: "Effort" }),
+      within(card).getByRole("combobox", { name: "Permission mode" }),
+    ]);
+    expect(card.querySelector("legend")).toBeNull();
+    expect(card).not.toHaveTextContent("Harness:");
+    expect(card).not.toHaveTextContent("Effective permission mode:");
+    expect(card).toHaveTextContent("Only you can change these settings");
+    fireEvent.click(toggle);
+    expect(content).toHaveAttribute("hidden");
+    expect(within(card).queryByRole("textbox", { name: "Model" })).toBeNull();
+    pick(dialog, "New team member");
+    expect(within(dialog).getAllByText("New team member")).toHaveLength(1);
+    const newCard = within(dialog).getByRole("button", { name: /^Agent & model/ });
+    const instructions = within(dialog).getByRole("textbox", { name: "Instructions" });
+    expect(
+      newCard.compareDocumentPosition(instructions) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it.each([
+    { enabled: false, harness: "claude-native", shown: false },
+    { enabled: true, harness: "cursor-native", shown: false },
+    { enabled: true, harness: "claude-native", shown: true },
+    { enabled: true, harness: "codex-native", shown: true },
+  ])(
+    "gates routing controls by server and role harness: $enabled / $harness",
+    async ({ enabled, harness, shown }) => {
+      const overrides = { cost_control: "off", subagent_routing: "on" };
+      const recorded = serve({
+        owned: true,
+        identities: [
+          {
+            ...DESIGNER,
+            effective_harness: harness,
+            effective_permission_mode: harness === "claude-native" ? "auto" : "approve-for-me",
+            session_overrides: overrides,
+          },
+        ],
+      });
+      renderHome(true, false, true, enabled);
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      await enabledSelect(dialog, "Agent");
+      for (const label of ["Cost control", "Subagent routing"]) {
+        expect(Boolean(within(dialog).queryByRole("combobox", { name: label }))).toBe(shown);
+      }
+      expect(dialog).toHaveTextContent(
+        harness === "claude-native"
+          ? "Project default (Claude Code, Auto)"
+          : harness === "codex-native"
+            ? "Project default (Codex, Approve for me)"
+            : "Project default (Cursor)",
+      );
+      if (shown) {
+        expect(dialog).toHaveTextContent("Picks a cheaper model per turn.");
+        expect(dialog).toHaveTextContent("Sends the agent’s sub-agent spawns to cheaper models.");
+      }
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+        target: { value: "high" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+        session_overrides: { ...overrides, effort: "high" },
+      });
+    },
+  );
 
   it("creates a member from a template, renames it in place, retires and restores it, and routes to it", async () => {
     const recorded = serve({ owned: true });
