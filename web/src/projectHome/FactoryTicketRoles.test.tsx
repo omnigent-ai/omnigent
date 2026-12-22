@@ -69,7 +69,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderRoleRows() {
+async function renderRoleRows(responseReason?: "question" | "approval") {
   const title = "Helper session with a very long title describing its implementation work";
   const description =
     "Coordinates implementation, reviews the complete change, and answers detailed questions about the ticket";
@@ -104,7 +104,10 @@ async function renderRoleRows() {
       : url.pathname === "/v1/sessions/lead-session"
         ? conversation("lead-session")
         : url.pathname === "/v1/sessions/helper-session"
-          ? conversation("helper-session", { title })
+          ? {
+              ...conversation("helper-session", { title }),
+              pending_elicitations: responseReason === "approval" ? [{}] : [],
+            }
           : url.pathname.endsWith("/sessions")
             ? {
                 data: [
@@ -129,7 +132,15 @@ async function renderRoleRows() {
             projectId="demo"
             ticketId="ticket"
             labels={[{ key: "assignee", value: reviewerName }]}
-            ask={null}
+            ask={
+              responseReason === "question"
+                ? {
+                    reason: "question",
+                    question: "Which approach?",
+                    raised_by_session_id: "helper-session",
+                  }
+                : null
+            }
           />
           <Location />
         </TooltipProvider>
@@ -834,52 +845,70 @@ it("exposes an unbound role's full name and description by tabbing to its row", 
   client.clear();
 });
 
-it("shares status and auto-sized action columns across Lead, session and unbound role rows", async () => {
+it("aligns name and status on the first narrow row without an action column", async () => {
   const { client, unmount } = await renderRoleRows();
   const list = screen.getByRole("list");
   expect(list).toHaveClass(
     "grid",
-    "grid-cols-[minmax(0,1fr)_9rem_auto]",
-    "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_9rem_auto]",
+    "grid-cols-[minmax(0,1fr)_auto]",
+    "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]",
   );
   const rows = within(list).getAllByRole("listitem");
   expect(rows).toHaveLength(3);
   const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
-  const actions = rows.map((row) => within(row).getByTestId("factory-role-action"));
   expect(statuses.map((cell) => cell.textContent)).toEqual(["Idle", "Idle", "No session"]);
   for (const row of rows) {
     expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
-    expect(within(row).getByTestId("factory-role-card")).toHaveClass("grid-cols-subgrid");
+    const card = within(row).getByTestId("factory-role-card");
+    expect(card).toHaveClass("grid-cols-subgrid");
+    const name = card.children[0];
+    expect(name).toHaveClass("col-start-1", "row-start-1", "min-w-0");
+    expect(card.children[1]).toHaveClass("row-start-2", "col-span-full", "truncate");
+    expect(card.children).toHaveLength(3);
+    expect(within(row).queryByTestId("factory-role-action")).not.toBeInTheDocument();
   }
   for (const status of statuses) {
     expect(status.className).toBe(statuses[0].className);
     expect(status).toHaveClass(
       "col-start-2",
-      "row-start-3",
+      "row-start-1",
+      "shrink-0",
+      "whitespace-nowrap",
       "justify-end",
       "text-right",
       "@xl/roles:col-start-3",
     );
   }
-  for (const action of actions) {
-    expect(action).toHaveClass(
-      "col-start-3",
-      "row-start-3",
-      "justify-end",
-      "text-right",
-      "@xl/roles:col-start-4",
-    );
-  }
-  expect(actions[2]).toBeEmptyDOMElement();
+  expect(within(list).queryByText("Open chat")).not.toBeInTheDocument();
+  expect(within(list).queryByText("Respond")).not.toBeInTheDocument();
   expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
   unmount();
   client.clear();
 });
 
-it("still opens a session through its row action", async () => {
+it("opens a session by clicking its row", async () => {
+  const user = userEvent.setup();
   const { client, unmount, helper } = await renderRoleRows();
-  fireEvent.click(within(helper).getByText("Open chat"));
+  await user.click(helper);
   expect(screen.getByLabelText("Location")).toHaveTextContent(/^\/c\/helper-session$/);
   unmount();
   client.clear();
 });
+
+it.each(["question", "approval"] as const)(
+  "keeps the response highlight and accessible status for a pending %s",
+  async (reason) => {
+    const { client, unmount, helper } = await renderRoleRows(reason);
+    await waitFor(() =>
+      expect(within(helper).getByTestId("factory-role-status")).toHaveTextContent(
+        /^Needs response$/,
+      ),
+    );
+    expect(helper).toHaveClass("bg-brand-accent/10");
+    expect(helper).toHaveAccessibleName(/Needs response/);
+    expect(within(helper).queryByText("Respond")).not.toBeInTheDocument();
+    expect(within(helper).queryByTestId("factory-role-action")).not.toBeInTheDocument();
+    unmount();
+    client.clear();
+  },
+);

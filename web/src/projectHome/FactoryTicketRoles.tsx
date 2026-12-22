@@ -5,7 +5,7 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 
 import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BotIcon, ChevronRightIcon } from "lucide-react";
+import { BotIcon } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -40,9 +40,7 @@ const ROLE_ROW_CLASS =
 const ROLE_DESCRIPTION_CLASS =
   "col-span-full row-start-2 min-w-0 pl-[1.875rem] text-muted-foreground @xl/roles:col-span-1 @xl/roles:col-start-2 @xl/roles:row-start-1 @xl/roles:pl-0";
 const ROLE_STATUS_CLASS =
-  "col-start-2 row-start-3 flex min-w-0 flex-wrap items-center justify-end gap-1.5 text-right text-xs text-muted-foreground @xl/roles:col-start-3 @xl/roles:row-start-1";
-const ROLE_ACTION_CLASS =
-  "col-start-3 row-start-3 inline-flex min-w-0 items-center justify-end gap-0.5 text-right text-xs font-medium whitespace-nowrap @xl/roles:col-start-4 @xl/roles:row-start-1";
+  "col-start-2 row-start-1 flex shrink-0 items-center justify-end gap-1.5 text-right text-xs whitespace-nowrap text-muted-foreground @xl/roles:col-start-3";
 
 /** The project's roles, from the same query the Team dialog reads. */
 export function useFactoryIdentities(projectId: string) {
@@ -253,7 +251,9 @@ function SessionCard({
   const live = !unavailable && Boolean(session) && !session?.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
-  const status = statusText(unavailable, session ?? undefined, state?.kind);
+  const status = respond
+    ? "Needs response"
+    : statusText(unavailable, session ?? undefined, state?.kind);
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -268,7 +268,7 @@ function SessionCard({
             respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
           )}
         >
-          <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
+          <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-2.5">
             {card.role ? (
               <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
             ) : (
@@ -278,18 +278,8 @@ function SessionCard({
           </span>
           <span className={cn("truncate", ROLE_DESCRIPTION_CLASS)}>{card.involvement}</span>
           <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
-            {live && state && <SessionStateBadge state={state} />}
-            <span className="min-w-0">{status}</span>
-          </span>
-          <span
-            data-testid="factory-role-action"
-            className={cn(
-              ROLE_ACTION_CLASS,
-              respond ? "text-brand-accent" : "text-muted-foreground",
-            )}
-          >
-            {respond ? "Respond" : "Open chat"}
-            <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
+            {live && state && state.kind !== "awaiting" && <SessionStateBadge state={state} />}
+            {status}
           </span>
         </Link>
       </TooltipTrigger>
@@ -316,7 +306,7 @@ function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdent
             "outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
           )}
         >
-          <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
+          <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-2.5">
             <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
             <span className="min-w-0 truncate font-medium">{card.role.name}</span>
           </span>
@@ -324,7 +314,6 @@ function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdent
           <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
             No session
           </span>
-          <span aria-hidden data-testid="factory-role-action" className={ROLE_ACTION_CLASS} />
         </div>
       </TooltipTrigger>
       <TooltipContent
@@ -389,7 +378,7 @@ export function FactoryTicketRoles({
           </Button>
         </div>
       )}
-      <ul className="grid min-w-0 grid-cols-[minmax(0,1fr)_9rem_auto] gap-x-2.5 @xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_9rem_auto]">
+      <ul className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-2.5 @xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]">
         {cards.map((card) => (
           <li
             key={card.sessionId ?? `role:${card.role?.id}`}
