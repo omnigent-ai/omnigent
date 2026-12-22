@@ -18,6 +18,7 @@ from omnigent.entities.scheduled_task import (
     ScheduledTask,
     create_uses_default_automation_project,
 )
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.native.permission_modes import (
     AGENT_DEFAULT_PERMISSION_MODE_HINT,
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -395,6 +396,40 @@ def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
 # ── OS tool approval ────────────────────────────────────────────────────────
 
 
+# The most of one argument an approval card quotes.
+_ASK_PREVIEW_CHARS = 1000
+
+
+def _ask_preview_text(value: object) -> str:
+    """Bound an argument an approval card quotes, so a huge one costs no more to show.
+
+    Longer text keeps both ends around ``...``; a value that isn't text shows its type.
+    """
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    if len(value) <= _ASK_PREVIEW_CHARS:
+        return value
+    half = _ASK_PREVIEW_CHARS // 2
+    return f"{value[:half]}...{value[-half:]}"
+
+
+def _terminal_call_preview(tool: str | None, args: object) -> str:
+    """Name a terminal call's instance, e.g. ``bash/s1``, then its overrides or typed text.
+
+    Like the tool, a send with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
+    """
+    terminal_args = args if isinstance(args, dict) else {}
+    terminal = _ask_preview_text(terminal_args.get("terminal", ""))
+    session = _ask_preview_text(terminal_args.get("session", ""))
+    parts = [f"{terminal}/{session}"]
+    for key in ("cwd", "sandbox", "text"):
+        if key in terminal_args:
+            parts.append(f"{key}={_ask_preview_text(terminal_args[key])!r}")
+    if tool == "sys_terminal_send":
+        parts.append(f"keys={_ask_preview_text(terminal_args.get('keys', 'Enter'))!r}")
+    return " ".join(parts)
+
+
 def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
     """ASK for user approval before any file or shell tool call.
 
@@ -466,17 +501,7 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             code = args.get("code") if isinstance(args, dict) else None
             preview = code[:80] if isinstance(code, str) else ""
         elif tool in _SYS_TERMINAL_TOOLS:
-            # Name the target instance, e.g. ``bash/s1``, then the launch
-            # overrides or the typed text and keys. Like the tool, a send
-            # with no ``keys`` presses ``Enter`` and ``keys=''`` presses none.
-            terminal_args = args if isinstance(args, dict) else {}
-            parts = [f"{terminal_args.get('terminal', '')}/{terminal_args.get('session', '')}"]
-            for key in ("cwd", "sandbox", "text"):
-                if key in terminal_args:
-                    parts.append(f"{key}={terminal_args[key]!r}")
-            if tool == "sys_terminal_send":
-                parts.append(f"keys={terminal_args.get('keys', 'Enter')!r}")
-            preview = " ".join(parts)
+            preview = _terminal_call_preview(tool, args)
         else:
             # Omnigent tools use ``path``; Claude native tools use ``file_path``,
             # except NotebookEdit which uses ``notebook_path``.
@@ -490,6 +515,94 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
             "reason": f"Agent wants to call {tool}({preview!r}). Approve?",
         }
     return _ALLOW
+
+
+# Pi's built-in reads, and the task list Omnigent's extension adds. Keep aligned with
+# ``PI_NO_ASK_TOOLS`` in omnigent_pi_native_extension.js, which runs them without an ask.
+PI_NATIVE_NO_ASK_TOOLS: frozenset[str] = frozenset(
+    {"read", "grep", "find", "ls", "manage_todo_list"}
+)
+
+
+def _pi_guarded_call(event: PolicyEvent) -> tuple[str | None, dict[str, object]]:
+    """The tool a Pi guard decides on, and the arguments that will run.
+
+    The tool is ``event["target"]``, which no policy can rewrite. An earlier policy that
+    rewrites the arguments passes them on as the event's ``data`` itself.
+
+    :param event: A ``tool_call`` policy event.
+    :returns: The tool name, e.g. ``"bash"``, and its arguments (``{}`` when absent).
+    """
+    tool = event.get("target")
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return tool, {}
+    if data.get("name") == tool and "arguments" in data:
+        args = data.get("arguments")
+        return tool, args if isinstance(args, dict) else {}
+    return tool, data
+
+
+def ask_before_pi_changes(event: PolicyEvent) -> PolicyResponse:
+    """ASK before a Pi session in its ``ask`` mode runs a tool that can change things.
+
+    The builder adds this guard for a pi-native session launched in ``ask`` mode,
+    on its tool hook's evaluations. ``bash``, ``edit``, ``write`` and any tool
+    another Pi package adds ask; :data:`PI_NATIVE_NO_ASK_TOOLS` run. Omnigent's bridged
+    tools skip this hook; the server's tool proxy applies their policies.
+
+    :param event: Policy event dict.
+    :returns: ASK for a tool call outside the no-ask set, ALLOW otherwise.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    tool, args = _pi_guarded_call(event)
+    if tool in PI_NATIVE_NO_ASK_TOOLS:
+        return _ALLOW
+    preview = _ask_preview_text(args.get("command") or args.get("path") or "")
+    return {
+        "result": "ASK",
+        "reason": f"Pi wants to run {_ask_preview_text(tool)}({preview!r}). Approve?",
+    }
+
+
+_PI_FILING_TOOL = f"{FACTORY_MCP_SERVICE}__project_ticket_file"
+# Terminal tools that run commands, like Pi's ``bash``.
+_PI_TERMINAL_COMMAND_TOOLS = frozenset({"sys_terminal_launch", "sys_terminal_send"})
+_PI_SESSION_CREATE_TOOL = "sys_session_create"
+# Bridged tools that ask in Pi's ``ask`` mode: filing on another board, terminal
+# commands, and a new session, which doesn't take Pi's mode.
+PI_NATIVE_ASK_BRIDGED_TOOLS: frozenset[str] = frozenset(
+    {_PI_FILING_TOOL, _PI_SESSION_CREATE_TOOL} | _PI_TERMINAL_COMMAND_TOOLS
+)
+
+
+def ask_before_pi_bridged_changes(event: PolicyEvent) -> PolicyResponse:
+    """ASK before a Pi session in its ``ask`` mode runs one of the bridged tools above.
+
+    The builder adds this guard for such a session where the server runs Omnigent's
+    bridged tools, so an agent policy's ask on the same call shares its one card.
+
+    :param event: Policy event dict.
+    :returns: ASK for a tool call in :data:`PI_NATIVE_ASK_BRIDGED_TOOLS`, ALLOW otherwise.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    tool, args = _pi_guarded_call(event)
+    if tool not in PI_NATIVE_ASK_BRIDGED_TOOLS:
+        return _ALLOW
+    if tool in _PI_TERMINAL_COMMAND_TOOLS:
+        preview = _terminal_call_preview(tool, args)
+        return {"result": "ASK", "reason": f"Pi wants to run {tool}({preview!r}). Approve?"}
+    if tool == _PI_SESSION_CREATE_TOOL:
+        agent = args.get("agent_id") or args.get("config_path")
+        named = repr(_ask_preview_text(agent)) if agent else "the default agent"
+        return {"result": "ASK", "reason": f"Pi wants to start a session of {named}. Approve?"}
+    project_id = _ask_preview_text(args.get("project_id", ""))
+    return {
+        "result": "ASK",
+        "reason": f"Pi wants to file a ticket on another board, project {project_id!r}. Approve?",
+    }
 
 
 # ── Policy tool approval ───────────────────────────────────────────────────
@@ -534,6 +647,14 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
 # the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
     {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set", "sys_watch_set"}
+)
+
+# Bridged tools a Pi session in ``ask`` mode sends only to the server's ask-only path, so
+# an older server can't run them unasked. ``sys_call_async`` is there because its inner
+# call is checked by the session's engine, which on an older server lacks the Pi guard.
+# Keep aligned with ``PI_ASK_ONLY_TOOLS`` in omnigent_pi_native_extension.js.
+PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
+    PI_NATIVE_ASK_BRIDGED_TOOLS | SCHEDULED_TASK_APPROVAL_TOOLS | {"sys_call_async"}
 )
 
 

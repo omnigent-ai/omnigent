@@ -784,8 +784,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reason. A selected one is swapped, in this composer only, for the harness's
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
-  start (Pi, or Cursor without Ask, Plan or Auto-review) gets a note and a
-  disabled Create. In a sandbox, the profile picker shows and keeps the
+  start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
   provider's default profile, which the project's sandboxes use; a provider
   without a default, or whose default it no longer lists, is refused the same
   way; if it lists profiles, the picker reads **No default profile**. File tags
@@ -951,7 +951,10 @@ side-chat message loads it into that side chat's composer, not the main one.
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
 one-row composer shares its session's draft with the full-screen composer, sends
 its tags and review comments as the full-screen composer does, and shows the
-review comments as chips. Sending while the session works queues the message on
+review comments as chips. When a Lead's newest reply ends on a question, the cell
+shows the question tray, and the question card's **Use this** sends the suggested
+answer. The cell isn't pre-filled with it, since its draft is the session's
+(`web/src/components/chat/SideChatPane.test.tsx`). Sending while the session works queues the message on
 that session, as the full-screen composer does: it waits in the cell's queue strip
 (edit, steer, remove) and sends when the turn ends. With Always steer on it steers
 into the running turn instead, and Mod+Enter queues it; with it off, Mod+Enter
@@ -1239,7 +1242,7 @@ composer with its prompt`).
 - **`new-command`:**
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
   covers Enter, Tab then Enter, and clicking the command, with first-class,
-  legacy-label, off-sidebar, partial-sidebar, and no-project sessions.
+  off-sidebar, partial-sidebar, and no-project sessions.
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_respects_unfiled_sidebar_row`
   covers explicit removal from a project;
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_project_lookup_error_is_visible_and_retryable`
