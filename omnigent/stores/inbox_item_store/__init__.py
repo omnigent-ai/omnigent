@@ -71,14 +71,11 @@ class NewInboxItem:
 class MarkReadBatch:
     """One bounded batch's outcome: the ids it changed, the cursor for the
     next batch, and — on a walk that starts at the newest — the newest
-    scanned row's key, which the caller bounds its top-up walk with.
-    ``open_count`` (dismiss mode) counts the owner's still-open items after
-    the batch, bounded: zero means nothing open remains anywhere."""
+    scanned row's key, which the caller bounds its top-up walk with."""
 
     ids: list[str]
     next_cursor: tuple[int, str] | None
     first_cursor: tuple[int, str] | None
-    open_count: int | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,10 +228,8 @@ class InboxItemStore(ABC):
         :param now: Current epoch seconds, stamped on dismissed items'
             ``resolved_at``; defaults to the store's clock.
         :returns: The ids it changed, the cursor for the next batch (``None``
-            once no item is left past this one), the newest scanned row's key
-            as ``first_cursor`` on a walk that starts at the newest, and — in
-            dismiss mode — a bounded count of the owner's still-open items
-            after the batch as ``open_count``.
+            once no item is left past this one), and the newest scanned row's
+            key as ``first_cursor`` on a walk that starts at the newest.
         """
 
     @abstractmethod

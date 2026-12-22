@@ -164,16 +164,6 @@ export function fakeSuggestionServer(
       marked_ids: ids,
       next_cursor: nextCursor,
       first_cursor: firstCursor,
-      open_count: dismiss
-        ? Math.min(
-            [...state.values()].filter(
-              (record) =>
-                ["unread", "read"].includes(record.status) &&
-                (agentId === null || record.agentId === agentId),
-            ).length,
-            100,
-          )
-        : null,
       unread_count: Math.min(unreadTotal(), 100),
       unread_count_capped: unreadTotal() >= 100,
     });

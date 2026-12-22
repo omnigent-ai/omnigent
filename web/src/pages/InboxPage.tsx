@@ -47,7 +47,7 @@ import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useState, type ReactNode } from "react";
-import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -111,6 +111,7 @@ import {
   PROACTIVE_AGENT_DISPLAY_NAME,
   PROACTIVE_INBOX_QUERY_ROOT,
   suggestionKindLabel,
+  type SuggestionPage,
   suggestionLinkTarget,
   suggestionPreview,
   unreadCountText,
@@ -372,6 +373,31 @@ export function InboxPage() {
   // Tabs stay switchable while a click is still marking, but Awaiting response
   // lists only approvals, so it never offers the action.
   const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
+  /** Report the stopped-partway toast only when work remains in scope:
+      the run's post-refetch cache still holds open suggestions for the tab
+      (or a next page, outside the advisor filter). Remaining history is not
+      remaining work. */
+  const reportStoppedPartway = async () => {
+    await queryClient.refetchQueries({
+      queryKey: [PROACTIVE_INBOX_QUERY_ROOT],
+      type: "active",
+    });
+    const pages = queryClient
+      .getQueriesData<InfiniteData<SuggestionPage>>({
+        queryKey: [PROACTIVE_INBOX_QUERY_ROOT],
+      })
+      .flatMap(([, data]) => data?.pages ?? []);
+    const openInScope = pages.some((page) =>
+      page.data.some(
+        (item) =>
+          OPEN_SUGGESTION_STATUSES.includes(item.status) && (!advisorOnly || isAdvisorItem(item)),
+      ),
+    );
+    if (openInScope || (pages.at(-1)?.nextCursor !== null && !advisorOnly)) {
+      showToast(MARK_ALL_STOPPED_PARTWAY);
+    }
+  };
+
   const markSuggestionsRead = async () => {
     const advisorAgentId = advisorOnly && advisorSettings ? advisorSettings.agent_id : null;
     // The server closes or reads the items in bounded batches, and each write
@@ -381,18 +407,14 @@ export function InboxPage() {
       if (advisorOnly && advisorSettings === undefined) return;
       const outcome = await proactiveInbox.markAllRead(advisorAgentId, true);
       if (outcome === "failed") showToast("Couldn’t dismiss every suggestion. Try again.");
-      else if (outcome === "partial") {
-        showToast(MARK_ALL_STOPPED_PARTWAY);
-      }
+      else if (outcome === "partial") await reportStoppedPartway();
       return;
     }
     if (proactiveInbox.canMarkAllRead) {
       if (advisorOnly && advisorSettings === undefined) return;
       const outcome = await proactiveInbox.markAllRead(advisorAgentId, false);
       if (outcome === "failed") showToast("Couldn’t mark every suggestion as read. Try again.");
-      else if (outcome === "partial") {
-        showToast(MARK_ALL_STOPPED_PARTWAY);
-      }
+      else if (outcome === "partial") await reportStoppedPartway();
       return;
     }
     // Servers without a batch call mark one suggestion at a time, so list

@@ -208,11 +208,6 @@ export interface MarkReadBatchResult {
    * otherwise.
    */
   firstCursor: string | null;
-  /**
-   * Dismiss mode: the owner's still-open items after the batch, bounded
-   * (zero means nothing open remains anywhere). `null` in mark-read mode.
-   */
-  openCount: number | null;
   unreadCount: number;
   unreadCountCapped: boolean;
 }
@@ -248,7 +243,6 @@ export async function markAllSuggestionsRead(
     marked_ids: string[];
     next_cursor: string | null;
     first_cursor?: string | null;
-    open_count?: number | null;
     unread_count: number;
     unread_count_capped?: boolean;
   };
@@ -256,7 +250,6 @@ export async function markAllSuggestionsRead(
     markedIds: reply.marked_ids,
     nextCursor: reply.next_cursor,
     firstCursor: reply.first_cursor ?? null,
-    openCount: reply.open_count ?? null,
     unreadCount: reply.unread_count,
     unreadCountCapped: reply.unread_count_capped === true,
   };

@@ -414,7 +414,6 @@ def create_inbox_items_router(
             "first_cursor": (
                 f"{batch.first_cursor[0]}:{batch.first_cursor[1]}" if batch.first_cursor else None
             ),
-            "open_count": batch.open_count,
             "unread_count": unread,
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }

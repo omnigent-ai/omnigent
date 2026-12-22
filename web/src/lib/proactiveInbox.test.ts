@@ -179,7 +179,6 @@ describe("reconcileMarkAllRead", () => {
       markedIds: ["a", "d"],
       nextCursor: null,
       firstCursor: null,
-      openCount: null,
       unreadCount: 1,
       unreadCountCapped: false,
     })[0];

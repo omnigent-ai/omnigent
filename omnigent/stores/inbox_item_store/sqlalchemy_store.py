@@ -413,9 +413,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 ids, next_cursor = self._mark_unread_read_batch(
                     session, user_id, agent_id=agent_id, after=after, limit=limit
                 )
-                return MarkReadBatch(
-                    ids=ids, next_cursor=next_cursor, first_cursor=None, open_count=None
-                )
+                return MarkReadBatch(ids=ids, next_cursor=next_cursor, first_cursor=None)
             # Dismiss mode: one bounded walk over the owner/creation index.
             # A narrow projection keeps unused content envelopes undecoded.
             stmt = select(
@@ -504,26 +502,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             first_cursor = (
                 (scanned[0].created_at, scanned[0].id) if after is None and scanned else None
             )
-            # The open count is scope-filtered (the agent when the walk is),
-            # so a scoped run's completion means nothing in its scope remains.
-            open_scope = [
-                SqlInboxItem.workspace_id == current_workspace_id(),
-                SqlInboxItem.user_id == user_id,
-                SqlInboxItem.status.in_(open_codes),
-            ]
-            if agent_id is not None:
-                open_scope.append(SqlInboxItem.agent_id == agent_id)
-            open_count = session.execute(
-                select(func.count()).select_from(
-                    select(SqlInboxItem.id).where(*open_scope).limit(100).subquery()
-                )
-            ).scalar_one()
-            return MarkReadBatch(
-                ids=ids,
-                next_cursor=next_cursor,
-                first_cursor=first_cursor,
-                open_count=open_count,
-            )
+            return MarkReadBatch(ids=ids, next_cursor=next_cursor, first_cursor=first_cursor)
 
         return run_write_transaction(self._session_immediate, "mark_inbox_items_read", write)
 

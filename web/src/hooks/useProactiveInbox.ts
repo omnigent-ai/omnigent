@@ -382,7 +382,6 @@ export function useProactiveInbox(
           let cursor = runDismiss ? (scope.markAllCursors.get(cursorKey) ?? null) : null;
           let top = runDismiss ? (scope.markAllTops.get(cursorKey) ?? null) : null;
           let segmentClosed = 0;
-          let lastReply: MarkReadBatchResult | null = null;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
             try {
@@ -416,7 +415,6 @@ export function useProactiveInbox(
             }
             // oxlint-disable-next-line no-await-in-loop -- Drop a fetch that may predate this batch.
             await queryClient.cancelQueries({ queryKey: key });
-            lastReply = reply;
             applyBatch(reply, runDismiss);
             if (runDismiss) {
               segmentClosed += reply.markedIds.length;
@@ -437,29 +435,24 @@ export function useProactiveInbox(
               scope.markAllCursors.delete(cursorKey);
               return "done";
             }
-            if (reply.openCount === 0) {
-              // Nothing open remains for the owner: items posted during the
-              // segment are picked up by the next click's pass.
+            if (segmentClosed === 0) {
+              // Nothing in the walk's range was open: items posted during it
+              // are picked up by the next click's pass.
               scope.markAllCursors.delete(cursorKey);
               scope.markAllTops.delete(cursorKey);
               return "done";
             }
-            // Open items remain (posted during the segment, or other agents'
-            // on the advisor tab): catch them up with a walk from the newest,
-            // bounded below by the top this segment scanned.
+            // The segment closed something, so items may have been posted
+            // during it: catch them up with a walk from the newest, bounded
+            // below by the top this segment scanned. Its own first_cursor
+            // (from its first reply) becomes the next top-up's bound, so the
+            // ranges advance and the walk terminates.
             segmentClosed = 0;
             cursor = null;
           }
-          // Budget out mid-pass. Remaining history is not remaining work:
-          // when the reply reports no open items left for the owner, the run
-          // is complete — the next pass's fresh walk catches anything posted
-          // afterwards. Otherwise the continuation {cursor, top} resumes
-          // exactly here on the next click.
-          if (runDismiss && lastReply !== null && lastReply.openCount === 0) {
-            scope.markAllCursors.delete(cursorKey);
-            scope.markAllTops.delete(cursorKey);
-            return "done";
-          }
+          // Budget out mid-pass: the continuation {cursor, top} resumes
+          // exactly here on the next click. The page reports the
+          // stopped-partway toast only when open suggestions remain.
           if (runDismiss) {
             if (cursor !== null) scope.markAllCursors.set(cursorKey, cursor);
             if (top !== null) scope.markAllTops.set(cursorKey, top);

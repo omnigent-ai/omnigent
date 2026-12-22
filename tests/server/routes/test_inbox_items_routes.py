@@ -875,7 +875,6 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
         "marked_ids": [],
         "next_cursor": None,
         "first_cursor": None,
-        "open_count": None,
         "unread_count": 2,
         "unread_count_capped": False,
     }
@@ -1019,7 +1018,8 @@ async def test_mark_read_newer_than_bounds_and_first_cursor(
         )
     ).json()
     assert bounded["marked_ids"] == [newest["id"]]
-    assert bounded["first_cursor"] is not None
+    # The bounded walk's own top: the newest scanned row (the reopened item).
+    assert bounded["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
 
     # The bound row and the dismissed originals keep their state; the
     # reopened item was closed by the bounded walk with the no-reason

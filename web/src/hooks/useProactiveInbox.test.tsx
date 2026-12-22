@@ -501,9 +501,9 @@ it("keeps the All-tab dismiss cursor separate and finishes its pass across click
   expect(dismissedCount()).toBe(30);
 
   // A new item posted after the completed pass: the next pass's fresh walk
-  // closes it first (open_count drops to zero), then walks the closed
-  // history; the budget runs out, and the run reports done — nothing open
-  // remains anywhere.
+  // closes it first, then walks the closed history; the budget runs out
+  // again (remaining history is not remaining work — the next click
+  // finishes the walk and reports done).
   tick -= 1;
   fake.state.set("sug_new", {
     ...item,
@@ -512,10 +512,12 @@ it("keeps the All-tab dismiss cursor separate and finishes its pass across click
     status: "unread",
     resolution: "none",
   });
-  await expect(run()).resolves.toBe("done");
+  await expect(run()).resolves.toBe("partial");
   expect(fake.state.get("sug_new")).toMatchObject({ status: "dismissed" });
   expect(openCount()).toBe(0);
   expect(dismissedCount()).toBe(31);
+  await expect(run()).resolves.toBe("done");
+  expect(openCount()).toBe(0);
   // Every batch was a dismiss batch on the All scope.
   const batches = fake.requests.filter((request) => request.url.endsWith("/mark-read"));
   expect(batches.every((request) => request.body?.dismiss === true)).toBe(true);

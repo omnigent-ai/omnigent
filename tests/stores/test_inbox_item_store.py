@@ -337,7 +337,7 @@ def test_mark_read_batches_are_bounded_and_newest_first(
 
     assert batches == [[ids[4], ids[3]], [ids[2], ids[1]], [ids[0]]]
     assert store.count_unread("alice", limit=100) == 0
-    assert store.mark_read_batch("alice", limit=2) == MarkReadBatch([], None, None, None)
+    assert store.mark_read_batch("alice", limit=2) == MarkReadBatch([], None, None)
 
 
 def test_mark_read_batches_reach_a_sparse_agent_match(
@@ -364,7 +364,7 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=100)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
-    assert store.mark_read_batch("alice", limit=10) == MarkReadBatch([first.id], None, None, None)
+    assert store.mark_read_batch("alice", limit=10) == MarkReadBatch([first.id], None, None)
     # Only the unread item moves; a read, resolved, or other-owner item stays.
     assert _status(store, first.id) == "read"
     assert _status(store, already_read.id) == "read"
