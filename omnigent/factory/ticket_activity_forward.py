@@ -115,11 +115,11 @@ class TicketActivityForwarder:
             paused = self._clock() < self._pause_until
         if paused or not deployment_gate_enabled(self._enabled, _GATE_NAME):
             return
-        request = TicketActivityRequest(
-            workspace_id=workspace_id,
-            ticket_ids=None if pending.ticket_ids is None else sorted(pending.ticket_ids),
-        )
         try:
+            request = TicketActivityRequest(
+                workspace_id=workspace_id,
+                ticket_ids=None if pending.ticket_ids is None else sorted(pending.ticket_ids),
+            )
             self._peer.send(project_id, request)
         except TicketActivityUnsupported:
             _logger.warning(

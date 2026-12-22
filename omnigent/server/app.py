@@ -2603,6 +2603,18 @@ def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -
     return None
 
 
+def _forward_ticket_activity(app_inst: FastAPI) -> Callable[[], None] | None:
+    """Forward this server's ticket activity to its wired peer; returns the remover, if any."""
+    peer = app_inst.state.ticket_activity_peer
+    if peer is None or app_inst.state.factory is None:
+        return None
+    return app_inst.state.factory.forward_ticket_activity(
+        TicketActivityForwarder(
+            peer, enabled=lambda: app_inst.state.factory_ticket_activity_forward_gate()
+        )
+    )
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -3305,12 +3317,15 @@ def create_app(
             app_inst.state.factory_retention_task = None
             # The loops outlive the request that may start them, so they keep this context.
             app_inst.state.project_loop_context = contextvars.copy_context()
+            remove_ticket_activity_forwarder = _forward_ticket_activity(app_inst)
             try:
                 if await asyncio.to_thread(project_background_open):
                     ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
             finally:
+                if remove_ticket_activity_forwarder is not None:
+                    remove_ticket_activity_forwarder()
                 session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -3449,18 +3464,9 @@ def create_app(
 
         # Beta hooks always join; each event passes its own scoped gate. The retention
         # loop always starts; each ten-minute tick does nothing unless its gate is open.
-        remove_ticket_activity_forwarder: Callable[[], None] | None = None
         if app.state.factory is not None:
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
-            # The session plane keeps no project routes, so it serves no ticket writes to forward.
-            if ticket_activity_peer is not None and plane != "session":
-                remove_ticket_activity_forwarder = app.state.factory.forward_ticket_activity(
-                    TicketActivityForwarder(
-                        ticket_activity_peer,
-                        enabled=lambda: app.state.factory_ticket_activity_forward_gate(),
-                    )
-                )
             app.state.factory.start_beta_hooks()
             if factory_inputs is not None:
                 factory_inputs.start_factory_idle_drain(app_inst)
@@ -3681,10 +3687,16 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        # The session plane serves no ticket writes, so it has nothing to forward.
+        remove_ticket_activity_forwarder = (
+            _forward_ticket_activity(app) if plane != "session" else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if remove_ticket_activity_forwarder is not None:
+                remove_ticket_activity_forwarder()
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
@@ -3701,8 +3713,6 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
-            if remove_ticket_activity_forwarder is not None:
-                remove_ticket_activity_forwarder()
             # Record the events the trigger worker still holds, briefly; then another app
             # in this process must not record into this one's stores.
             await asyncio.to_thread(session_triggers.flush)
@@ -6121,6 +6131,8 @@ def create_app(
     app.state.factory_project_background_gate = lambda: False
     # Whether local ticket activity hints go to the ticket_activity_peer, read per hint.
     app.state.factory_ticket_activity_forward_gate = factory_ticket_activity_forward_enabled
+    # Set by the deployment's plane wiring (see planes/listeners.py), or injected by tests.
+    app.state.ticket_activity_peer = ticket_activity_peer
     # Whether beta storage is ready, asked by every beta path on top of the caller's flag
     # and the project's opt-in. Always, by default; deployments can replace it, for
     # example while their beta tables roll out.

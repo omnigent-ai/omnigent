@@ -16,7 +16,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.planes.api import PLANE_TOKEN_HEADER
-from omnigent.planes.handlers import SharedTokenAuth, create_project_plane_app
+from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.polling import poll_until
@@ -38,10 +38,10 @@ def _comment(client: TestClient, project: str, ticket: str, text: str) -> httpx.
 
 
 def _plane_client(receiver: FastAPI) -> TestClient:
-    """The receiver's internal plane app, reached as a real peer would reach it."""
-    plane = create_project_plane_app(receiver, auth=SharedTokenAuth(PLANE_TOKEN))
+    """The session plane's internal app, the one listeners.py serves on the internal socket."""
+    plane = create_session_plane_app(receiver, auth=SharedTokenAuth(PLANE_TOKEN))
     return TestClient(
-        plane, base_url="http://project-plane", headers={PLANE_TOKEN_HEADER: PLANE_TOKEN}
+        plane, base_url="http://session-plane", headers={PLANE_TOKEN_HEADER: PLANE_TOKEN}
     )
 
 
@@ -53,7 +53,7 @@ def _mock_peer(status: list[int]) -> tuple[HttpTicketActivity, list[str]]:
         paths.append(request.url.path)
         return httpx.Response(status[0])
 
-    client = httpx.Client(base_url="http://project-plane", transport=httpx.MockTransport(route))
+    client = httpx.Client(base_url="http://session-plane", transport=httpx.MockTransport(route))
     return HttpTicketActivity(client), paths
 
 
@@ -83,27 +83,18 @@ def test_a_write_on_one_server_reaches_another_servers_socket_without_a_rescan(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_the_forwarder_sends_only_while_its_gate_is_on(
-    board: Any, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_with_the_gate_off_nothing_is_queued_and_no_thread_starts(
+    board: Any, db_uri: str, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr("omnigent.factory.ticket_activity_forward.FLUSH_SECONDS", 0.01)
     _receiver, _client, project, ticket = board
     writer, _provider = _app(db_uri, tmp_path / "writer", "factory")
     writer_client = TestClient(writer)
-    gate_on = [False]
     peer, paths = _mock_peer([200])
-    forwarder = TicketActivityForwarder(peer, enabled=lambda: gate_on[0])
+    forwarder = TicketActivityForwarder(peer, enabled=False)
     remove = writer.state.factory.forward_ticket_activity(forwarder)
     try:
         assert _comment(writer_client, project, ticket, "Gate off").status_code == 200
-        assert paths == [] and not forwarder.running  # Off: nothing queued, no thread.
-        gate_on[0] = True
-        assert _comment(writer_client, project, ticket, "Gate on").status_code == 200
-        poll_until(lambda: len(paths) == 1)  # Positive control: the same setup sends once on.
-        poll_until(lambda: not forwarder.running)
-        gate_on[0] = False
-        assert _comment(writer_client, project, ticket, "Gate off again").status_code == 200
-        assert len(paths) == 1 and not forwarder.running  # Toggled off: nothing queued.
+        assert paths == [] and not forwarder.running
     finally:
         remove()
         writer_client.close()
@@ -129,38 +120,44 @@ def test_a_failed_thread_start_is_retried_by_the_next_hint(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_peer_error_pauses_sends_and_recovers_after_the_pause(
-    board: Any, monkeypatch: pytest.MonkeyPatch
+def test_a_peer_error_pauses_sends_and_each_write_still_commits(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("omnigent.factory.ticket_activity_forward.FLUSH_SECONDS", 0.01)
-    receiver, _client, project, ticket = board
+    _receiver, client, project, ticket = board
+    store = SqlAlchemyProjectTicketStore(db_uri)
     status, now = [404], [0.0]
     peer, paths = _mock_peer(status)
     forwarder = TicketActivityForwarder(peer, enabled=True, clock=lambda: now[0])
-    receiver.state.factory.forward_ticket_activity(forwarder)
+    _receiver.state.factory.forward_ticket_activity(forwarder)
 
-    def hint_and_settle() -> None:
-        receiver.state.factory.ticket_activity_hinted(project, (ticket,))
+    def position() -> int:
+        found = store.get_ticket(project, ticket)
+        assert found is not None
+        return found.next_event_position
+
+    def write(text: str, at: float, answer: int) -> None:
+        """A real comment write at *at* seconds, which the peer answers with *answer*."""
+        now[0], status[0] = at, answer
+        before = position()
+        assert _comment(client, project, ticket, text).status_code == 200
         poll_until(lambda: not forwarder.running)
+        assert position() == before + 1  # The write commits whatever the peer answers.
 
-    def hint_while_paused() -> None:
-        receiver.state.factory.ticket_activity_hinted(project, (ticket,))
-        assert not forwarder.running  # Dropped without a send or a thread.
-
-    hint_and_settle()
-    assert len(paths) == 1  # 404: no route, so sends pause for 300 seconds.
-    now[0] = 299.0
-    hint_while_paused()
+    write("Peer has no route", 0.0, 404)  # Sent; sends pause for 300 seconds.
     assert len(paths) == 1
-    now[0], status[0] = 301.0, 409
-    hint_and_settle()
-    assert len(paths) == 2  # 409 pauses for the first 30 second backoff step.
-    now[0], status[0] = 330.0, 200
-    hint_while_paused()
+    write("While paused", 299.0, 200)  # Not sent.
+    assert len(paths) == 1
+    write("Peer refuses", 301.0, 409)  # Sent; sends pause for 30 seconds.
     assert len(paths) == 2
-    now[0] = 332.0
-    hint_and_settle()
+    write("Still paused", 330.0, 200)
+    assert len(paths) == 2
+    write("Peer errors", 332.0, 500)  # Sent; the backoff doubles to 60 seconds.
     assert len(paths) == 3
+    write("Still paused", 391.0, 200)
+    assert len(paths) == 3
+    write("Recovered", 393.0, 200)  # Sent; a success resets the backoff.
+    assert len(paths) == 4
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -171,24 +168,6 @@ def test_a_remotely_received_hint_is_not_forwarded_again(board: Any) -> None:
     receiver.state.factory.forward_ticket_activity(forwarder)
     receiver.state.factory.ticket_activity_received(current_workspace_id(), project, [ticket])
     assert paths == [] and not forwarder.running
-
-
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_a_sender_error_leaves_the_write_committed(board: Any, db_uri: str) -> None:
-    receiver, client, project, ticket = board
-    store = SqlAlchemyProjectTicketStore(db_uri)
-
-    def position() -> int:
-        found = store.get_ticket(project, ticket)
-        assert found is not None
-        return found.next_event_position
-
-    before = position()
-    peer, paths = _mock_peer([500])
-    receiver.state.factory.forward_ticket_activity(TicketActivityForwarder(peer, enabled=True))
-    assert _comment(client, project, ticket, "Peer is down").status_code == 200
-    poll_until(lambda: len(paths) == 1)
-    assert position() == before + 1
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")

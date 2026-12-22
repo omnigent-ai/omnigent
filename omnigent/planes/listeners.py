@@ -15,12 +15,13 @@ import httpx
 import uvicorn
 from uvicorn.main import STARTUP_FAILURE
 
+from omnigent.planes.api import PLANE_TOKEN_HEADER
 from omnigent.planes.handlers import (
     SharedTokenAuth,
     create_session_plane_app,
     create_ticket_write_plane_app,
 )
-from omnigent.planes.http_client import HttpTicketWrites, HttpTurnDelivery
+from omnigent.planes.http_client import HttpTicketActivity, HttpTicketWrites, HttpTurnDelivery
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 
@@ -83,6 +84,16 @@ async def serve(
                 transport=httpx.AsyncHTTPTransport(uds=transport.internal_socket),
             )
             app.state.turn_delivery = delivery
+            # Ticket hints go to the session plane's internal socket, where board sockets live.
+            ticket_activity_client = stack.enter_context(
+                httpx.Client(
+                    base_url="http://session-plane",
+                    headers={PLANE_TOKEN_HEADER: transport.token},
+                    transport=httpx.HTTPTransport(uds=transport.internal_socket),
+                    trust_env=False,
+                )
+            )
+            app.state.ticket_activity_peer = HttpTicketActivity(ticket_activity_client)
             public_socket = stack.enter_context(unix_listener(transport.project_socket))
             servers.append((_Server(config), [public_socket]))
         else:
