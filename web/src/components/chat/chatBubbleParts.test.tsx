@@ -39,6 +39,7 @@ import {
   containsMermaidDiagram,
   placeUndeliveredBubbles,
   reorderCommittedRequestElicitations,
+  userBubbleCopyText,
   withUncommittedUserBubbles,
 } from "./chatBubbleParts";
 
@@ -931,10 +932,16 @@ describe("UserBubble messages from another session", () => {
     );
   }
 
-  it("names a cached sender with a pill and drops the raw prefix", () => {
+  it.each([
+    ["typed", "[Message from session s_src]\nhi there"],
+    [
+      "paste-wrapped",
+      '<pasted_content id="p1">\n[Message from session s_src]\nhi there\n</pasted_content id="p1">',
+    ],
+  ])("names a cached sender with a pill and drops the raw prefix (%s)", (_case, text) => {
     const client = new QueryClient();
     client.setQueryData(["session", "s_src"], { title: "Casual greeting", parentSessionId: null });
-    renderOriginBubble(client, "[Message from session s_src]\nhi there");
+    renderOriginBubble(client, text);
     const origin = screen.getByTestId("message-origin");
     expect(origin.textContent).toBe("From@Casual greeting");
     expect(screen.getByTestId("mention-pill")).toHaveAttribute("href", "/c/s_src");
@@ -942,9 +949,17 @@ describe("UserBubble messages from another session", () => {
     expect(screen.getByTestId("mention-pill")).toHaveClass("min-w-0");
     expect(screen.getByText("@Casual greeting")).toHaveClass("truncate");
     expect(screen.queryByText(/Message from session/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/pasted_content/)).not.toBeInTheDocument();
     expect(screen.getByText("hi there")).toBeInTheDocument();
     // Served from cache: no session fetch.
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(
+      userBubbleCopyText({
+        kind: "user",
+        itemId: "user_origin",
+        content: [{ type: "input_text", text }],
+      }),
+    ).toBe("hi there");
   });
 
   it.each([

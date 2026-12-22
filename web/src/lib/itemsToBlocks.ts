@@ -289,8 +289,8 @@ function itemToBlock(item: ConversationItem, agentName?: string | null): AnyBloc
     };
   }
   if (isMessageItem(item) && item.role === "user") {
-    // Mirrored terminal rows carry the forwarder's identity, so authorship cannot vouch for these.
-    if (isClaudeInjectedContextContent(item.content)) return null;
+    // Mirrored terminal rows carry the forwarder's identity, so only typed-input provenance keeps these.
+    if (item.user_authored !== true && isClaudeInjectedContextContent(item.content)) return null;
     if (!item.is_meta && (item.created_by || item.user_authored === true)) {
       return userMessageToBlock(item);
     }

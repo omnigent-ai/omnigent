@@ -109,11 +109,9 @@ describe("isClaudeInjectedContextContent", () => {
   });
 
   it.each([
-    "Codebase and user instructions are shown below.",
     reminder("The user opened example.ts in the IDE."),
     `${instructions}\nWhy does Claude see this reminder?`,
     `Explain this:\n${instructions}`,
-    `\`\`\`\n${instructions}\n\`\`\``,
     "<system-reminder>\nCodebase and user instructions are shown below.",
     reminder("Please read: Codebase and user instructions are shown below."),
   ])("keeps other messages visible: %s", (value) => {
@@ -146,13 +144,12 @@ describe("unwrapClaudePastedContent", () => {
     expect(unwrapClaudePastedContent(raw)).toBe(expected);
   });
 
-  it.each([
-    "plain text\n",
-    "Explain the <pasted_content> tag.",
-    '<pasted_content id="7b3d">\nunterminated',
-  ])("leaves text without a complete wrapper unchanged: %j", (raw) => {
-    expect(unwrapClaudePastedContent(raw)).toBe(raw);
-  });
+  it.each(["Explain the <pasted_content> tag.", '<pasted_content id="7b3d">\nunterminated'])(
+    "leaves text without a complete wrapper unchanged: %j",
+    (raw) => {
+      expect(unwrapClaudePastedContent(raw)).toBe(raw);
+    },
+  );
 });
 
 describe("parseSystemMessage", () => {

@@ -11536,7 +11536,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // A drained web send still promotes its optimistic bubble.
       if (
         (!isHumanAuthoredInput(event) && isClaudeAgentMessageContent(consumedContent)) ||
-        (!event.clearedPendingId && isClaudeInjectedContextContent(consumedContent))
+        (!event.clearedPendingId &&
+          event.data.user_authored !== true &&
+          isClaudeInjectedContextContent(consumedContent))
       ) {
         return;
       }
