@@ -8,6 +8,7 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { BotIcon, ChevronRightIcon } from "lucide-react";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
 import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
@@ -33,6 +34,25 @@ import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 /** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
 const LEAD_INVOLVEMENT = "Coordinates work and handles questions";
+const ROLE_ROW_CLASS =
+  "col-span-full grid min-w-0 grid-cols-subgrid items-center gap-y-0.5 rounded-lg px-2 py-2 text-sm";
+const ROLE_DESCRIPTION_CLASS =
+  "col-span-full row-start-2 min-w-0 pl-[1.875rem] text-muted-foreground @xl/roles:col-span-1 @xl/roles:col-start-2 @xl/roles:row-start-1 @xl/roles:pl-0";
+const ROLE_STATUS_CLASS =
+  "col-start-2 row-start-3 flex min-w-0 flex-wrap items-center justify-end gap-1.5 text-right text-xs text-muted-foreground @xl/roles:col-start-3 @xl/roles:row-start-1";
+const ROLE_ACTION_CLASS =
+  "col-start-3 row-start-3 inline-flex min-w-0 items-center justify-end gap-0.5 text-right text-xs font-medium whitespace-nowrap @xl/roles:col-start-4 @xl/roles:row-start-1";
+
+function RoleText({ text, className }: { text: string; className?: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className={cn("min-w-0 truncate", className)}>{text}</span>
+      </TooltipTrigger>
+      <TooltipContent>{text}</TooltipContent>
+    </Tooltip>
+  );
+}
 
 /** The project's roles, from the same query the Team dialog reads. */
 export function useFactoryIdentities(projectId: string) {
@@ -251,38 +271,30 @@ function SessionCard({
       data-testid="factory-role-card"
       data-chat-session={card.sessionId}
       className={cn(
-        "flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
+        ROLE_ROW_CLASS,
+        "hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset",
         respond && "bg-brand-accent/10 hover:bg-brand-accent/15",
       )}
     >
-      {card.role ? (
-        <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
-      ) : (
-        <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
-      )}
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
-        <span className="font-medium wrap-anywhere">{name}</span>
-        <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
-          {card.involvement}
-        </span>
-        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs group-data-[columns=1]/ticket:ml-auto group-data-[columns=1]/ticket:pt-0">
-          <span
-            data-testid="factory-role-status"
-            className="flex items-center gap-1.5 text-muted-foreground"
-          >
-            {live && state && <SessionStateBadge state={state} />}
-            {status}
-          </span>
-          <span
-            className={cn(
-              "inline-flex items-center gap-0.5 font-medium",
-              respond ? "text-brand-accent" : "text-muted-foreground",
-            )}
-          >
-            {respond ? "Respond" : "Open chat"}
-            <ChevronRightIcon aria-hidden className="size-3.5" />
-          </span>
-        </span>
+      <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
+        {card.role ? (
+          <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
+        ) : (
+          <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        )}
+        <RoleText text={name} className="font-medium" />
+      </span>
+      <RoleText text={card.involvement} className={ROLE_DESCRIPTION_CLASS} />
+      <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
+        {live && state && <SessionStateBadge state={state} />}
+        <span className="min-w-0">{status}</span>
+      </span>
+      <span
+        data-testid="factory-role-action"
+        className={cn(ROLE_ACTION_CLASS, respond ? "text-brand-accent" : "text-muted-foreground")}
+      >
+        {respond ? "Respond" : "Open chat"}
+        <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
       </span>
     </Link>
   );
@@ -291,23 +303,16 @@ function SessionCard({
 /** A role with no session bound: shown, but nothing to open; starting one stays in Team. */
 function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdentity } }) {
   return (
-    <div
-      data-testid="factory-role-card"
-      className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2 group-data-[columns=1]/ticket:items-center"
-    >
-      <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
-        <span className="font-medium wrap-anywhere">{card.role.name}</span>
-        <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
-          {card.involvement}
-        </span>
-        <span
-          data-testid="factory-role-status"
-          className="pt-0.5 text-xs text-muted-foreground group-data-[columns=1]/ticket:pt-0"
-        >
-          No session
-        </span>
+    <div data-testid="factory-role-card" className={ROLE_ROW_CLASS}>
+      <span className="col-span-full row-start-1 flex min-w-0 items-center gap-2.5 @xl/roles:col-span-1">
+        <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
+        <RoleText text={card.role.name} className="font-medium" />
       </span>
+      <RoleText text={card.involvement} className={ROLE_DESCRIPTION_CLASS} />
+      <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
+        No session
+      </span>
+      <span aria-hidden data-testid="factory-role-action" className={ROLE_ACTION_CLASS} />
     </div>
   );
 }
@@ -351,7 +356,10 @@ export function FactoryTicketRoles({
     !(identities.error instanceof ApiError && identities.error.status === 404);
   if (cards.length === 0 && !sessions.isError && !rolesFailed) return null;
   return (
-    <section aria-label="Roles and sessions" className="-mx-2 flex flex-col gap-0.5">
+    <section
+      aria-label="Roles and sessions"
+      className="@container/roles -mx-2 flex min-w-0 flex-col gap-0.5"
+    >
       <h3 className="px-2 text-sm font-medium text-muted-foreground">Roles and sessions</h3>
       {rolesFailed && (
         <div role="alert" className="px-2 text-sm text-muted-foreground">
@@ -361,9 +369,12 @@ export function FactoryTicketRoles({
           </Button>
         </div>
       )}
-      <ul className="flex flex-col">
+      <ul className="grid min-w-0 grid-cols-[minmax(0,1fr)_9rem_auto] gap-x-2.5 @xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_9rem_auto]">
         {cards.map((card) => (
-          <li key={card.sessionId ?? `role:${card.role?.id}`}>
+          <li
+            key={card.sessionId ?? `role:${card.role?.id}`}
+            className="col-span-full grid min-w-0 grid-cols-subgrid"
+          >
             {card.sessionId !== null ? (
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}

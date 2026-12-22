@@ -1,5 +1,5 @@
 // Guards card polling policies, authoritative readability, and late-frame isolation.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 
 async function pollingPolicy(enabled: boolean) {
   const info = await resolveServerInfo();
@@ -66,6 +67,80 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+async function renderRoleRows() {
+  const title = "Helper session with a very long title describing its implementation work";
+  const description =
+    "Coordinates implementation, reviews the complete change, and answers detailed questions about the ticket";
+  const reviewerName = "Reviewer with a very long role name describing the review responsibility";
+  const lead: ProjectIdentity = {
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    instructions: "Coordinate work",
+    session_overrides: {},
+    active_session_id: "lead-session",
+    created_by_session_id: null,
+    router: true,
+    retired: null,
+  };
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    const body = url.pathname.endsWith("/identities")
+      ? {
+          data: [
+            lead,
+            {
+              ...lead,
+              id: "reviewer",
+              name: reviewerName,
+              is_lead: false,
+              active_session_id: null,
+            },
+          ],
+          next_cursor: null,
+        }
+      : url.pathname === "/v1/sessions/lead-session"
+        ? conversation("lead-session")
+        : url.pathname === "/v1/sessions/helper-session"
+          ? conversation("helper-session", { title })
+          : url.pathname.endsWith("/sessions")
+            ? {
+                data: [
+                  { session_id: "lead-session", involvement: description },
+                  { session_id: "helper-session", involvement: "Implements the fix" },
+                ],
+                next_cursor: null,
+              }
+            : {};
+    return new Response(JSON.stringify(body));
+  });
+  await pollingPolicy(false);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  function Location() {
+    return <output aria-label="Location">{useLocation().pathname}</output>;
+  }
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <TooltipProvider>
+          <FactoryTicketRoles
+            projectId="demo"
+            ticketId="ticket"
+            labels={[{ key: "assignee", value: reviewerName }]}
+            ask={null}
+          />
+          <Location />
+        </TooltipProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const helper = await screen.findByRole("link", { name: new RegExp(title) });
+  await waitFor(() =>
+    expect(screen.getAllByTestId("factory-role-status")[0]).toHaveTextContent("Idle"),
+  );
+  return { ...view, client, title, description, reviewerName, helper };
+}
 
 async function cardSocketJourney(
   initialReadFails: boolean,
@@ -706,5 +781,70 @@ it("validates a freshly remembered session immediately when its id activates", a
   await waitFor(() => expect(screen.getByLabelText("Session readable")).toHaveTextContent("true"));
   expect(reads).toBe(1);
   view.unmount();
+  client.clear();
+});
+
+it("truncates long names and descriptions while exposing their complete text", async () => {
+  const { client, unmount, title, description, reviewerName, helper } = await renderRoleRows();
+  for (const text of [title, description, reviewerName]) {
+    expect(screen.getByText(text)).toHaveClass("truncate", "min-w-0");
+  }
+  expect(helper).toHaveAccessibleName(new RegExp(title));
+  expect(screen.getByRole("link", { name: new RegExp(description) })).toHaveAccessibleName(
+    new RegExp(description),
+  );
+  fireEvent.focus(screen.getByText(reviewerName));
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(reviewerName);
+  unmount();
+  client.clear();
+});
+
+it("shares fixed status and action columns across Lead, session and unbound role rows", async () => {
+  const { client, unmount } = await renderRoleRows();
+  const list = screen.getByRole("list");
+  expect(list).toHaveClass(
+    "grid",
+    "grid-cols-[minmax(0,1fr)_9rem_auto]",
+    "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_9rem_auto]",
+  );
+  const rows = within(list).getAllByRole("listitem");
+  expect(rows).toHaveLength(3);
+  const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
+  const actions = rows.map((row) => within(row).getByTestId("factory-role-action"));
+  expect(statuses.map((cell) => cell.textContent)).toEqual(["Idle", "Idle", "No session"]);
+  for (const row of rows) {
+    expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
+    expect(within(row).getByTestId("factory-role-card")).toHaveClass("grid-cols-subgrid");
+  }
+  for (const status of statuses) {
+    expect(status.className).toBe(statuses[0].className);
+    expect(status).toHaveClass(
+      "col-start-2",
+      "row-start-3",
+      "justify-end",
+      "text-right",
+      "@xl/roles:col-start-3",
+    );
+  }
+  for (const action of actions) {
+    expect(action).toHaveClass(
+      "col-start-3",
+      "row-start-3",
+      "justify-end",
+      "text-right",
+      "@xl/roles:col-start-4",
+    );
+  }
+  expect(actions[2]).toBeEmptyDOMElement();
+  expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
+  unmount();
+  client.clear();
+});
+
+it("still opens a session through its row action", async () => {
+  const { client, unmount, helper } = await renderRoleRows();
+  fireEvent.click(within(helper).getByText("Open chat"));
+  expect(screen.getByLabelText("Location")).toHaveTextContent(/^\/c\/helper-session$/);
+  unmount();
   client.clear();
 });
