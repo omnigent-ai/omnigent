@@ -47,6 +47,15 @@ export function useFactorySessionProjectFixed() {
   );
 }
 
+/** Whether *session* is its Factory project's Lead, by its role label, while Factory is on. */
+export function useIsFactoryLeadSession(
+  session: Parameters<typeof isFactoryRoleSession>[0],
+): boolean {
+  const featureOn = useFactoryFeature();
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
+  return featureOn && !!identityId && apiRoleId(identityId) === LEAD_IDENTITY_ID;
+}
+
 function roleSettings(projectId: string) {
   return queryOptions({
     queryKey: factoryKeys.settings(projectId),
