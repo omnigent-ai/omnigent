@@ -136,6 +136,7 @@ def test_a_peer_error_pauses_sends_and_each_write_still_commits(
         assert len(paths) == sent_count
 
     write("Peer has no route", 0.0, 404, 1)  # Sends pause for 300 seconds.
+    write("While paused", 299.0, 200, 1)  # Still inside the 404 pause, so not sent.
     write("Project is gone", 301.0, 409, 2)  # Only this project's hints are dropped.
     now[0], status[0] = 301.0, 200
     receiver.state.factory.ticket_activity_hinted("other-project", (ticket,))

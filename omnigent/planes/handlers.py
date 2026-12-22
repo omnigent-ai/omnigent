@@ -261,8 +261,8 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
         # The project plane posts here, because board sockets are served by this plane.
         with workspace_scope(body.workspace_id):
             runtime = session_app.state.factory
-            # Unknown or closed projects answer 409. With the session factory off, the
-            # middleware answers 404 instead.
+            # Unknown or closed projects, and a missing runtime, answer 409. A 404 from the
+            # middleware means the deployment has Factory off.
             if runtime is None or not await asyncio.to_thread(
                 runtime.session_events_open, project_id
             ):
