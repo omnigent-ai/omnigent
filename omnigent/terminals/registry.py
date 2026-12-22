@@ -269,6 +269,7 @@ class TerminalRegistry:
         program_status_app: str | None = None,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
         model_access_factory: Callable[[], ClaudeModelAccess | None] | None = None,
+        agent_accessible: bool = False,
     ) -> TerminalInstance:
         """Launch a terminal session, or return the existing one.
 
@@ -303,6 +304,10 @@ class TerminalRegistry:
             ``allow_cwd_override`` flag.
         :param sandbox_override: Optional sandbox override, already
             vetted against ``allow_sandbox_override``.
+        :param agent_accessible: Whether a new instance is reachable through the
+            model-facing ``sys_terminal_*`` tools (see
+            :attr:`TerminalInstance.agent_accessible`). Launch sites that do not
+            opt in stay hidden from the agent.
         :returns: The (possibly newly created) :class:`TerminalInstance`.
         :raises RuntimeError: If tmux isn't on PATH or the launch
             fails. Inner code surfaces a clear error; the caller
@@ -394,6 +399,7 @@ class TerminalRegistry:
         stage = "terminal_model_access"
         try:
             created.instance.program_status_app = program_status_app
+            created.instance.agent_accessible = agent_accessible
             created.instance.lifecycle_trace.transfer_session(conversation_id)
             policy = created.instance.sandbox_policy
             if policy is not None and policy.active:

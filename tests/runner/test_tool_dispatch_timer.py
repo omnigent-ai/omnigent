@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.util import http_retry
 
 
 class _TimerPostRecorder:
@@ -164,6 +165,9 @@ async def test_timer_delivery_logs_http_error_status(caplog: pytest.LogCaptureFi
             self.post_seen = asyncio.Event()
 
         async def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                # The timer reads the session's turn actor when it is set; only the firing fails.
+                return httpx.Response(200, json={})
             self.posts.append({"url": request.url.path, "method": request.method})
             self.post_seen.set()
             return httpx.Response(500, text="internal error")
@@ -193,6 +197,66 @@ async def test_timer_delivery_logs_http_error_status(caplog: pytest.LogCaptureFi
         and result["timer_id"] in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_a_rate_limited_timer_wake_waits_out_the_limit(
+    persistent: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 429 means the server didn't take the wake: wait it out rather than drop it."""
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock["now"])
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    posts: list[httpx.Request] = []
+    done = asyncio.Event()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            # The timer's turn-actor read is not under test here; only the wake is.
+            return httpx.Response(200, json={})
+        posts.append(request)
+        if persistent or len(posts) == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"})
+        done.set()
+        return httpx.Response(202, json={"queued": True})
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.runner.tool_dispatch"):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), base_url="http://server"
+        ) as server_client:
+            output = await execute_tool(
+                tool_name="sys_timer_set",
+                arguments=json.dumps({"seconds": 0, "note": "check build"}),
+                conversation_id="conv_parent",
+                server_client=server_client,
+            )
+            timer_id = json.loads(output)["timer_id"]
+            for _ in range(400):
+                if done.is_set() or (persistent and clock["now"] >= 115):
+                    break
+                await asyncio.sleep(0.005)
+            await asyncio.sleep(0.05)
+
+    assert pauses and pauses[0] >= 2
+    if persistent:
+        assert len(posts) == len(pauses) + 1
+        # A timer wake is automated, so it keeps trying for two minutes, not one.
+        assert 60 < clock["now"] <= 120
+        dropped = [r for r in caplog.records if "stayed rate limited" in r.getMessage()]
+        assert dropped and dropped[0].levelno == logging.ERROR
+        assert getattr(dropped[0], "timer_id", None) == timer_id
+        assert getattr(dropped[0], "session_id", None) == "conv_parent"
+        assert getattr(dropped[0], "fallback_reason", None) == "rate_limited"
+    else:
+        assert len(posts) == 2
+        assert not any("persist failed" in record.getMessage() for record in caplog.records)
 
 
 class _TimerServer:
@@ -285,7 +349,10 @@ async def test_a_timer_the_server_wont_save_stays_in_the_runner_and_says_so(
         # The runner cancels its own timer without asking the server.
         cancelled = await _call(client, "sys_timer_cancel", {"timer_id": result["timer_id"]})
     assert cancelled == {"timer_id": result["timer_id"], "status": "cancelled"}
-    assert [method for method, _path, _body in server.requests] == methods
+    # A runner-kept timer also reads the session's turn actor, whose firings name it.
+    assert [
+        method for method, path, _body in server.requests if path != "/v1/sessions/conv_parent"
+    ] == methods
 
 
 @pytest.mark.asyncio

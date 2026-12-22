@@ -14,7 +14,7 @@ const {
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
   floatingComposerAppPagePath,
-  floatingComposerLaunchMessage,
+  floatingComposerLaunchNote,
   floatingComposerSessionPath,
   floatingComposerWindowOptions,
 } = require("../src/floating_composer_window");
@@ -554,53 +554,42 @@ test("only a session route may be opened from the panel", () => {
   }
 });
 
-test("a launch's first message is rebuilt from its checked fields, and capped in total", () => {
+test("a launch's note is rebuilt from its checked fields, for its own session, and capped in total", () => {
   const file = (size) => ({ name: "a.txt", type: "text/plain", bytes: new Uint8Array(size) });
-  const rebuilt = floatingComposerLaunchMessage({
+  const stableId = "f".repeat(32);
+  const note = (overrides = {}) => ({
+    sessionId: "conv_1",
+    stableId,
     text: "Read this",
-    skill: null,
-    files: [{ ...file(3), extra: "dropped" }],
-    extra: "dropped",
+    files: [file(3)],
+    ...overrides,
   });
-  assert.deepEqual(rebuilt, { text: "Read this", skill: null, files: [file(3)] });
-  // A skill launch carries its name and arguments, never attachments.
-  assert.deepEqual(
-    floatingComposerLaunchMessage({
-      text: "/review 1",
-      skill: { name: "review", args: "1", extra: true },
-      files: [file(3)],
-    }),
-    { text: "/review 1", skill: { name: "review", args: "1" }, files: [] },
-  );
-  // A blank skill launch has nothing a page could send, so it is never offered.
-  assert.equal(
-    floatingComposerLaunchMessage({ text: " ", skill: { name: "review", args: "" }, files: [] }),
-    null,
-  );
+  assert.deepEqual(floatingComposerLaunchNote({ ...note(), extra: "dropped" }, "conv_1"), {
+    sessionId: "conv_1",
+    stableId,
+    text: "Read this",
+    files: [file(3)],
+  });
+  // A note for another session, or with a malformed id, is never shown.
+  assert.equal(floatingComposerLaunchNote(note(), "conv_2"), null, "another session");
+  assert.equal(floatingComposerLaunchNote(note({ stableId: "short" }), "conv_1"), null);
+  // A blank launch has nothing to show.
+  assert.equal(floatingComposerLaunchNote(note({ text: " ", files: [] }), "conv_1"), null);
   const cap = 25 * 1024 * 1024;
-  assert.notEqual(
-    floatingComposerLaunchMessage({ text: "x", skill: null, files: [file(cap)] }),
-    null,
-  );
+  assert.notEqual(floatingComposerLaunchNote(note({ files: [file(cap)] }), "conv_1"), null);
   assert.equal(
-    floatingComposerLaunchMessage({
-      text: "x",
-      skill: null,
-      files: [file(cap / 2), file(cap / 2 + 1)],
-    }),
+    floatingComposerLaunchNote(note({ files: [file(cap / 2), file(cap / 2 + 1)] }), "conv_1"),
     null,
     "one byte past the cap across files",
   );
   for (const bad of [
     null,
     "text",
-    { text: 1, skill: null, files: [] },
-    { text: "x", skill: "review", files: [] },
-    { text: "x", skill: null, files: "a.txt" },
-    { text: "x", skill: null, files: [{ name: "a", type: "t", bytes: "xx" }] },
-    { text: "  ", skill: null, files: [] },
+    note({ text: 1 }),
+    note({ files: "a.txt" }),
+    note({ files: [{ name: "a", type: "t", bytes: "xx" }] }),
   ]) {
-    assert.equal(floatingComposerLaunchMessage(bad), null, JSON.stringify(bad));
+    assert.equal(floatingComposerLaunchNote(bad, "conv_1"), null, JSON.stringify(bad));
   }
 });
 

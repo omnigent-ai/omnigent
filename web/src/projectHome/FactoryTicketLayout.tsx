@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ArrowLeftIcon, ChevronRightIcon, Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useElementWidth } from "@/hooks/useElementWidth";
@@ -13,6 +14,7 @@ const TWO_COLUMN_MIN_WIDTH_PX = 900;
 export function FactoryTicketLayout({
   title,
   titleContent,
+  heading,
   boardHref,
   expanded,
   onExpandedChange,
@@ -21,17 +23,21 @@ export function FactoryTicketLayout({
   scrollKey,
   restoreScroll = true,
   actions,
+  footer,
   children,
 }: {
   title: string;
   titleContent?: ReactNode;
+  /** The editable body heading stays mounted before the ticket properties. */
+  heading?: ReactNode;
   /** Header buttons before expand and close, such as copying the ticket's link. */
   actions?: ReactNode;
+  footer?: ReactNode;
   boardHref: string;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   onClose: () => void;
-  properties?: ReactNode;
+  properties?: ReactNode | ((twoColumns: boolean) => ReactNode);
   /** Stable ticket identity for restoring its reading position after closing. */
   scrollKey?: string;
   /** Explicit activity navigation takes precedence over a saved reading position. */
@@ -45,6 +51,20 @@ export function FactoryTicketLayout({
   const width = useElementWidth(panelRef);
   const hasProperties = properties !== undefined;
   const twoColumns = !phone && expanded && hasProperties && width >= TWO_COLUMN_MIN_WIDTH_PX;
+  const [propertyContainer] = useState(() => document.createElement("div"));
+  const propertyFocus = useRef<HTMLElement | null>(null);
+  const placeProperties = useCallback(
+    (target: HTMLDivElement | null) => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && propertyContainer.contains(active))
+        propertyFocus.current = active;
+      if (!target) return;
+      target.appendChild(propertyContainer);
+      propertyFocus.current?.focus({ preventScroll: true });
+      propertyFocus.current = null;
+    },
+    [propertyContainer],
+  );
   useLayoutEffect(() => {
     const active = document.activeElement;
     if (
@@ -61,8 +81,9 @@ export function FactoryTicketLayout({
       aria-label={title}
       tabIndex={-1}
       data-testid="factory-ticket-panel"
+      data-columns={twoColumns ? "2" : "1"}
       className={cn(
-        "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background outline-none",
+        "group/ticket flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background outline-none",
         !phone && "rounded-[16px] border",
       )}
     >
@@ -123,49 +144,57 @@ export function FactoryTicketLayout({
           <XIcon />
         </Button>
       </header>
-      <div className="flex min-h-0 flex-1 [container-type:size]">
-        <div
-          ref={mainRef}
-          onScroll={onScroll}
-          data-testid="factory-ticket-main"
-          className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
-        >
+      {createPortal(
+        typeof properties === "function" ? properties(twoColumns) : properties,
+        propertyContainer,
+      )}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div
-            className={cn(
-              "mx-auto grid w-full items-start",
-              twoColumns
-                ? "grid-cols-[minmax(0,1fr)_20rem]"
-                : "max-w-[72ch] grid-cols-1 gap-y-5 p-4",
-            )}
+            ref={mainRef}
+            onScroll={onScroll}
+            data-testid="factory-ticket-main"
+            className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
           >
-            <div
-              hidden={!hasProperties}
-              role={twoColumns ? "complementary" : undefined}
-              aria-label={twoColumns ? "Ticket properties" : undefined}
-              className={cn(
-                "min-w-0 space-y-5",
-                twoColumns
-                  ? "sticky top-0 col-start-2 row-start-1 max-h-[100cqh] self-start overflow-y-auto overscroll-contain p-4"
-                  : "col-start-1 row-start-1",
-              )}
-            >
-              {properties}
-            </div>
             <div
               data-testid="factory-ticket-content"
               className={cn(
-                "mx-auto flex w-full min-w-0 flex-col gap-5",
-                twoColumns
-                  ? "col-start-1 row-start-1 max-w-[80ch] p-4"
-                  : hasProperties
-                    ? "col-start-1 row-start-2 max-w-[72ch]"
-                    : "col-start-1 row-start-1 max-w-[72ch]",
+                "mx-auto flex w-full flex-col items-start gap-5",
+                twoColumns ? "max-w-[80ch] p-6" : "max-w-[72ch] p-4",
               )}
             >
-              {children(twoColumns)}
+              {heading && <div className="w-full min-w-0">{heading}</div>}
+              <div
+                hidden={!hasProperties || twoColumns}
+                ref={twoColumns ? undefined : placeProperties}
+                className="w-full min-w-0 [&>div]:flex [&>div]:flex-col [&>div]:gap-5"
+              />
+              <div className="flex w-full min-w-0 flex-col gap-5">{children(twoColumns)}</div>
             </div>
           </div>
+          {footer && (
+            <div data-testid="factory-ticket-footer" className="shrink-0 bg-background">
+              <div
+                className={cn(
+                  "mx-auto w-full pt-2 pb-4",
+                  twoColumns ? "max-w-[80ch] px-6" : "max-w-[72ch] px-4",
+                )}
+              >
+                {footer}
+              </div>
+            </div>
+          )}
         </div>
+        <div
+          hidden={!twoColumns}
+          role={twoColumns ? "complementary" : undefined}
+          aria-label={twoColumns ? "Ticket properties" : undefined}
+          ref={twoColumns ? placeProperties : undefined}
+          className={cn(
+            "min-h-0 w-80 shrink-0 overflow-y-auto overscroll-contain border-l p-4 [&>div]:flex [&>div]:flex-col [&>div]:gap-5",
+            !twoColumns && "hidden",
+          )}
+        />
       </div>
     </section>
   );

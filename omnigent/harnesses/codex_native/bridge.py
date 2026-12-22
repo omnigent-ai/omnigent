@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from omnigent.harnesses.codex_egress import CertificateFailure
-from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     HARNESS_STDERR_ENABLED_ENV_VAR,
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
-CODEX_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.codex_native.bridge_id"
+CODEX_NATIVE_BRIDGE_ID_LABEL_KEY = bridge_labels.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
 CODEX_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_CODEX_NATIVE_BRIDGE_DIR"
 CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CODEX_NATIVE_REQUEST_SESSION_ID"
 
@@ -1899,7 +1899,7 @@ def clear_pending_shell_command(bridge_dir: Path, request_id: str) -> None:
 def reconcile_shell_command_state(
     bridge_dir: Path, observed: CodexNativeBridgeState, active_turn_id: str | None
 ) -> None:
-    """Clear captured shell markers only after Codex's submission queue has drained."""
+    """Reconcile captured shell markers against Codex's current active turn."""
     with _bridge_state_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
         if (
@@ -1907,6 +1907,7 @@ def reconcile_shell_command_state(
             or state.session_id != observed.session_id
             or state.thread_id != observed.thread_id
             or state.socket_path != observed.socket_path
+            or state.active_turn_revision != observed.active_turn_revision
         ):
             return
         updated = state

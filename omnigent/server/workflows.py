@@ -228,11 +228,13 @@ def _sessions_below(
     :returns: Their IDs, each right after the session that started it.
     """
     ordered: list[str] = []
+    seen: set[str] = set()
     stack = list(reversed(direct))
     while stack and len(ordered) < MAX_SESSION_FAMILY_MEMBERS:
         session = stack.pop()
-        if session.id in ordered:
+        if session.id in seen:
             continue
+        seen.add(session.id)
         ordered.append(session.id)
         stack.extend(reversed(started.get(session.id, ())))
     return ordered
@@ -351,7 +353,12 @@ def create_workflows_router(
         """The caller, once an agent tool's write from a shared session is refused."""
         user_id = require_user(request, auth_provider)
         await asyncio.to_thread(
-            require_named_source_private, request, user_id, conversation_store, permission_store
+            require_named_source_private,
+            request,
+            user_id,
+            conversation_store,
+            permission_store,
+            owner_private=True,
         )
         return user_id
 
@@ -543,6 +550,7 @@ def create_workflows_router(
                     conversation_store,
                     permission_store,
                     private=True,
+                    owner_private=True,
                 )
             else:
                 session = await asyncio.to_thread(

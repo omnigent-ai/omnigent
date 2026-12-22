@@ -230,7 +230,25 @@ def _open_ios_drawer(
 def _find_row(
     page: Page, title_prefix: str, min_top: float, max_top: float
 ) -> tuple[dict, str] | None:
-    """Return the first titled row whose top edge lies strictly between the bounds."""
+    """Scroll a titled row's top edge between the bounds and return that row.
+
+    Other tests on the shared server can leave rows, such as project folders,
+    above the titled ones, so the list may not start with them.
+    """
+    page.evaluate(
+        """([listSelector, titlePrefix, targetTop]) => {
+          const list = document.querySelector(listSelector);
+          for (const row of list.querySelectorAll('a[href^="/c/"]')) {
+            if (!row.innerText.includes(titlePrefix)) continue;
+            const scrollTop = list.scrollTop + row.getBoundingClientRect().top - targetTop;
+            if (scrollTop >= 0) {
+              list.scrollTop = scrollTop;
+              return;
+            }
+          }
+        }""",
+        [_LIST_SELECTOR, title_prefix, (min_top + max_top) / 2],
+    )
     for handle in page.locator('aside[aria-label="Conversations"] a[href^="/c/"]').all():
         box = handle.bounding_box()
         text = (handle.inner_text() or "").strip()
@@ -323,10 +341,11 @@ def test_rename_keeps_sidebar_sessions_reachable(
         # The reported failure: touch-scroll the list while the rename edit is
         # active. Gestures stay inside the keyboard-visible upper region, where
         # the user's finger actually is.
+        rename_scroll_top = _list_scroll_top(page)
         _touch_scroll(cdp, page, cx, 430, -250)
         page.wait_for_timeout(300)
-        first_attempt = _list_scroll_top(page)
-        print(f"[rename-scroll] scrollTop after first drag while renaming: {first_attempt}")
+        first_attempt = _list_scroll_top(page) - rename_scroll_top
+        print(f"[rename-scroll] first drag while renaming scrolled {first_attempt}px")
 
         # Keep flicking until the list stops moving (bounded), i.e. the user
         # scrolls as far down as the drawer will ever let them.
@@ -363,7 +382,7 @@ def test_rename_keeps_sidebar_sessions_reachable(
         # Half 1 -- the list must respond to touch at all while renaming.
         assert first_attempt > 50, (
             "the sidebar list stopped responding to touch scrolling "
-            f"while the rename edit is active (scrollTop={first_attempt} after a "
+            f"while the rename edit is active (it scrolled {first_attempt}px after a "
             "250px drag)"
         )
 

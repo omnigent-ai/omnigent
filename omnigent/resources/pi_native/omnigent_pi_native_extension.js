@@ -248,7 +248,8 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
         continue;
       }
       if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
-      if (Date.now() + transientBackoff >= transientDeadline) return null;
+      const retryAt = Date.now() + transientBackoff;
+      if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
         transientBackoff * 2,
@@ -266,7 +267,8 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
       if (resp.status >= 500) {
         // An HTTP error alone does not prove the server held the request.
         if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
-        if (Date.now() + transientBackoff >= transientDeadline) return null;
+        const retryAt = Date.now() + transientBackoff;
+        if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
           transientBackoff * 2,
@@ -598,10 +600,64 @@ async function postMcpToolsCall(config, toolName, args, rpcId, extraParams) {
   }
 }
 
+// Factory tools are served only to the session's runner (``/v1/factory/mcp``),
+// which the session MCP proxy can't reach, so they go through the runner relay.
+const _RELAY_TOOL_PREFIX = "_omnigent_factory__";
+
+function relayToolError(text) {
+  return { content: [{ type: "text", text }], isError: true };
+}
+
+/**
+ * Run one tool through the runner's tool relay (``POST {relayUrl}/tool``), the
+ * route Claude's and Codex's Omnigent MCP calls take. The runner sends it to the
+ * service's own MCP path, where the server checks TOOL_CALL / TOOL_RESULT policy;
+ * an ASK shows one approval card and waits on the runner. The relay answers at
+ * once and writes heartbeat newlines until the one result line.
+ */
+async function callRelayTool(toolName, args, signal) {
+  const relay = relayCredentials();
+  if (!relay || typeof fetch !== "function") {
+    return relayToolError("Omnigent tool relay is not available, so this tool can't run");
+  }
+  let text;
+  try {
+    const resp = await fetch(`${relay.url}/tool`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${relay.token}` },
+      body: JSON.stringify({ name: toolName, arguments: args || {} }),
+      ...(signal ? { signal } : {}),
+    });
+    if (!resp.ok) return relayToolError(`Omnigent tool relay call failed: HTTP ${resp.status}`);
+    text = await resp.text();
+  } catch (err) {
+    const detail = signal && signal.aborted ? "cancelled" : (err && err.message) || String(err);
+    return relayToolError(
+      `Omnigent tool relay call failed: ${detail}. Completion is unknown; ` +
+        "check the affected state before retrying.",
+    );
+  }
+  const line = text.split("\n").map((part) => part.trim()).filter(Boolean).pop();
+  let result = null;
+  try {
+    result = line ? JSON.parse(line) : null;
+  } catch (_err) {
+    result = null;
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    return relayToolError(
+      "Omnigent tool relay returned malformed JSON. Completion is unknown; " +
+        "check the affected state before retrying.",
+    );
+  }
+  return piResultFromMcpResponse({ result });
+}
+
 /**
  * Execute an Omnigent tool by POSTing a JSON-RPC ``tools/call`` request to the
  * server's per-session MCP proxy endpoint
- * (``POST /v1/sessions/{sessionId}/mcp``).
+ * (``POST /v1/sessions/{sessionId}/mcp``). Factory tools go through
+ * ``callRelayTool`` instead.
  *
  * This is the SAME endpoint the runner's ``ProxyMcpManager`` uses: the Omnigent
  * server evaluates TOOL_CALL / TOOL_RESULT policy and then forwards execution
@@ -639,7 +695,8 @@ async function postMcpToolsCall(config, toolName, args, rpcId, extraParams) {
  * (``isError: true``) rather than throwing, so a server hiccup never wedges Pi's
  * agent loop.
  */
-async function callOmnigentTool(config, toolName, args) {
+async function callOmnigentTool(config, toolName, args, signal) {
+  if (toolName.startsWith(_RELAY_TOOL_PREFIX)) return callRelayTool(toolName, args, signal);
   if (
     !config ||
     !config.serverUrl ||
@@ -1497,6 +1554,14 @@ function markInputReady(config) {
   }
 }
 
+// Pi runs typed `/skill:<name> <args>` as that skill, but keeps extension-sent text literal
+// unless asked; expand only skill commands so other web text reaches Pi as it is.
+function userMessageOptions(content, deliverAs) {
+  return content.startsWith("/skill:")
+    ? { deliverAs, expandPromptTemplates: true }
+    : { deliverAs };
+}
+
 function startInboxPoller(
   pi,
   config,
@@ -1573,7 +1638,7 @@ function startInboxPoller(
             ? "steer"
             : "followUp";
         try {
-          pi.sendUserMessage(payload.content, { deliverAs });
+          pi.sendUserMessage(payload.content, userMessageOptions(payload.content, deliverAs));
         } catch (_err) {
           // Leave the file to retry next tick, capped by attempt count.
           const key = id ?? fullPath;
@@ -1678,6 +1743,13 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  if (appendInstructionsPath) {
+    const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${instructions}`,
+    }));
+  }
   const history = createHistoryQueue(config);
   pi.on("session_shutdown", () => history.close());
   pi.on("session_compact", async (_event, ctx) => {
@@ -1790,9 +1862,9 @@ module.exports = function (pi) {
   const finalizedTextBlocks = new Set();
 
   // Names of the Omnigent tools registered via pi.registerTool below. Bridged
-  // tools are policy-evaluated server-side inside the /mcp proxy (TOOL_CALL +
-  // TOOL_RESULT), so the tool_call hook must NOT also call
-  // evalNativePolicyHttp for them — that would double-evaluate and, for ASK
+  // tools are policy-evaluated server-side inside the /mcp proxy, or the Factory
+  // MCP for Factory tools (TOOL_CALL + TOOL_RESULT), so the tool_call hook must
+  // NOT also call evalNativePolicyHttp for them — that would double-evaluate and, for ASK
   // policies, double-prompt. Pi's OWN built-in tools (read/shell/etc) are not
   // in this set and stay gated by the hook below.
   const bridgedTools = new Set();
@@ -1810,7 +1882,7 @@ module.exports = function (pi) {
           : { type: "object", properties: {} };
       // Pi passes tool.parameters straight to the LLM as JSON Schema, so the
       // Omnigent schema is usable as-is. execute() round-trips the call to the
-      // Omnigent server's MCP proxy and returns the result to Pi.
+      // Omnigent server (or the runner relay) and returns the result to Pi.
       if (typeof pi.registerTool === "function") {
         pi.registerTool({
           name,
@@ -1818,8 +1890,8 @@ module.exports = function (pi) {
           description,
           promptSnippet: description ? description.slice(0, 120) : name,
           parameters,
-          async execute(_toolCallId, params) {
-            return callOmnigentTool(config, name, params || {});
+          async execute(_toolCallId, params, signal) {
+            return callOmnigentTool(config, name, params || {}, signal);
           },
         });
       }
@@ -1984,6 +2056,8 @@ module.exports = function (pi) {
   let cumulativeOutputTokens = 0;
   let cumulativeCacheReadTokens = 0;
   let cumulativeCostUsd = 0;
+  // Current context occupancy (latest message's prompt + output), not a sum.
+  let lastContextTokens = 0;
   let completeCost = true;
   let usageModel = null;
   let lastPostedUsageKey = "";
@@ -2030,6 +2104,8 @@ module.exports = function (pi) {
     cumulativeInputTokens += usage.input + usage.cacheRead + usage.cacheWrite;
     cumulativeOutputTokens += usage.output;
     cumulativeCacheReadTokens += usage.cacheRead;
+    lastContextTokens =
+      usage.total || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
     if (usage.cost === null) completeCost = false;
     else cumulativeCostUsd += usage.cost;
     if (usage.model) usageModel = usage.model;
@@ -2037,7 +2113,7 @@ module.exports = function (pi) {
   }
 
   function usagePostKey() {
-    return `${cumulativeInputTokens}-${cumulativeOutputTokens}-${cumulativeCacheReadTokens}-${completeCost ? cumulativeCostUsd : "unknown"}-${usageModel || ""}`;
+    return `${cumulativeInputTokens}-${cumulativeOutputTokens}-${cumulativeCacheReadTokens}-${lastContextTokens}-${completeCost ? cumulativeCostUsd : "unknown"}-${usageModel || ""}`;
   }
 
   // Persist before reporting; unchanged totals need no additional POST.
@@ -2056,6 +2132,7 @@ module.exports = function (pi) {
       cumulative_cache_read_input_tokens: cumulativeCacheReadTokens,
     };
     if (completeCost) data.cumulative_cost_usd = cumulativeCostUsd;
+    if (lastContextTokens > 0) data.context_tokens = lastContextTokens;
     if (usageModel) data.model = usageModel;
     await postEvent(config, { type: "external_session_usage", data });
   }
@@ -2395,6 +2472,13 @@ module.exports = function (pi) {
     },
   });
 
+  // Pi checks saved decisions and settings, then prompts on this same context.
+  // Wrapping it moves only that remaining prompt into chat.
+  pi.on("project_trust", (_event, ctx) => {
+    wrapExtensionUi(ctx, config);
+    return { trusted: "undecided" };
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     rememberContext(ctx);
     restoreCumulativeUsage();
@@ -2657,9 +2741,9 @@ module.exports = function (pi) {
       return { block: true, reason: "Interrupted by user" };
     }
     // Bridged Omnigent tools (registered via pi.registerTool above) are
-    // policy-evaluated server-side inside the /mcp proxy when execute() runs,
-    // so skip the hook-level eval for them to avoid double-evaluation and, for
-    // ASK policies, a double prompt. Pi's own built-in tools (read/shell/etc)
+    // policy-evaluated server-side (the /mcp proxy, or the Factory MCP via the
+    // runner relay) when execute() runs, so skip the hook-level eval for them
+    // to avoid double-evaluation and, for ASK policies, a double prompt. Pi's own built-in tools (read/shell/etc)
     // are NOT bridged and stay gated here.
     if (bridgedTools.has((event && event.toolName) || "")) {
       return;

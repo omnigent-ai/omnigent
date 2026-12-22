@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from functools import partial
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 import anyio
@@ -311,6 +311,50 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     return "/oidc/" in location or "/.auth/" in location
 
 
+# Deeper argument objects stay strings: httpx's JSON encoder can exhaust the stack on them.
+_MAX_ARGUMENT_NESTING_DEPTH = 128
+
+
+def _json_nesting_depth(value: object) -> int:
+    """Count the container levels in a decoded JSON value, walking iteratively."""
+    deepest = 0
+    pending: list[tuple[object, int]] = [(value, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if isinstance(node, dict):
+            children: list[object] = list(node.values())
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        deepest = max(deepest, depth + 1)
+        pending.extend((child, depth + 1) for child in children)
+    return deepest
+
+
+def decode_json_object_arguments(arguments: object) -> object:
+    """
+    Decode a JSON-object argument string; return anything else unchanged.
+
+    Producers call this before posting a ``PHASE_TOOL_CALL`` so structured
+    arguments travel as a dict in the body the server parses once. Free-form
+    text (e.g. Codex's patch text), invalid or deeply nested JSON, and objects
+    nested past :data:`_MAX_ARGUMENT_NESTING_DEPTH` stay strings.
+
+    :param arguments: A tool call's ``arguments``, e.g. ``'{"command": "ls"}'``.
+    :returns: The decoded dict, or ``arguments`` itself.
+    """
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        decoded = json.loads(arguments)
+    except (ValueError, RecursionError):
+        return arguments
+    if not isinstance(decoded, dict) or _json_nesting_depth(decoded) > _MAX_ARGUMENT_NESTING_DEPTH:
+        return arguments
+    return decoded
+
+
 def hook_payload_to_evaluation_request(
     hook_event: str,
     payload: dict[str, object],
@@ -367,14 +411,19 @@ def hook_payload_to_evaluation_request(
         return None
     tool_input = payload.get("tool_input") or {}
     if hook_event == _PRE_TOOL_USE:
+        data: dict[str, object] = {
+            "name": tool_name,
+            "arguments": decode_json_object_arguments(tool_input),
+        }
+        # Codex's apply_patch names files by absolute path; the hook's cwd places them.
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str):
+            data["cwd"] = cwd
         return {
             "event": {
                 "type": "PHASE_TOOL_CALL",
                 "target": "",
-                "data": {
-                    "name": tool_name,
-                    "arguments": tool_input,
-                },
+                "data": data,
                 "context": {},
             },
         }
@@ -581,36 +630,62 @@ _EVAL_UNAVAILABLE_ASK_REASON = (
     "Omnigent server); please approve or deny this tool call manually."
 )
 
+# Controls the PreToolUse fallback when policy evaluation is unavailable.
+POLICY_UNAVAILABLE_ACTION_ENV = "OMNIGENT_POLICY_UNAVAILABLE_ACTION"
+
+
+def policy_unavailable_action() -> Literal["ask", "deny"]:
+    """Return the configured ``PreToolUse`` fallback when policy evaluation is unavailable.
+
+    Defaults to ``"ask"`` when :data:`POLICY_UNAVAILABLE_ACTION_ENV` is unset or
+    empty. Returns ``"deny"`` when set to ``"deny"`` or any unrecognized non-empty
+    value so a misconfigured override never weakens enforcement.
+
+    Note: the host forwards this variable to spawned runners by default
+    (it is on ``_RUNNER_ENV_ALLOWLIST`` in ``omnigent/host/connect.py``).
+    """
+    raw = os.environ.get(POLICY_UNAVAILABLE_ACTION_ENV, "").strip().lower()
+    if raw in ("", "ask"):
+        return "ask"
+    return "deny"
+
 
 def fail_ask_hook_output(hook_event: str, detail: str | None = None) -> dict[str, object] | None:
     """
-    Build the fail-ask hook output for an unobtainable policy verdict.
+    Build the unavailable-verdict hook output for interactive native harnesses.
 
-    Like :func:`fail_closed_hook_output` but for ``PreToolUse``: instead of
-    auto-denying the tool call, returns ``permissionDecision: "ask"`` so the
-    harness explicitly prompts the user for approval. This preserves human
-    oversight when the policy server is transiently unreachable — the user
-    still decides — rather than blocking all tool calls until the server
-    recovers. Unlike returning ``None`` (which fails open in
-    ``bypassPermissions`` / ``acceptEdits`` modes), ``"ask"`` forces the
+    By default, for ``PreToolUse`` this returns ``permissionDecision: "ask"`` so
+    the harness explicitly prompts the user for approval rather than blocking all
+    tool calls during a transient outage. Unlike returning ``None`` (which fails
+    open in ``bypassPermissions`` / ``acceptEdits`` modes), ``"ask"`` forces the
     approval dialog regardless of the current permission mode.
 
-    ``UserPromptSubmit`` still blocks (fail-closed) because it is the sole
-    pre-turn enforcement gate for native sessions; a server hiccup must not
-    let an over-budget or otherwise-blocked request proceed silently.
+    When ``OMNIGENT_POLICY_UNAVAILABLE_ACTION=deny`` (or any unrecognized
+    non-empty value, failing closed) is set in the environment, ``PreToolUse``
+    delegates to :func:`fail_closed_hook_output` and returns
+    ``permissionDecision: "deny"`` instead, suitable for unattended or
+    strict-governance deployments where no human is monitoring the TUI.
+
+    ``UserPromptSubmit`` still blocks (fail-closed) regardless of this setting
+    because it is the sole pre-turn enforcement gate for native sessions; a
+    server hiccup must not let an over-budget or otherwise-blocked request
+    proceed silently.
 
     Use this for harnesses whose native TUI has an interactive approval UI
     (claude-native, codex-native). For headless harnesses where no approval
     UI is available, prefer :func:`fail_closed_hook_output`.
 
     :param hook_event: Hook event name, e.g. ``"PreToolUse"``.
-    :param detail: Optional diagnostic string appended to the ask reason
-        shown in the UI. Forwarded to :func:`fail_closed_hook_output` for
-        non-PreToolUse events.
-    :returns: ``permissionDecision: "ask"`` hook output for ``PreToolUse``;
-        delegates to :func:`fail_closed_hook_output` for all other events.
+    :param detail: Optional diagnostic string appended to the reason shown in
+        the UI. Forwarded to :func:`fail_closed_hook_output` for non-PreToolUse
+        events (or when fail-closed deny is configured).
+    :returns: ``permissionDecision: "ask"`` (or ``"deny"`` when configured) for
+        ``PreToolUse``; delegates to :func:`fail_closed_hook_output` for all
+        other events.
     """
     if hook_event == _PRE_TOOL_USE:
+        if policy_unavailable_action() == "deny":
+            return fail_closed_hook_output(hook_event, detail)
         ask_reason = (
             f"{_EVAL_UNAVAILABLE_ASK_REASON} Detail: {detail}"
             if detail
@@ -721,6 +796,15 @@ def _reauth_before_deadline(
     return result.result(timeout=max(0.0, absolute_deadline - time.monotonic()))
 
 
+# Prefix of the error returned when the request body cannot be encoded.
+REQUEST_ENCODING_FAILED_ERROR = "policy request could not be encoded"
+
+
+def is_request_encoding_failure(api_error: str | None) -> bool:
+    """Return True when ``post_evaluate_with_retry`` failed to encode the request body."""
+    return api_error is not None and api_error.startswith(REQUEST_ENCODING_FAILED_ERROR)
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -817,9 +901,13 @@ def post_evaluate_with_retry(
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
-            resp = _post_evaluate_request(
-                url, headers, request_body, timeout, trust_env, absolute_deadline
-            )
+            try:
+                resp = _post_evaluate_request(
+                    url, headers, request_body, timeout, trust_env, absolute_deadline
+                )
+            except (RecursionError, TypeError, ValueError) as exc:
+                # The body cannot be encoded; retrying the same request cannot succeed.
+                return None, f"{REQUEST_ENCODING_FAILED_ERROR}: {type(exc).__name__}"
             if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
                 return None, "hook deadline exhausted"
             if reauth is not None and not reauthed and _is_login_redirect_or_unauthorized(resp):

@@ -130,6 +130,7 @@ describe("QuickPick ⌘K session actions", () => {
       "Open in new window",
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",

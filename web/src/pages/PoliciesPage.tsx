@@ -206,7 +206,7 @@ function AddDefaultPolicyDialog({
                         data-settings-region-row
                         type="button"
                         onClick={() => handleSelect(r.handler)}
-                        className="flex flex-col gap-0.5 px-2.5 py-2 text-left hover:bg-muted"
+                        className="flex cursor-pointer flex-col gap-0.5 px-2.5 py-2 text-left hover:bg-muted"
                       >
                         <span className="text-ui">{r.name}</span>
                         {r.description && (
@@ -238,7 +238,7 @@ function AddDefaultPolicyDialog({
                     setFactoryParams({});
                     setParamError(null);
                   }}
-                  className="text-sm text-muted-foreground hover:text-foreground"
+                  className="cursor-pointer text-sm text-muted-foreground hover:text-foreground"
                 >
                   Change
                 </button>
@@ -367,7 +367,7 @@ function AddDefaultPolicyDialog({
                                           [key]: next.join(","),
                                         }));
                                       }}
-                                      className="ml-0.5 text-muted-foreground hover:text-foreground"
+                                      className="ml-0.5 cursor-pointer text-muted-foreground hover:text-foreground"
                                     >
                                       <XIcon className="size-3" />
                                     </button>

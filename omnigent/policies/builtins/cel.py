@@ -10,7 +10,8 @@ The expression receives the full ``PolicyEvent`` dict as an
 (``"DENY"``, ``"ASK"``, or ``"ALLOW"``) and an optional
 ``"reason"`` and/or ``"state_updates"`` key. ``null`` or a map without a
 ``result`` abstains; any other value (e.g. a bare ``bool``) abstains and logs
-a warning, because it is almost always a mistake.
+a warning, because it is almost always a mistake. Evaluation errors deny the
+event and are logged at WARNING.
 ``state_updates`` must be a list of maps shaped
 ``{"key": string, "action": "set"|"increment"|"delete"|"append", "value": any}``.
 ``value`` is required for ``set``, ``increment``, and ``append``, and ignored
@@ -71,11 +72,13 @@ CEL reference: https://cel.dev/overview/cel-overview
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import logging
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import cast
@@ -84,7 +87,7 @@ try:
     import celpy
     import celpy.celtypes
     from celpy import Environment, Runner
-    from celpy.adapter import json_to_cel
+    from celpy.adapter import JSON, json_to_cel
     from celpy.celparser import CELParseError
     from celpy.celtypes import DurationType
     from celpy.evaluation import Activation, CELEvalError, Evaluator, Result, base_functions
@@ -111,11 +114,20 @@ _PROGRAM_CACHE_SIZE = 64
 _MAX_VALIDATION_SOURCE_LENGTH = 16_384
 _MAX_VALIDATION_STEPS = 50_000
 _MAX_VALIDATION_VALUE_WORK = 500_000
+_MAX_EVAL_ERROR_SCAN_ITEMS = 50_000
+# One uploaded agent bundle may hold many policies across child specs. They share this
+# many times the per-policy allowance, so total dry-run work (CPU) stays bounded while a
+# realistic bundle of simple policies, which uses a tiny fraction of one allowance, passes.
+_BUNDLE_VALIDATION_BUDGET_MULTIPLE = 4
 _DURATION_COMPONENT = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)([a-z]+)")
 
 
 class _ValidationLimitExceeded(RuntimeError):
     """Stop the interpreter without becoming a suppressible CEL error value."""
+
+
+class _ReturnedEvalError(RuntimeError):
+    """A consumed response field contains a CEL error."""
 
 
 @dataclass
@@ -142,6 +154,31 @@ class _ValidationBudget:
         elif isinstance(value, list):
             for item in value:
                 self.check_value(item)
+
+
+_bundle_budget: contextvars.ContextVar[_ValidationBudget | None] = contextvars.ContextVar(
+    "cel_bundle_validation_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def bundle_validation_budget() -> Iterator[None]:
+    """Make every :func:`validate_cel_policy_params` call in this block share one budget.
+
+    Single-policy callers (session and default policy creation) do not use this and keep
+    one fresh per-policy allowance. Inside the block each policy still gets at most the
+    per-policy allowance, and what it uses is charged against a bundle-wide allowance of
+    ``_BUNDLE_VALIDATION_BUDGET_MULTIPLE`` times that.
+    """
+    shared = _ValidationBudget(
+        _MAX_VALIDATION_STEPS * _BUNDLE_VALIDATION_BUDGET_MULTIPLE,
+        _MAX_VALIDATION_VALUE_WORK * _BUNDLE_VALIDATION_BUDGET_MULTIPLE,
+    )
+    token = _bundle_budget.set(shared)
+    try:
+        yield
+    finally:
+        _bundle_budget.reset(token)
 
 
 def _validation_modulo(left: Result, right: Result) -> Result:
@@ -213,8 +250,10 @@ def cel_policy(
     ``"reason"`` and/or ``"state_updates"`` key. Returning ``null``
     or a map without a valid ``result`` abstains (ALLOW). Other
     non-decision values (e.g. a bare ``bool``) and unknown ``result``
-    values also abstain, and log a warning once per expression.
-    ``state_updates`` must be a list of maps shaped
+    values also abstain, and log a warning once per expression. Evaluation
+    errors log a warning and return DENY; CEL has no separate error-action
+    configuration, so errors never abstain even for expressions that normally
+    return ALLOW. ``state_updates`` must be a list of maps shaped
     ``{"key": string, "action": "set"|"increment"|"delete"|"append", "value": any}``.
     ``value`` is required for ``set``, ``increment``, and ``append``,
     and ignored for ``delete``.
@@ -262,13 +301,28 @@ def cel_policy(
     def evaluate(event: PolicyEvent) -> PolicyResponse | None:
         cel_event = _cel_event(event)
         try:
-            result = prog.evaluate({"event": json_to_cel(cel_event)})
-        except (CELEvalError, ValueError, TypeError):
-            _log.debug(
-                "CEL policy eval error on event type %r, abstaining",
+            result = prog.evaluate({"event": _event_to_cel(cel_event)})
+        except (CELEvalError, ValueError, TypeError) as exc:
+            _log.warning(
+                "CEL policy evaluation failed for event type %r (%s); denying",
+                event.get("type"),
+                type(exc).__name__,
+            )
+            return {"result": "DENY", "reason": "CEL policy evaluation failed."}
+
+        returned_error = _contains_policy_result_eval_error(
+            result,
+            (_result_key, _reason_key, _state_updates_key),
+            _ValidationBudget(_MAX_EVAL_ERROR_SCAN_ITEMS, _MAX_EVAL_ERROR_SCAN_ITEMS),
+            deferred_response_keys=(_state_updates_key,),
+        )
+        if returned_error:
+            _log.warning(
+                "CEL policy evaluation returned an error or exceeded the error-scan budget "
+                "for event type %r; denying",
                 event.get("type"),
             )
-            return None
+            return {"result": "DENY", "reason": "CEL policy evaluation failed."}
 
         if not isinstance(result, celpy.celtypes.MapType):
             if result is not None and not isinstance(result, celpy.celtypes.NullType):
@@ -290,7 +344,15 @@ def cel_policy(
         elif verdict != "ALLOW":
             out["reason"] = reason
         if _state_updates_key in result:
-            state_updates = _plain_cel_value(result[_state_updates_key])
+            try:
+                state_updates = _plain_cel_value(result[_state_updates_key])
+            except _ReturnedEvalError:
+                _log.warning(
+                    "CEL policy evaluation returned an error in state_updates "
+                    "for event type %r; denying",
+                    event.get("type"),
+                )
+                return {"result": "DENY", "reason": "CEL policy evaluation failed."}
             if not isinstance(state_updates, list):
                 raise TypeError("CEL policy: state_updates must be a list of maps.")
             # Approval checkpoints may only be written by trusted runtime policies.
@@ -322,6 +384,36 @@ def _compile(expression: str) -> Runner:
     return env.program(env.compile(expression))
 
 
+def _event_to_cel(value: object) -> Result:
+    """
+    Convert an event to CEL values, isolating values CEL cannot represent.
+
+    An unsupported value becomes a returned ``CELEvalError``, so an expression that
+    reads it still fails closed while unrelated fields keep evaluating. Entries
+    whose key cannot be converted are omitted.
+
+    :param value: A JSON-like event value, e.g. ``{"type": "response", "data": "Done."}``.
+    :returns: The CEL value for *value*.
+    """
+    assert celpy is not None
+    if isinstance(value, Mapping):
+        items = {}
+        for key, item in value.items():
+            cel_key = _event_to_cel(key)
+            if not isinstance(cel_key, CELEvalError):
+                items[cel_key] = _event_to_cel(item)
+        return celpy.celtypes.MapType(items)
+    if isinstance(value, (list, tuple)):
+        # CEL lists can carry error values despite the declared element type.
+        return celpy.celtypes.ListType(
+            [cast(celpy.celtypes.Value, _event_to_cel(item)) for item in value]
+        )
+    try:
+        return json_to_cel(cast(JSON, value))
+    except (ValueError, TypeError, OverflowError):
+        return CELEvalError("unsupported event value")
+
+
 def _cel_event(event: PolicyEvent) -> dict[str, object]:
     """
     Project a policy event onto the value CEL expressions see as ``event``.
@@ -334,8 +426,7 @@ def _cel_event(event: PolicyEvent) -> dict[str, object]:
     # CEL expressions cannot call methods on it and json_to_cel would
     # raise ValueError trying to convert it.
     cel_event: dict[str, object] = {k: v for k, v in event.items() if k != "llm_client"}
-    # Request policies expect the user text as a string (``event.data.contains``);
-    # the input gate's structured map would make their string ops fail open.
+    # Request policies expect the user text, not the input gate's structured map.
     if event.get("type") == "request":
         cel_event["data"] = request_user_text(event.get("data"))
     return cel_event
@@ -392,17 +483,45 @@ def _contains_eval_error(value: object, budget: _ValidationBudget) -> bool:
 
     :param value: A value returned by ``Runner.evaluate``, e.g. the map from
         ``{"result": event.data.name == "x" ? "DENY" : "ALLOW"}`` on a request.
-    :param budget: The remaining work for this creation request.
+    :param budget: The remaining work for this scan.
     :returns: ``True`` when the value, or a value nested in it, is a ``CELEvalError``.
     """
     budget.step()
     if isinstance(value, CELEvalError):
         return True
     if isinstance(value, Mapping):
-        return any(_contains_eval_error(item, budget) for item in value.values())
+        return any(
+            _contains_eval_error(key, budget) or _contains_eval_error(item, budget)
+            for key, item in value.items()
+        )
     if isinstance(value, list):
         return any(_contains_eval_error(item, budget) for item in value)
     return False
+
+
+def _contains_policy_result_eval_error(
+    result: object,
+    response_keys: Sequence[object],
+    budget: _ValidationBudget,
+    *,
+    deferred_response_keys: Sequence[object] = (),
+) -> bool:
+    """Inspect map keys and response fields not validated during conversion."""
+    if isinstance(result, CELEvalError):
+        return True
+    if not isinstance(result, Mapping):
+        return False
+    try:
+        if any(_contains_eval_error(key, budget) for key in result):
+            return True
+        return any(
+            key in result
+            and key not in deferred_response_keys
+            and _contains_eval_error(result[key], budget)
+            for key in response_keys
+        )
+    except (_ValidationLimitExceeded, CELEvalError, ValueError, TypeError):
+        return True
 
 
 def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
@@ -422,7 +541,35 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
     expression = cast(str, factory_params["expression"])
     if len(expression) > _MAX_VALIDATION_SOURCE_LENGTH:
         return f"CEL policy: expression exceeds {_MAX_VALIDATION_SOURCE_LENGTH} characters."
-    budget = _ValidationBudget(_MAX_VALIDATION_STEPS, _MAX_VALIDATION_VALUE_WORK)
+    shared = _bundle_budget.get()
+    if shared is None:
+        budget = _ValidationBudget(_MAX_VALIDATION_STEPS, _MAX_VALIDATION_VALUE_WORK)
+    else:
+        if shared.steps <= 0 or shared.value_work <= 0:
+            return _BUNDLE_BUDGET_EXHAUSTED
+        budget = _ValidationBudget(
+            min(_MAX_VALIDATION_STEPS, shared.steps),
+            min(_MAX_VALIDATION_VALUE_WORK, shared.value_work),
+        )
+    start_steps, start_work = budget.steps, budget.value_work
+    # Running out of a budget smaller than the per-policy allowance is the bundle's doing.
+    bundle_limited = start_steps < _MAX_VALIDATION_STEPS or start_work < _MAX_VALIDATION_VALUE_WORK
+    try:
+        return _dry_run(expression, budget, bundle_limited)
+    finally:
+        if shared is not None:
+            shared.steps -= start_steps - max(budget.steps, 0)
+            shared.value_work -= start_work - max(budget.value_work, 0)
+
+
+_BUNDLE_BUDGET_EXHAUSTED = (
+    "CEL policy: the bundle's total CEL validation budget was exceeded. "
+    "Simplify its CEL expressions or reduce how many it declares."
+)
+
+
+def _dry_run(expression: str, budget: _ValidationBudget, bundle_limited: bool) -> str | None:
+    """Compile *expression* and evaluate it on one neutral event per phase within *budget*."""
     # Environment() raises the recursion limit deep expressions need.
     Environment()
     try:
@@ -441,6 +588,8 @@ def validate_cel_policy_params(factory_params: dict[str, object]) -> str | None:
             evaluator = _ValidationEvaluator(program.ast, base_activation, budget)
             failed = _contains_eval_error(evaluator.evaluate(activation), budget)
         except _ValidationLimitExceeded:
+            if bundle_limited:
+                return _BUNDLE_BUDGET_EXHAUSTED
             return (
                 f"CEL policy: expression exceeds the validation work limit on a {phase.value} "
                 "event. Simplify the expression or reduce nested collection operations."
@@ -489,7 +638,10 @@ def _plain_cel_value(value: object) -> object:
     :param value: A value returned from ``celpy`` evaluation.
     :returns: A plain ``dict``/``list``/scalar value suitable for
         :class:`FunctionPolicy` response coercion.
+    :raises _ReturnedEvalError: If a returned CEL error is being consumed.
     """
+    if isinstance(value, CELEvalError):
+        raise _ReturnedEvalError
     if celpy is not None:
         if isinstance(value, celpy.celtypes.BoolType):
             return bool(value)

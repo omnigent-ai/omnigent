@@ -38,11 +38,13 @@ from typing import Any, Literal
 
 import httpx
 import pytest
+from omnigent_client import OmnigentClient
 from omnigent_client._errors import OmnigentError
 from omnigent_client._sessions import (
     Session,
     SessionsNamespace,
 )
+from omnigent_client._timeouts import _HELD_INPUT_READ_TIMEOUT_S
 
 from omnigent.server.routes._host_launch import _MAX_LAUNCH_TIMEOUT_S
 from omnigent.server.schemas import (
@@ -528,6 +530,57 @@ async def test_post_event_posts_body_to_events_url() -> None:
     assert captured["url"] == "http://srv/v1/sessions/conv_abc/events"
     assert captured["body"] == event
     assert ack == {"queued": True, "item_id": "ci_123"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_timeout", "expected_read"),
+    [(None, _HELD_INPUT_READ_TIMEOUT_S), (5.0, 5.0)],
+    ids=["default-waits-out-a-held-input", "caller-timeout-wins"],
+)
+async def test_post_event_waits_out_a_held_input_unless_the_caller_set_a_timeout(
+    client_timeout: float | None, expected_read: float
+) -> None:
+    """The server holds an input while the session's runner reconnects or is relaunched."""
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["timeout"] = request.extensions["timeout"]
+        return httpx.Response(202, json={"queued": True, "item_id": "ci_123"})
+
+    options = {} if client_timeout is None else {"timeout": client_timeout}
+    event = {"type": "message", "data": {"role": "user", "content": []}}
+    async with OmnigentClient(
+        "http://srv", transport=httpx.MockTransport(handler), **options
+    ) as client:
+        await client.sessions.post_event("conv_abc", event)
+        ordinary = client._http.timeout
+
+    ordinary_s = 30.0 if client_timeout is None else client_timeout
+    assert captured["timeout"] == {
+        "connect": ordinary_s,
+        "read": expected_read,
+        "write": ordinary_s,
+        "pool": ordinary_s,
+    }
+    assert ordinary.read == ordinary_s
+
+
+def test_the_held_input_wait_outlasts_the_servers_holds() -> None:
+    """The SDK's bound stays above each way the server holds a posted input."""
+    from omnigent.server.managed_hosts import MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+    from omnigent.server.routes._sessions.common import (
+        _HOST_LAUNCH_RESULT_TIMEOUT_S,
+        _HOST_RECONNECT_GRACE_S,
+    )
+    from omnigent.server.routes.sessions.routes_events import _relaunch_connect_timeout_s
+
+    runner_wait = max(_relaunch_connect_timeout_s(acknowledged=True), _HOST_RECONNECT_GRACE_S)
+    relaunch = _HOST_LAUNCH_RESULT_TIMEOUT_S + _relaunch_connect_timeout_s(acknowledged=True)
+    assert runner_wait + relaunch < _HELD_INPUT_READ_TIMEOUT_S
+    assert _HELD_INPUT_READ_TIMEOUT_S > MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+    # Minutes, not an hour: a hung server still surfaces.
+    assert _HELD_INPUT_READ_TIMEOUT_S < 600
 
 
 @pytest.mark.asyncio
