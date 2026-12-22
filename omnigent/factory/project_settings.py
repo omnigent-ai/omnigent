@@ -104,7 +104,11 @@ from omnigent.factory.work_rules import (
     work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
-from omnigent.stores.project_store import APPROVAL_MEMBERSHIP, FACTORY_CONFIG_KEY
+from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
+    FACTORY_CONFIG_KEY,
+    factory_config_enabled,
+)
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.factory_seal import (
     PLAIN_SETTINGS_KEYS,
@@ -188,8 +192,7 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def factory_enabled(config: Mapping[str, Any]) -> bool:
     """Whether the project's Factory settings turn Factory on. Never opens the seal."""
-    settings = config.get(FACTORY_CONFIG_KEY)
-    return isinstance(settings, dict) and settings.get("enabled") is True
+    return factory_config_enabled(config)
 
 
 def project_config_view(
@@ -695,6 +698,25 @@ class SqlAlchemyFactorySettingsStore:
                 )
             unchanged = dict(settings)
             previous_membership = config.get(APPROVAL_MEMBERSHIP)
+            proposed = checked.get("board_readers")
+            if isinstance(proposed, list) and proposed:
+                added = set(proposed) - set(settings.get("board_readers") or [])
+                if added:
+                    # Only the caller's own projects are checked: another owner's can't be
+                    # inspected here, and the read side grants a plain project nothing.
+                    readers = session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(added),
+                            SqlProject.user_id == actor_user_id,
+                        )
+                    )
+                    for reader in readers:
+                        if not factory_enabled(decode_config(reader.config)):
+                            raise _invalid(
+                                f"{reader.name} isn't a Factory project, "
+                                "so it has no Lead to read this board"
+                            )
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
                     "Project deletion is in progress; retry deletion before changing settings",

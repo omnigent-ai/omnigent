@@ -6792,12 +6792,14 @@ class SessionProjectSummary(BaseModel):
     :param name: Project display name.
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
+    :param factory_enabled: Whether the project's config enables Factory.
     """
 
     id: str
     name: str
     icon: str | None = None
     muted: bool = False
+    factory_enabled: bool = False
 
 
 class CreateProjectRequest(BaseModel):
