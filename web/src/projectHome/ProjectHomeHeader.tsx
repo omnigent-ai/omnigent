@@ -647,7 +647,7 @@ function ProjectHomeActionsMenu({
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const spacesEnabled = useSpacesEnabled();
   const unavailableTools = useUnavailableProjectTools();
-  // Phones have no tool rail, so this menu carries the Team tab's mark.
+  // Phones have no tool rail, so the header and menu carry the Team tab's mark.
   const teamNeeds = useReviewerSetupNeeded(
     isMobile ? factory.projectId : null,
     factory.owner,
@@ -674,8 +674,7 @@ function ProjectHomeActionsMenu({
     canEditMandate,
     factory.betaAvailable === true,
   );
-  // One dot on ⋯ for anything waiting behind it; the button's name says what.
-  const menuMarked = pendingProposals > 0 || teamNeeds !== null;
+  const menuMarked = !isMobile && pendingProposals > 0;
   // The project each dialog opened for; losing access to it, or another project,
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
@@ -696,6 +695,13 @@ function ProjectHomeActionsMenu({
   const opening = useRef<
     "stages" | "mandate" | "share" | "homeSpace" | "tool" | "connections" | null
   >(null);
+  function openTeam() {
+    opening.current = "tool";
+    replaceSearchParams(projectToolSearch(searchParams, "team"));
+  }
+  function openMandate() {
+    setEditingMandate(mandateProjectId);
+  }
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -703,6 +709,8 @@ function ProjectHomeActionsMenu({
     canCreateSession ? openComposer : null,
   );
   const buttonClass = cn("text-muted-foreground", isMobile && "mobile-touch-target");
+  const attentionIconClass =
+    "flex size-8 items-center justify-center rounded-full bg-primary/15 text-primary group-hover/button:bg-primary/20 group-active/button:bg-primary/20";
   const iconClass = isMobile ? "size-5" : undefined;
   const itemClass = cn("mobile-touch-target", isMobile && "gap-2.5 px-2.5 py-2");
   // A shared project's members still read its mandate, and its Editors edit its stages;
@@ -728,6 +736,36 @@ function ProjectHomeActionsMenu({
           <TooltipContent side="bottom">Project settings</TooltipContent>
         </Tooltip>
       )}
+      {isMobile && teamNeeds && (
+        <MobileHeaderButton
+          glass={!phoneFactory}
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Team: ${teamNeeds}`}
+          className={buttonClass}
+          onClick={openTeam}
+        >
+          <span className={attentionIconClass}>
+            <UsersIcon className={iconClass} />
+          </span>
+        </MobileHeaderButton>
+      )}
+      {isMobile && pendingProposals > 0 && (
+        <MobileHeaderButton
+          glass={!phoneFactory}
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Mandate${pendingProposalsLabel(pendingProposals)}`}
+          className={buttonClass}
+          onClick={openMandate}
+        >
+          <span className={attentionIconClass}>
+            <ScrollTextIcon className={iconClass} />
+          </span>
+        </MobileHeaderButton>
+      )}
       {/* Non-modal on phones, as in the session header: a modal menu leaves itself the only touch target. */}
       <DropdownMenu
         modal={!isMobile}
@@ -748,8 +786,8 @@ function ProjectHomeActionsMenu({
             variant="ghost"
             size="icon-sm"
             aria-label={`Project actions for ${projectName}${
-              pendingProposals > 0 ? pendingProposalsLabel(pendingProposals) : ""
-            }${teamNeeds ? `, Team: ${teamNeeds}` : ""}`}
+              menuMarked ? pendingProposalsLabel(pendingProposals) : ""
+            }`}
             data-testid="project-home-actions"
             {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
             className={cn(buttonClass, menuMarked && "relative")}
@@ -779,7 +817,7 @@ function ProjectHomeActionsMenu({
             if (dialog === "connections") setConnectionsProjectId(connectionsPanelProjectId);
             else if (dialog === "stages") setEditingStages(stagesProjectId);
             else if (dialog === "homeSpace") setEditingHomeSpace(homeSpaceProjectId);
-            else if (dialog === "mandate") setEditingMandate(mandateProjectId);
+            else if (dialog === "mandate") openMandate();
             else setSharing(shareProjectId);
           }}
         >
@@ -833,13 +871,7 @@ function ProjectHomeActionsMenu({
                 <FolderIcon className="size-3.5" />
                 Files
               </DropdownMenuItem>
-              <DropdownMenuItem
-                className={itemClass}
-                onSelect={() => {
-                  opening.current = "tool";
-                  replaceSearchParams(projectToolSearch(searchParams, "team"));
-                }}
-              >
+              <DropdownMenuItem className={itemClass} onSelect={openTeam}>
                 <UsersIcon className="size-3.5" />
                 Team
                 {teamNeeds && (

@@ -246,9 +246,9 @@ the header menu), and each place is a separate entry point.
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the spend control in the project title row on desktop
-  and the board controls row on phones is marked **Beta** and shows the last seven
-  UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the **Total spend** control in the project title row on
+  desktop and the board controls row on phones shows the last seven UTC days of
+  spend; its popover heading is marked **Beta**. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -559,6 +559,7 @@ the header menu), and each place is a separate entry point.
   board. Other Factory tools follow Omnigent policy only. The skill asks one
   question per turn (goal, scope, review, then the plan), skipping what the brief
   answers, and ends each on a question block.
+  Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -938,7 +939,7 @@ browser.
   them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
-  When available, select the spend control marked **Beta** to open its seven-day
+  When available, select **Total spend** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.

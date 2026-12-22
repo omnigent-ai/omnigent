@@ -62,6 +62,7 @@ describe("FactorySlackLinksSettings", () => {
   // Guards the privacy notice above Link and the conflict's project link; the link is
   // missed because the server message alone reads fine.
   it("links the holding project's name in a link conflict", async () => {
+    vi.mocked(factoryApi.listSlackLinks).mockResolvedValueOnce({ data: [], next_cursor: null });
     const message =
       "That Slack channel is linked to Launch plan, owned by Alice. Ask Alice to unlink it first.";
     vi.mocked(factoryApi.linkSlackChannel).mockRejectedValueOnce(
