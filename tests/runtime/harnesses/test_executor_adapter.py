@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1586,6 +1586,123 @@ class _StubExecutor(Executor):
     """
 
 
+@pytest.mark.parametrize(
+    ("input_value", "expected"),
+    [
+        ("plain input", "plain input"),
+        ([], ""),
+        ([{"role": "assistant", "content": "ignore"}], ""),
+        ([{"text": "first"}, {"text": "last"}, {"type": "input_image"}], "last"),
+        ([{"role": "user", "content": "older"}, {"text": "legacy"}], "legacy"),
+        ([{"text": "older"}, {"role": None, "text": ""}], ""),
+    ],
+)
+def test_extract_last_user_message_input_shapes(
+    input_value: str | list[dict[str, Any]], expected: str
+) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_last_user_message
+
+    assert _extract_last_user_message(input_value) == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, "older"),
+        (42, "older"),
+        ({}, "older"),
+        ([], "older"),
+        ([{"type": "input_image"}], "older"),
+        ([{"text": None}], "older"),
+        ("", ""),
+        ([{"text": ""}], ""),
+        ("newest", "newest"),
+        ([{"text": "first"}, {"type": "input_image"}, {"text": "last"}], "first\nlast"),
+    ],
+)
+def test_extract_last_user_message_history_fallbacks(content: Any, expected: str) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_last_user_message
+
+    history = [
+        {"role": "user", "content": "older"},
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": "ignore"},
+        {"type": "function_call_output", "output": "ignore"},
+    ]
+
+    assert _extract_last_user_message(history) == expected
+
+
+@pytest.mark.parametrize("history_length", [1, 1000, 10000])
+def test_extract_last_user_message_does_not_read_older_history(history_length: int) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import _extract_last_user_message
+
+    reads: list[str] = []
+
+    class CountedMessage(dict[str, Any]):
+        def get(self, key: str, default: Any = None) -> Any:
+            reads.append(key)
+            return super().get(key, default)
+
+    history: list[dict[str, Any]] = [CountedMessage(role="user", content="older")] * history_length
+    history.extend(
+        [
+            {"role": "user", "content": [{"text": "newest"}, {"text": "input"}]},
+            {"role": "assistant", "content": "ignore"},
+            {"type": "function_call_output", "output": "ignore"},
+        ]
+    )
+
+    assert _extract_last_user_message(history) == "newest\ninput"
+    assert reads == []
+
+
+@pytest.mark.parametrize("tracing_enabled", [False, True])
+async def test_adapter_extracts_trace_input_only_when_tracing(
+    monkeypatch: pytest.MonkeyPatch, tracing_enabled: bool
+) -> None:
+    """Use a local trace sink to verify lazy extraction without exporting spans."""
+    from omnigent.inner.executor import MockExecutor
+    from omnigent.runtime.harnesses import _executor_adapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    tracing_context = Mock(spec=_executor_adapter.TracingContext)
+    extract = Mock(wraps=_executor_adapter._extract_last_user_message)
+    monkeypatch.setattr(_executor_adapter, "is_tracing_enabled", lambda: tracing_enabled)
+    monkeypatch.setattr(_executor_adapter, "TracingContext", Mock(return_value=tracing_context))
+    monkeypatch.setattr(_executor_adapter, "_extract_last_user_message", extract)
+    executor = MockExecutor()
+    executor.enqueue_response("done")
+    adapter = _executor_adapter.ExecutorAdapter(executor_factory=lambda: executor)
+    request = CreateResponseRequest(
+        model="test-agent",
+        input=[
+            {"type": "message", "role": "user", "content": "older"},
+            {"type": "message", "role": "user", "content": "newest"},
+        ],
+    )
+    ctx = TurnContext(
+        response_id=f"resp_{uuid.uuid4().hex}",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+    )
+
+    try:
+        await adapter.run_turn(request, ctx)
+    finally:
+        await adapter.on_shutdown()
+
+    if tracing_enabled:
+        extract.assert_called_once_with(request.input)
+        tracing_context.start_agent_span.assert_called_once_with(
+            agent_name="test-agent", user_message="newest", model="test-agent"
+        )
+    else:
+        extract.assert_not_called()
+        tracing_context.start_agent_span.assert_not_called()
+
+
 def test_translate_input_to_messages_reconstructs_full_history() -> None:
     """
     Role-keyed message items in ``input`` must round-trip back
@@ -2673,6 +2790,48 @@ async def test_executor_adapter_builds_config_from_request() -> None:
 
 
 @pytest.mark.asyncio
+async def test_executor_adapter_forwards_conversation_id_not_session_key() -> None:
+    """The turn's server conversation id reaches the executor, not the local session key."""
+    import asyncio
+
+    from omnigent.inner.executor import (
+        CONVERSATION_ID_EXTRA_KEY,
+        Executor,
+        ExecutorConfig,
+        Message,
+        ToolSpec,
+        TurnComplete,
+    )
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    captured: dict[str, object] = {}
+
+    class _CaptureExecutor(Executor):
+        async def run_turn(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ):
+            assert config is not None
+            captured["extra"] = dict(config.extra)
+            yield TurnComplete(response="ok")
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor(), session_key="local-key")
+    ctx = TurnContext(
+        response_id="resp_conv",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id="conv_server_id",
+    )
+    await adapter.run_turn(CreateResponseRequest(model="agent", input="hi"), ctx)
+    assert captured["extra"][CONVERSATION_ID_EXTRA_KEY] == "conv_server_id"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])
 async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_binding(
     outcome: str,
@@ -3404,6 +3563,19 @@ async def test_watch_injections_marks_ambiguous_delivery_consumed(
     assert finished == [logged]
     markers = [event for event in ctx.emitted if isinstance(event, InjectionConsumedEvent)]
     assert [marker.injection_id for marker in markers] == (["inj_x"] if consumed else [])
+    # The runner tells the person about a steer the harness may not have taken.
+    assert [marker.delivery_unconfirmed for marker in markers] == (
+        [outcome is None] if consumed else []
+    )
+    # Nobody sees an ambiguous steer, so it is logged, by type only: its text can quote the screen.
+    ambiguous_warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "InjectionDeliveryAmbiguous" in record.getMessage()
+    ]
+    assert bool(ambiguous_warnings) is (outcome is None)
+    assert not [record for record in caplog.records if "reply lost" in record.getMessage()]
 
 
 @pytest.mark.asyncio
@@ -4286,7 +4458,12 @@ async def test_elicitation_choice_handler_declines_without_a_turn() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bridge",
-    ["_elicitation_choice_handler", "_form_elicitation_handler", "_ask_question_handler"],
+    [
+        "_elicitation_choice_handler",
+        "_form_elicitation_handler",
+        "_ask_question_handler",
+        "_tool_retry_notifier",
+    ],
 )
 @pytest.mark.parametrize("supported", [False, True])
 async def test_run_turn_installs_optional_bridges_only_where_supported(
@@ -4683,6 +4860,69 @@ async def test_ask_question_handler_denies_without_an_active_turn() -> None:
         {"questions": [{"question": "Q", "options": ["a", "b"]}]}
     )
     assert out == "AskUserQuestion is unavailable outside an active Omnigent turn."
+
+
+@pytest.mark.asyncio
+async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> None:
+    """A real ClaudeSDKExecutor's PermissionDenied hook reports its backoff through the
+    adapter bridge as ``response.retry``, then lets Claude retry the call."""
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import _format_sse_event
+    from omnigent.server.schemas import RetryEvent
+    from omnigent.spec.types import RetryPolicy
+
+    executor = ClaudeSDKExecutor(
+        permission_mode="auto",
+        retry_policy=RetryPolicy(max_retries=3, backoff_base_s=0.001, jitter=False),
+    )
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    assert hasattr(executor, "_tool_retry_notifier")
+    executor._tool_retry_notifier = adapter._stable_tool_retry_notifier
+    ctx = _RecordingTurnContext()
+    adapter._current_ctx = ctx  # type: ignore[assignment]
+    executor._clients["s"] = _ClaudeClientState(client=object(), model=None)  # type: ignore[arg-type]
+    options = sdk.ClaudeAgentOptions()
+    executor._install_safety_check_retry_hook(sdk, options, "s")
+    hook = options.hooks["PermissionDenied"][0].hooks[0]
+
+    output = await hook(
+        {"tool_name": "mcp__omnigent__sys_os_read", "reason": "Classifier unavailable"},
+        "toolu_1",
+        {"signal": None},
+    )
+
+    assert output == {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+    [event] = ctx.emitted
+    assert isinstance(event, RetryEvent)
+    assert (event.source, event.tool_name, event.attempt, event.max_attempts) == (
+        "tool",
+        "mcp__omnigent__sys_os_read",
+        2,
+        4,
+    )
+    assert event.error.code == "safety_check_unavailable"
+    assert "safety check" in event.error.message
+    # The web retry indicator keys its safety-check state off this exact frame.
+    frame = _format_sse_event(event).decode()
+    header, data_line, *_ = frame.split("\n")
+    assert header == "event: response.retry"
+    assert json.loads(data_line.removeprefix("data: ")) == {
+        "type": "response.retry",
+        "source": "tool",
+        "tool_name": "mcp__omnigent__sys_os_read",
+        "attempt": 2,
+        "max_attempts": 4,
+        "delay_seconds": event.delay_seconds,
+        "error": {
+            "code": "safety_check_unavailable",
+            "message": "Waiting for Claude Code's auto-mode safety check to approve "
+            "mcp__omnigent__sys_os_read; the check is temporarily unavailable "
+            "(for example, rate limited).",
+        },
+    }
 
 
 @pytest.mark.asyncio

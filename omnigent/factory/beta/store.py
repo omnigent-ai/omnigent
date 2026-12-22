@@ -9,8 +9,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 - **Scopes and keys:** a kind's documents live only in its declared scope (a
   project, a user's own scope or the workspace's), and every key, written or read,
   must match its kind's opaque key format.
-- **Pool:** the store has a small engine of its own, so beta load can't starve the
-  core pool.
+- **Pool:** the store uses the shared database engine and its connection settings.
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
 - **Document caps:** exact, per (project, kind) and per project, kept in counter
   rows updated in the write's transaction.
@@ -46,7 +45,6 @@ from typing import Any, Generic, TypeVar, cast
 
 import zstandard
 from sqlalchemy import (
-    Engine,
     LargeBinary,
     Table,
     and_,
@@ -94,10 +92,11 @@ from omnigent.db.preference_rows import (
     upsert_preference_row,
 )
 from omnigent.db.utils import (
-    create_small_pool_engine,
+    get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.factory.background import ProjectFilter
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
     DOC_KINDS,
@@ -136,9 +135,6 @@ ADD_MAX = 100
 DAY_RANGE_MAX = 31
 #: Most rows one project-delete call removes.
 DELETE_BATCH = 200
-#: The beta pool's connections per pod, and how long a checkout waits.
-POOL_SIZE = 2
-POOL_TIMEOUT_SECONDS = 2.0
 #: Most buckets and day counts a pod keeps; the least recently used go first.
 TRACKED_KEYS_MAX = 10_000
 #: Events of streams no longer registered are purged after this many days.
@@ -179,6 +175,18 @@ class BetaKpiDefinitionsUnreadableError(BetaStoreError):
 
 class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
+
+
+class BetaNotCalculatedError(BetaRevisionConflictError):
+    """The merged-PR list has no finished snapshot; ``building`` says a build is underway."""
+
+    def __init__(self, message: str, *, building: bool) -> None:
+        super().__init__(message)
+        self.building = building
+
+
+class BetaRefreshBusyError(BetaRevisionConflictError):
+    """Another refresh holds the project's merged-PR build lease."""
 
 
 class _KpiHeadAdvanced(BetaRevisionConflictError):
@@ -268,11 +276,13 @@ class BetaClaimTakenError(BetaStoreError):
     """Another document, which isn't known to be gone, holds the claim a write asked for.
 
     :param kind: The claim's kind.
+    :param holder_project_id: The holding project, if the claim identifies it reliably.
     """
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, holder_project_id: str | None = None) -> None:
         super().__init__(f"another document holds this {kind}")
         self.kind = kind
+        self.holder_project_id = holder_project_id
 
 
 @dataclass(frozen=True)
@@ -354,6 +364,7 @@ class DocReservation:
     created: bool
     existing: dict[str, Any] | None = None
     full: str | None = None
+    payload: dict[str, Any] | None = None
 
 
 def is_reserved_scope(scope_id: str) -> bool:
@@ -707,13 +718,11 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
 
 class SqlAlchemyBetaFactoryStore:
-    """Beta Factory documents and events, through a database engine of their own.
+    """Beta Factory documents and events, through the shared database engine.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
     :param clock: Seconds since the epoch.
-    :param engine_factory: Optional factory for a new engine dedicated to this store.
-        The store disposes it on close; never return a shared engine.
     """
 
     def __init__(
@@ -722,15 +731,8 @@ class SqlAlchemyBetaFactoryStore:
         *,
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
-        engine_factory: Callable[[str], Engine] | None = None,
     ) -> None:
-        self._engine = (
-            create_small_pool_engine(
-                storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
-            )
-            if engine_factory is None
-            else engine_factory(storage_location)
-        )
+        self._engine = get_or_create_engine(storage_location)
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.
         self._session = make_named_managed_session_maker(
@@ -742,10 +744,10 @@ class SqlAlchemyBetaFactoryStore:
         self._gate = gate
         self._clock = clock
         self._limits = _PodLimits(clock)
+        self.project_sweep_cursor: list[Any] | None = None
 
     def close(self) -> None:
-        """Close the beta pool's connections."""
-        self._engine.dispose()
+        """Leave the shared database engine open for other stores."""
 
     def now(self) -> float:
         """The store's clock, used for feature timestamps as well as expiry."""
@@ -1220,6 +1222,7 @@ class SqlAlchemyBetaFactoryStore:
         *,
         marker: str,
         limits: Sequence[tuple[str, int]],
+        reopen: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> DocReservation | None:
         """Reserve a new key and its marker atomically, under the kind counter's lock.
 
@@ -1227,6 +1230,8 @@ class SqlAlchemyBetaFactoryStore:
         limit counts marker keys only, bounded to ``most + 1`` rows. A full prefix
         returns without writing either document. Both new documents count toward
         the normal caps and expire under the kind's TTL. A closed gate returns None.
+        ``reopen`` may return a replacement payload for an existing key, keeping its
+        expiry and reusing its marker. It must have no effects and may run again on retry.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1248,15 +1253,44 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> DocReservation:
             self._lock_kind(session, workspace, project, spec, now)
-            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk)).first()
+            row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
+            reserved_payload = payload
             if row is not None:
-                return DocReservation(created=False, existing=_readable(row[0]))
-            for prefix, most in limits:
-                if self._key_count(session, workspace, project, spec, prefix, most + 1) >= most:
-                    return DocReservation(created=False, full=prefix)
-            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
-            self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
-            return DocReservation(created=True)
+                current = _readable(row[0])
+                replacement = reopen(current) if reopen is not None and current else None
+                if replacement is None:
+                    return DocReservation(created=False, existing=current)
+                _require_version(replacement)
+                reserved_payload = replacement
+            marker_exists = (
+                row is not None
+                and session.execute(
+                    select(SqlBetaFactoryDoc.doc_key).where(
+                        *_doc_pk(workspace, project, spec.code, raw_marker)
+                    )
+                ).first()
+                is not None
+            )
+            if not marker_exists:
+                for prefix, most in limits:
+                    if (
+                        self._key_count(session, workspace, project, spec, prefix, most + 1)
+                        >= most
+                    ):
+                        return DocReservation(created=False, full=prefix)
+            if row is None:
+                self._upsert(
+                    session, workspace, project, spec, raw_key, now, reserved_payload, exists=False
+                )
+            else:
+                session.execute(
+                    update(SqlBetaFactoryDoc)
+                    .where(*pk)
+                    .values(payload=reserved_payload, updated_at=now)
+                )
+            if not marker_exists:
+                self._upsert(session, workspace, project, spec, raw_marker, now, {"v": 1})
+            return DocReservation(created=True, payload=reserved_payload)
 
         return self._write("reserve_doc", write)
 
@@ -1266,12 +1300,15 @@ class SqlAlchemyBetaFactoryStore:
         kind: str,
         key: str,
         change: Callable[[dict[str, Any]], dict[str, Any] | None],
+        *,
+        matches: Callable[[dict[str, Any]], bool] | None = None,
     ) -> bool:
         """Change an existing payload under its row lock, keeping its original expiry.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
         left untouched. Returns whether it changed a document; False when gated off.
+        ``matches`` compares the current payload under the same lock before changing it.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
@@ -1286,6 +1323,8 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if not current:
+                return False
+            if matches is not None and not matches(current):
                 return False
             changed = change(current)
             if changed is None:
@@ -1436,7 +1475,9 @@ class SqlAlchemyBetaFactoryStore:
             holder = None if held is None else _claim_holder(pair, held)
             if held is not None and holder != (project, key):
                 if holder is None or self._holds(session, workspace, pair, holder, target):
-                    raise BetaClaimTakenError(claim_kind)
+                    raise BetaClaimTakenError(
+                        claim_kind, holder_project_id=holder[0] if holder is not None else None
+                    )
                 took_over = True
             previous = (current or {}).get(pair.key_field)
             if previous != target:
@@ -2479,7 +2520,7 @@ class SqlAlchemyBetaFactoryStore:
         return self._write("purge_events", write)
 
     def deleted_projects(
-        self, after: list[Any] | None = None
+        self, after: list[Any] | None = None, *, filter_projects: ProjectFilter | None = None
     ) -> tuple[list[tuple[int, str]], list[Any] | None]:
         """A page of ``(workspace, project)`` pairs whose beta rows outlive their project.
 
@@ -2488,6 +2529,7 @@ class SqlAlchemyBetaFactoryStore:
         ``projects`` by primary key. Reserved scopes are never reported. Not gated.
 
         :param after: The cursor the previous page returned.
+        :param filter_projects: Filter only the existence checks, keeping the raw page cursor.
         :returns: The missing projects, and the next cursor, ``None`` once both tables
             are walked.
         """
@@ -2523,16 +2565,26 @@ class SqlAlchemyBetaFactoryStore:
                     continue
                 cursor = (row.workspace_id, row.project_id)
                 page.append(cursor)
-            for workspace in sorted({workspace for workspace, _ in page}):
-                ids = [
-                    project
-                    for owner, project in page
-                    if owner == workspace and not is_reserved_scope(project)
-                ]
+
+        # Release the discovery connection before waiting for the ownership hook.
+        page = [
+            (workspace, project) for workspace, project in page if not is_reserved_scope(project)
+        ]
+        owned = (
+            filter_projects([project for _, project in page])
+            if filter_projects is not None and page
+            else None
+        )
+        candidates: defaultdict[int, list[str]] = defaultdict(list)
+        for workspace, project in page:
+            if owned is None or project in owned:
+                candidates[workspace].append(project)
+        with self._session("find_deleted_projects") as session:
+            for workspace, ids in sorted(candidates.items()):
                 existing = select(SqlProject.id).where(
                     SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
                 )
-                found = set(session.execute(existing).scalars()) if ids else set()
+                found = set(session.execute(existing).scalars())
                 missing += [(workspace, project) for project in ids if project not in found]
         if table_index >= len(tables):
             return missing, None

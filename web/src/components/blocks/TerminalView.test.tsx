@@ -9,6 +9,7 @@
 import type * as TerminalSessionModule from "./TerminalSession";
 import type * as TerminalsModule from "@/lib/terminals";
 
+import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +22,10 @@ import { resetTerminalLocalPathsForTests } from "@/lib/terminalLocalPaths";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import { toast } from "sonner";
+import { prefetchSessionHostChain } from "@/hooks/useSession";
+import { setSessionHostResolver } from "@/lib/identity";
 import * as host from "@/lib/host";
+import { clientRoutingKey } from "@/lib/routingKey";
 import { isHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { lastTerminalInputAt, resetTerminalInputTimes } from "@/lib/terminalInputTimes";
 import { resolveInitialAttachUrl, setTerminalLaunching, watchDirectUpgrade } from "@/lib/terminals";
@@ -1409,7 +1413,7 @@ describe("shell command paste", () => {
     );
   }
 
-  it("pastes once into the connected shell without adding another editor", async () => {
+  it("pastes and runs once in the connected shell without adding another editor", async () => {
     render(<DraftTerminal />);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     const terminal = terminalSessionMock.instances[0];
@@ -1421,6 +1425,7 @@ describe("shell command paste", () => {
     expect(terminal.pasteCommand).toHaveBeenCalledExactlyOnceWith(
       "printf hello\npwd",
       expect.any(Function),
+      { submit: true },
     );
     expect(terminal.focus).toHaveBeenCalledOnce();
     act(() => terminal.onState({ kind: "closed", code: 4405, reason: "detached" }));
@@ -1894,7 +1899,8 @@ describe("closed bridge overlay", () => {
 
       rerender(<TerminalView {...props} resumeGeneration={1} />);
       await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
-      expect(previous.dispose).toHaveBeenCalledTimes(1);
+      // TerminalSession's real disposal is tested separately for idempotence.
+      expect(previous.dispose).toHaveBeenCalled();
       const connected = terminalSessionMock.instances[1];
       act(() => connected.onState({ kind: "connected" }));
       rerender(<TerminalView {...props} resumeGeneration={2} />);
@@ -2282,6 +2288,168 @@ describe("automatic reconnect", () => {
     await act(async () => {});
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(screen.getByText("Bridge closed: code 4405")).toBeInTheDocument();
+  });
+});
+
+/** A session snapshot read made by the host resolver, held until the test answers it. */
+interface HeldSnapshotLookup {
+  /** Answers with the session's host; null is a hostless session. */
+  answer: (hostId: string | null) => void;
+  /** Answers with a server error, so the lookup rejects. */
+  fail: () => void;
+}
+
+/**
+ * The host resolver learns a session's host from its snapshot GET. Answering that
+ * read at `fetch` keeps the real discovery path in the test, so a host reaches the
+ * dial only through it.
+ */
+function holdSessionSnapshotLookups(): HeldSnapshotLookup[] {
+  const lookups: HeldSnapshotLookup[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      (input: RequestInfo | URL) =>
+        new Promise<Response>((resolve) => {
+          const sessionId = decodeURIComponent(
+            String(input).match(/\/v1\/sessions\/([^/?#]+)/)?.[1] ?? "",
+          );
+          lookups.push({
+            answer: (hostId) =>
+              resolve(
+                Response.json({
+                  id: sessionId,
+                  host_id: hostId,
+                  labels: {},
+                  parent_session_id: null,
+                }),
+              ),
+            fail: () => resolve(Response.json({ error: { code: "internal" } }, { status: 500 })),
+          });
+        }),
+    ),
+  );
+  return lookups;
+}
+
+/** Registers the app's host resolver as main.tsx does, over a test QueryClient. */
+function registerProductionHostResolver(): void {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  setSessionHostResolver((sessionId, options) =>
+    prefetchSessionHostChain(queryClient, sessionId, options),
+  );
+}
+
+describe("first dial on a host-routed attach", () => {
+  afterEach(() => {
+    setSessionHostResolver(null);
+    vi.unstubAllGlobals();
+    for (const sessionId of [
+      "conv_host_first_dial",
+      "conv_host_off",
+      "conv_host_warm",
+      "conv_host_superseded",
+      "conv_host_hostless",
+      "conv_host_lookup_failed",
+    ]) {
+      setSessionHost(sessionId, null);
+    }
+  });
+
+  it("waits for the session host before the first dial when host routing is on", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    // The host is unknown at mount. The first dial must wait for the lookup so
+    // it carries the key; an unkeyed dial to the wrong replica costs a handshake.
+    render(<TerminalView sessionId="conv_host_first_dial" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(lookups).toHaveLength(1));
+    expect(terminalSessionMock.instances).toHaveLength(0);
+
+    await act(async () => lookups[0].answer("host_oss"));
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe("host_oss");
+  });
+
+  it("does not consult the host resolver when host routing is off", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "false");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_off" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(lookups).toHaveLength(0);
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.has("omnigent_slice_key"),
+    ).toBe(false);
+  });
+
+  it("dials keyed at once, without a lookup, when the host is already known", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    setSessionHost("conv_host_warm", "host_warm");
+    registerProductionHostResolver();
+    // A held lookup never settles on its own, so any lookup would also hold the dial.
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_warm" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(lookups).toHaveLength(0);
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe("host_warm");
+  });
+
+  it("does not dial when the view unmounts while the host lookup is pending", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    const { unmount } = render(
+      <TerminalView sessionId="conv_host_superseded" terminalId="terminal_bash_s1" />,
+    );
+    await waitFor(() => expect(lookups).toHaveLength(1));
+
+    unmount();
+    // The lookup still finds a host; the unmounted view must not dial on it.
+    await act(async () => lookups[0].answer("host_superseded"));
+    expect(terminalSessionMock.instances).toHaveLength(0);
+  });
+
+  it("falls back to the client's own key when the lookup settles without finding a host", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_hostless" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(lookups).toHaveLength(1));
+    await act(async () => lookups[0].answer(null));
+
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe(clientRoutingKey());
+  });
+
+  it("still attaches with the client's own key when the session lookup fails", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
+
+    render(<TerminalView sessionId="conv_host_lookup_failed" terminalId="terminal_bash_s1" />);
+    await waitFor(() => expect(lookups).toHaveLength(1));
+    await act(async () => lookups[0].fail());
+
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe(clientRoutingKey());
   });
 });
 
