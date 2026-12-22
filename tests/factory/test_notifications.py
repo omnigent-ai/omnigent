@@ -1114,18 +1114,30 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("review_first", [False, True], ids=["custom-stages", "review-first"])
+@pytest.mark.parametrize(
+    ("stage_ids", "review_stage_id", "expected_work_stage_id"),
+    [
+        (
+            ["queued", "in_progress", "implementation", "inspection", "finished"],
+            "inspection",
+            "in_progress",
+        ),
+        (["inspection", "queued", "implementation", "finished"], "inspection", None),
+        (["backlog", "review", "working", "done"], "review", None),
+        (["queued", "implementation", "inspection", "finished"], "inspection", "implementation"),
+    ],
+    ids=["prefer-in-progress", "review-first", "work-after-review", "custom-work-stage"],
+)
 async def test_review_feedback_tells_the_assignee_to_resume_building(
-    board: _Board, review_first: bool
+    board: _Board,
+    stage_ids: list[str],
+    review_stage_id: str,
+    expected_work_stage_id: str | None,
 ) -> None:
     project = board.project()
     builder = board.role(project, "Builder")
     worker = builder.active_session_id
     assert worker is not None
-    stage_ids = ["queued", "implementation", "inspection", "finished"]
-    if review_first:
-        stage_ids.remove("inspection")
-        stage_ids.insert(0, "inspection")
     board.factory.settings.update_stages(
         project.id,
         actor=EventActor(user_id=OWNER),
@@ -1136,7 +1148,7 @@ async def test_review_feedback_tells_the_assignee_to_resume_building(
         moves={},
     )
     project = board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes={REVIEW_STAGE_SETTING: "inspection"}
+        project.id, actor_user_id=OWNER, changes={REVIEW_STAGE_SETTING: review_stage_id}
     )
     assert project is not None
     ticket = board.ticket(project)
@@ -1144,20 +1156,20 @@ async def test_review_feedback_tells_the_assignee_to_resume_building(
         board.factory,
         board.agent(project, worker),
         ticket,
-        stage_id="inspection",
+        stage_id=review_stage_id,
         add_labels=[{"key": ASSIGNEE_LABEL, "value": identity_assignee(builder.id)}],
     )
     board.comment(project, ticket, "Please fix the validation before approval.")
     await board.worker.run_pass()
     [turn] = board.sent.turns
     assert turn.session_id == worker
-    if review_first:
+    if expected_work_stage_id is None:
         assert "If this feedback needs more work" not in turn.text
         return
     assert (
-        "If this feedback needs more work, first move the ticket to stage `implementation` "
-        "with omnigent_factory__ticket_update, then move it back to review stage "
-        "`inspection` when it's ready."
+        "If this feedback needs more work, first move the ticket to stage "
+        f"`{expected_work_stage_id}` with omnigent_factory__ticket_update, "
+        f"then move it back to review stage `{review_stage_id}` when it's ready."
     ) in turn.text
 
 

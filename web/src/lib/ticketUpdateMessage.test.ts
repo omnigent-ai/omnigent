@@ -283,6 +283,12 @@ describe("routed ticket comments", () => {
   it.each([
     [
       "a person's comment",
+      `reader@example.com commented on ticket \`${ticketId}\`. It follows up on the question you asked on this ticket.\n\n${fence("reader@example.com", "Done. Ship it < < <now> > >.\nSecond line.")}\n\n${reply}`,
+      "reader@example.com",
+      "Done. Ship it < < <now> > >.\nSecond line.",
+    ],
+    [
+      "a person's comment with a work-stage instruction",
       `reader@example.com commented on ticket \`${ticketId}\`. It follows up on the question you asked on this ticket.\n\n${fence("reader@example.com", "Done. Ship it < < <now> > >.\nSecond line.")}\n\n${reply}\n\n` +
         "If this feedback needs more work, first move the ticket to stage `implementation` " +
         "with omnigent_factory__ticket_update, then move it back to review stage " +
