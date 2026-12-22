@@ -32,6 +32,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
 from omnigent.factory.ticket_card_status import _agent_state, _readable
+from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
@@ -193,6 +194,9 @@ def _include_active_sessions(
     readable = _readable(access, caller.principal_id, eligible)
     for row in rows:
         session = sessions.get(row["active_session_id"])
+        harness = session.harness_override if session is not None else None
+        if session is not None and (not harness or harness == "auto"):
+            harness = (session.inference_snapshot or {}).get("harness")
         row["active_session"] = (
             {
                 "id": session.id,
@@ -201,6 +205,9 @@ def _include_active_sessions(
                 "pending_elicitations_count": session.pending_elicitation_count or 0,
                 "blocked_on": session.blocked_on,
                 "updated_at": session.updated_at,
+                "host_id": session.host_id,
+                "harness": harness if harness != "auto" else None,
+                "model": concrete_reported_model(session.reported_model) or session.model_override,
             }
             if session is not None and session.id in readable
             else None

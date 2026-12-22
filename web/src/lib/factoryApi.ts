@@ -1315,6 +1315,9 @@ export interface ProjectIdentity {
     pending_elicitations_count: number;
     blocked_on: string | null;
     updated_at: number;
+    host_id?: string | null;
+    harness?: string | null;
+    model?: string | null;
   } | null;
   session_started_by?: string;
   session_stopped_by?: string;

@@ -208,6 +208,9 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
                 "pending_elicitations_count": 2,
                 "blocked_on": "permission prompt",
                 "updated_at": session.updated_at,
+                "host_id": None,
+                "harness": None,
+                "model": None,
             }
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
@@ -253,6 +256,67 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     aged = await client.get(url, params={"include_sessions": True}, headers=AS_ALICE)
     assert aged.status_code == 200, aged.text
     assert {row["id"]: row for row in aged.json()["data"]}[stalled.id]["active_session"] is None
+
+
+@pytest.mark.parametrize(
+    ("harness", "reported_model", "model_override", "expected_model"),
+    [
+        (None, None, None, None),
+        ("codex", "reported-model", "selected-model", "reported-model"),
+        ("codex", None, "selected-model", "selected-model"),
+        ("auto", "<synthetic>", "selected-model", "selected-model"),
+    ],
+)
+async def test_roster_session_metadata_respects_read_access(
+    board: Any,
+    db_uri: str,
+    harness: str | None,
+    reported_model: str | None,
+    model_override: str | None,
+    expected_model: str | None,
+) -> None:
+    client, app, project_id = board
+    _share(db_uri, project_id, LEVEL_READ)
+    role = app.state.factory.identities.create_identity(
+        project_id, actor_user_id=ALICE, name="Builder"
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    conversations.set_conversation_project(session_id, project_id)
+    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
+    conversations.update_conversation_with_changes(
+        session_id,
+        harness_override=harness,
+        reported_model=reported_model,
+        model_override=model_override,
+    )
+    host_id = None
+    if harness is not None:
+        host_id = uuid.uuid4().hex
+        HostStore(db_uri).upsert_on_connect(host_id, "Build host", ALICE)
+        conversations.set_host_id(session_id, host_id, workspace="/work/project")
+
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_BOB
+    )
+    assert response.status_code == 200, response.text
+    summary = next(row for row in response.json()["data"] if row["id"] == role.id)[
+        "active_session"
+    ]
+    assert {key: summary[key] for key in ("host_id", "harness", "model")} == {
+        "host_id": host_id,
+        "harness": harness if harness != "auto" else None,
+        "model": expected_model,
+    }
+
+    app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_BOB
+    )
+    assert response.status_code == 200, response.text
+    restricted = next(row for row in response.json()["data"] if row["id"] == role.id)
+    assert restricted["active_session"] is None
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])

@@ -79,6 +79,7 @@ beforeEach(async () => {
     if (url.pathname === "/v1/info") {
       return new Response(JSON.stringify({ features: { reduced_ui_polling: true } }));
     }
+    if (url.pathname === "/v1/hosts") return Response.json({ hosts: [] });
     if (url.pathname.endsWith("/identities")) {
       return new Response(JSON.stringify({ data: members, next_cursor: null }));
     }
@@ -297,6 +298,37 @@ it("shows Unknown when the session's own read finds no session", async () => {
   detail = () => new Response("{}", { status: 404 });
   renderTeam();
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
+});
+
+it("switches between the session list and the roster overview without reading session details", async () => {
+  setMembers([
+    {
+      ...REVIEWER,
+      active_session: {
+        id: "reviewer-1",
+        title: "Review",
+        state: "idle",
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        updated_at: 1,
+        harness: "codex",
+        model: "review-model",
+        host_id: null,
+      },
+    },
+  ]);
+  setSession({ status: "idle" });
+  renderTeam();
+  expect(screen.getByRole("button", { name: "List", pressed: true })).toBeInTheDocument();
+  expect(reviewer()).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Overview" }));
+  expect(screen.getByRole("button", { name: "Overview", pressed: true })).toBeInTheDocument();
+  expect(screen.getByRole("list", { name: "Team overview" })).toHaveTextContent("review-model");
+  expect(screen.queryByRole("list", { name: "Team members" })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "List" }));
+  expect(reviewer()).toBeInTheDocument();
+  expect(screen.queryByRole("list", { name: "Team overview" })).not.toBeInTheDocument();
+  expect(sessionReads).toEqual([]);
 });
 
 it("rebinds the status and session link when a role gets a replacement session, with keyboard navigation", async () => {

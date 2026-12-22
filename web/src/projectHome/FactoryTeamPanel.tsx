@@ -8,6 +8,7 @@ import {
   useId,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type MouseEvent,
 } from "react";
@@ -29,6 +30,7 @@ import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
+import { FactoryTeamOverview, teamSessionStatusLabel } from "./FactoryTeamOverview";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -222,12 +224,7 @@ function useTeamSessionStatus(
     row = query.data ?? undefined;
     if (!row) return "";
   }
-  const state = rowSessionState(row);
-  if (state?.kind === "awaiting") return "Needs response";
-  if (state?.kind === "running") return state.background ? "Running in background" : "Running";
-  if (state?.kind === "error") return "Failed";
-  if (state?.kind === "disconnected") return "Disconnected";
-  return row.status === "idle" ? "Idle" : "Unknown";
+  return teamSessionStatusLabel(rowSessionState(row), row.status);
 }
 
 export function FactoryTeamPanel({
@@ -253,20 +250,39 @@ export function FactoryTeamPanel({
     ...factoryIdentitiesOptions(projectId),
   });
   const heading = useRef<HTMLHeadingElement>(null);
+  const [view, setView] = useState<"list" | "overview">("list");
   const focusHeading = useRef(focusOnOpen);
   useEffect(() => {
     if (focusHeading.current) heading.current?.focus();
   }, []);
   const rows = useTeamCache(identities.data?.data, panelRows);
   const all = identities.data?.data ?? [];
-  // Retired roles start no sessions, so they stay in the full editor only.
+  // Retired roles stay out of the compact session list.
   const members = teamMembers(all);
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
+      <header className="flex min-h-16 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Team
         </h2>
+        <div role="group" aria-label="Team view" className="flex gap-1">
+          <Button
+            variant={view === "list" ? "secondary" : "ghost"}
+            size="sm"
+            aria-pressed={view === "list"}
+            onClick={() => setView("list")}
+          >
+            List
+          </Button>
+          <Button
+            variant={view === "overview" ? "secondary" : "ghost"}
+            size="sm"
+            aria-pressed={view === "overview"}
+            onClick={() => setView("overview")}
+          >
+            Overview
+          </Button>
+        </div>
         <Button variant="outline" size="sm" onClick={() => onEditTeam()}>
           <UserPlusIcon />
           Edit team
@@ -306,22 +322,25 @@ export function FactoryTeamPanel({
             </div>
           </section>
         )}
-        {identities.data !== undefined && (
-          <ul aria-label="Team members" className="flex flex-col gap-1">
-            {members.map((identity) => (
-              <li key={identity.id}>
-                <TeamMemberRow
-                  identity={identity}
-                  listed={
-                    identity.active_session_id ? rows.get(identity.active_session_id) : undefined
-                  }
-                  onOpenInTeam={() => onEditTeam(identity.id)}
-                  onOpenSession={() => onOpenSession(identity)}
-                />
-              </li>
-            ))}
-          </ul>
-        )}
+        {identities.data !== undefined &&
+          (view === "overview" ? (
+            <FactoryTeamOverview identities={all} onEditTeam={onEditTeam} />
+          ) : (
+            <ul aria-label="Team members" className="flex flex-col gap-1">
+              {members.map((identity) => (
+                <li key={identity.id}>
+                  <TeamMemberRow
+                    identity={identity}
+                    listed={
+                      identity.active_session_id ? rows.get(identity.active_session_id) : undefined
+                    }
+                    onOpenInTeam={() => onEditTeam(identity.id)}
+                    onOpenSession={() => onOpenSession(identity)}
+                  />
+                </li>
+              ))}
+            </ul>
+          ))}
       </div>
     </div>
   );
