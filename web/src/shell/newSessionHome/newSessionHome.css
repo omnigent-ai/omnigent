@@ -73,6 +73,18 @@
   align-self: start;
 }
 
+/* Keep the notice spacing when the connection error is a sibling. */
+.new-session-home-followup:has(> .new-session-home-connection-notice)
+  > [data-testid="new-chat-landing-notices"]:empty {
+  display: flex;
+}
+
+.new-session-home-followup
+  > [data-testid="new-chat-landing-notices"]:not(:empty)
+  + .new-session-home-connection-notice {
+  margin-top: 4px;
+}
+
 .new-session-home-heading {
   --text-3xl: calc(var(--ui-ramp-anchor) * 2);
   display: flex;

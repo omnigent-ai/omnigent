@@ -8273,7 +8273,8 @@ function NewChatLandingContent({
   // The chord the panel advertises beside Send, in ARIA's spelling.
   const sendKeyShortcuts = submitWithModEnter ? `${ARIA_MOD_KEY}+Enter` : "Enter";
   let composerAppearance: "panel" | "glass" | "default" = "default";
-  const centerNewSessionHome = showNewSessionHome && info !== "loading" && !showFactoryIdeas;
+  // Center immediately; only confirmed starter cards opt into the top-aligned layout.
+  const centerNewSessionHome = showNewSessionHome && !showFactoryIdeas;
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";
@@ -9393,25 +9394,24 @@ function NewChatLandingContent({
                 </button>
               </p>
             )}
-
-            {arcaError && (
-              <p
-                className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive"
-                data-testid="new-chat-landing-arca-error"
-              >
-                <span>{arcaError}</span>
-                <button
-                  type="button"
-                  className="underline underline-offset-2 hover:no-underline disabled:opacity-60"
-                  onClick={() => void connectArca()}
-                  disabled={connectingArca}
-                  data-testid="new-chat-landing-arca-error-retry"
-                >
-                  Try again
-                </button>
-              </p>
-            )}
           </div>
+          {arcaError && (
+            <p
+              className="new-session-home-connection-notice flex w-full flex-wrap items-center gap-x-1.5 text-sm text-destructive"
+              data-testid="new-chat-landing-arca-error"
+            >
+              <span>{arcaError}</span>
+              <button
+                type="button"
+                className="underline underline-offset-2 hover:no-underline disabled:opacity-60"
+                onClick={() => void connectArca()}
+                disabled={connectingArca}
+                data-testid="new-chat-landing-arca-error-retry"
+              >
+                Try again
+              </button>
+            </p>
+          )}
           {hasNoSessions && !floating && !importPromptDismissed ? (
             <div className="mt-5 flex items-center justify-center gap-2">
               <Button

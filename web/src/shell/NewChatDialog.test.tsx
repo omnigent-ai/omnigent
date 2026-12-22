@@ -4036,6 +4036,9 @@ describe("Run on Arca (flag-gated)", () => {
     fireEvent.click(await screen.findByTestId("new-chat-landing-run-on-arca"));
 
     const err = await screen.findByTestId("new-chat-landing-arca-error");
+    expect(err).toHaveClass("new-session-home-connection-notice", "w-full");
+    expect(err.parentElement).toHaveClass("new-session-home-followup");
+    expect(err.previousElementSibling).toBe(screen.getByTestId("new-chat-landing-notices"));
     expect(err.textContent).toContain("Couldn't reach the Arca instance.");
     expect(vi.mocked(connectArcaHost)).toHaveBeenCalledTimes(1);
 
@@ -4657,7 +4660,7 @@ describe("NewChatLandingScreen", () => {
     expect(composerSurface.nextElementSibling).toBe(notices.parentElement);
   });
 
-  it("centers the home only after Factory ideas are known to be hidden", () => {
+  it("centers the home while loading until Factory ideas are confirmed", () => {
     const { rerenderWith } = renderLanding("loading");
     const landing = screen.getByTestId("new-chat-landing");
     const landingContent = landing.firstElementChild;
@@ -4668,7 +4671,7 @@ describe("NewChatLandingScreen", () => {
       powered_by: true,
     };
 
-    expect(landingContent).not.toHaveClass("new-session-home-content-centered");
+    expect(landingContent).toHaveClass("new-session-home-content-centered");
     rerenderWith({ branding });
     expect(landingContent).toHaveClass("new-session-home-content-centered");
     expect(screen.getByTestId("powered-by-omnigent").closest("footer")?.parentElement).toBe(
