@@ -84,12 +84,15 @@ from omnigent.harnesses.antigravity_native.bridge import (
 from omnigent.harnesses.antigravity_native.reader import (
     _QUIESCENT_TICKS_TO_CLOSE,
     _cascade_is_idle,
+    _is_user_turn_step,
     _parse_activity_timestamp,
+    _step_is_error_planner,
     _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
     cancel_cascade_steps,
     get_all_cascade_trajectories,
+    get_trajectory_steps,
     resolve_language_server_port,
 )
 from omnigent.inner.executor import (
@@ -112,6 +115,8 @@ _logger = logging.getLogger(__name__)
 # agy step type for a committed user turn; its ``userConfig`` carries the model
 # the user was on for that turn (the tier-1 model-echo source, design §10.4).
 _USER_INPUT_STEP_TYPE = "CORTEX_STEP_TYPE_USER_INPUT"
+# agy step type for the model's response; ERROR status means the turn failed.
+_PLANNER_RESPONSE_STEP_TYPE = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
 
 # Seconds between reads of agy's run status while a delivered turn runs.
 _TURN_POLL_INTERVAL_S = 1.0
@@ -138,10 +143,39 @@ class _AgyRunStatus:
 
     :param running: ``False`` only when agy reports the cascade idle.
     :param user_input_at: When agy last recorded user input on the cascade.
+    :param cascade_id: The cascade the status was read for.
     """
 
     running: bool
     user_input_at: datetime | None
+    cascade_id: str = ""
+
+
+def _turn_error(steps: list[dict[str, object]]) -> str | None:
+    """
+    Return why agy's latest turn failed, from the steps of its cascade.
+
+    The latest turn runs from the last user input. It failed when its last planner
+    step ended in ERROR, the same failure the reader reports for the turn.
+
+    :param steps: The cascade's steps, as ``GetCascadeTrajectorySteps`` returns them.
+    :returns: The failure, or ``None`` when the latest turn did not end in ERROR.
+    """
+    turn_steps = steps
+    for index in range(len(steps) - 1, -1, -1):
+        if _is_user_turn_step(steps[index]):
+            turn_steps = steps[index + 1 :]
+            break
+    planners = [step for step in turn_steps if step.get("type") == _PLANNER_RESPONSE_STEP_TYPE]
+    if not planners or not _step_is_error_planner(planners[-1]):
+        return None
+    planner = planners[-1].get("plannerResponse")
+    detail = (
+        planner.get("error") or planner.get("errorMessage") if isinstance(planner, dict) else None
+    )
+    if isinstance(detail, str) and detail.strip():
+        return f"agy's model ended the turn with an error: {detail.strip()}"
+    return "agy's model ended the turn with an error"
 
 
 _T = TypeVar("_T")
@@ -361,26 +395,23 @@ class AntigravityNativeExecutor(Executor):
         failure = await self._await_turn_end(
             typed_at, turn_began=turn_began, agy_command=agy_no_turn_command(text)
         )
-        if failure is not None:
-            # agy may still be working, so keep the executor and its session.
-            yield ExecutorError(
-                message=f"Antigravity native turn did not finish: {failure}",
-                preserve_session=True,
-            )
-        else:
-            yield TurnComplete(response=None)
+        yield failure if failure is not None else TurnComplete(response=None)
 
     async def _await_turn_end(
         self, typed_at: datetime, *, turn_began: float, agy_command: bool
-    ) -> str | None:
+    ) -> ExecutorError | None:
         """
         Wait until agy's own run status shows the delivered turn has finished.
 
-        The turn has started once agy reports it running, or records user input
-        after *typed_at* (a turn that ran between two reads). It has finished once
-        agy then reports the cascade idle on consecutive reads, like the reader's
-        idle backstop. If the terminal exits after an idle reading, that observed
-        completion is retained; an exit while the cascade is still running fails.
+        The turn has started once agy records user input at or after *typed_at*,
+        while running or idle (a turn that ran between two reads). A run of earlier
+        input does not start it: the message may be queued behind that work, so the
+        start timeout counts only from when agy is no longer busy with it. The turn
+        has finished once agy then reports the cascade idle on consecutive reads,
+        like the reader's idle backstop, and the turn's last planner step did not
+        end in ERROR; one that did fails the turn. If the terminal exits after an
+        idle reading, that observed completion is retained; an exit while the
+        cascade is still running fails.
         A turn still running when the wait budget ends is unconfirmed and fails,
         including while a read of agy is still outstanding.
         A permission prompt keeps the cascade running, and a steer being typed holds
@@ -398,7 +429,8 @@ class AntigravityNativeExecutor(Executor):
         :param typed_at: When delivery began typing the turn into agy's TUI.
         :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
         :param agy_command: Whether the message is one of agy's own commands.
-        :returns: ``None`` once agy finished the turn, or why the wait gave up.
+        :returns: ``None`` once agy finished the turn, or the error to report. It
+            keeps the session, because agy may still be working or can continue.
         """
         began = time.monotonic()
         deliveries = self._deliveries
@@ -408,15 +440,24 @@ class AntigravityNativeExecutor(Executor):
         expected_input_at: datetime | None = None
         idle_reads = 0
         quiet_reads = 0
+        start_clock = began
+        outcome_unread_since: float | None = None
 
-        def budget_spent() -> str:
+        def unfinished(reason: str) -> ExecutorError:
+            # agy may still be working, so keep the executor and its session.
+            return ExecutorError(
+                message=f"Antigravity native turn did not finish: {reason}",
+                preserve_session=True,
+            )
+
+        def budget_spent() -> ExecutorError:
             if not started:
-                return f"agy did not start a turn within {budget_s:.0f}s"
+                return unfinished(f"agy did not start a turn within {budget_s:.0f}s")
             _logger.warning(
                 "antigravity native turn still running after %.0fs; completion is unconfirmed",
                 budget_s,
             )
-            return f"agy's turn was still running after {budget_s:.0f}s"
+            return unfinished(f"agy's turn was still running after {budget_s:.0f}s")
 
         # One deadline bounds every read and sleep, so the wait ends before the watchdog.
         # A delivery that spent the whole budget still gets one short look at agy.
@@ -449,17 +490,19 @@ class AntigravityNativeExecutor(Executor):
                     if not await _read_within(deadline, agy_terminal_alive, self._bridge_dir):
                         if started and idle_reads:
                             return None
-                        return "the agy terminal exited before agy finished the turn"
+                        return unfinished("the agy terminal exited before agy finished the turn")
                     if now - last_read >= _TURN_UNREADABLE_TIMEOUT_S:
                         unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
-                        return f"agy's turn status could not be read for {unreadable_s:.0f}s"
+                        return unfinished(
+                            f"agy's turn status could not be read for {unreadable_s:.0f}s"
+                        )
                 else:
                     last_read = now
-                    if (
-                        expected_input_at is None
-                        and status.user_input_at is not None
-                        and status.user_input_at >= typed_at
-                    ):
+                    # agy recorded this message, not only the input before it.
+                    acknowledged = (
+                        status.user_input_at is not None and status.user_input_at >= typed_at
+                    )
+                    if expected_input_at is None and acknowledged:
                         expected_input_at = status.user_input_at
                     # A delivered steer agy has not recorded yet would be lost to an
                     # idle read of the input before it, so it holds the turn for a while.
@@ -472,17 +515,33 @@ class AntigravityNativeExecutor(Executor):
                         )
                         and now - self._last_delivery_began < _TURN_START_TIMEOUT_S
                     )
-                    if self._send_lock.locked():
+                    started = started or acknowledged
+                    if status.running and not started:
+                        # Still running earlier input; the message may wait behind it.
+                        start_clock = now
+                    if self._send_lock.locked() or status.running:
                         idle_reads = 0
-                    elif status.running:
-                        started, idle_reads = True, 0
                     else:
-                        started = started or (
-                            status.user_input_at is not None and status.user_input_at >= typed_at
-                        )
                         idle_reads = idle_reads + 1 if started and not steer_unseen else 0
-                        if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
-                            return None
+                    if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
+                        steps = await _read_within(
+                            deadline, self._read_agy_steps, status.cascade_id
+                        )
+                        if steps is not None:
+                            error = _turn_error(steps)
+                            if error is None:
+                                return None
+                            return ExecutorError(
+                                message=f"Antigravity native turn failed: {error}",
+                                preserve_session=True,
+                            )
+                        if outcome_unread_since is None:
+                            outcome_unread_since = now
+                        elif now - outcome_unread_since >= _TURN_UNREADABLE_TIMEOUT_S:
+                            unreadable_s = _TURN_UNREADABLE_TIMEOUT_S
+                            return unfinished(
+                                f"agy's turn outcome could not be read for {unreadable_s:.0f}s"
+                            )
                 if started or not agy_command or self._send_lock.locked():
                     quiet_reads = 0
                 elif await _read_within(deadline, agy_turn_on_screen, self._bridge_dir) is False:
@@ -491,8 +550,10 @@ class AntigravityNativeExecutor(Executor):
                         return None
                 else:
                     quiet_reads = 0
-                if not started and now - began >= _TURN_START_TIMEOUT_S:
-                    return f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
+                if not started and now - start_clock >= _TURN_START_TIMEOUT_S:
+                    return unfinished(
+                        f"agy did not start a turn within {_TURN_START_TIMEOUT_S:.0f}s"
+                    )
                 if now - turn_began >= budget_s:
                     return budget_spent()
                 await asyncio.sleep(
@@ -534,7 +595,22 @@ class AntigravityNativeExecutor(Executor):
         return _AgyRunStatus(
             running=not _cascade_is_idle(summaries, cascade_id),
             user_input_at=_parse_activity_timestamp(summary.get("lastUserInputTime")),
+            cascade_id=cascade_id,
         )
+
+    def _read_agy_steps(self, cascade_id: str) -> list[dict[str, object]] | None:
+        """
+        Read the steps of a cascade from the agy whose status was last read.
+
+        :param cascade_id: The cascade to read, from its run status.
+        :returns: The steps, or ``None`` when they cannot be read.
+        """
+        if self._status_target is None:
+            return None
+        try:
+            return get_trajectory_steps(self._status_target[1], cascade_id)
+        except (httpx.HTTPError, ValueError):
+            return None
 
     async def _deliver(self, text: str) -> ExecutorError | None:
         """

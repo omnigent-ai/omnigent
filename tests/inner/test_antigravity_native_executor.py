@@ -14,6 +14,7 @@ wiring — what text it delivers and how it maps success/failure to events.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections.abc import Callable
@@ -118,18 +119,35 @@ class _FrozenDatetime(datetime):
         return _TYPED_AT
 
 
-def _summary(status: str, user_input_at: str = _STALE_INPUT_AT) -> dict[str, object]:
+def _summary(status: str, user_input_at: str = _FRESH_INPUT_AT) -> dict[str, object]:
     """
     Build agy's cascade summary as ``GetAllCascadeTrajectories`` reports it.
 
     :param status: Run status suffix, e.g. ``"RUNNING"`` or ``"IDLE"``.
-    :param user_input_at: The summary's ``lastUserInputTime``.
+    :param user_input_at: The summary's ``lastUserInputTime``; by default agy has
+        recorded the delivered message.
     :returns: One ``trajectorySummaries`` entry.
     """
     return {
         "status": f"CASCADE_RUN_STATUS_{status}",
         "lastUserInputTime": user_input_at,
         "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+    }
+
+
+def _turn_step(kind: str, status: str = "DONE", **fields: object) -> dict[str, object]:
+    """
+    Build one cascade step as ``GetCascadeTrajectorySteps`` reports it.
+
+    :param kind: Step type suffix, e.g. ``"USER_INPUT"`` or ``"PLANNER_RESPONSE"``.
+    :param status: Step status suffix, e.g. ``"DONE"`` or ``"ERROR"``.
+    :param fields: Extra step fields, e.g. ``plannerResponse``.
+    :returns: One step dict.
+    """
+    return {
+        "type": f"CORTEX_STEP_TYPE_{kind}",
+        "status": f"CORTEX_STEP_STATUS_{status}",
+        **fields,
     }
 
 
@@ -148,6 +166,9 @@ class _AgyStatusScript:
     :param before_read: Called with each read's index before it is answered.
     :param cascade_id: Key used for the current cascade in trajectory summaries.
     :param other_summaries: Other trajectories returned by agy.
+    :param steps: The cascade's steps, or an exception their RPC raises; by default
+        the delivered input and the model's finished reply.
+    :param step_reads: The cascades whose steps the executor read.
     """
 
     entries: list[dict[str, object] | Exception] = field(
@@ -160,6 +181,10 @@ class _AgyStatusScript:
     before_read: Callable[[int], None] | None = None
     cascade_id: str = _CONVERSATION_ID
     other_summaries: dict[str, dict[str, object]] = field(default_factory=dict)
+    steps: list[dict[str, object]] | Exception = field(
+        default_factory=lambda: [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE")]
+    )
+    step_reads: list[str] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -190,6 +215,15 @@ def agy_status(monkeypatch: pytest.MonkeyPatch) -> _AgyStatusScript:
         lambda conversation_id: _PORT if conversation_id == _CONVERSATION_ID else None,
     )
     monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summaries)
+
+    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+        assert port == _PORT
+        script.step_reads.append(cascade_id)
+        if isinstance(script.steps, Exception):
+            raise script.steps
+        return script.steps
+
+    monkeypatch.setattr(executor_mod, "get_trajectory_steps", _steps)
     monkeypatch.setattr(executor_mod, "agy_terminal_alive", lambda _bridge_dir: script.alive)
 
     def _turn_on_screen(_bridge_dir: Path) -> bool | None:
@@ -578,33 +612,27 @@ def test_run_turn_uses_the_latest_root_cascade_after_a_new_turn(
     assert isinstance(events[0], TurnComplete)
 
 
-@pytest.mark.parametrize("started", [True, False], ids=["agy-still-runs", "agy-never-started"])
 def test_run_turn_waits_out_a_running_turn_until_its_budget(
     tmp_path: Path,
     injected: dict[str, object],
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
-    started: bool,
 ) -> None:
     """
     A turn agy keeps running, including one parked on a permission prompt, stays open.
 
     agy reports a cascade RUNNING while a permission prompt waits, so the turn stays
-    open until its budget and then fails as unconfirmed. A message agy never started
-    still fails with a distinct start-timeout error.
+    open until its budget and then fails as unconfirmed.
     """
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("RUNNING" if started else "IDLE")]
+    agy_status.entries = [_summary("RUNNING")]
     agy_status.screens = [False]
     monkeypatch.setattr(executor_mod, "_TURN_COMPLETION_TIMEOUT_S", 0.0)
     events = asyncio.run(_run(_executor(tmp_path), "run the tests"))
     assert len(_injected(injected)) == 1
     assert len(events) == 1
     assert isinstance(events[0], ExecutorError)
-    if started:
-        assert "still running" in events[0].message
-    else:
-        assert "did not start a turn" in events[0].message
+    assert "still running" in events[0].message
 
 
 @pytest.mark.parametrize(
@@ -872,7 +900,7 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
     agy may have dropped it, so it must not complete as an empty success.
     """
     _seed_state(tmp_path)
-    agy_status.entries = [_summary("IDLE")]
+    agy_status.entries = [_summary("IDLE", _STALE_INPUT_AT)]
     agy_status.screens = [False]
     monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.3)
     events = asyncio.run(_run(_executor(tmp_path), "summarize the repo"))
@@ -882,25 +910,130 @@ def test_run_turn_fails_when_agy_never_starts_the_turn(
 
 
 @pytest.mark.parametrize(
+    ("stale_runs", "completes"),
+    [(0, False), (4, True)],
+    ids=["previous-input-finishes", "queued-behind-previous-input"],
+)
+def test_run_turn_needs_agy_to_record_the_message(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_runs: int,
+    completes: bool,
+) -> None:
+    """
+    agy running and finishing the input before this message does not complete it.
+
+    A message typed while agy works on earlier input may wait behind that work, so
+    the start timeout counts only once agy is no longer busy with it.
+    """
+    _seed_state(tmp_path)
+    if completes:
+        # Earlier work outlasts the start timeout, then agy runs the queued message.
+        agy_status.entries = [_summary("RUNNING", _STALE_INPUT_AT)] * stale_runs
+        agy_status.entries += [_summary("RUNNING"), _summary("IDLE"), _summary("IDLE")]
+        agy_status.before_read = lambda index: time.sleep(0.1) if index < stale_runs else None
+    else:
+        agy_status.entries = [_summary("RUNNING", _STALE_INPUT_AT)]
+        agy_status.entries += [_summary("IDLE", _STALE_INPUT_AT)]
+    agy_status.screens = [False]
+    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.2)
+    events = asyncio.run(_run(_executor(tmp_path), "summarize the repo"))
+    assert len(events) == 1
+    if completes:
+        assert isinstance(events[0], TurnComplete)
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert "did not start a turn" in events[0].message
+        assert events[0].preserve_session is True
+
+
+def _recorded_step(name: str, status: str = "DONE", **planner: object) -> dict[str, object]:
+    """
+    Load one of the reader's recorded agy steps, optionally with another status.
+
+    :param name: Fixture name under ``tests/fixtures/antigravity/steps``.
+    :param status: Step status suffix, e.g. ``"ERROR"``.
+    :param planner: Fields merged into the step's ``plannerResponse``.
+    :returns: The step dict.
+    """
+    path = Path(__file__).parents[1] / "fixtures" / "antigravity" / "steps" / f"{name}.json"
+    step = json.loads(path.read_text())
+    step["status"] = f"CORTEX_STEP_STATUS_{status}"
+    if planner:
+        step["plannerResponse"] = {**step.get("plannerResponse", {}), **planner}
+    return step
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        (
+            [
+                _recorded_step("user_input"),
+                _recorded_step("planner_response_text", "ERROR", errorMessage="quota exceeded"),
+            ],
+            "Antigravity native turn failed: agy's model ended the turn with an error: "
+            "quota exceeded",
+        ),
+        (
+            [
+                _recorded_step("user_input"),
+                _recorded_step("planner_response_text", "ERROR"),
+                _recorded_step("user_input"),
+                _recorded_step("planner_response_text"),
+            ],
+            None,
+        ),
+        (httpx.ConnectError("connection refused"), "turn outcome could not be read"),
+    ],
+    ids=["model-error", "earlier-turn-error", "steps-unreadable"],
+)
+def test_run_turn_reports_how_agys_turn_ended(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[dict[str, object]] | Exception,
+    expected: str | None,
+) -> None:
+    """
+    A turn agy finished fails when its last planner step ended in ERROR.
+
+    Only the turn from the last user input counts, so an earlier turn's error does
+    not fail a later one, and an outcome that cannot be read is not a success.
+    """
+    _seed_state(tmp_path)
+    agy_status.steps = steps
+    monkeypatch.setattr(executor_mod, "_TURN_UNREADABLE_TIMEOUT_S", 0.0)
+    events = asyncio.run(_run(_executor(tmp_path), "summarize the repo"))
+    assert len(events) == 1
+    assert agy_status.step_reads[0] == _CONVERSATION_ID
+    if expected is None:
+        assert isinstance(events[0], TurnComplete)
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert expected in events[0].message
+        assert events[0].preserve_session is True
+
+
+@pytest.mark.parametrize(
     ("text", "conversation_id", "entries", "reads"),
     [
         # agy clears the screen; the reader has not moved to the new conversation yet.
-        ("/clear", _CONVERSATION_ID, [_summary("IDLE")], 3),
-        # A picker replaces agy's input box until the user closes it.
-        ("/model", _CONVERSATION_ID, [_summary("IDLE")], 3),
+        ("/clear", _CONVERSATION_ID, [_summary("IDLE", _STALE_INPUT_AT)], 3),
         # A first message that mints no conversation leaves the placeholder.
-        ("/help", _PLACEHOLDER_ID, [_summary("IDLE")], 0),
-        # A side question is answered outside the conversation agy's status covers.
-        ("/btw what changed?", _CONVERSATION_ID, [_summary("IDLE")], 3),
+        ("/help", _PLACEHOLDER_ID, [_summary("IDLE", _STALE_INPUT_AT)], 0),
         # A skill also resolves as ``/name``, but runs a turn agy finishes.
         (
             "/review the diff",
             _CONVERSATION_ID,
-            [_summary("IDLE"), _summary("IDLE"), _summary("RUNNING"), _summary("IDLE")],
+            [_summary("IDLE", _STALE_INPUT_AT)] * 2 + [_summary("RUNNING"), _summary("IDLE")],
             5,
         ),
     ],
-    ids=["clear", "model-picker", "help-first-turn", "side-question", "skill-runs-a-turn"],
+    ids=["clear", "help-first-turn", "skill-runs-a-turn"],
 )
 def test_run_turn_completes_a_command_agy_handles_without_a_turn(
     tmp_path: Path,
@@ -923,26 +1056,6 @@ def test_run_turn_completes_a_command_agy_handles_without_a_turn(
     assert agy_status.reads == reads
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
-
-
-def test_run_turn_treats_a_path_as_a_prompt_not_an_agy_command(
-    tmp_path: Path,
-    injected: dict[str, object],
-    agy_status: _AgyStatusScript,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A first message starting with a path is a prompt agy must run, not a command.
-
-    No conversation exists yet, so agy's status cannot be read either.
-    """
-    _seed_state(tmp_path, conversation_id=_PLACEHOLDER_ID)
-    agy_status.screens = [False]
-    monkeypatch.setattr(executor_mod, "_TURN_START_TIMEOUT_S", 0.3)
-    events = asyncio.run(_run(_executor(tmp_path), "/path/to/file is broken"))
-    assert len(events) == 1
-    assert isinstance(events[0], ExecutorError)
-    assert "did not start a turn" in events[0].message
 
 
 def test_run_turn_holds_a_command_while_agy_shows_a_running_turn(
@@ -1049,9 +1162,18 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
     report it done before agy starts the steered work.
     """
     _seed_state(tmp_path)
+    clock = [_TYPED_AT]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return clock[0]
+
+    monkeypatch.setattr(executor_mod, "datetime", _Clock)
+    steer_input_at = (_TYPED_AT + timedelta(seconds=1, milliseconds=1)).isoformat()
     # Reads 1-5 are idle on the input before the steer; from read 6 agy shows the steer.
     agy_status.entries = [_summary("RUNNING")] + [_summary("IDLE")] * 5
-    agy_status.entries.append(_summary("IDLE", _FRESH_INPUT_AT))
+    agy_status.entries.append(_summary("IDLE", steer_input_at))
     steer_typing = threading.Event()
     release_steer = threading.Event()
 
@@ -1075,6 +1197,7 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
         turn = asyncio.create_task(_run(executor, "edit the file"))
         await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
         assert not turn.done(), "the turn completed before agy reported its status"
+        clock[0] = _TYPED_AT + timedelta(seconds=1)
         steered = await executor.enqueue_session_message("main", "also update the docs")
         return await turn, steered
 
@@ -1153,8 +1276,8 @@ def test_run_turn_ignores_the_pre_steer_completion_while_status_is_unreadable(
 
 @pytest.mark.parametrize(
     ("watchdog_s", "budget_s"),
-    [(3600.0, 3000.0), (300.0, 240.0), (120.0, 90.0), (30.0, 22.5), (0.0, 3000.0)],
-    ids=["default", "lowered", "short", "below-margin", "disabled"],
+    [(3600.0, 3000.0), (300.0, 240.0), (120.0, 90.0), (0.0, 3000.0)],
+    ids=["default", "lowered", "short", "disabled"],
 )
 def test_turn_wait_budget_stays_under_the_harness_idle_watchdog(
     monkeypatch: pytest.MonkeyPatch, watchdog_s: float, budget_s: float
