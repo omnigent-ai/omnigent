@@ -156,6 +156,15 @@ the header menu), and each place is a separate entry point.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-panel-toggle`: on desktop the chat header's right-panel toggle sits
+  after Share and the session overview control whether the panel is open
+  (**Collapse right panel**) or closed (**Expand right panel**), in the same spot.
+  The open panel's header, classic or tabs, ends with a separate **Close right
+  panel** X after Full screen; the tabs strip hides that X below 240px, leaving the
+  header toggle. ⌘⇧B in the desktop app (Mod+Alt+] in a browser) toggles the panel.
+  The grid's shared panel and a narrow window's drawer have no X
+  (`web/src/shell/ChatHeader.test.tsx`, `web/src/shell/AppShell.test.tsx`,
+  `tests/e2e_ui/sessions/test_sharp_panes.py`).
 - `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
   tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
   workspace tab** for the selected tab. It closes the tab as Close does and shows
