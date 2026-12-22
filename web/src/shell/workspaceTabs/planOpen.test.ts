@@ -615,6 +615,18 @@ describe("planOpen", () => {
       });
     });
 
+    it("records a selection to comment on in the selected file as a replacement", () => {
+      expect(
+        plan(state([files, fileTab], "A"), {
+          kind: "files",
+          path: "a.ts",
+          select: { start: 0, end: 4, id: "r1" },
+        }),
+      ).toMatchObject({
+        plan: { action: "navigate", tabId: "A", guard: [], history: "replace" },
+      });
+    });
+
     it("records a line move in the selected file as a replacement", () => {
       const at10 = {
         ...fileTab,

@@ -351,7 +351,11 @@ function withoutSelection<T extends { place: WorkspacePlace }>(item: T): T {
 export function serializeSessionState(state: WorkspaceTabsSessionState): Record<string, unknown> {
   return {
     // An opaque tab is saved exactly as it was read.
-    tabs: state.tabs.map((tab) => ("unknown" in tab ? tab.unknown : withoutSelection(tab))),
+    tabs: state.tabs.map((tab) => {
+      if ("unknown" in tab) return tab.unknown;
+      const saved = withoutSelection(tab);
+      return saved.attention ? { ...saved, attention: withoutSelection(saved.attention) } : saved;
+    }),
     selectedTabId: state.selectedTabId,
     timeline: state.timeline.map(withoutSelection),
     cursor: state.cursor,

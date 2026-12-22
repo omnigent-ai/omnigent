@@ -87,7 +87,10 @@ describe("workspace tab storage", () => {
     const selecting = { kind: "files", path: "a.ts", select } as const;
     const withSelection: WorkspaceTabsSessionState = {
       ...state,
-      tabs: [...state.tabs, { id: "d", place: selecting, openedBy: "user" }],
+      tabs: [
+        ...state.tabs,
+        { id: "d", place: selecting, openedBy: "user", attention: { place: selecting } },
+      ],
       timeline: [...state.timeline, { tabId: "d", place: selecting }],
       cursor: 2,
       closed: [{ tab: { id: "e", place: selecting, openedBy: "user" }, index: 0 }],

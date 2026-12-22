@@ -190,15 +190,16 @@ export interface WorkspaceTabsStoreOptions {
   folderCount?: () => number;
 }
 
-/** A line, column or comment move inside the same file, which history records in place. */
+/** A line, column, comment or selection move inside the same file, which history records in place. */
 function isPositionOnlyMove(from: WorkspacePlace, to: WorkspacePlace): boolean {
   if (from.kind !== to.kind || (from.kind !== "files" && from.kind !== "changes")) return false;
   const strip = (place: WorkspacePlace) => {
     const {
       line: _line,
       comment: _comment,
+      select: _select,
       ...rest
-    } = place as { line?: unknown; comment?: unknown };
+    } = place as { line?: unknown; comment?: unknown; select?: unknown };
     return rest;
   };
   return (

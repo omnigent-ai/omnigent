@@ -85,7 +85,7 @@ and the recording protocol for comparing revisions.
   breadcrumb lists each folder's files; picking one opens it in the same tab.
   **Add comment** on a selection in a text file's editor, or on an uncommitted diff selection in
   the Changes tab, opens the file in the app's viewer with a comment box on that selection, as a
-  step in the tab's history; Back returns to where it was.
+  `?comment=` link opens its thread.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment

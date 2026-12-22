@@ -206,10 +206,12 @@ function broughtForward(state: OpenState, tab: PlanTab, asked: WorkspacePlace): 
 function withoutPosition(place: WorkspacePlace): WorkspacePlace {
   if (place.kind !== "files" && place.kind !== "changes") return place;
   const { line: _line, comment: _comment, ...rest } = place;
-  return rest;
+  if (rest.kind !== "files") return rest;
+  const { select: _select, ...file } = rest;
+  return file;
 }
 
-/** A move within the same file (line, column, comment) that history records in place. */
+/** A move within the same file (line, column, comment, selection) that history records in place. */
 function isPositionOnlyMove(from: WorkspacePlace, to: WorkspacePlace): boolean {
   if (from.kind !== "files" && from.kind !== "changes") return false;
   return from.path !== undefined && samePlace(withoutPosition(from), withoutPosition(to));
