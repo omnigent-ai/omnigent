@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   type DefaultWorkspaceTab,
-  defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
@@ -157,26 +156,17 @@ describe("setPinnedForEverySession", () => {
   const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
   const pinned = () => readWorkspaceTabSettings().pinned;
 
-  it("stores what Settings stores for the same pages, in Settings order", () => {
+  it("stores what Settings stores, changing only the chosen page, in Settings order", () => {
     writePinnedWorkspaceTabs(["files", "subagents", "tasks"]);
-    const fromSettings = stored();
+    const pinnedBySettings = stored();
+    writePinnedWorkspaceTabs(["subagents", "tasks"]);
+    const unpinnedBySettings = stored();
     writePinnedWorkspaceTabs(["files", "tasks"]);
     setPinnedForEverySession("subagents", true);
-    expect(stored()).toBe(fromSettings);
+    expect(stored()).toBe(pinnedBySettings);
     expect(pinned()).toEqual(["files", "subagents", "tasks"]);
-  });
-
-  it("adds only the chosen page to the stored list", () => {
-    writePinnedWorkspaceTabs(["changes"]);
-    setPinnedForEverySession("tasks", true);
-    expect(pinned()).toEqual(["changes", "tasks"]);
-  });
-
-  it("unpins one page and keeps the others, then pins it back", () => {
-    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
-    setPinnedForEverySession("changes", false);
-    expect(pinned()).toEqual(["files", "github", "subagents", "tasks"]);
-    setPinnedForEverySession("changes", true);
-    expect(pinned()).toEqual([...defaultWorkspaceTabs]);
+    setPinnedForEverySession("files", false);
+    expect(stored()).toBe(unpinnedBySettings);
+    expect(pinned()).toEqual(["subagents", "tasks"]);
   });
 });

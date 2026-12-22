@@ -64,7 +64,7 @@ export function useWorkspaceTabSettings(): WorkspaceTabSettings {
 
 /** Pin or unpin `page` in Settings, as its Sidebar tabs toggle does, for every session. */
 export function setPinnedForEverySession(page: DefaultWorkspaceTab, pinned: boolean): void {
-  // The strip's own view of the pins, which is what the menu's label shows.
+  // The pins stored in Settings now, as the tabs strip reads them; only `page` changes.
   const current = readWorkspaceTabSettings().pinned;
   writePinnedWorkspaceTabs(
     defaultWorkspaceTabs.filter((tab) => (tab === page ? pinned : current.includes(tab))),
