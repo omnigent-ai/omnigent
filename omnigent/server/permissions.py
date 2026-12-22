@@ -110,11 +110,16 @@ class ProjectSessionAccessMiddleware:
 
 
 @contextlib.contextmanager
-def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]:
-    """Let the checks in this scope add the session access *access*'s projects confer."""
+def project_session_access_scope(
+    access: ProjectSessionAccess | None, *, fresh: bool = False
+) -> Iterator[None]:
+    """Install live project access, optionally starting a fresh operation's policy reads."""
     token = _project_session_access.set(access)
     try:
-        with factory_session_policy_scope(access):
+        with (
+            factory_session_policy_scope(access),
+            project_policy_read_scope(fresh=True) if fresh else contextlib.nullcontext(),
+        ):
             yield
     finally:
         _project_session_access.reset(token)
