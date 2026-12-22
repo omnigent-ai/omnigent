@@ -154,23 +154,22 @@ function useSidebarRosterSessionUpdates(
   const watchKey = useId();
   const rostersRef = useRef(rosters);
   rostersRef.current = rosters;
-  const watchedIdsKey = [
-    ...new Set(
-      rosters.flatMap(({ roles }) =>
-        roles
-          .slice(0, 100)
-          .flatMap((role) =>
-            !role.retired && role.active_session ? [role.active_session.id] : [],
-          ),
+  const previousWatchedIds = useRef<string[]>([]);
+  const watchedIds = replaceEqualDeep(
+    previousWatchedIds.current,
+    [
+      ...new Set(
+        rosters.flatMap(({ roles }) =>
+          roles
+            .slice(0, 100)
+            .flatMap((role) =>
+              !role.retired && role.active_session ? [role.active_session.id] : [],
+            ),
+        ),
       ),
-    ),
-  ]
-    .sort()
-    .join(",");
-  const watchedIds = useMemo(
-    () => (watchedIdsKey ? watchedIdsKey.split(",") : []),
-    [watchedIdsKey],
+    ].sort(),
   );
+  previousWatchedIds.current = watchedIds;
   useEffect(() => {
     if (!watchedIds.length) return;
     registerSummarySessions?.(watchKey, watchedIds);
