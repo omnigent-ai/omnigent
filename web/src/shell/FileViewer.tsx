@@ -411,6 +411,8 @@ interface PendingLeave {
   apply: () => void;
   cancel?: () => void;
   answersHost?: boolean;
+  /** The question is about an unsent comment rather than unsaved edits. */
+  comment?: boolean;
 }
 
 interface FileViewerProps {
@@ -781,7 +783,20 @@ function FileViewerBody({
   const [contentWidth, setContentWidth] = useState<number | null>(null);
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
   // to decide whether to preserve the pending mark when the user clicks away.
-  const pendingBodyRef = useRef(savedDraft?.body ?? "");
+  // The comment being typed, as the panel writes it; whether it has text is kept as state.
+  const [hasCommentDraft, setHasCommentDraft] = useState(Boolean(savedDraft?.body?.trim()));
+  const [pendingBodyRef] = useState(() => {
+    let body = savedDraft?.body ?? "";
+    return {
+      get current() {
+        return body;
+      },
+      set current(next: string) {
+        body = next;
+        setHasCommentDraft(next.trim() !== "");
+      },
+    };
+  });
   const savedDraftRef = useRef(savedDraft);
   savedDraftRef.current = savedDraft;
   useEffect(() => {
@@ -827,7 +842,7 @@ function FileViewerBody({
         return true;
       },
     );
-  }, [project]);
+  }, [project, pendingBodyRef]);
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
   const pendingCommentEdits = useRef(new Set<string>());
@@ -857,7 +872,7 @@ function FileViewerBody({
     return () => {
       reader.current = null;
     };
-  }, [project?.pendingComment, project?.file.id, completeComments]);
+  }, [project?.pendingComment, project?.file.id, completeComments, pendingBodyRef]);
   const [projectEdit, setProjectEdit] = useState<ProjectDocumentSource | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   // Acceptance clears this synchronously before entering another navigation guard.
@@ -986,6 +1001,30 @@ function FileViewerBody({
       for (const answer of [...waiting]) answer("cancel");
     };
   }, [isEditorDirty, registerLeaveGuard, guardDirty, showPendingAction]);
+
+  // Leaving the file asks before a session file's unsent comment goes, which nothing keeps.
+  // Hiding the comments drops it, as the box goes with them.
+  const unsentComment = hasCommentDraft && !project;
+  useEffect(() => {
+    if (!commentsOpen && !project) pendingBodyRef.current = "";
+  }, [commentsOpen, project, pendingBodyRef]);
+  useEffect(() => {
+    if (!unsentComment || isEditorDirty || !registerLeaveGuard) return undefined;
+    return registerLeaveGuard(
+      () =>
+        new Promise((resolve) => {
+          showPendingAction({
+            apply: () => {
+              pendingBodyRef.current = "";
+              resolve("leave");
+            },
+            cancel: () => resolve("cancel"),
+            answersHost: true,
+            comment: true,
+          });
+        }),
+    );
+  }, [unsentComment, isEditorDirty, registerLeaveGuard, showPendingAction, pendingBodyRef]);
 
   const downloadFile = useCallback(() => {
     if (project) setProjectDownloadError(null);
@@ -1396,7 +1435,7 @@ function FileViewerBody({
         setCommentsOpen(true);
       }
     },
-    [filePosition, openComments, project, saveDraft],
+    [filePosition, openComments, project, saveDraft, pendingBodyRef],
   );
 
   // Apply the linked comment from the URL once per explicit activation.
@@ -1681,6 +1720,7 @@ function FileViewerBody({
     fileContent,
     path,
     handleSetActiveSelection,
+    pendingBodyRef,
   ]);
   const effectiveDiffActive = (diffActive && !commentLinkFileView) || isDeletedFile;
   const requestedDiff =
@@ -3287,9 +3327,13 @@ function FileViewerBody({
       >
         <DialogContent showCloseButton={false}>
           <DialogHeader>
-            <DialogTitle>Unsaved changes</DialogTitle>
+            <DialogTitle>
+              {pendingAction?.comment ? "Unsent comment" : "Unsaved changes"}
+            </DialogTitle>
             <DialogDescription>
-              Your edits will be lost if you leave without saving.
+              {pendingAction?.comment
+                ? "The comment you're writing will be lost if you leave."
+                : "Your edits will be lost if you leave without saving."}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -3300,17 +3344,17 @@ function FileViewerBody({
                 showPendingAction(null);
               }}
             >
-              Keep editing
+              {pendingAction?.comment ? "Keep writing" : "Keep editing"}
             </Button>
             <Button
               variant="destructive"
               onClick={() => {
-                handleDirtyChange(false);
+                if (!pendingAction?.comment) handleDirtyChange(false);
                 pendingAction?.apply();
                 showPendingAction(null);
               }}
             >
-              Discard changes
+              {pendingAction?.comment ? "Discard comment" : "Discard changes"}
             </Button>
           </DialogFooter>
         </DialogContent>

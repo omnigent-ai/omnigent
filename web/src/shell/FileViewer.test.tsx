@@ -783,6 +783,53 @@ describe("FileViewer comments panel open/close semantics", () => {
       );
     });
 
+    it("asks before leaving an unsent comment, and keeps or drops it", async () => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      mockFile().mockReturnValue(loaded("hello world"));
+      let guard: () => Promise<"leave" | "cancel"> = async () => "leave";
+      const unregister = vi.fn();
+      const registerLeaveGuard = vi.fn((next: typeof guard) => {
+        guard = next;
+        return unregister;
+      });
+      renderViewer({
+        open: true,
+        registerLeaveGuard,
+        initialSelection: { start_index: 0, end_index: 5, anchor_content: "hello" },
+      });
+      // An empty box isn't unsent work.
+      expect(registerLeaveGuard).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByLabelText("Draft comment"), { target: { value: "Draft" } });
+      expect(registerLeaveGuard).toHaveBeenCalledTimes(1);
+      let answer: Promise<"leave" | "cancel">;
+      act(() => {
+        answer = guard();
+      });
+      fireEvent.click(await screen.findByRole("button", { name: "Keep writing" }));
+      await expect(answer!).resolves.toBe("cancel");
+      act(() => {
+        answer = guard();
+      });
+      fireEvent.click(await screen.findByRole("button", { name: "Discard comment" }));
+      await expect(answer!).resolves.toBe("leave");
+      expect(unregister).toHaveBeenCalledTimes(1);
+    });
+
+    it("drops an unsent comment when its box is hidden", () => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      mockFile().mockReturnValue(loaded("hello world"));
+      const unregister = vi.fn();
+      const registerLeaveGuard = vi.fn(() => unregister);
+      renderViewer({
+        open: true,
+        registerLeaveGuard,
+        initialSelection: { start_index: 0, end_index: 5, anchor_content: "hello" },
+      });
+      fireEvent.change(screen.getByLabelText("Draft comment"), { target: { value: "Draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+      expect(unregister).toHaveBeenCalledTimes(1);
+    });
+
     it("keeps a comment being written when another selection arrives", () => {
       vi.mocked(toast.error).mockClear();
       useCommentsMock.mockReturnValue(makeCommentsQuery([]));
