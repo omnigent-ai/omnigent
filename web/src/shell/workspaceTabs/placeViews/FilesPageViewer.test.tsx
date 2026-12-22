@@ -6,6 +6,7 @@ import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Comment } from "@/hooks/useComments";
+import { getSeenCommentIds } from "@/hooks/useSeenComments";
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import {
   downloadWorkspaceFile,
@@ -44,10 +45,15 @@ vi.mock("@/hooks/useSandboxResume", () => ({
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 const sessionComments = vi.hoisted(() => ({ data: undefined as Comment[] | undefined }));
+const commentMutations = vi.hoisted(() => ({ add: vi.fn() }));
 vi.mock("@/hooks/useComments", () => ({
   useComments: (_sessionId: string, path?: string) => ({
     data: sessionComments.data?.filter((comment) => comment.path === path),
   }),
+  useAddComment: () => ({ mutateAsync: commentMutations.add }),
+  useUpdateComment: () => ({ mutate: vi.fn() }),
+  useDeleteComment: () => ({ mutate: vi.fn() }),
+  useSendCommentsToAgent: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 const comparison = vi.hoisted(() => ({
   diff: { base: "head" } as ReturnType<typeof useComparisonFileDiff>,
@@ -439,14 +445,256 @@ describe("FilesPageViewer", () => {
 
     const options = captured.editor!.commentOptions!;
     expect(options.comments.map((each) => each.id)).toEqual(["open"]);
-    expect(options.canComment).toBe(false);
-    act(() =>
-      options.onSetActiveSelection({ start_index: 0, end_index: 5, anchor_content: "const" }),
-    );
-    expect(onOpenComment).not.toHaveBeenCalled();
     // The editor reports a click on a mark as the comment's range, without its ID.
     act(() => options.onSetActiveSelection({ start_index: 6, end_index: 7, anchor_content: "a" }));
     expect(onOpenComment).toHaveBeenCalledWith("open");
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
+  it("starts a comment on a new selection beside the editor, and posts it", async () => {
+    vi.mocked(toast.error).mockClear();
+    commentMutations.add.mockReset();
+    commentMutations.add.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({});
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    const editor = screen.getByTestId("editor");
+    expect(captured.editor!.commentOptions!.canComment).toBe(true);
+    const selection = { start_index: 0, end_index: 5, anchor_content: "const" };
+    act(() => captured.editor!.commentOptions!.onSetActiveSelection(selection));
+    // The comment box opens beside the same editor, on the selection.
+    expect(screen.getByTestId("editor")).toBe(editor);
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    const panel = screen.getByTestId("comments-panel");
+    expect(within(panel).getByText("const")).toBeInTheDocument();
+    await userEvent.type(within(panel).getByPlaceholderText("Add a comment…"), "Rename it");
+    await userEvent.click(within(panel).getByRole("button", { name: "Add Comment" }));
+    expect(commentMutations.add).toHaveBeenCalledWith({
+      path: "src/app.ts",
+      body: "Rename it",
+      ...selection,
+    });
+    // A failed save keeps the text and the selection, to try again.
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/Couldn't add/)),
+    );
+    expect(within(panel).getByPlaceholderText("Add a comment…")).toHaveValue("Rename it");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    await userEvent.click(within(panel).getByRole("button", { name: "Add Comment" }));
+    await waitFor(() => expect(captured.editor!.commentOptions!.activeSelection).toBeNull());
+    expect(screen.getByTestId("editor")).toBe(editor);
+  });
+
+  it("keeps a comment being typed through mark and list clicks, a new selection and hiding", async () => {
+    sessionComments.data = [
+      {
+        id: "open",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const onOpenComment = vi.fn();
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") }, { onOpenComment });
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "const",
+      }),
+    );
+    await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 6,
+        end_index: 7,
+        anchor_content: "a",
+      }),
+    );
+    await userEvent.click(within(screen.getByTestId("comments-panel")).getByText("Rename"));
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 8,
+        end_index: 9,
+        anchor_content: "=",
+      }),
+    );
+    expect(onOpenComment).not.toHaveBeenCalled();
+    expect(captured.editor!.commentOptions!.activeSelection?.anchor_content).toBe("const");
+    // Hidden, the draft stays; a click that would drop it shows it again.
+    await userEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    expect(screen.getByTestId("comments-panel")).not.toBeVisible();
+    act(() =>
+      captured.editor!.commentOptions!.onSetActiveSelection({
+        start_index: 6,
+        end_index: 7,
+        anchor_content: "a",
+      }),
+    );
+    expect(onOpenComment).not.toHaveBeenCalled();
+    expect(screen.getByTestId("comments-panel")).toBeVisible();
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+  });
+
+  it("keeps a comment being typed, and its selection, when the file changes outside", async () => {
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    const selection = { start_index: 0, end_index: 5, anchor_content: "const" };
+    act(() => captured.editor!.commentOptions!.onSetActiveSelection(selection));
+    await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "// x\nconst a = 1;\n"),
+    } as FileResult);
+    act(() => captured.editor!.onSaveStatusChange!("saved"));
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+    // Nor when its words go: the draft is the user's to post or clear.
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "let a = 1;\n"),
+    } as FileResult);
+    act(() => captured.editor!.onSaveStatusChange!("saving"));
+    expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual(selection);
+  });
+
+  it("marks the comments read while they're on screen in a shown tab", async () => {
+    sessionComments.data = [
+      {
+        id: "seen-here",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const { rerender, onClose } = renderViewer("src/app.ts", {
+      data: file("src/app.ts", "const a = 1;\n"),
+    });
+    const tab = (active: boolean) => (
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active={active}
+        onClose={onClose}
+      />
+    );
+    rerender(tab(false));
+    await userEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(getSeenCommentIds().has("seen-here")).toBe(false);
+    rerender(tab(true));
+    expect(getSeenCommentIds().has("seen-here")).toBe(true);
+  });
+
+  it("toggles the file's comments beside the editor from the toolbar", async () => {
+    renderViewer("src/app.ts", { data: file("src/app.ts", "const a = 1;\n") });
+    const editor = screen.getByTestId("editor");
+    await userEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    expect(screen.getByTestId("comments-panel")).not.toBeVisible();
+    expect(screen.getByTestId("editor")).toBe(editor);
+  });
+
+  it("starts a comment on another view's selection once, after the file settles", () => {
+    vi.mocked(toast.error).mockClear();
+    const request = {
+      id: "review",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 5,
+      anchor_content: "const",
+      text: "const a = 1;\n",
+    };
+    const { rerender, onClose, unmount } = renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", request.text), isFetching: true },
+      { commentSelection: request },
+    );
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    // Unsaved edits hold it too, until they save.
+    act(() => captured.editor!.onDirtyChange!(true));
+    vi.mocked(useFileContent).mockReturnValue({
+      isFetching: false,
+      data: file("src/app.ts", "// header\nconst a = 1;\n"),
+    } as FileResult);
+    const page = (
+      <FilesPageViewer
+        conversationId="conv_1"
+        path="src/app.ts"
+        active
+        onClose={onClose}
+        commentSelection={request}
+      />
+    );
+    rerender(page);
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    act(() => captured.editor!.onDirtyChange!(false));
+    // Taken against the settled text, where the selected words moved down a line.
+    expect(captured.editor!.commentOptions!.activeSelection).toEqual({
+      start_index: 10,
+      end_index: 15,
+      anchor_content: "const",
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    unmount();
+    // Shown again, as after switching tabs, the file doesn't take the same request twice.
+    render(page, { wrapper: Providers });
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("doesn't start a handed comment for a reader", () => {
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "const a = 1;\n") },
+      {
+        permissionLevel: 1,
+        commentSelection: {
+          id: "reader",
+          path: "src/app.ts",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+          text: "const a = 1;\n",
+        },
+      },
+    );
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
+  it("keeps the editor as it is and reports a handed selection whose text has moved", () => {
+    vi.mocked(toast.error).mockClear();
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "let a = 1;\n") },
+      {
+        commentSelection: {
+          id: "moved",
+          path: "src/app.ts",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+          text: "const a = 1;\n",
+        },
+      },
+    );
+    expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).toHaveBeenCalledTimes(1);
   });
 
   it("drops the marks and ignores a click on one while the file has unsaved edits", () => {
@@ -596,6 +844,35 @@ describe("FilesPageViewer", () => {
       const view = renderViewer("a.ts", { data: file("a.ts", "x") }, { registerLeaveGuard });
       return { registerLeaveGuard, unregister, guard: () => guard!, ...view };
     }
+
+    it("locks the file while a new comment is open, and asks before leaving a typed one", async () => {
+      const { guard, unregister } = renderDirty();
+      act(() =>
+        captured.editor!.commentOptions!.onSetActiveSelection({
+          start_index: 0,
+          end_index: 1,
+          anchor_content: "x",
+        }),
+      );
+      // Its offsets hold only while the file stays as they found it.
+      expect(captured.editor!.lockedReason).toMatch(/comment you're writing/);
+      let answer: Promise<string>;
+      act(() => {
+        answer = guard()();
+      });
+      await expect(answer!).resolves.toBe("leave");
+      await userEvent.type(screen.getByPlaceholderText("Add a comment…"), "Draft");
+      act(() => {
+        answer = guard()();
+      });
+      await userEvent.click(await screen.findByRole("button", { name: "Keep writing" }));
+      await expect(answer!).resolves.toBe("cancel");
+      expect(screen.getByPlaceholderText("Add a comment…")).toHaveValue("Draft");
+      await userEvent.click(screen.getByRole("button", { name: "Discard comment" }));
+      expect(captured.editor!.lockedReason).toBeUndefined();
+      expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
+      expect(unregister).toHaveBeenCalled();
+    });
 
     it("asks before leaving only while the file has unsaved edits", () => {
       const { registerLeaveGuard, unregister } = renderDirty();
