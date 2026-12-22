@@ -363,6 +363,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             fences = set(_interrupt_fenced_sessions)
                             pending = pending_inputs.snapshot_for(target)
                             with (
+                                recorded_statements(db_uri, own_work_only=True) as statements,
                                 patch.object(
                                     session_stream, "publish", wraps=session_stream.publish
                                 ) as publish,
@@ -382,6 +383,13 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             assert error["code"] == "wrong_replica"
                             assert error["slice_key"] == host_id
                             assert error["slice_key_header"] == OMNIGENT_SLICE_KEY_HEADER
+                            host_reads = [
+                                sql
+                                for sql in statements
+                                if sql.lstrip().upper().startswith("SELECT")
+                                and "from hosts" in sql.lower()
+                            ]
+                            assert len(host_reads) == 1, host_reads
                             assert not any(
                                 call.args[0] == target
                                 and call.args[1]["type"] == "session.interrupted"

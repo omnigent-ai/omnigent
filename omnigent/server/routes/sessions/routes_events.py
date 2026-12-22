@@ -2829,13 +2829,13 @@ def register_events_routes(
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
             if body.type == _INTERRUPT_TYPE and not codex_child:
                 runner_client = await _get_runner_client(
-                    session_id, runner_router, conversation=conv, for_control=True
+                    session_id,
+                    runner_router,
+                    conversation=conv,
+                    for_control=True,
+                    raise_wrong_replica=True,
                 )
                 resolved_early = True
-                if runner_client is None and conv.runner_id is not None:
-                    await _raise_if_runner_on_another_replica(
-                        conv, request.app.state, conversation_store
-                    )
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv)
