@@ -109,6 +109,7 @@ import {
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
+import { SideChatAnchorsProvider } from "@/components/chat/sideChatAnchors";
 import { getProject } from "@/lib/projectsApi";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
@@ -246,6 +247,7 @@ import {
 } from "@/components/chat/chatBubbleParts";
 import { useReportConversationShown } from "@/hooks/useReportConversationShown";
 import { useSession } from "@/hooks/useSession";
+import { useIsMainSession } from "@/hooks/useMainSession";
 import { useOpenGithubTab } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -542,6 +544,8 @@ export function ChatPage() {
   const rebasePath = useRebasePath();
   const effectiveConvId = useWarmSwitchConversationId(urlConvId);
   const warmSwitchPending = effectiveConvId !== urlConvId;
+  // Main steers every mid-turn message in, whatever this device's Always steer preference.
+  const isMainSession = useIsMainSession(effectiveConvId);
   const [sessionUi, setSessionUi] = useState({ conversationId: effectiveConvId, key: 0 });
   if (sessionUi.conversationId !== effectiveConvId) {
     // Session creation promotes the same draft; every other switch starts fresh local UI.
@@ -1108,7 +1112,7 @@ export function ChatPage() {
           chat.status,
           chat.sessionStatus,
           chat.queuedMessages,
-          readAlwaysSteer() && options?.queue !== true,
+          (isMainSession || readAlwaysSteer()) && options?.queue !== true,
           opensSideChat,
           holdsInitialDraft(chat),
         )
@@ -1131,6 +1135,7 @@ export function ChatPage() {
     [
       agentId,
       effectiveConvId,
+      isMainSession,
       runnerOnline,
       routesToResumePicker,
       isUnreachable,
@@ -2032,31 +2037,37 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           {/* The scrolling transcript column owns every streaming-hot store
           subscription and the bubble pipeline, so an SSE frame re-renders it
           alone — this surface's composer and chrome below bail out. */}
-          <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
-            <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
-              <Transcript
-                setConversationEl={setConversationEl}
-                containerEl={containerEl}
-                scroller={scroller}
-                setScroller={setScroller}
-                sendScrollNonce={sendScrollNonce}
-                hasMoreHistory={hasMoreHistory}
-                loadingMoreHistory={loadingMoreHistory}
-                isMobileViewport={isMobileViewport}
-                showsWorking={showsWorking}
-                agentsError={agentsError}
-                canGreetOwner={
-                  !disabled &&
-                  !composerReadOnly &&
-                  !permissionPending &&
-                  isOwnerLevel(permissionLevel)
-                }
-                sandboxLaunching={sandboxLaunching}
-                spacerMeasureRef={spacerMeasureRef}
-                readOnly={approvalsReadOnly}
-              />
-            </ApprovalAnswerableContext.Provider>
-          </EditSentMessageContext.Provider>
+          <SideChatAnchorsProvider
+            conversationId={conversationId}
+            harness={selectionSessionHarness}
+            canStartSideChat={canStartSideChat}
+          >
+            <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
+              <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
+                <Transcript
+                  setConversationEl={setConversationEl}
+                  containerEl={containerEl}
+                  scroller={scroller}
+                  setScroller={setScroller}
+                  sendScrollNonce={sendScrollNonce}
+                  hasMoreHistory={hasMoreHistory}
+                  loadingMoreHistory={loadingMoreHistory}
+                  isMobileViewport={isMobileViewport}
+                  showsWorking={showsWorking}
+                  agentsError={agentsError}
+                  canGreetOwner={
+                    !disabled &&
+                    !composerReadOnly &&
+                    !permissionPending &&
+                    isOwnerLevel(permissionLevel)
+                  }
+                  sandboxLaunching={sandboxLaunching}
+                  spacerMeasureRef={spacerMeasureRef}
+                  readOnly={approvalsReadOnly}
+                />
+              </ApprovalAnswerableContext.Provider>
+            </EditSentMessageContext.Provider>
+          </SideChatAnchorsProvider>
           {/* Floating reply button — scoped to the conversation container.
           Withheld when the composer refuses quotes (read-only grant or a
           structurally non-interactive session), as SideChatPane does. */}
@@ -2904,6 +2915,7 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  const steersMidTurn = useIsMainSession(composerSessionId);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -3929,7 +3941,7 @@ function ComposerImpl(
             chat.status,
             chat.sessionStatus,
             chat.queuedMessages,
-            readAlwaysSteer(),
+            steersMidTurn || readAlwaysSteer(),
           )
         ) {
           toast.error("Compact is disabled while a chat is in progress", { richColors: true });
@@ -5053,7 +5065,7 @@ function ComposerImpl(
     if (conversationId !== null && !hasPendingElicitation && shouldSteerAllFromKeyboard) {
       e.preventDefault();
       // An empty composer has nothing to queue, so it still steers the backlog.
-      if (hasDraft && isWorking && readAlwaysSteer()) {
+      if (hasDraft && isWorking && (steersMidTurn || readAlwaysSteer())) {
         if (!mentionListingPending) submit({ queue: true });
         return;
       }

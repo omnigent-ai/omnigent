@@ -290,6 +290,7 @@ async def _start(
     profile_setup: ChromeBrowserProfileSetup | None = None,
     state_file: Path | None = None,
     viewer: _FakeViewer | None = None,
+    grant_loopback: bool = False,
 ) -> tuple[_FakeViewer, asyncio.Task[None]]:
     viewer = viewer or _FakeViewer()
     cdp = CdpConnection(chrome)
@@ -300,6 +301,7 @@ async def _start(
         ownership=ownership,
         profile_setup=profile_setup,
         profile_state=ProfileStateReader(state_file),
+        grant_loopback=grant_loopback,
     )
 
     async def run_then_close() -> None:
@@ -2178,42 +2180,23 @@ async def test_only_an_okta_verify_link_goes_to_the_viewer_and_not_too_often() -
     await _finish(viewer, task)
 
 
-async def test_only_okta_pages_may_reach_the_hosts_loopback_each_by_its_own_origin() -> None:
-    """On a remote host loopback holds the host's and runners' services; no page gets it all."""
+async def test_a_loopback_grant_that_times_out_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(chrome_browser, "LOOPBACK_RENEW_S", 0.01)
     chrome = _FakeChrome()
-    viewer, task = await _start(chrome)
-    assert chrome.sent("Browser.setPermission") == []
+    # Chrome doesn't answer the first grants, then recovers.
+    chrome.unanswered.add("Browser.setPermission")
+    viewer, task = await _start(chrome, grant_loopback=True)
+    await poll_until_async(lambda: len(chrome.sent("Browser.setPermission")) >= 2, timeout_s=5)
+    chrome.unanswered.discard("Browser.setPermission")
 
-    for url in (
-        "https://example.okta.com/signin",
-        "https://example.okta.com/again",
-        "https://okta.com:8443/x",
-        "http://other.okta.com/",
-        "https://okta.com.evil.example/",
-        "https://example.com/",
-    ):
-        chrome.emit(
-            "Page.frameRequestedNavigation",
-            {"frameId": "main-frame", "url": url, "reason": "scriptInitiated"},
-        )
-    # A navigation in a frame of the page isn't the page's.
-    chrome.emit(
-        "Page.frameRequestedNavigation",
-        {"frameId": "child", "url": "https://child.okta.com/", "reason": "scriptInitiated"},
-    )
-    chrome.emit(
-        "Page.frameNavigated", {"frame": {"id": "main-frame", "url": "https://tenant.okta.com/"}}
-    )
-    await _settle()
-
-    assert chrome.sent("Browser.setPermission") == [
-        {"permission": {"name": "loopback-network"}, "setting": "granted", "origin": origin}
-        for origin in (
-            "https://example.okta.com",
-            "https://okta.com:8443",
-            "https://tenant.okta.com",
-        )
-    ]
+    await poll_until_async(lambda: chrome.accepted("Browser.setPermission"), timeout_s=5)
+    assert chrome.accepted("Browser.setPermission")[0] == {
+        "permission": {"name": "loopback-network"},
+        "setting": "granted",
+    }
     await _finish(viewer, task)
 
 

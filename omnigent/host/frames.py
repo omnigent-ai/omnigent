@@ -1955,7 +1955,7 @@ class HostChromeProfileSetupCompletedFrame:
     """Host → server, unsolicited: how a setup ended.
 
     :param reason: A fixed failure code when *success* is false, e.g.
-        ``"abandoned"`` or ``"window_closed"``; never a page URL.
+        ``"window_closed"`` or ``"cancelled"``; never a page URL.
     :param message: The user-facing text for *reason*.
     """
 

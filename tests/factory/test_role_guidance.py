@@ -173,6 +173,7 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     def text(identity_id: str | None) -> str:
         found = provider.current_instructions(_session(project_id, identity_id))
         assert found is not None
+        assert ("omnigent_factory__stages_set" in found) == (identity_id == LEAD_IDENTITY_UUID)
         # Every guided session learns that discussion alone creates no structured ask.
         assert (
             "A comment or an @mention alone isn't an ask and shows no card or highlight."

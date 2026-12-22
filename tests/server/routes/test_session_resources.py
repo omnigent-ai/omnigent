@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import hashlib
 import json
 import logging
 import ntpath
@@ -374,6 +375,8 @@ class _FakeRunnerClient:
         self.post_json_calls: list[tuple[str, Any]] = []
         # Each PUT's body as sent: ``("json", obj)`` or ``("content", bytes)``.
         self.put_bodies: list[tuple[str, Any]] = []
+        # Headers passed to each PUT, in call order.
+        self.put_headers: list[dict[str, str] | None] = []
         # Query params passed to each GET, in call order. ``None`` when
         # the caller sent no params — lets tests assert that a proxy
         # forwarded (or deliberately dropped) the incoming query string.
@@ -467,7 +470,8 @@ class _FakeRunnerClient:
         timeout: float | None = None,
     ) -> httpx.Response:
         """Record and return a PUT response."""
-        del headers, timeout
+        del timeout
+        self.put_headers.append(headers)
         self.put_bodies.append(("content", content) if content is not None else ("json", json))
         return self._make_response("PUT", url)
 
@@ -830,6 +834,9 @@ async def test_claude_native_message_forwards_to_runner_without_persisting(
     assert re.fullmatch(r"[0-9a-f]{32}", forwarded["delivery_attempt_id"])
     assert isinstance(forwarded["input_enqueued_at_ms"], int)
     assert forwarded["input_enqueued_at_ms"] > 0
+    user_authored = forwarded.pop("user_authored")
+    if stable_id is None:
+        assert user_authored is False
     assert fake_runner.post_json_calls == [
         (
             "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals",
@@ -6310,6 +6317,44 @@ async def test_a_large_file_write_reaches_the_runner_unparsed_only_if_it_takes_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("large", "runner_takes_chunks"),
+    [(False, False), (True, True), (True, False)],
+    ids=["small", "large_new_runner", "large_old_runner"],
+)
+async def test_a_file_write_forwards_if_match_and_relays_a_412(
+    client: httpx.AsyncClient, app: FastAPI, large: bool, runner_takes_chunks: bool
+) -> None:
+    """A save's ``If-Match`` reaches the runner on every body path, and its 412 comes back."""
+    from omnigent.runner.transports.ws_tunnel.frames import (
+        BODY_CHUNK_MAX_BYTES,
+        CAP_REQUEST_BODY_CHUNKS,
+    )
+
+    _bind_test_session_to_runner(app)
+    refusal: dict[str, object] = {
+        "error": {"code": "precondition_failed", "message": "Path 'big.txt' changed"}
+    }
+    fake_runner = _FakeRunnerClient(payload=refusal, status_code=412)
+    capabilities = (CAP_REQUEST_BODY_CHUNKS,) if runner_takes_chunks else ()
+    set_runner_router(_FakeRunnerRouter(fake_runner, capabilities=capabilities))  # type: ignore[arg-type]
+    size = BODY_CHUNK_MAX_BYTES + 10 if large else 10
+    raw = json.dumps({"content": "x" * size, "encoding": "utf-8"}).encode()
+
+    resp = await client.put(
+        _LARGE_WRITE_PATH,
+        content=raw,
+        headers={"content-type": "application/json", "If-Match": '"abc"'},
+    )
+
+    assert resp.status_code == 412, resp.text
+    assert resp.json()["detail"] == "Path 'big.txt' changed"
+    [sent] = fake_runner.put_headers
+    assert sent is not None
+    assert sent["If-Match"] == '"abc"'
+
+
+@pytest.mark.asyncio
 async def test_a_large_invalid_body_gets_a_400_from_either_runner(
     client: httpx.AsyncClient, app: FastAPI
 ) -> None:
@@ -7274,6 +7319,7 @@ async def test_native_dispatch_fast_fails_and_consumes_message_on_terminal_error
         file_store=None,
         artifact_store=None,
         created_by="alice@example.com",
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -7348,6 +7394,7 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
 
         assert result.item_id is None
@@ -7383,6 +7430,7 @@ async def test_kiro_native_dispatch_forwards_without_persisting(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
         assert repeated.pending_id == result.pending_id
         assert len([call for call in client.post_json_calls if call[0].endswith("/events")]) == 1
@@ -7437,6 +7485,7 @@ async def test_codex_side_dispatch_forwards_without_pending_input_diagnostics(
                 agent_name="codex-native-ui",
                 file_store=None,
                 artifact_store=None,
+                factory=None,
             )
 
         assert result.item_id is None
@@ -7503,6 +7552,7 @@ async def test_kiro_native_dispatch_clears_pending_when_injection_fails(
                 file_store=None,
                 artifact_store=None,
                 created_by="alice@example.com",
+                factory=None,
             )
 
         assert [call[0] for call in client.post_json_calls] == [
@@ -8870,6 +8920,7 @@ async def test_native_dispatch_reports_malformed_runner_error_body(
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -8932,6 +8983,7 @@ async def test_native_dispatch_transport_error_does_not_fallback_to_forwarding()
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -8985,6 +9037,7 @@ async def test_native_dispatch_tunnel_close_is_definitive_ensure_error() -> None
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     assert result.pending_id is None
@@ -9093,6 +9146,7 @@ async def test_native_dispatch_tunnel_drop_retries_ensure_after_runner_reconnect
             artifact_store=None,
             created_by=None,
             runner_router=router,  # type: ignore[arg-type]
+            factory=None,
         )
 
         assert router.waits == [
@@ -9141,6 +9195,7 @@ async def test_native_dispatch_tunnel_drop_fails_when_runner_stays_gone() -> Non
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
     assert len(router.waits) == 1
@@ -9189,6 +9244,7 @@ async def test_native_dispatch_unrelated_transport_error_fails_without_waiting()
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
     assert router.waits == []
@@ -9238,6 +9294,7 @@ async def test_native_dispatch_tunnel_drop_retry_failure_is_durable_after_one_at
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
     # One wait, two ensure attempts, no third; the message is not forwarded.
@@ -9312,6 +9369,7 @@ async def _send_native_message(
         artifact_store=None,
         created_by=None,
         runner_router=router,  # type: ignore[arg-type]
+        factory=None,
     )
 
 
@@ -9663,6 +9721,7 @@ async def test_native_dispatch_persists_error_for_each_user_retry() -> None:
             file_store=None,
             artifact_store=None,
             created_by=None,
+            factory=None,
         )
         assert result.pending_id is None
 
@@ -9726,6 +9785,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
     store.append(
         "64a784c3aa907d1774f44313546947c6",
@@ -9755,6 +9815,7 @@ async def test_native_dispatch_records_same_error_after_recovery_boundary() -> N
         file_store=None,
         artifact_store=None,
         created_by=None,
+        factory=None,
     )
 
     errors = [i for i in store.appended_items if i.type == "error"]
@@ -12312,7 +12373,18 @@ async def test_large_file_read_forwarded_sends_the_same_response(
     :param accept_encoding: The client's ``Accept-Encoding``.
     :returns: None.
     """
-    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_large_fs_text_read_payload())))  # type: ignore[arg-type]
+    payload = _large_fs_text_read_payload()
+
+    class _EtagRunnerClient(_FakeRunnerClient):
+        """A runner that sends the content ETag a real runner sends with a complete read."""
+
+        def _make_response(self, method: str, url: str) -> httpx.Response:
+            resp = super()._make_response(method, url)
+            digest = hashlib.sha256(str(payload["content"]).encode("utf-8")).hexdigest()
+            resp.headers["ETag"] = f'"{digest}"'
+            return resp
+
+    set_runner_router(_FakeRunnerRouter(_EtagRunnerClient(payload=payload)))  # type: ignore[arg-type]
     off_loop = await _raw_file_read(client, accept_encoding)
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",
@@ -13318,6 +13390,7 @@ async def test_claude_native_btw_message_is_forwarded_without_a_queued_entry(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
 
         assert result.pending_id is None
@@ -13383,6 +13456,7 @@ async def test_native_message_that_is_not_a_claude_btw_is_still_queued(
             file_store=None,
             artifact_store=None,
             created_by="alice@example.com",
+            factory=None,
         )
 
         assert result.pending_id is not None
