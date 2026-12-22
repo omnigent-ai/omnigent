@@ -572,7 +572,7 @@ def test_content_search_opens_line_and_preserves_results(
     expect(search).to_have_value("changed")
     expect(result).to_be_visible()
     for _ in range(2):
-        page.get_by_role("button", name="Collapse right panel", exact=True).click()
+        page.get_by_role("button", name="Close right panel", exact=True).click()
         expect(rail).not_to_be_visible()
         page.keyboard.press("ControlOrMeta+Shift+f")
         expect(rail).to_be_visible()
@@ -682,7 +682,7 @@ def test_source_citation_centers_last_loaded_line(
         Math.abs(b.getBoundingClientRect().top - center)
       )[0].textContent.replace(/\u00a0/g, ' ');
     }""")
-    page.get_by_role("button", name="Collapse right panel").click()
+    page.get_by_role("button", name="Close right panel", exact=True).click()
     # The rail stays mounted at width 0 so its 300ms exit can finish without
     # remounting the editor. Pin the closed rail state instead of expecting
     # the viewer subtree to disappear.

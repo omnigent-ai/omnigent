@@ -165,7 +165,7 @@ it(
       const expand = page
         .getByRole("toolbar", { name: "Session tools" })
         .getByRole("button", { name: "Agents", pressed: false });
-      const collapse = page.getByRole("button", { name: "Collapse right panel" });
+      const collapse = page.getByRole("button", { name: "Close right panel", exact: true });
       await expand.waitFor({ timeout: 30_000 });
 
       // The setting is off by default, so opening the sidebar keeps the window's size.

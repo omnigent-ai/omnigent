@@ -535,7 +535,7 @@ def test_terminal_clipboard_serializes_copies_across_terminal_switches(
     )
 
     if switch == "visibility":
-        ui.page.get_by_role("button", name="Collapse right panel", exact=True).click()
+        ui.page.get_by_role("button", name="Close right panel", exact=True).click()
         open_session_tool(ui.page, "Shell")
     else:
         ui.page.locator(f'a[href="/c/{ui.session_ids[1]}"]').click()
