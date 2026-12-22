@@ -2457,7 +2457,7 @@ function WorkspacePanelImpl({
       }
     } else if (id === "subagents") {
       const previous = lastResources.current.subagent;
-      if (previous && sideChats.tabs.includes(previous)) {
+      if (activeSessionToolId !== "subagents" && previous && sideChats.tabs.includes(previous)) {
         sideChats.select(previous);
         onRightRailTabChange("sidechat");
       } else {

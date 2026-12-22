@@ -305,6 +305,7 @@ async function openNewChromeBrowser() {
 function renderWorkspace(
   initialOverrides: {
     conversationId?: string;
+    rootSessionId?: string;
     contained?: boolean;
     toolStripHost?: HTMLElement;
     width?: number;
@@ -404,7 +405,7 @@ function renderWorkspace(
           changedCount={overrides.changedCount ?? 0}
           subagentsWorking={0}
           agentCount={1}
-          rootSessionId={null}
+          rootSessionId={overrides.rootSessionId ?? null}
           selectedFilePath={overrides.selectedFilePath ?? null}
           openFiles={overrides.openFiles ?? []}
           openFileViewer={openFileViewer}
@@ -3230,7 +3231,7 @@ describe("WorkspacePanel sub-agent tabs", () => {
 
   it.each(["collapsing the panel", "visiting Files"])(
     "restores the last subagent after %s without creating tabs",
-    (action) => {
+    async (action) => {
       writeSessionWorkspaceState("conv_ws", {
         openSubagentTabs: [SUBAGENT_TAB],
         selectedSideChatId: SUBAGENT_TAB,
@@ -3239,6 +3240,7 @@ describe("WorkspacePanel sub-agent tabs", () => {
       onTestFinished(() => host.remove());
       const { rerender, onHide, onRightRailTabChange } = renderWorkspace({
         rightRailTab: "sidechat",
+        rootSessionId: "conv_ws",
         toolStripHost: host,
         queryClient: clientWithSubagent(),
       });
@@ -3264,7 +3266,14 @@ describe("WorkspacePanel sub-agent tabs", () => {
         selectedSideChatId: SUBAGENT_TAB,
       });
 
-      rerender({ rightRailTab: "subagents" });
+      await userEvent.click(within(host).getByRole("button", { name: "More tools" }));
+      await userEvent.click(screen.getByRole("button", { name: "Open Agents" }));
+      expect(onRightRailTabChange).toHaveBeenLastCalledWith("subagents");
+      rerender({ rightRailTab: onRightRailTabChange.mock.lastCall?.[0] });
+      expect(screen.getByTestId("subagents-stub")).toBeVisible();
+      expect(screen.queryByTestId("side-chat-pane-stub")).toBeNull();
+      expect(within(rail).getAllByRole("tab")).toHaveLength(tabCount);
+
       fireEvent.click(within(host).getByRole("button", { name: "Files" }));
       rerender({ rightRailTab: "files" });
       fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
