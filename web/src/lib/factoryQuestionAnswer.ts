@@ -3,12 +3,14 @@
 import { createContext, useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import type { AnyBlock } from "@/lib/blocks";
-import { openFactoryQuestion, openFactoryQuestionText } from "@/lib/factoryReply";
+import { openFactoryQuestion, openFactoryQuestionReply } from "@/lib/factoryReply";
 
 /** The open question as plain values, so a selector can compare it shallowly. */
 export interface OpenFactoryQuestion {
   question: string;
   suggestion: string | null;
+  /** The id of the reply that ends on the question, when it has one. */
+  replyItemId: string | null;
   /** The finished reply text that ends on the question. */
   replyText: string;
 }
@@ -23,7 +25,7 @@ export interface FactoryQuestionAnswer extends OpenFactoryQuestion {
 export const FactoryReplyTextContext = createContext<string | null>(null);
 
 const useOfferedAnswers = create<Readonly<Record<string, FactoryQuestionAnswer>>>(() => ({}));
-// The question each chat's owner cleared or changed the pre-fill for, so it doesn't come back.
+// The reply each chat's owner cleared or changed the pre-fill for, so it doesn't come back.
 const declinedPrefills = new Map<string, string>();
 // What each kept composer was pre-filled with, so a remount tells its own fill from the owner's text.
 const filledPrefills = new Map<string, Prefill>();
@@ -34,9 +36,14 @@ export function openFactoryQuestionOf(
   waitingCount: number,
 ): OpenFactoryQuestion | null {
   const fence = openFactoryQuestion(blocks, waitingCount);
-  const replyText = openFactoryQuestionText(blocks, waitingCount);
-  if (fence === null || replyText === null) return null;
-  return { question: fence.question, suggestion: fence.suggestion ?? null, replyText };
+  const reply = openFactoryQuestionReply(blocks, waitingCount);
+  if (fence === null || reply === null) return null;
+  return {
+    question: fence.question,
+    suggestion: fence.suggestion ?? null,
+    replyItemId: reply.itemId,
+    replyText: reply.text,
+  };
 }
 
 /** The answer a chat's composer offers its open question, if it offers one. */
@@ -50,7 +57,7 @@ export function useFactoryQuestionAnswer(
 
 interface Prefill {
   conversationId: string;
-  /** The question and suggestion it was filled for. */
+  /** The reply it was filled for, so the same question asked again is a new one. */
   key: string;
   text: string;
 }
@@ -85,20 +92,22 @@ export function useFactoryQuestionComposer({
   const [prefill, setPrefill] = useState<Prefill | null>(null);
   const question = open?.question ?? null;
   const suggestion = open?.suggestion ?? null;
+  const replyItemId = open?.replyItemId ?? null;
   const replyText = open?.replyText ?? null;
-  const prefillKey = question === null || suggestion === null ? null : `${question}\n${suggestion}`;
+  const prefillKey =
+    open === null || suggestion === null ? null : `${open.replyItemId ?? ""}\n${open.replyText}`;
   useEffect(() => {
     if (prefill !== null) {
       // Switching chats restores that chat's own draft in place of this one.
       if (prefill.conversationId !== conversationId) setPrefill(null);
-      else if (text !== prefill.text) {
+      else if (prefill.key !== prefillKey) {
+        // Answered (a send clears it), or a newer reply moved on: take back what's unedited.
+        if (composerKey !== null) filledPrefills.delete(composerKey);
+        if (text === prefill.text) fill("");
+        setPrefill(null);
+      } else if (text !== prefill.text) {
         if (composerKey !== null) filledPrefills.delete(composerKey);
         declinedPrefills.set(prefill.conversationId, prefill.key);
-        setPrefill(null);
-      } else if (prefill.key !== prefillKey) {
-        // Answered, or a newer reply moved on: the unedited suggestion was never the owner's.
-        if (composerKey !== null) filledPrefills.delete(composerKey);
-        fill("");
         setPrefill(null);
       }
       return;
@@ -127,6 +136,7 @@ export function useFactoryQuestionComposer({
     const offer: FactoryQuestionAnswer = {
       question,
       suggestion,
+      replyItemId,
       replyText,
       send: (answer) => sendRef.current(answer),
     };
@@ -137,7 +147,7 @@ export function useFactoryQuestionComposer({
         const { [conversationId]: _withdrawn, ...rest } = offers;
         return rest;
       }, true);
-  }, [canAnswer, conversationId, question, suggestion, replyText]);
+  }, [canAnswer, conversationId, question, suggestion, replyItemId, replyText]);
 
   return prefill?.conversationId === conversationId && prefill.text === text;
 }

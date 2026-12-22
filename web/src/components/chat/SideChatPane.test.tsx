@@ -4168,6 +4168,13 @@ describe("side-chat Factory question tray", () => {
     content: [{ type: role === "user" ? "input_text" : "output_text", text }],
   });
   const FIRST = message("r1", "assistant", asks("What should agents leave alone?"));
+  // The Lead asks the same again in a newer reply, after the owner's *answer*.
+  const askedAgain = (answer: string) =>
+    itemsToBlocks([
+      FIRST,
+      message("u1", "user", answer),
+      message("r2", "assistant", asks("What should agents leave alone?")),
+    ] as Parameters<typeof itemsToBlocks>[0]);
   const tray = () => screen.queryByTestId("composer-factory-question-tray");
   const composerCard = () => document.querySelector("[data-composer-card]");
 
@@ -4222,10 +4229,18 @@ describe("side-chat Factory question tray", () => {
     expect(sentTexts(post)).toEqual(["The billing service"]);
     expect(tray()).toBeNull();
     expect(composerCard()).not.toHaveClass("ring-brand-accent");
+    expect(input()).toHaveValue("");
+
+    // Sending it wasn't a decline: the same question asked again is filled again.
+    act(() =>
+      entry.setState({ blocks: askedAgain("The billing service"), pendingUserMessages: [] }),
+    );
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
   });
 
   it("drops the suggestion's mark once edited, and doesn't fill a cleared one again", () => {
-    renderLead();
+    const entry = renderLead();
     fireEvent.change(input(), { target: { value: "The billing service and its jobs" } });
     expect(suggestionNote()).toBeNull();
     expect(composerCard()).not.toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
@@ -4234,6 +4249,11 @@ describe("side-chat Factory question tray", () => {
     fireEvent.change(input(), { target: { value: "" } });
     expect(input()).toHaveValue("");
     expect(suggestionNote()).toBeNull();
+
+    // Clearing declines only that question: asked again in a newer reply, it's filled again.
+    act(() => entry.setState({ blocks: askedAgain("Billing") }));
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
   });
 
   it("takes back an unedited suggestion when a newer reply moves on", () => {

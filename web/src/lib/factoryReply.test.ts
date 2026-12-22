@@ -4,7 +4,7 @@ import { type AnyBlock, type BlockContext, LIVE_ITEM_PREFIX } from "./blocks";
 import {
   newestReplyFactoryFences,
   openFactoryQuestion,
-  openFactoryQuestionText,
+  openFactoryQuestionReply,
 } from "./factoryReply";
 
 const ctx: BlockContext = {
@@ -96,13 +96,18 @@ describe("openFactoryQuestion", () => {
   });
 });
 
-describe("openFactoryQuestionText", () => {
-  it("is the text of the reply that ends on the open question, or null when none is open", () => {
+describe("openFactoryQuestionReply", () => {
+  it("is the reply that ends on the open question, or null when none is open", () => {
     const reply = ask("Who is it for?");
-    const blocks = [user("Go"), text("Reading."), text(reply), marker("response_end")];
-    expect(openFactoryQuestionText(blocks, 0)).toBe(reply);
-    expect(openFactoryQuestionText(blocks, 1)).toBeNull();
-    expect(openFactoryQuestionText([user("Go"), text("Thanks.")], 0)).toBeNull();
+    const ending = { ...text(reply), ctx: { ...ctx, itemId: "msg_2" } } as AnyBlock;
+    const blocks = [user("Go"), text("Reading."), ending, marker("response_end")];
+    expect(openFactoryQuestionReply(blocks, 0)).toEqual({ itemId: "msg_2", text: reply });
+    expect(openFactoryQuestionReply(blocks, 1)).toBeNull();
+    expect(openFactoryQuestionReply([user("Go"), text(reply)], 0)).toEqual({
+      itemId: null,
+      text: reply,
+    });
+    expect(openFactoryQuestionReply([user("Go"), text("Thanks.")], 0)).toBeNull();
   });
 });
 

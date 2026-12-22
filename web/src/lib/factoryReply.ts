@@ -119,11 +119,12 @@ export function openFactoryQuestion(
   return trailing?.kind === "question" ? trailing : null;
 }
 
-/** The finished text the open question (`openFactoryQuestion`) ends, or `null` when none is open. */
-export function openFactoryQuestionText(
+/** The finished reply the open question (`openFactoryQuestion`) ends, or `null` when none is open. */
+export function openFactoryQuestionReply(
   blocks: readonly AnyBlock[],
   pendingUserMessageCount: number,
-): string | null {
+): { itemId: string | null; text: string } | null {
   if (openFactoryQuestion(blocks, pendingUserMessageCount) === null) return null;
-  return endingText(blocks)?.fullText ?? null;
+  const ending = endingText(blocks);
+  return ending === null ? null : { itemId: ending.ctx.itemId, text: ending.fullText };
 }
