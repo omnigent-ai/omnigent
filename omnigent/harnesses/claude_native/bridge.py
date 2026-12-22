@@ -740,6 +740,8 @@ def validate_claude_hook_interpreter_compatibility(
 class ClaudePromptTimeout(RuntimeError):
     """Claude Code's input box did not render before delivery timed out."""
 
+    code = "claude_terminal_not_ready"
+
 
 class ClaudeTerminalExited(ClaudePromptTimeout):
     """
@@ -750,6 +752,8 @@ class ClaudeTerminalExited(ClaudePromptTimeout):
     clean quit (``exit_status`` ``"0"`` — the person closed Claude Code)
     from a crash.
     """
+
+    code = "claude_terminal_exited"
 
     def __init__(self, message: str, *, exit_status: str | None = None) -> None:
         super().__init__(message)
@@ -770,6 +774,8 @@ class ClaudeTerminalDialog(RuntimeError):
         again once :func:`terminal_dialog_pending` reports it closed.
     """
 
+    code = "claude_terminal_dialog_open"
+
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
@@ -786,6 +792,8 @@ class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
     :param message: Human-readable failure text.
     :param surface: What kept the box, e.g. ``"shell mode"``.
     """
+
+    code = "claude_input_box_occupied"
 
     def __init__(self, message: str, *, surface: str) -> None:
         super().__init__(message)
@@ -829,6 +837,8 @@ class ClaudeUserPromptPending(RuntimeError):
         the pane, so the same delivery can run again once the prompt is answered.
     """
 
+    code = "claude_prompt_pending"
+
     def __init__(self, message: str, *, nothing_typed: bool = False) -> None:
         super().__init__(message)
         self.nothing_typed = nothing_typed
@@ -837,9 +847,13 @@ class ClaudeUserPromptPending(RuntimeError):
 class ClaudeMessageNotAccepted(RuntimeError):
     """The submitted draft remained in Claude's input box until the deadline."""
 
+    code = "claude_message_not_accepted"
+
 
 class ClaudeComposerNotCleared(ClaudeMessageNotAccepted):
     """A draft left in Claude's input box could not be cleared, so nothing was sent."""
+
+    code = "claude_composer_not_cleared"
 
 
 class ClaudeSubmitBlockedUnconfirmed(RuntimeError):
@@ -864,6 +878,8 @@ def _check_injection_cancelled() -> None:
 
 class TmuxSessionNotAdvertised(RuntimeError):
     """The bridge's tmux target was not advertised before the deadline."""
+
+    code = "claude_terminal_not_advertised"
 
 
 def _absolute_syntactic_path(path: Path) -> Path:

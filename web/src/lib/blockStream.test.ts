@@ -1511,6 +1511,28 @@ describe("BlockStream — terminal lifecycles", () => {
     });
   });
 
+  it("a refused Claude message keeps its specific headline, not the generic agent one", () => {
+    const failure = parseEvent("response.failed", {
+      source: "harness",
+      response: {
+        status: "failed",
+        model: "claude-native-ui",
+        error: {
+          code: "claude_prompt_pending",
+          message: "Answer the pending Claude question or permission request before sending.",
+        },
+      },
+    });
+    expect(failure).not.toBeNull();
+    const blocks = reduce([
+      { type: "response_created", response: makeResponse({ model: "claude-native-ui" }) },
+      failure!,
+    ]);
+    const error = blocks.find((block) => block.type === "error");
+    expect(error).toMatchObject({ code: "claude_prompt_pending", source: "harness" });
+    expect(error?.title).toBeUndefined();
+  });
+
   it("failure without error does not emit ErrorBlock", () => {
     const blocks = reduce([
       { type: "response_created", response: makeResponse() },
