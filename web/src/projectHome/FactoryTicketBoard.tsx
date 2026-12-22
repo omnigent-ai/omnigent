@@ -507,7 +507,11 @@ function FactoryProjectHome({
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
-  useFactoryUpdatesProject(projectId, !boardHidden, settings.data?.beta_available === true);
+  const { live: boardPushLive, enabled: boardPushEnabled } = useFactoryUpdatesProject(
+    projectId,
+    !boardHidden,
+    settings.data?.beta_available === true,
+  );
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -878,6 +882,8 @@ function FactoryProjectHome({
         className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
         <CardStatusProvider
+          boardPushLive={boardPushLive}
+          boardPushEnabled={boardPushEnabled}
           projectId={projectId}
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}

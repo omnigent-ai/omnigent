@@ -57,7 +57,13 @@ export type SessionUpdatesFrame =
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
   | { type: "heartbeat" }
-  | { type: "board_ticket_changed"; project_id: string; ticket_ids: string[] | null }
+  | { type: "board_subscribed"; project_id: string; active: boolean }
+  | {
+      type: "board_ticket_changed";
+      project_id: string;
+      tickets?: { id: string; stage_id: string | null }[];
+      ticket_ids?: string[] | null;
+    }
   // Local control: a different socket now owns this tab's subscriptions.
   | { type: "ticket_subscriptions_reset" }
   | {

@@ -24,9 +24,6 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
-import { isFeatureEnabled } from "@/lib/capabilities";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
@@ -43,9 +40,6 @@ import { useFactoryIdentities } from "./FactoryTicketRoles";
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
 const STALL_MS = 30 * 60_000;
-const subscribeFactoryStatus = (listener: () => void) =>
-  factoryUpdatesSocket.subscribeStatus(listener);
-const factoryConnected = () => factoryUpdatesSocket.isConnected();
 const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
@@ -62,9 +56,13 @@ export function CardStatusProvider({
   visible,
   canEdit = false,
   refreshSettings = false,
+  boardPushLive = false,
+  boardPushEnabled = false,
   children,
 }: {
   projectId: string;
+  boardPushLive?: boolean;
+  boardPushEnabled?: boolean;
   enabled: boolean;
   visible: boolean;
   /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
@@ -74,20 +72,24 @@ export function CardStatusProvider({
   children: ReactNode;
 }) {
   const client = useQueryClient();
-  const info = useServerInfo();
-  const connected = useSyncExternalStore(subscribeFactoryStatus, factoryConnected, () => false);
-  const refreshMs =
-    isFeatureEnabled(info, "factory_board_push") && connected ? 5 * 60_000 : REFRESH_MS;
+  const refreshMs = boardPushLive ? EXPIRE_MS : REFRESH_MS;
   const [now, setNow] = useState(Date.now);
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   const refreshedAt = useRef(Date.now());
   const settingsRefreshedAt = useRef(Date.now());
+  const wasVisible = useRef(visible && document.visibilityState !== "hidden");
   useEffect(() => {
     if (!enabled) return;
     const tick = () => {
-      if (!visible || document.visibilityState === "hidden") return;
+      if (!visible || document.visibilityState === "hidden") {
+        wasVisible.current = false;
+        return;
+      }
       const current = Date.now();
+      // Push reconciles once on return, so the safety poll waits its next interval.
+      if (!wasVisible.current && boardPushEnabled) refreshedAt.current = current;
+      wasVisible.current = true;
       setNow(current);
       let refreshedBoard = false;
       if (current - refreshedAt.current >= refreshMs) {
@@ -123,7 +125,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible, refreshSettings, refreshMs]);
+  }, [client, projectId, enabled, visible, refreshSettings, refreshMs, boardPushEnabled]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],

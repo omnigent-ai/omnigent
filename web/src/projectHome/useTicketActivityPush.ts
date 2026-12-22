@@ -1,6 +1,13 @@
-import { useEffect, useLayoutEffect, useState } from "react";
-import { useQueryClient, type QueryClient, type QueryFilters } from "@tanstack/react-query";
-import { factoryKeys, getTicket, type Ticket, type TicketSignOffs } from "@/lib/factoryApi";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useQueryClient,
+  type QueryClient,
+  type QueryFilters,
+  type Query,
+  type QueryFunction,
+  type InfiniteData,
+} from "@tanstack/react-query";
+import { factoryKeys, type Ticket, type TicketSignOffs } from "@/lib/factoryApi";
 import {
   factoryUpdatesSocket,
   sessionUpdatesSocket,
@@ -30,6 +37,53 @@ export function refreshApprovalDecisions(
   void client.cancelQueries(filter).then(() => client.invalidateQueries(filter));
 }
 
+interface BoardPage {
+  tickets: Ticket[];
+}
+interface BoardChange {
+  id: string;
+  stage_id: string | null;
+}
+
+/** Preserve loaded cursors and refetch only pages a hint can affect. */
+async function refreshLane(
+  client: QueryClient,
+  query: Query,
+  ids: ReadonlySet<string>,
+  signal: AbortSignal,
+) {
+  const data = query.state.data as InfiniteData<BoardPage> | undefined;
+  const queryFn = query.options.queryFn;
+  if (!data || typeof queryFn !== "function") return;
+  const fetchPage = queryFn as QueryFunction<BoardPage, readonly unknown[], unknown>;
+  const pages = await Promise.all(
+    data.pages.map((page, index) =>
+      index === 0 || page.tickets.some((ticket) => ids.has(ticket.id))
+        ? fetchPage({
+            client,
+            queryKey: query.queryKey,
+            signal,
+            meta: query.meta,
+            pageParam: data.pageParams[index],
+            direction: "forward",
+          })
+        : page,
+    ),
+  );
+  if (signal.aborted) return;
+  client.setQueryData<InfiniteData<BoardPage>>(query.queryKey, (current) => {
+    if (!current) return current;
+    return {
+      ...current,
+      pages: current.pages.map((page, index) => {
+        // A concurrent pagination or normal refetch keeps its newer result.
+        const original = data.pageParams.indexOf(current.pageParams[index]);
+        return original >= 0 && page === data.pages[original] ? pages[original] : page;
+      }),
+    };
+  });
+}
+
 /** Keep the displayed board's route and optional push subscription together. */
 export function useFactoryUpdatesProject(
   projectId: string | null,
@@ -39,15 +93,32 @@ export function useFactoryUpdatesProject(
   const info = useServerInfo();
   const client = useQueryClient();
   const enabled = info !== "loading" && info.factory_project_updates === true;
-  const push = visible && isFeatureEnabled(info, "factory_board_push");
+  const [boardAck, setBoardAck] = useState<string | null>(null);
+  const [tabVisible, setTabVisible] = useState(document.visibilityState !== "hidden");
+  const wasHidden = useRef(false);
+  const pushEnabled = enabled && isFeatureEnabled(info, "factory_board_push");
+  const push = visible && tabVisible && pushEnabled;
   useLayoutEffect(() => {
+    const changed = () => {
+      const showing = document.visibilityState !== "hidden";
+      if (!showing) wasHidden.current = true;
+      setTabVisible(showing);
+    };
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, []);
+  useLayoutEffect(() => {
+    setBoardAck(null);
     if (!enabled || !projectId) return;
-    if (!push) return showFactoryProject(projectId);
+    if (!push) {
+      if (pushEnabled && (!visible || !tabVisible)) wasHidden.current = true;
+      return showFactoryProject(projectId);
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let pending: Set<string> | null | undefined;
+    let pending: Map<string, string | null> | null | undefined;
     let flushing = false;
     let disposed = false;
-    let acknowledged = false;
+    const refreshController = new AbortController();
     const sessionFacts = new Map<string, string>();
     const pages = (data: unknown): Ticket[] =>
       (data as { pages?: { tickets?: Ticket[] }[] } | undefined)?.pages?.flatMap(
@@ -56,13 +127,14 @@ export function useFactoryUpdatesProject(
     const arm = () => {
       if (timer === undefined && !flushing) timer = setTimeout(() => void flush(), 1000);
     };
-    const schedule = (ids: string[] | null) => {
-      if (ids === null) pending = null;
+    const schedule = (tickets: BoardChange[] | null, authoritative = true) => {
+      if (document.visibilityState === "hidden") return;
+      if (tickets === null || tickets.length > 5) pending = null;
       else if (pending !== null) {
-        pending ??= new Set();
-        for (const id of ids) {
-          pending.add(id);
-          if (pending.size > 50) {
+        pending ??= new Map();
+        for (const ticket of tickets) {
+          if (authoritative || !pending.has(ticket.id)) pending.set(ticket.id, ticket.stage_id);
+          if (pending.size > 5) {
             pending = null;
             break;
           }
@@ -72,60 +144,92 @@ export function useFactoryUpdatesProject(
     };
     const flush = async () => {
       timer = undefined;
-      const ids = pending;
+      const changes = pending;
       pending = undefined;
       flushing = true;
       try {
-        const changes =
-          ids == null
-            ? []
-            : await Promise.allSettled([...ids].map((id) => getTicket(projectId, id)));
-        if (disposed) return;
-        const all = ids == null || changes.some((result) => result.status === "rejected");
-        const stages = new Set(
-          changes.flatMap((result) =>
-            result.status === "fulfilled" ? [result.value.stage_id] : [],
-          ),
-        );
+        if (disposed || document.visibilityState === "hidden") return;
+        if (changes == null) {
+          const filter = { queryKey: factoryKeys.board(projectId) };
+          await client.cancelQueries(filter);
+          if (!disposed) await client.invalidateQueries(filter, { cancelRefetch: false });
+          return;
+        }
+        const ids = new Set(changes.keys());
+        const stages = new Set(changes.values());
+        const kindIndex = factoryKeys.boardView(projectId, null, {}).length;
         const filter: QueryFilters = {
           queryKey: factoryKeys.board(projectId),
-          predicate: (query) => {
-            if (all) return true;
-            const kindIndex = factoryKeys.boardView(projectId, null, {}).length;
-            if (query.queryKey[kindIndex] !== "lane") return true;
-            return (
-              stages.has(String(query.queryKey[kindIndex + 1])) ||
-              pages(query.state.data).some((ticket) => ids?.has(ticket.id))
-            );
-          },
+          predicate: (query) =>
+            query.queryKey[kindIndex] === "summary" ||
+            (query.queryKey[kindIndex] === "lane" &&
+              (stages.has(String(query.queryKey[kindIndex + 1])) ||
+                pages(query.state.data).some((ticket) => ids.has(ticket.id)))),
         };
         await client.cancelQueries(filter);
-        if (!disposed) await client.invalidateQueries(filter, { cancelRefetch: false });
+        if (disposed) return;
+        await client.invalidateQueries({ ...filter, refetchType: "none" });
+        await Promise.allSettled(
+          client
+            .getQueryCache()
+            .findAll(filter)
+            .filter((query) => query.isActive())
+            .map((query) =>
+              query.queryKey[kindIndex] === "lane"
+                ? refreshLane(client, query, ids, refreshController.signal)
+                : query.fetch(),
+            ),
+        );
       } finally {
         flushing = false;
         if (!disposed && pending !== undefined) arm();
       }
     };
+    let acknowledged = false;
+    let refreshOnAck = !wasHidden.current;
+    if (wasHidden.current) {
+      wasHidden.current = false;
+      schedule(null);
+    }
     const onFrame = (frame: SessionUpdatesFrame) => {
-      if (frame.type === "snapshot" && !acknowledged) {
-        acknowledged = true;
-        schedule(null);
-      } else if (
-        frame.type === "board_ticket_changed" &&
-        frame.project_id === projectId &&
-        (frame.ticket_ids === null ||
-          (Array.isArray(frame.ticket_ids) &&
-            frame.ticket_ids.length <= 50 &&
-            frame.ticket_ids.every((id) => typeof id === "string")))
-      ) {
-        schedule(frame.ticket_ids);
+      if (document.visibilityState === "hidden") return;
+      if (frame.type === "board_subscribed" && frame.project_id === projectId) {
+        setBoardAck(frame.active === true ? projectId : null);
+        if (frame.active && !acknowledged) {
+          if (refreshOnAck) schedule(null);
+          refreshOnAck = true;
+        }
+        acknowledged = frame.active;
+      } else if (frame.type === "ticket_subscriptions_reset") {
+        acknowledged = false;
+        refreshOnAck = true;
+        setBoardAck(null);
+      } else if (frame.type === "board_ticket_changed" && frame.project_id === projectId) {
+        if (frame.ticket_ids === null) schedule(null);
+        else if (
+          Array.isArray(frame.tickets) &&
+          frame.tickets.length <= 50 &&
+          frame.tickets.every(
+            (ticket) =>
+              ticket !== null &&
+              typeof ticket.id === "string" &&
+              (ticket.stage_id === null || typeof ticket.stage_id === "string"),
+          )
+        ) {
+          schedule(frame.tickets);
+        }
       }
     };
     const stopStatus = factoryUpdatesSocket.subscribeStatus(() => {
-      if (!factoryUpdatesSocket.isConnected()) acknowledged = false;
+      if (!factoryUpdatesSocket.isConnected()) {
+        acknowledged = false;
+        refreshOnAck = true;
+        setBoardAck(null);
+      }
     });
     const stopSessions = statusEnabled
       ? sessionUpdatesSocket.subscribe((frame) => {
+          if (document.visibilityState === "hidden") return;
           if (
             !(["changed", "snapshot", "removed", "access_changed"] as string[]).includes(frame.type)
           )
@@ -170,19 +274,24 @@ export function useFactoryUpdatesProject(
             .filter((ticket) =>
               ticket.card_status?.agents?.some((agent) => sessions.has(agent.session_id)),
             )
-            .map((ticket) => ticket.id);
-          if (tickets.length) schedule(tickets);
+            .map((ticket) => ({ id: ticket.id, stage_id: ticket.stage_id }));
+          if (tickets.length) schedule(tickets, false);
         })
       : () => {};
     const stop = showFactoryProject(projectId, onFrame);
     return () => {
       disposed = true;
+      refreshController.abort();
       clearTimeout(timer);
       stopSessions();
       stopStatus();
       stop();
     };
-  }, [client, enabled, projectId, push, statusEnabled]);
+  }, [client, enabled, projectId, push, pushEnabled, visible, tabVisible, statusEnabled]);
+  return {
+    live: enabled && push && projectId !== null && boardAck === projectId,
+    enabled: pushEnabled,
+  };
 }
 
 interface PushState {

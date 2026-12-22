@@ -804,11 +804,15 @@ describe("sharing the updates socket between tabs", () => {
     expect(socket.sent.at(-1)).toEqual({ type: "watch", session_ids: [], board: true });
     const stopTicket = watchTicketActivity({ project_id: "project", ticket_id: "ticket" }, vi.fn());
     expect(socket.sent.at(-1)).toMatchObject({ board: true });
-    socket.emit({ type: "board_ticket_changed", project_id: "project", ticket_ids: ["ticket"] });
+    socket.emit({
+      type: "board_ticket_changed",
+      project_id: "project",
+      tickets: [{ id: "ticket", stage_id: "open" }],
+    });
     expect(listener.mock.calls[0][0]).toEqual({
       type: "board_ticket_changed",
       project_id: "project",
-      ticket_ids: ["ticket"],
+      tickets: [{ id: "ticket", stage_id: "open" }],
     });
     stopTicket();
     expect(socket.closeCount).toBe(0);

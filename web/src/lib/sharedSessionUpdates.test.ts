@@ -411,10 +411,14 @@ describe("SharedSessionUpdates", () => {
     const frame = {
       type: "board_ticket_changed",
       project_id: "project",
-      ticket_ids: ["ticket"],
+      tickets: [{ id: "ticket", stage_id: "open" }],
     } as const;
-    first.transport.push({ ...frame, ticket_ids: [...frame.ticket_ids] });
+    first.transport.push({ ...frame, tickets: [...frame.tickets] });
     expect(second.frames.at(-1)).toEqual(frame);
+    const ack = { type: "board_subscribed", project_id: "project", active: true } as const;
+    first.transport.push(ack);
+    expect(second.frames.at(-1)).toEqual(ack);
+
     second.updates.setWatchedBoard(false);
     expect(first.transport.board).toBe(false);
     expect(first.transport.tickets).toEqual([ticket]);

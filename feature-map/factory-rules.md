@@ -152,12 +152,30 @@ on its existing 30 s clock (owners with Spaces on only), so the Home tab appears
 The default-off `factory_board_push` flag lets a visible board subscribe to
 coalesced project ticket changes, including changes outside its loaded pages.
 The server checks project access before subscribing and on access hints; revoked
-subscriptions stop. The client debounces board reads after a pushed change.
-A connected flagged beta board uses a five-minute safety reconciliation, with
-status changes also driven by already-streamed session facts. Its browser clock
-keeps aging status, including the 60-second unknown-state protection. Disconnected
-or flag-off beta boards retain their existing 30-second reconciliation. With the flag off,
-a board-only tab opens no Factory socket. Tests:
+subscriptions stop. Hints carry stages from the completed write without reading tickets.
+The client debounces changes for one second and finishes each batch before starting another.
+For up to five distinct IDs, it refreshes the stage summary and the first and containing
+pages of source/destination lanes. Each ordinary lane page reads tickets and read-state;
+a comment typically costs three HTTP requests and a stage move five. Small hints leave
+search and grouped views unchanged until another reconciliation.
+More than five IDs in a frame or accumulated batch, overflow, project-wide or stage-unknown
+hints cause one full active-board refresh. That reads all loaded pages, including active
+search and grouped queries; its cost grows with loaded pages and groups, with no fixed
+request ceiling. It performs no per-ticket GETs. Cross-replica delivery depends on the
+existing ticket-activity forwarding configuration (`factory_ticket_activity_forward` and
+its peer routing); this flag does not enable or configure forwarding.
+An acknowledged board watch changes beta safety polling from 30 to 60 seconds, halving
+idle board reads. The safety poll excludes search but includes other active board queries,
+including grouped views. A connected socket alone is insufficient: missing/denied watches,
+old replicas, socket drops and subscription resets retain or restore 30 seconds. The local
+status clock and 60-second unknown-state protection remain in place.
+Hidden browser tabs or hidden board views stop their board subscription and process no
+board frames or session-driven board refreshes; the beta safety poll also pauses.
+Requests already sent may finish. Becoming visible triggers one full catch-up refresh;
+reconnection triggers one full refresh after a new positive board acknowledgement.
+Those full refreshes include active search and grouped queries. Busy push traffic can
+therefore cost more than the 30-second poll, even though idle polling is halved.
+With the flag off, a board-only tab opens no Factory socket and adds no push reads. Tests:
 `web/src/projectHome/FactorySmokeJourneys.test.tsx` and
 `tests/server/routes/test_factory_ticket_updates_ws.py`.
 

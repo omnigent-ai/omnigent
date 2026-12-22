@@ -223,6 +223,7 @@ function serve({
     }[],
     ticketQueries: [] as URLSearchParams[],
     ticketListGate: null as Promise<void> | null,
+    lanePages: new Map<string, { data: Ticket[]; next_cursor: string | null }>(),
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -338,9 +339,12 @@ function serve({
     if (path === `${PROJECT}/tickets`) {
       state.ticketQueries.push(new URLSearchParams(requestUrl.search));
       const response = json(
-        page(
-          requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
-        ),
+        state.lanePages.get(
+          `${requestUrl.searchParams.get("stage_id")}:${requestUrl.searchParams.get("after") ?? ""}`,
+        ) ??
+          page(
+            requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
+          ),
       );
       const gate = state.ticketListGate;
       state.ticketListGate = null;
@@ -732,7 +736,13 @@ function mountBoard() {
   );
 }
 
-async function mountPushBoard(flag: boolean, betaAvailable: boolean, withAgent = false) {
+async function mountPushBoard(
+  flag: boolean,
+  betaAvailable: boolean,
+  withAgent = false,
+  acknowledge = true,
+  stageCount = 3,
+) {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   vi.setSystemTime(Date.now() + 6 * 60_000);
   const sockets: BoardSocket[] = [];
@@ -770,6 +780,15 @@ async function mountPushBoard(flag: boolean, betaAvailable: boolean, withAgent =
     is_complete: false,
     outcome: null,
   });
+  for (let index = 3; index < stageCount; index++) {
+    server.stages.push({
+      id: `stage-${index}`,
+      name: `Stage ${index}`,
+      instructions: "",
+      is_complete: false,
+      outcome: null,
+    });
+  }
   server.ticket.card_status = {
     observed_at: Date.now() / 1000,
     wait: {
@@ -817,6 +836,10 @@ async function mountPushBoard(flag: boolean, betaAvailable: boolean, withAgent =
     await waitFor(() => expect(sockets).toHaveLength(1));
     act(() => sockets[0].open());
     expect(sockets[0].sent.at(-1)?.board).toBe(true);
+    if (acknowledge)
+      act(() =>
+        sockets[0].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true }),
+      );
   } else expect(sockets).toHaveLength(0);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1100);
@@ -830,7 +853,13 @@ async function mountPushBoard(flag: boolean, betaAvailable: boolean, withAgent =
           path,
         ),
     ).length;
-  const detailReads = () => server.requests.filter((request) => request === `GET ${TICKET}`).length;
+  const detailReads = () =>
+    server.calls.filter(
+      ({ method, path }) =>
+        method === "GET" &&
+        path.startsWith(`${PROJECT}/tickets/`) &&
+        ![`${PROJECT}/tickets/summary`, `${PROJECT}/tickets/search`].includes(path),
+    ).length;
   return { ...mounted, server, sockets, open, review, boardReads, detailReads };
 }
 
@@ -850,10 +879,10 @@ it.each([false, true])("board push moves an unopened non-beta card (flag: %s)", 
       const frame = {
         type: "board_ticket_changed",
         project_id: PROJECT_ID,
-        ticket_ids: [TICKET_ID],
+        tickets: [{ id: TICKET_ID, stage_id: "review" }],
       } as const;
-      sockets[0].frame({ ...frame, ticket_ids: [...frame.ticket_ids] });
-      sockets[0].frame({ ...frame, ticket_ids: [...frame.ticket_ids] });
+      sockets[0].frame({ ...frame, tickets: [...frame.tickets] });
+      sockets[0].frame({ ...frame, tickets: [...frame.tickets] });
     });
   expect(boardReads()).toBe(before);
   await act(async () => {
@@ -863,7 +892,7 @@ it.each([false, true])("board push moves an unopened non-beta card (flag: %s)", 
   if (flag) {
     await within(review).findByText(server.ticket.title);
     expect(within(open).queryByText(server.ticket.title)).toBeNull();
-    expect(detailReads() - detailsBefore).toBe(1);
+    expect(detailReads() - detailsBefore).toBe(0);
     expect(boardReads() - before).toBe(5);
   } else {
     expect(within(open).getByText(server.ticket.title)).toBeVisible();
@@ -887,7 +916,7 @@ it("board push replaces in-flight lane reads before applying a moved ticket", as
       sockets[0].frame({
         type: "board_ticket_changed",
         project_id: PROJECT_ID,
-        ticket_ids: [TICKET_ID],
+        tickets: [{ id: TICKET_ID, stage_id: "review" }],
       }),
     );
     await act(async () => {
@@ -920,7 +949,7 @@ it.each([false, true])("board push measures five idle beta minutes (flag: %s)", 
     Promise.resolve(),
   );
   const idleReads = boardReads() - initial;
-  expect(idleReads).toBe(flag ? 7 : 70);
+  expect(idleReads).toBe(flag ? 35 : 70);
   const detailsBefore = detailReads();
   server.ticket.latest_update = "Arrived through board push";
   if (flag)
@@ -928,7 +957,7 @@ it.each([false, true])("board push measures five idle beta minutes (flag: %s)", 
       sockets[0].frame({
         type: "board_ticket_changed",
         project_id: PROJECT_ID,
-        ticket_ids: [TICKET_ID],
+        tickets: [{ id: TICKET_ID, stage_id: "open" }],
       }),
     );
   await act(async () => {
@@ -936,8 +965,289 @@ it.each([false, true])("board push measures five idle beta minutes (flag: %s)", 
   });
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(boardReads() - initial - idleReads).toBe(flag ? 3 : 0);
-  expect(detailReads() - detailsBefore).toBe(flag ? 1 : 0);
+  expect(detailReads() - detailsBefore).toBe(0);
   if (flag) await screen.findByText("Arrived through board push");
+});
+
+it("board push discovers a new ticket without a detail GET", async () => {
+  const { server, sockets, review, boardReads, detailReads, client } = await mountPushBoard(
+    true,
+    false,
+  );
+  const before = boardReads();
+  const details = detailReads();
+  server.ticket.id = "new-ticket";
+  server.ticket.stage_id = "review";
+  server.ticket.title = "New arrival";
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: [{ id: server.ticket.id, stage_id: "review" }],
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await within(review).findByText("New arrival");
+  expect(boardReads() - before).toBe(3);
+  expect(detailReads() - details).toBe(0);
+});
+
+it.each([5, 6, 50])("board push refreshes a %s-id frame without ticket lookups", async (count) => {
+  const { sockets, server, boardReads, detailReads, client } = await mountPushBoard(true, false);
+  const before = boardReads();
+  const details = detailReads();
+  const groupKey = [...factoryKeys.boardView(PROJECT_ID, null, {}), "group", "kind"];
+  client.setQueryData(groupKey, { groups: [] });
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: Array.from({ length: count }, (_, index) => ({
+        id: `new-${index}`,
+        stage_id: server.ticket.stage_id,
+      })),
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(boardReads() - before).toBe(count > 5 ? 7 : 3);
+  expect(detailReads() - details).toBe(0);
+  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(count > 5);
+});
+
+it.each([1, 50])("board push refreshes %s changed IDs across 20 paginated lanes", async (count) => {
+  const { server, sockets, boardReads, detailReads, client } = await mountPushBoard(
+    true,
+    false,
+    false,
+    true,
+    20,
+  );
+  const kindIndex = factoryKeys.boardView(PROJECT_ID, null, {}).length;
+  const lanes = client.getQueryCache().findAll({
+    queryKey: factoryKeys.board(PROJECT_ID),
+    predicate: (query) => query.queryKey[kindIndex] === "lane",
+  });
+  expect(lanes).toHaveLength(20);
+  const changes = Array.from({ length: 50 }, (_, index) => ({
+    id: `changed-${index}`,
+    stage_id: String(lanes[(index + 1) % lanes.length].queryKey[kindIndex + 1]),
+  }));
+  for (const [laneIndex, lane] of lanes.entries()) {
+    const original = lane.state.data as {
+      pages: { tickets: Ticket[]; next_cursor: string | null }[];
+      pageParams: unknown[];
+    };
+    const contained = changes.filter((_, index) => index % lanes.length === laneIndex);
+    const pageParams = [null, ...contained.map((change) => change.id), `untouched-${laneIndex}`];
+    const pages = [
+      original.pages[0],
+      ...contained.map((change) => ({
+        tickets: [{ ...server.ticket, id: change.id }],
+        next_cursor: null as string | null,
+      })),
+      {
+        tickets: [{ ...server.ticket, id: `untouched-${laneIndex}` }],
+        next_cursor: null as string | null,
+      },
+    ].map((lanePage, index) => ({ ...lanePage, next_cursor: pageParams[index + 1] ?? null }));
+    const stage = String(lane.queryKey[kindIndex + 1]);
+    pages.forEach((lanePage, index) =>
+      server.lanePages.set(`${stage}:${pageParams[index] ?? ""}`, {
+        data: lanePage.tickets,
+        next_cursor: lanePage.next_cursor,
+      }),
+    );
+    client.setQueryData(lane.queryKey, { pages, pageParams });
+  }
+  const before = boardReads();
+  const details = detailReads();
+  const queries = server.ticketQueries.length;
+  const groupKey = [...factoryKeys.boardView(PROJECT_ID, null, {}), "group", "kind"];
+  client.setQueryData(groupKey, { groups: [] });
+  const otherQueries = client.getQueryCache().findAll({
+    queryKey: factoryKeys.board(PROJECT_ID),
+    predicate: (query) =>
+      query.queryKey[3] !== "read-state" &&
+      !["lane", "summary"].includes(String(query.queryKey[kindIndex])),
+  });
+  const updates = otherQueries.map((query) => query.state.dataUpdatedAt);
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: changes.slice(0, count),
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(boardReads() - before).toBe(count === 50 ? 181 : 7);
+  expect(detailReads() - details).toBe(0);
+  const fetched = server.ticketQueries.slice(queries);
+  expect(fetched).toHaveLength(count === 50 ? 90 : 3);
+  expect(fetched.filter((query) => query.get("after")?.startsWith("untouched-"))).toHaveLength(
+    count === 50 ? 20 : 0,
+  );
+  expect(otherQueries.map((query) => query.state.dataUpdatedAt)).toEqual(updates);
+  expect(client.getQueryState(groupKey)?.isInvalidated).toBe(count === 50);
+  for (const [index, lane] of lanes.entries()) {
+    const data = client.getQueryData(lane.queryKey) as { pages: { tickets: Ticket[] }[] };
+    expect(data.pages.at(-1)?.tickets[0].id).toBe(`untouched-${index}`);
+  }
+});
+
+it.each(["no ack", "denied", "wrong project", "socket closed", "watch reset"])(
+  "board push keeps the 30-second poll on %s",
+  async (failure) => {
+    const { sockets, boardReads, client } = await mountPushBoard(
+      true,
+      true,
+      false,
+      failure === "socket closed" || failure === "watch reset",
+    );
+    act(() => {
+      if (failure === "denied")
+        sockets[0].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: false });
+      if (failure === "wrong project")
+        sockets[0].frame({ type: "board_subscribed", project_id: "other", active: true });
+      if (failure === "watch reset") sockets[0].frame({ type: "ticket_subscriptions_reset" });
+      if (failure === "socket closed")
+        sockets[0].onclose?.({ code: 1006, reason: "", wasClean: false } as CloseEvent);
+    });
+    const before = boardReads();
+    // Ten 30-second windows in order, each settling before the next.
+    const advanceWindow = async () => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      act(() => sockets[0].frame({ type: "heartbeat" }));
+    };
+    await Array.from({ length: 10 }).reduce<Promise<void>>(
+      (previous) => previous.then(advanceWindow),
+      Promise.resolve(),
+    );
+    expect(boardReads() - before).toBe(70);
+  },
+);
+
+it("board push resumes the 30-second poll after its acknowledgement is revoked", async () => {
+  const { sockets, boardReads, client } = await mountPushBoard(true, true);
+  const before = boardReads();
+  act(() => sockets[0].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: false }));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(boardReads() - before).toBe(7);
+});
+
+it("board push skips a hidden tab and reconciles once on return", async () => {
+  const { sockets, server, boardReads, client } = await mountPushBoard(true, true);
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  try {
+    const before = boardReads();
+    act(() => {
+      sockets[0].frame({
+        type: "board_ticket_changed",
+        project_id: PROJECT_ID,
+        tickets: [{ id: TICKET_ID, stage_id: "open" }],
+      });
+      visibility.mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    server.ticket.latest_update = "Changed while hidden";
+    act(() =>
+      sockets[0].frame({
+        type: "board_ticket_changed",
+        project_id: PROJECT_ID,
+        tickets: [{ id: TICKET_ID, stage_id: "open" }],
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300_000);
+    });
+    expect(boardReads()).toBe(before);
+    act(() => {
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    act(() => {
+      sockets[1].open();
+      sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2100);
+    });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    await screen.findByText("Changed while hidden");
+    expect(boardReads() - before).toBe(7);
+  } finally {
+    visibility.mockRestore();
+  }
+});
+
+it("board push skips a hidden board view and reconciles once on return", async () => {
+  const { sockets, boardReads, client } = await mountPushBoard(true, true);
+  const views = within(screen.getByRole("navigation", { name: "Project views" }));
+  fireEvent.click(views.getByRole("link", { name: "Config" }));
+  await screen.findByTestId("factory-rules-content");
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const before = boardReads();
+  act(() =>
+    sockets[0].frame({
+      type: "board_ticket_changed",
+      project_id: PROJECT_ID,
+      tickets: [{ id: TICKET_ID, stage_id: "open" }],
+    }),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(120_000);
+  });
+  expect(boardReads()).toBe(before);
+  fireEvent.click(
+    within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+      name: "Board",
+    }),
+  );
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  act(() => {
+    sockets[1].open();
+    sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(boardReads() - before).toBe(7);
+});
+
+it("board push reconciles once after reconnect and acknowledgement", async () => {
+  const { sockets, boardReads, client } = await mountPushBoard(true, false);
+  const before = boardReads();
+  act(() => sockets[0].onclose?.({ code: 1006, reason: "", wasClean: false } as CloseEvent));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  await waitFor(() => expect(sockets).toHaveLength(2));
+  act(() => {
+    sockets[1].open();
+    sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true });
+    sockets[1].frame({ type: "board_subscribed", project_id: PROJECT_ID, active: true });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(boardReads() - before).toBe(7);
 });
 
 it("board push reacts to already-streamed session changes without adding session watches", async () => {

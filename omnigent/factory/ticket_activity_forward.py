@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from omnigent.planes.api import (
@@ -36,6 +36,7 @@ class _Pending:
     """One project's coalesced hints: its ticket ids, or ``None`` for every ticket."""
 
     ticket_ids: set[str] | None
+    ticket_stages: dict[str, str | None] = field(default_factory=dict)
 
 
 def _coalesced(current: set[str] | None, incoming: frozenset[str] | None) -> set[str] | None:
@@ -92,6 +93,13 @@ class TicketActivityForwarder:
                 return
             pending = self._pending.setdefault(key, _Pending(set()))
             pending.ticket_ids = _coalesced(pending.ticket_ids, hint.ticket_ids)
+            for ticket_id in hint.ticket_ids or ():
+                if hint.ticket_stages is not None and ticket_id in hint.ticket_stages:
+                    pending.ticket_stages[ticket_id] = hint.ticket_stages[ticket_id]
+                else:
+                    pending.ticket_stages.pop(ticket_id, None)
+            if pending.ticket_ids is None:
+                pending.ticket_stages.clear()
             if self._thread is None:
                 self._start_thread()
 
@@ -142,6 +150,7 @@ class TicketActivityForwarder:
             request = TicketActivityRequest(
                 workspace_id=workspace_id,
                 ticket_ids=None if pending.ticket_ids is None else sorted(pending.ticket_ids),
+                ticket_stages=pending.ticket_stages or None,
             )
             self._peer.send(project_id, request)
         except TicketActivityUnsupported:

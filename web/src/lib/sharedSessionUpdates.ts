@@ -487,8 +487,8 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     if (this.board === board) return;
     this.board = board;
     if (this.mode === "pending" || this.mode === "attached") this.postWatch();
-    else if (this.mode === "leader") this.watchUnion(false);
-    else this.transport.setWatched(this.watched, { board });
+    else if (this.mode === "leader") this.watchUnion(board);
+    else this.transport.setWatched(this.watched, { board, force: board });
   }
 
   subscribe(listener: FrameListener): () => void {
@@ -792,6 +792,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       return;
     }
     const previous = new Set(this.members.get(message.from) ?? []);
+    const previousBoard = this.memberBoards.get(message.from) === true;
     const previousTickets = this.memberTickets.get(message.from) ?? [];
     const nextTickets = message.tickets ?? [];
     const previousTicketKeys = new Set(previousTickets.map(ticketWatchKey));
@@ -807,7 +808,9 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     // A snapshot restates the ids this tab just started showing, as its own
     // socket's would, and every id of a tab that is only now joining.
     this.watchUnion(
-      message.join === true || message.ids.some((id) => !previous.has(id)),
+      message.join === true ||
+        (message.board === true && !previousBoard) ||
+        message.ids.some((id) => !previous.has(id)),
       ticketAdded || message.forceTickets === true,
     );
     if (!this.members.has(message.from)) return;

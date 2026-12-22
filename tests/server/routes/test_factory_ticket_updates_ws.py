@@ -138,6 +138,11 @@ def test_board_only_socket_pushes_changes_when_enabled(
         f"/v1/projects/{project}/factory/updates", headers=AS_BOB
     ) as socket:
         socket.send_json({"type": "watch", "session_ids": [], "tickets": [], "board": True})
+        assert receive_json_before(socket, time.monotonic() + 15) == {
+            "type": "board_subscribed",
+            "project_id": project,
+            "active": enabled,
+        }
         assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
         assert bool(app.state.factory._activity_by_project) is enabled
         path = f"/v1/projects/{project}/tickets/{ticket}"
@@ -169,7 +174,12 @@ def test_board_only_socket_pushes_changes_when_enabled(
             assert frame == {
                 "type": "board_ticket_changed",
                 "project_id": project,
-                "ticket_ids": [changed],
+                "tickets": [
+                    {
+                        "id": changed,
+                        "stage_id": "in_progress" if change == "stage" else "open",
+                    }
+                ],
             }
         else:
             deadline = time.monotonic() + 0.3
@@ -180,7 +190,7 @@ def test_board_only_socket_pushes_changes_when_enabled(
 
 @pytest.mark.usefixtures("factory_fast_rescan")
 @pytest.mark.parametrize(
-    "kind", ["union", "overflow", "project", "revoke", "disable", "owner_flag"]
+    "kind", ["union", "overflow", "project", "legacy", "delete", "revoke", "disable", "owner_flag"]
 )
 def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
     board: Any, db_uri: str, kind: str, monkeypatch: pytest.MonkeyPatch
@@ -194,6 +204,11 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
         f"/v1/projects/{project}/factory/updates", headers=AS_BOB
     ) as socket:
         socket.send_json({"type": "watch", "session_ids": [], "board": True})
+        assert receive_json_before(socket, time.monotonic() + 15) == {
+            "type": "board_subscribed",
+            "project_id": project,
+            "active": True,
+        }
         assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
         ids = [ticket, *[uuid.uuid4().hex for _ in range(50 if kind == "overflow" else 2)]]
         if kind == "disable":
@@ -207,22 +222,47 @@ def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
 
         async def publish() -> None:
             for changed in ids:
-                app.state.factory.ticket_activity_hinted(project, [changed])
+                app.state.factory.ticket_activity_hinted(
+                    project, [changed], ticket_stages={changed: "open"}
+                )
             if kind == "project":
                 app.state.factory.ticket_activity_hinted(project)
+            elif kind == "legacy":
+                app.state.factory.ticket_activity_hinted(project, [ticket])
+            elif kind == "delete":
+                app.state.factory.delete_ticket(project, ticket)
 
         socket.portal.call(publish)
         if kind in {"revoke", "disable", "owner_flag"}:
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline:
-                assert receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
+                received = receive_json_before(socket, time.monotonic() + 15)
+                assert received["type"] == "heartbeat" or received == {
+                    "type": "board_subscribed",
+                    "project_id": project,
+                    "active": False,
+                }
             assert app.state.factory._activity_by_project == {}
         else:
             frame = _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 15)
             assert frame == {
                 "type": "board_ticket_changed",
                 "project_id": project,
-                "ticket_ids": None if kind in {"overflow", "project"} else sorted(ids),
+                **(
+                    {"ticket_ids": None}
+                    if kind in {"overflow", "project", "legacy"}
+                    else {
+                        "tickets": [
+                            {
+                                "id": changed,
+                                "stage_id": None
+                                if kind == "delete" and changed == ticket
+                                else "open",
+                            }
+                            for changed in sorted(ids)
+                        ]
+                    }
+                ),
             }
             deadline = time.monotonic() + 0.3
             while time.monotonic() < deadline:

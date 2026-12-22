@@ -94,7 +94,7 @@ class SocketBoard:
         self._loop = asyncio.get_running_loop()
         self._active = False
         self._owner: str | None = None
-        self._ids: set[str] | None = set()
+        self._ids: dict[str, str | None] | None = {}
         self._reauthorize = False
         self._wake = asyncio.Event()
         self._timer: asyncio.TimerHandle | None = None
@@ -113,23 +113,24 @@ class SocketBoard:
             return False, None
         return True, caller.project.user_id
 
-    async def watch(self, message: dict[str, Any]) -> None:
+    async def watch(self, message: dict[str, Any]) -> bool:
         if "board" not in message:
-            return
+            return False
         if message["board"] is not True or self._project_id is None:
             self.close()
-            return
+            return False
         if not await asyncio.to_thread(self._allowed):
             self.close()
-            return
+            return False
         if self._active:
-            return
+            return True
         authorized, owner = await asyncio.to_thread(self._authorize)
         if not authorized or not await asyncio.to_thread(self._allowed):
-            return
+            return False
         self._owner = owner
         self._active = True
         self._runtime.watch_ticket_activity(self._hinted, {(self._workspace, self._project_id)})
+        return True
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -141,12 +142,16 @@ class SocketBoard:
     def _offer(self, hint: TicketActivityHint) -> None:
         if not self._active or hint.project_id != self._project_id:
             return
-        if hint.ticket_ids is None:
+        if hint.ticket_ids is None or hint.ticket_stages is None:
             self._ids = None
             self._reauthorize = True
         elif self._ids is not None:
-            self._ids.update(islice(hint.ticket_ids, BOARD_TICKET_IDS_MAX + 1))
-            if len(self._ids) > BOARD_TICKET_IDS_MAX:
+            for ticket_id in islice(hint.ticket_ids, BOARD_TICKET_IDS_MAX + 1):
+                if ticket_id not in hint.ticket_stages:
+                    self._ids = None
+                    break
+                self._ids[ticket_id] = hint.ticket_stages[ticket_id]
+            if self._ids is not None and len(self._ids) > BOARD_TICKET_IDS_MAX:
                 self._ids = None
         if self._timer is None and not self._wake.is_set():
             self._timer = self._loop.call_later(BOARD_COALESCE_S, self._ready)
@@ -175,17 +180,23 @@ class SocketBoard:
                 self.close()
                 return None
             self._owner = owner
-        ids, self._ids = self._ids, set()
+        ids, self._ids = self._ids, {}
         self._wake.clear()
         return {
             "type": "board_ticket_changed",
             "project_id": self._project_id,
-            "ticket_ids": sorted(ids) if ids is not None else None,
+            **(
+                {"tickets": [{"id": key, "stage_id": ids[key]} for key in sorted(ids)]}
+                if ids is not None
+                else {"ticket_ids": None}
+            ),
         }
 
-    async def check_gate(self) -> None:
+    async def check_gate(self) -> bool:
         if self._active and not await asyncio.to_thread(self._allowed):
             self.close()
+            return True
+        return False
 
     def close(self) -> None:
         if self._active:
@@ -194,7 +205,7 @@ class SocketBoard:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        self._ids = set()
+        self._ids = {}
         self._reauthorize = False
         self._wake.clear()
 
@@ -893,7 +904,15 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
                 async with emit_lock:
-                    await board.watch(message)
+                    board_active = await board.watch(message)
+                    if "board" in message:
+                        await send(
+                            {
+                                "type": "board_subscribed",
+                                "project_id": project_id,
+                                "active": board_active,
+                            }
+                        )
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
                     await send({"type": "snapshot", "items": []})
                     if tickets.watch(message):
@@ -936,7 +955,15 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 await asyncio.sleep(max(0.0, due - time.monotonic()))
                 if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
                     read_at = time.monotonic()
-                    await board.check_gate()
+                    if await board.check_gate():
+                        async with emit_lock:
+                            await send(
+                                {
+                                    "type": "board_subscribed",
+                                    "project_id": project_id,
+                                    "active": False,
+                                }
+                            )
                     interval = await _rescan_seconds(websocket.app.state)
                     if interval is None:
                         # No rescan will recheck access: Factory turned off for a project
@@ -966,6 +993,14 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         frame = await board.frame()
                         if frame is not None:
                             await send(frame)
+                        else:
+                            await send(
+                                {
+                                    "type": "board_subscribed",
+                                    "project_id": project_id,
+                                    "active": False,
+                                }
+                            )
                 await rejoin()
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
