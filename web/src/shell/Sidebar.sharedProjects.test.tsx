@@ -298,7 +298,7 @@ function renderSharedProjects(
 }
 
 it.each(["shared", "owned"] as const)(
-  "updates off-window %s role summaries through the existing session watch",
+  "updates off-window %s role summaries, including failed ones, through the existing session watch",
   async (scope) => {
     vi.stubGlobal("WebSocket", SidebarSocket);
     const { other, namesake, mine, sharing } = renderSharedProjects("all", true, true);
@@ -411,6 +411,25 @@ it.each(["shared", "owned"] as const)(
     expect(client.getQueryState(rosterKey)?.dataUpdatedAt).toBe(1);
     expect(rosterPatches).toBe(2);
     unsubscribe();
+    // A failed role stays listed through later snapshot frames, then hides once it recovers.
+    const failedRow = { ...row, status: "failed" };
+    act(() => socket.emit({ type: "changed", items: [failedRow] }));
+    const failed = await within(folder).findByText(row.title);
+    expect(
+      within(failed.closest("li")!).getByLabelText("Latest message is an error"),
+    ).toBeVisible();
+    act(() => {
+      for (const watch of socket.sent) {
+        socket.emit({
+          type: "snapshot",
+          items: watch.session_ids.includes(row.id) ? [failedRow] : [],
+        });
+      }
+    });
+    expect(within(folder).getByText(row.title)).toBeVisible();
+    act(() => socket.emit({ type: "changed", items: [row] }));
+    await waitFor(() => expect(within(folder).queryByText(row.title)).toBeNull());
+    expect(socket.sent).toHaveLength(watchMessageCount);
     expect(sharing.requests.some((path) => path.startsWith(`/v1/sessions/${row.id}`))).toBe(false);
     expect(
       sharing.requests.filter((path) => path.startsWith(`/v1/projects/${projectId}/identities?`)),
