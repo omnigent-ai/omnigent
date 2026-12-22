@@ -154,6 +154,13 @@ type IdentityPermissionView = Pick<
   | "available_permission_modes"
 >;
 
+function permissionModeLabel(harness: string | null | undefined, mode: string | null | undefined) {
+  const canonical = canonicalNativeHarness(harness ?? "");
+  const value = canonical === "codex-native" && mode === "default" ? "approve-for-me" : mode;
+  const options = OFFERED_MODES[canonical]?.modes ?? nativePermissionOptions(canonical);
+  return options.find((option) => option.value === value)?.label;
+}
+
 function effectiveHint(
   harness: string | null | undefined,
   mode: string | null | undefined,
@@ -161,9 +168,7 @@ function effectiveHint(
 ) {
   const harnessName =
     nativeCodingAgentForHarness(harness)?.displayName ?? BRAIN_HARNESS_LABELS[harness ?? ""];
-  const modeName = nativePermissionOptions(canonicalNativeHarness(harness ?? "")).find(
-    (option) => option.value === mode,
-  )?.label;
+  const modeName = permissionModeLabel(harness, mode);
   const details = [harnessName, modeName].filter(Boolean).join(", ");
   const source = inherited ? "Project default" : "Set for this role";
   return details ? `${source} (${details})` : source;
@@ -231,20 +236,22 @@ export function IdentitySessionSettings({
     const routingEnabled = info !== "loading" && info.smart_routing_enabled;
     // Role sessions start at the top level; native spawn hooks need a routed launch.
     const subagentEligible =
-      Boolean(canonical) &&
-      isSubagentRoutingSession({
-        agentName: agentId ?? "role",
-        parentSessionId: null,
-        harness: canonical,
-        labels: {},
-        costControlModeOverride: text("cost_control") === "on" ? "on" : null,
-      });
+      (!canonical && text("cost_control") === "on") ||
+      (Boolean(canonical) &&
+        isSubagentRoutingSession({
+          agentName: agentId ?? "role",
+          parentSessionId: null,
+          harness: canonical,
+          labels: {},
+          costControlModeOverride: text("cost_control") === "on" ? "on" : null,
+        }));
     return (
       <>
         {(text("cost_control") || (routingEnabled && canonical && canonical !== "genie")) && (
           <SwitchSetting
             label="Cost control"
             description="Picks a cheaper model per turn."
+            inactive={info !== "loading" && !routingEnabled}
             value={text("cost_control")}
             disabled={!canEdit}
             onChange={(value) => set("cost_control", value)}
@@ -254,6 +261,7 @@ export function IdentitySessionSettings({
           <SwitchSetting
             label="Subagent routing"
             description="Sends the agent’s sub-agent spawns to cheaper models."
+            inactive={info !== "loading" && !routingEnabled}
             value={text("subagent_routing")}
             disabled={!canEdit}
             onChange={(value) => set("subagent_routing", value)}
@@ -286,6 +294,7 @@ export function IdentitySessionSettings({
             <PermissionReadOnly
               saved={permission.saved_permission_mode ?? null}
               availableModes={permission.available_permission_modes}
+              harness={permission.effective_harness}
               hint={effectiveHint(
                 permission.effective_harness,
                 permission.effective_permission_mode,
@@ -401,12 +410,14 @@ function SettingSelect({
 function SwitchSetting({
   label,
   description,
+  inactive,
   value,
   disabled,
   onChange,
 }: {
   label: string;
   description: string;
+  inactive: boolean;
   value: string;
   disabled: boolean;
   onChange: (value: string) => void;
@@ -415,6 +426,7 @@ function SwitchSetting({
     <SettingSelect
       label={label}
       description={description}
+      hint={inactive ? "No effect on this server" : undefined}
       value={value}
       disabled={disabled}
       onChange={onChange}
@@ -432,17 +444,21 @@ function PermissionReadOnly({
   saved,
   hint,
   availableModes,
+  harness,
 }: {
   saved: string | null;
   hint: string;
   availableModes?: string[];
+  harness?: string | null;
 }) {
+  const modes = availableModes?.map((mode) => permissionModeLabel(harness, mode) ?? mode);
+  const emptyModes = !harness || harness === "auto" ? "Decided when the session starts" : "None";
   return (
     <div className="flex flex-col gap-1 text-muted-foreground">
       <p className="font-medium text-foreground">Permission mode</p>
       <p>{hint}</p>
       <p>Saved: {saved ?? "inherited"}</p>
-      <p>Available modes: {availableModes?.join(", ") || "None"}</p>
+      <p>Available modes: {modes?.join(", ") || emptyModes}</p>
       <p>Only the project owner can change this.</p>
     </div>
   );

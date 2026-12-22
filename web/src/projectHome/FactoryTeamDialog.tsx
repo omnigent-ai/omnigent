@@ -1148,7 +1148,7 @@ function IdentityPane({
             agentId={fromProjectDefault ? null : agentId}
             agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
-            ownerSet={identity.owner_set}
+            ownerSet={identity.owner_set ? ownerSetKeys : undefined}
             permission={
               !access.owner ||
               (overrides.harness === identity.session_overrides.harness &&
