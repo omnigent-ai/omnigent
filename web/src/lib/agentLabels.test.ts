@@ -23,5 +23,44 @@ describe("fetchHarnessCatalog", () => {
     const catalog = await fetchHarnessCatalog();
 
     expect(catalog.fileMentionHarnesses).toEqual(new Set(["claude-sdk"]));
+    // A server that declares no role modes offers none.
+    expect(catalog.factoryRoleModes).toEqual({});
+  });
+
+  it("reads each native harness's declared Factory role mode", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      Response.json({
+        data: [],
+        factory_role_modes: { "claude-native": "default", "pi-native": "ask", bad: 1 },
+      }),
+    );
+
+    const catalog = await fetchHarnessCatalog();
+
+    expect(catalog.factoryRoleModes).toEqual({ "claude-native": "default", "pi-native": "ask" });
+  });
+
+  it("collects the rows that declare workspace_trust_preanswered", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      Response.json({
+        data: [
+          {
+            id: "claude-native",
+            label: "Claude Code",
+            capabilities: { workspace_trust_preanswered: true },
+          },
+          {
+            id: "codex-native",
+            label: "Codex",
+            capabilities: { workspace_trust_preanswered: null },
+          },
+          { id: "pi-native", label: "Pi" },
+        ],
+      }),
+    );
+
+    const catalog = await fetchHarnessCatalog();
+
+    expect(catalog.workspaceTrustPreAnsweredHarnesses).toEqual(new Set(["claude-native"]));
   });
 });

@@ -12,6 +12,7 @@ import {
   notifyCodeBlockWordWrapChanged,
 } from "./codeWrapPreferences";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "./composerSendShortcutPreferences";
+import { FULL_WIDTH_CHAT_STORAGE_KEY } from "./fullWidthChatPreferences";
 import {
   FOLD_ASSISTANT_NARRATION_STORAGE_KEY,
   notifyFoldAssistantNarrationChanged,
@@ -72,6 +73,7 @@ const EXPORTABLE_KEYS = [
   SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
   NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
+  FULL_WIDTH_CHAT_STORAGE_KEY,
   "omnigent:default-base-branch",
   "omnigent:always-use-worktree",
   DELETE_WORKTREES_ON_ARCHIVE_STORAGE_KEY,
