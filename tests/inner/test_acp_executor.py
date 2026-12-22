@@ -1940,7 +1940,7 @@ async def test_another_servers_call_never_runs_unasked(tool_call: dict[str, obje
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("announced", "outcome"),
+    ("announced", "permission", "outcome"),
     [
         (
             {
@@ -1948,19 +1948,25 @@ async def test_another_servers_call_never_runs_unasked(tool_call: dict[str, obje
                 "kind": "read",
                 "rawInput": {"AbsolutePath": "a.txt"},
             },
+            {},
             "asked",
         ),
-        ({"name": "mcp_omnigent_list_comments", "kind": "execute"}, "answered"),
+        ({"name": "mcp_omnigent_list_comments", "kind": "execute"}, {}, "answered"),
+        (
+            {"name": "call_mcp_tool", "kind": "execute"},
+            _routed_omnigent_call("list_comments"),
+            "answered",
+        ),
     ],
-    ids=["another-server", "omnigent-read-tool"],
+    ids=["another-server", "omnigent-read-tool", "routed-only-in-the-request"],
 )
 async def test_a_bare_request_is_judged_by_the_tool_call_that_announced_it(
-    announced: dict[str, object], outcome: str
+    announced: dict[str, object], permission: dict[str, object], outcome: str
 ) -> None:
-    """A request carrying only its id is checked against its ``tool_call``'s name and input."""
+    """A request is checked against its ``tool_call``'s name and input, and adds its own."""
     ex = _bridged_stance_executor("default")
     ex._handle_session_update({"sessionUpdate": "tool_call", "toolCallId": "tc-7", **announced})
-    await _assert_outcome(ex, {"toolCall": {"toolCallId": "tc-7"}}, outcome)
+    await _assert_outcome(ex, {"toolCall": {**permission, "toolCallId": "tc-7"}}, outcome)
 
 
 @pytest.mark.asyncio

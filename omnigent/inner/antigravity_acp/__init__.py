@@ -153,8 +153,10 @@ def _routed_mcp_call(
     tool, so the call resolves exactly like agy's own ``mcp_<server>_<tool>`` name. A routing
     it can't read gets an empty kind, which the identity refuses.
     """
-    if raw is None:
-        # A request that repeats only the name is judged by the call that announced it.
+    if raw is None or raw == {}:
+        # Not routed yet: claim no kind or tool, so a routed request or update can still
+        # name it, and a bare request with no routing anywhere stays unidentified.
+        adapted.pop("kind", None)
         return adapted, None
     server = raw.get("ServerName") if isinstance(raw, dict) else None
     tool = raw.get("ToolName") if isinstance(raw, dict) else None
