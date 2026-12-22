@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from omnigent.onboarding.sandboxes.types import SandboxError
 
@@ -26,10 +26,8 @@ class ProviderSandboxProfile(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
     revision: str = Field(min_length=1, max_length=64)
-    # Canonical harness ids the profile's image ships. ``None`` means the provider
-    # doesn't say, so nothing is gated. Checked when a session is created; saved
-    # references keep only id, name, description and revision, so ``select_profile``
-    # receives ``None`` here and should match on id and revision.
+    # Harness ids the image ships; None = undeclared (no gating). Checked only at session
+    # create; select_profile always receives None, so match on id and revision.
     harnesses: tuple[str, ...] | None = Field(default=None, max_length=64)
 
     @field_validator("harnesses", mode="before")
@@ -37,6 +35,14 @@ class ProviderSandboxProfile(BaseModel):
     def _harnesses_from_list(cls, value: object) -> object:
         # Strict mode rejects list -> tuple, and catalogs and JSON round trips use lists.
         return tuple(value) if isinstance(value, list) else value
+
+    @model_serializer(mode="wrap")
+    def _omit_undeclared_harnesses(self, handler):  # type: ignore[no-untyped-def]
+        # Every dump path omits an undeclared list, so saved and public references stay unchanged.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("harnesses") is None:
+            data.pop("harnesses", None)
+        return data
 
 
 class SandboxProfileSummary(ProviderSandboxProfile):

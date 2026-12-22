@@ -8636,6 +8636,21 @@
             "title": "Description",
             "type": "string"
           },
+          "harnesses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harnesses"
+          },
           "id": {
             "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Id",

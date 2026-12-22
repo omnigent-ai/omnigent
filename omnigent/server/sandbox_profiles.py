@@ -265,7 +265,24 @@ class SandboxProfileCatalog:
 
     def inherit_snapshot(self, snapshot: dict[str, Any], user_id: str | None) -> dict[str, Any]:
         context = profile_context(user_id)
-        return self.validate_snapshot({**snapshot, "user_id": context.user_id}, user_id=user_id)
+        inherited = self.validate_snapshot(
+            {**snapshot, "user_id": context.user_id}, user_id=user_id
+        )
+        if inherited.get("harnesses") is not None:
+            return inherited
+        # Saved references drop the declaration, so restore it from the provider's current
+        # listing, but only for the revision the session accepted.
+        current = next(
+            (
+                row
+                for row in self._provider_profiles(inherited["provider"], user_id) or []
+                if row["id"] == inherited["id"] and row["revision"] == inherited["revision"]
+            ),
+            None,
+        )
+        if current is not None and current.get("harnesses") is not None:
+            inherited = {**inherited, "harnesses": current["harnesses"]}
+        return inherited
 
     def bind_session(self, session_id: str, snapshot: dict[str, Any]) -> None:
         try:

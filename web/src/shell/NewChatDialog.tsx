@@ -341,6 +341,7 @@ import {
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
   nativeCodingAgentForAvailableAgent,
+  nativeCodingAgentForHarness,
   nativeWrapperLabelsForAgent,
 } from "@/lib/nativeCodingAgents";
 import {
@@ -3299,7 +3300,7 @@ function NewChatLandingContent({
   const {
     launchError: sandboxProfileError,
     selection: selectedSandboxProfile,
-    current: currentSandboxProfile,
+    current: composerSandboxProfile,
   } = useSandboxProfileCatalog(
     sandboxSelected ? effectiveSandboxProvider : null,
     sandboxProfile,
@@ -3604,6 +3605,9 @@ function NewChatLandingContent({
   const projectSandboxProvider =
     homeProjectDraft !== null && sandboxSelected ? effectiveSandboxProvider : null;
   const projectSandboxProfiles = useSandboxProfileCatalog(projectSandboxProvider, null);
+  // The profile a launch runs on: a project's default, not the composer's pick.
+  const currentSandboxProfile =
+    homeProjectDraft !== null ? projectSandboxProfiles.current : composerSandboxProfile;
   // A default the provider no longer lists counts as none.
   const projectProfileIssue =
     projectSandboxProvider !== null &&
@@ -4252,15 +4256,24 @@ function NewChatLandingContent({
     return declared ? new Set(declared.map(canonicalNativeHarness)) : null;
   }, [sandboxSelected, currentSandboxProfile]);
   const sandboxProfileName = currentSandboxProfile?.name;
+  // Gates only harnesses the client identifies canonically. Plugin aliases and acp:<slug>
+  // are resolved by the server, which checks the same list again at create.
+  const profileGatedHarness = (harness: string | null | undefined): string | null => {
+    if (!harness || harness === AUTO_HARNESS_ID) return null;
+    const canonical = canonicalNativeHarness(harness);
+    return nativeCodingAgentForHarness(canonical) ? canonical : null;
+  };
   const sandboxBlockedReasons = useMemo(
     () =>
       new Map(
         harnessEntries.flatMap((agent): [string, HarnessBlockedReason][] => {
-          const harness = nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent.harness;
+          const harness = profileGatedHarness(
+            nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent.harness,
+          );
           if (
             sandboxProfileHarnesses !== null &&
-            harness &&
-            !sandboxProfileHarnesses.has(canonicalNativeHarness(harness))
+            harness !== null &&
+            !sandboxProfileHarnesses.has(harness)
           ) {
             return [
               [
@@ -4294,10 +4307,11 @@ function NewChatLandingContent({
       ? (brainHarnessLabelsAll[pickedHarness] ?? pickedHarness)
       : selectedAgent?.display_name;
   // Agents can switch brains, so the submit check covers the harness that would launch.
+  const gatedPreviewHarness = profileGatedHarness(previewHarness);
   const sandboxProfileHarnessError =
     sandboxProfileHarnesses !== null &&
-    previewHarness !== null &&
-    !sandboxProfileHarnesses.has(canonicalNativeHarness(previewHarness))
+    gatedPreviewHarness !== null &&
+    !sandboxProfileHarnesses.has(gatedPreviewHarness)
       ? notInstalledOnProfileMessage(sandboxBlockedName, sandboxProfileName)
       : null;
   const sandboxCatalogError = sandboxSelectedUnsupported
