@@ -314,6 +314,10 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert not (await _view(client, project))["approval_label_filters"]
     assert (await save()).status_code == 409
     app.state.factory_label_filter_writers_ready = lambda: True
+    rules["approvals"][0]["when"][0]["labels"] = [{"key": "waiting"}]
+    invalid = await save()
+    assert invalid.status_code == 422, invalid.text
+    rules["approvals"][0]["when"][0]["labels"] = filters
     configured = await save()
     assert configured.status_code == 200, configured.text
     opened = configured.json()

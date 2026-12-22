@@ -12884,6 +12884,7 @@ describe("Config contents", () => {
     it("saves one approval at a time and confirms deletion without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
       server.delegation = true;
+      server.labelFilters = true;
       server.saved = {
         ...template,
         approvals: [
@@ -12939,6 +12940,7 @@ describe("Config contents", () => {
       });
       fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
       expect(section.getByText("Save")).toBeDisabled();
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Project owner" }));
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Managers" }));
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
       fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
@@ -12962,6 +12964,8 @@ describe("Config contents", () => {
       fireEvent.click(menu.getByText("Requester"));
       fireEvent.click(menu.getByText("External requester"));
       fireEvent.click(menu.getByText("Labels"));
+      fireEvent.change(menu.getByLabelText("Label name"), { target: { value: "waiting" } });
+      expect(menu.getByText("Add label")).toBeDisabled();
       fireEvent.change(menu.getByLabelText("Label name"), { target: { value: "priority" } });
       fireEvent.change(menu.getByLabelText("Exact value"), { target: { value: "high" } });
       fireEvent.click(menu.getByText("Add label"));
@@ -12991,6 +12995,12 @@ describe("Config contents", () => {
       server.refuse = false;
       fireEvent.click(section.getByText("Save"));
       await section.findByText("Legal");
+      expect(section.getByText("priority = high")).toBeVisible();
+      const overflow = section.getByRole("button", { name: /^\+1 approver/ });
+      fireEvent.pointerUp(overflow, { pointerType: "touch" });
+      expect(await screen.findByText("All approvers (3)")).toBeVisible();
+      expect(screen.getByText("@editor@example.com")).toBeVisible();
+      fireEvent.keyDown(overflow, { key: "Escape" });
       expect(writes()[2]).toMatchObject({
         work_rules: {
           format: 2,
@@ -12999,7 +13009,7 @@ describe("Config contents", () => {
             {
               key: "",
               name: "Legal",
-              approvers: { roles: ["editor"], members: ["editor@example.com"] },
+              approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
               required: true,
               ask_at: "start",
               when: [
@@ -13094,6 +13104,7 @@ describe("Config contents", () => {
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
         delegation: undefined as boolean | undefined,
+        labelFilters: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
@@ -13105,7 +13116,7 @@ describe("Config contents", () => {
         betaAvailable: true,
         extraSettings: () => ({
           approval_delegation: server.delegation,
-          approval_label_filters: server.delegation,
+          approval_label_filters: server.labelFilters,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
@@ -13181,7 +13192,7 @@ describe("Config contents", () => {
                 stages: { stages: [] },
                 mandate: "",
                 approval_delegation: server.delegation,
-                approval_label_filters: server.delegation,
+                approval_label_filters: server.labelFilters,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,

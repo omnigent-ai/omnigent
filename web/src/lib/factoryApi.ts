@@ -62,8 +62,12 @@ export interface Approvers {
 
 export const approverRoles = { owner: "Project owner", manager: "Managers", editor: "Editors" };
 
-export function describeApprovers({ roles, members }: Approvers) {
-  return [...roles.map((role) => approverRoles[role]), ...members.map((id) => "@" + id)].join(", ");
+export function approverNames({ roles, members }: Approvers) {
+  return [...roles.map((role) => approverRoles[role]), ...members.map((id) => "@" + id)];
+}
+
+export function describeApprovers(approvers: Approvers) {
+  return approverNames(approvers).join(", ");
 }
 
 export interface ApprovalRule {

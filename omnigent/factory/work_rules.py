@@ -73,11 +73,12 @@ class ApprovalCondition(_Rule):
 
     @model_validator(mode="after")
     def _label_keys(self) -> ApprovalCondition:
-        from omnigent.factory.signoffs import NEEDS_HUMAN_LABEL, SIGN_OFFS
+        from omnigent.factory.signoffs import SIGN_OFFS
+        from omnigent.factory.stall import NEEDS_HUMAN_LABEL, WAITING_LABEL
 
         keys = [item.key for item in self.labels or ()]
-        if any(key in SIGN_OFFS or key == NEEDS_HUMAN_LABEL for key in keys):
-            raise ValueError("Use ticket labels other than sign-offs and needs-human")
+        if any(key in SIGN_OFFS or key in (NEEDS_HUMAN_LABEL, WAITING_LABEL) for key in keys):
+            raise ValueError("Sign-offs, needs-human and waiting cannot be approval filters")
         if self.risk is not None:
             keys.append("risk")
         if any(key.strip() != key for key in keys) or len(set(keys)) != len(keys):

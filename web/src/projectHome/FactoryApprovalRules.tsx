@@ -1,6 +1,7 @@
 import { PlusIcon, XIcon } from "lucide-react";
 import {
   FactoryApprovalConditions,
+  SavedConditions,
   allTickets,
   describe,
   type ConditionGroup,
@@ -12,6 +13,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -26,6 +28,7 @@ import {
   type Approvers,
   describeApprovers,
   approverRoles,
+  approverNames,
   type ApprovalRule,
   type FactoryWorkRules,
   type FactorySettings,
@@ -198,6 +201,54 @@ interface People {
   unavailable: boolean;
   loading: boolean;
   loadMore?: () => void;
+}
+
+function SavedApprovers({ rule }: { rule: ApprovalRule }) {
+  const [open, setOpen] = useState(false);
+  if (!rule.approvers) return <span>{signer(rule)}</span>;
+  const names = approverNames(rule.approvers);
+  const remaining = names.length - 2;
+  const chip = "max-w-full break-all rounded-md border bg-muted/40 px-2 py-0.5";
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      {names.slice(0, 2).map((name) => (
+        <span key={name} className={chip}>
+          {name}
+        </span>
+      ))}
+      {remaining > 0 && (
+        <HoverCard open={open} onOpenChange={setOpen} openDelay={150} closeDelay={150}>
+          <HoverCardTrigger asChild>
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => setOpen(true)}
+              onPointerUp={(event) => {
+                if (event.pointerType === "touch") setOpen(true);
+              }}
+              className={chip + " hover:bg-muted"}
+            >
+              +{remaining} {remaining === 1 ? "approver" : "approvers"}
+              <span className="sr-only">. All approvers: {names.join(", ")}</span>
+            </button>
+          </HoverCardTrigger>
+          <HoverCardContent className="max-h-[min(20rem,var(--radix-hover-card-content-available-height))] overflow-auto">
+            <p className="border-b pb-2 font-medium">All approvers ({names.length})</p>
+            <ul className="space-y-1.5 pt-2">
+              {names.map((name) => (
+                <li key={name} className="break-all">
+                  {name}
+                </li>
+              ))}
+            </ul>
+          </HoverCardContent>
+        </HoverCard>
+      )}
+      {(rule.key === "approved" || rule.key === "owner-ok") && (
+        <span className="text-muted-foreground">Exact commit</span>
+      )}
+    </div>
+  );
 }
 
 function ApproverSelector({
@@ -514,41 +565,46 @@ export function FactoryApprovalRules({
       </div>
       {rules.length === 0 && <p>No approvals configured.</p>}
       {rules.map((rule) => (
-        <div
-          key={rule.key}
-          className="flex flex-wrap items-start justify-between gap-3 border-t pt-4"
-        >
-          <div className="min-w-0 flex-1 space-y-1 break-words">
-            <p className="font-medium">{rule.name}</p>
-            <p className="whitespace-pre-line">
-              {rule.when.map((condition) => describe(condition, work)).join("\nOR ")}
-            </p>
-            <p className="text-muted-foreground">
-              {!rule.enabled && "Paused · "}
-              {timingLabel(rule)} · {signer(rule)}
-            </p>
+        <div key={rule.key} className="rounded-xl border px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
+            <h4 className="min-w-0 break-words text-base font-semibold">{rule.name}</h4>
+            {fingerprint && (
+              <div className="flex gap-1">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-label={`Edit ${rule.name}`}
+                  onClick={() => open("edit", rule)}
+                >
+                  Edit
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="text-destructive"
+                  aria-label={`Delete ${rule.name}`}
+                  onClick={() => open("delete", rule)}
+                >
+                  Delete
+                </Button>
+              </div>
+            )}
           </div>
-          {fingerprint && (
-            <div className="flex gap-1">
-              <Button
-                size="sm"
-                variant="outline"
-                aria-label={`Edit ${rule.name}`}
-                onClick={() => open("edit", rule)}
-              >
-                Edit
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="text-destructive"
-                aria-label={`Delete ${rule.name}`}
-                onClick={() => open("delete", rule)}
-              >
-                Delete
-              </Button>
-            </div>
-          )}
+          <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-5 gap-y-3">
+            <dt className="font-medium">Conditions</dt>
+            <dd>
+              <SavedConditions rule={rule} work={work} />
+            </dd>
+            <dt className="font-medium">Rule</dt>
+            <dd>
+              {!rule.enabled && "Paused · "}
+              {timingLabel(rule)}
+            </dd>
+            <dt className="font-medium">Approvers</dt>
+            <dd>
+              <SavedApprovers rule={rule} />
+            </dd>
+          </dl>
         </div>
       ))}
       {fingerprint && !remaining && (

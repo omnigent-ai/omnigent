@@ -645,13 +645,12 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     assert pending_sign_offs(labels[:1], **options) == ["product-ok"]
 
 
-def test_delegated_decisions(
-    board: tuple[FactoryRuntime, str], db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
     """Current people, policy and membership govern decisions independently of labels."""
     from omnigent.factory.signoffs import land_gate
     from omnigent.factory.stages import default_stages
     from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
+    from tests._helpers.statements import recorded_statements
 
     factory, project = board
     owner = _caller(board, OWNER)
@@ -792,12 +791,9 @@ def test_delegated_decisions(
     identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
     source = _working_as(db_uri, project, reviewer)
     agent = _caller(board, MANAGER, source)
-    from unittest.mock import Mock, call
-
-    read = Mock(wraps=factory.session_conversation)
-    monkeypatch.setattr(factory, "session_conversation", read)
-    tickets.update_ticket(factory, agent, ticket, remove_labels=["priority"])
+    with recorded_statements(db_uri) as statements:
+        tickets.update_ticket(factory, agent, ticket, remove_labels=["priority"])
     # One coordination check before the write and one fresh read under the project lock.
-    assert read.call_args_list == [call(source), call(source)]
+    assert sum(" from conversations " in " ".join(sql.lower().split()) for sql in statements) == 2
     factory._approval_label_filters_enabled = lambda: True
     assert not any(row["key"] == "risk-ok" for row in view(EDITOR)["approvals"])

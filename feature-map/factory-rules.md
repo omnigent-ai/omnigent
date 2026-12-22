@@ -67,7 +67,8 @@ Only project owners can edit **Approvals**.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
   Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, a requester
   and label filters. Match a label by name or include its exact value. Suggestions
-  come from recent tickets. A ticket must meet every filter in a group, with any
+  come from recent tickets. Sign-offs, `needs-human` and `waiting` are reserved.
+  A ticket must meet every filter in a group, with any
   selected kind. **+ Add OR group** adds another way to match. No filters
   means all tickets. Choose whether to ask before starting or before completing.
   Existing optional rules stay optional until you choose a timing. **Save** writes one change and
@@ -83,7 +84,8 @@ Only project owners can edit **Approvals**.
   owners select **Approvers** by exact role or named Editor or Manager. Remove a
   selection with its ×. General label filters separately require
   `app.state.factory_label_filter_writers_ready` after all readers, writers and rollback
-  targets support them. Any selected
+  targets support them. While disabled, approval saves must clear all general
+  label filters. Existing filters still apply until cleared. Any selected
   person can sign. Commit rules require the full reviewed SHA. The signer or owner
   can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
   rule and membership changes reset all configured decisions. Unconfigured custom

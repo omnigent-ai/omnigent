@@ -7,15 +7,17 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import {
   listProjectTickets,
   type ApprovalCondition,
+  type ApprovalRule,
   type ApprovalLabelFilter,
   type FactoryWorkRules,
 } from "@/lib/factoryApi";
 import { randomUUID } from "@/lib/randomUUID";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
 
-// Sign-off and ask actions manage these labels independently of ticket edits.
+// These labels can change outside ticket edits, including automatic wait expiry.
 const reserved = new Set([
   "needs-human",
+  "waiting",
   "approved",
   "owner-ok",
   "risk-ok",
@@ -39,7 +41,7 @@ function labelsOf(group: ApprovalCondition): ApprovalLabelFilter[] {
 
 function parts(group: ApprovalCondition, work: FactoryWorkRules) {
   const kinds = group.kinds.map((id) => work.kinds.find((kind) => kind.id === id)?.name ?? id);
-  const fields: { id: string; name: string; value: string }[] = [];
+  const fields: { id: string; name: string; value: string; summary?: string }[] = [];
   if (group.no_kind || kinds.length) {
     fields.push({
       id: "kind",
@@ -51,16 +53,19 @@ function parts(group: ApprovalCondition, work: FactoryWorkRules) {
     fields.push({
       id: "requester",
       name: "Requester",
+      summary: requesters[group.requester],
       value: { owner: "Project owner", non_owner: "Someone else", external: "External requester" }[
         group.requester
       ],
     });
   }
   for (const { key, value, exclude } of labelsOf(group)) {
+    const label = value == null ? key : key + " = " + value;
     fields.push({
       id: "label-" + key,
       name: exclude ? "Exclude label" : "Label",
-      value: value == null ? key : key + " = " + value,
+      summary: (exclude ? "Excludes " : value == null ? "Label " : "") + label,
+      value: label,
     });
   }
   return fields;
@@ -71,6 +76,34 @@ export function describe(group: ApprovalCondition, work: FactoryWorkRules) {
     parts(group, work)
       .map(({ name, value }) => name + ": " + value)
       .join(" AND ") || "All tickets"
+  );
+}
+
+export function SavedConditions({ rule, work }: { rule: ApprovalRule; work: FactoryWorkRules }) {
+  return (
+    <div className="min-w-0 space-y-1.5">
+      {rule.when.map((group, index) => {
+        const fields = parts(group, work);
+        return (
+          <div key={JSON.stringify([group, index])} className="flex items-baseline gap-2">
+            {index > 0 && (
+              <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-semibold text-muted-foreground">
+                OR
+              </span>
+            )}
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+              {!fields.length && "All tickets"}
+              {fields.map(({ id, summary, value }, i) => (
+                <span key={id} className="inline-flex min-w-0 items-baseline gap-2">
+                  {i > 0 && <span className="text-xs font-medium text-muted-foreground">AND</span>}
+                  <span className="min-w-0 break-words">{summary ?? value}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -129,9 +162,7 @@ function LabelOptions({
         value={name}
         onChange={(event) => setName(event.target.value)}
       />
-      {reserved.has(key) && (
-        <p className="text-xs">This label is reserved for asks or sign-offs.</p>
-      )}
+      {reserved.has(key) && <p className="text-xs">This label is managed by the system.</p>}
       <div className="max-h-32 overflow-y-auto">
         {choices
           .filter(
