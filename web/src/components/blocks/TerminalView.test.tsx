@@ -2539,12 +2539,12 @@ describe("items dropped on a terminal on this machine", () => {
 
   afterEach(() => installShell(null));
 
-  async function renderConnected() {
+  async function renderConnected(props: Partial<Parameters<typeof TerminalView>[0]> = {}) {
     render(
       <CapabilitiesProvider
         info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
       >
-        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" {...props} />
       </CapabilitiesProvider>,
     );
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
@@ -2581,6 +2581,32 @@ describe("items dropped on a terminal on this machine", () => {
     );
     expect(terminalSessionMock.instances[0].focus).toHaveBeenCalled();
     expect(screen.queryByText(/wasn't added/)).toBeNull();
+  });
+
+  it("types the path into a terminal that takes drops while not shown, as a grid's unselected cell", async () => {
+    capableShell();
+    await renderConnected({ active: false, shown: false, takesDrops: true });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/Users/example/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(screen.queryByText(/wasn't added/)).toBeNull();
+  });
+
+  it("refuses a drop on a terminal that neither shows nor takes drops", async () => {
+    const ask = capableShell();
+    await renderConnected({ active: false, shown: false });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    expect(await screen.findByText(/wasn't added/)).toBeInTheDocument();
+    expect(ask).not.toHaveBeenCalled();
+    expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
   });
 
   // Older and partial shells can't answer own paths: the file is sent and its staged path typed.
