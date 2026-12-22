@@ -16,6 +16,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { MOBILE_BREAKPOINT_PX as MD_BREAKPOINT } from "@/hooks/useIsMobileViewport";
+import { keepsDesktopLayout } from "@/lib/desktopAppLayout";
 import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
 
 const DEFAULT_WIDTH_PX = 240; // matches the previous fixed `md:w-60`
@@ -119,10 +120,13 @@ export function useResizableCommentsPanel() {
   }, []);
 
   const [isDesktop, setIsDesktop] = useState(
-    () => typeof window !== "undefined" && window.innerWidth >= MD_BREAKPOINT,
+    () =>
+      typeof window !== "undefined" && (keepsDesktopLayout() || window.innerWidth >= MD_BREAKPOINT),
   );
 
   useEffect(() => {
+    // The desktop app keeps the desktop layout at every window width.
+    if (keepsDesktopLayout()) return;
     const mql = window.matchMedia(`(min-width: ${MD_BREAKPOINT}px)`);
     const handler = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
     mql.addEventListener("change", handler);
@@ -182,9 +186,11 @@ export function useResizableCommentsPanel() {
     }
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onMouseUp);
     return () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onMouseUp);
       if (dragging.current) {
         dragging.current = false;
         document.body.style.cursor = "";

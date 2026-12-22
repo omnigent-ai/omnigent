@@ -6,8 +6,8 @@ Exercises the two HTTP surfaces added on top of the projects Stage-1 store:
   project (non-empty id), unfile it (``""``), leave unchanged (omitted). Filing
   is by project **id** (the client holds it after create/list).
 - ``GET /v1/sessions?project=<name>`` — list a project's member sessions by
-  **name**, dual-reading the first-class entity and the legacy ``omni_project``
-  label; ``?project=`` (empty) lists unfiled sessions. The name→id resolution is
+  **name**, resolving the first-class entity; ``?project=`` lists unfiled sessions.
+  The name→id resolution is
   server-side, so the client passes only the name it renders in the sidebar.
 
 Both are owner-scoped because projects are owner-private: only the session
@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import OmnigentError
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -120,6 +121,26 @@ def test_file_and_unfile_session_single_user(db_uri: str) -> None:
     assert client.get("/v1/sessions?project=Work").json()["data"] == []
     unfiled = client.get("/v1/sessions?project=")
     assert conv.id in [s["id"] for s in unfiled.json()["data"]]
+
+
+def test_standalone_projects_router_defaults_factory_rollout_off(db_uri: str) -> None:
+    """A router-only app can repair saved Factory placement without a feature gate."""
+    client = TestClient(_single_user_app(db_uri))
+    project = client.post(
+        "/v1/projects",
+        json={"name": "Work", "config": {"host_id": "host_abc"}},
+    ).json()
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project["id"], actor_user_id=None, changes={"enabled": True}
+    )
+
+    repaired = client.patch(
+        f"/v1/projects/{project['id']}",
+        json={"config": {"host_id": "host_other"}},
+    )
+
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["config"]["host_id"] == "host_other"
 
 
 def test_omitting_project_id_leaves_membership_unchanged(db_uri: str) -> None:
@@ -238,19 +259,17 @@ def test_project_filter_excludes_other_projects(db_uri: str) -> None:
     b = conv_store.create_conversation(title="b", agent_id=AGENT_ID)
     client = TestClient(_single_user_app(db_uri))
     p1 = client.post("/v1/projects", json={"name": "P1"}).json()
-    client.post("/v1/projects", json={"name": "P2"})
+    p2 = client.post("/v1/projects", json={"name": "P2"}).json()
     client.patch(f"/v1/sessions/{a.id}", json={"project_id": p1["id"]})
-    # File b under P2 by name via the legacy label, to prove the dual-read OR
-    # branch surfaces label members under the same ?project= filter.
-    conv_store.set_labels(b.id, {"omni_project": "P2"})
+    client.patch(f"/v1/sessions/{b.id}", json={"project_id": p2["id"]})
 
     assert [s["id"] for s in client.get("/v1/sessions?project=P1").json()["data"]] == [a.id]
     assert [s["id"] for s in client.get("/v1/sessions?project=P2").json()["data"]] == [b.id]
 
 
-def test_project_filter_dual_reads_label_and_entity(db_uri: str) -> None:
-    """Under one ?project=<name>, both a first-class member and a legacy
-    label member surface together (the dual-read OR)."""
+def test_project_filter_ignores_retired_label(db_uri: str) -> None:
+    """Under one ?project=<name>, only the first-class member appears,
+    even if another session carries a matching retired label."""
     _ensure_agent(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
     entity_member = conv_store.create_conversation(title="entity", agent_id=AGENT_ID)
@@ -261,7 +280,7 @@ def test_project_filter_dual_reads_label_and_entity(db_uri: str) -> None:
     conv_store.set_labels(label_member.id, {"omni_project": "Work"})
 
     listed = client.get("/v1/sessions?project=Work").json()["data"]
-    assert {s["id"] for s in listed} == {entity_member.id, label_member.id}
+    assert {s["id"] for s in listed} == {entity_member.id}
 
 
 # ── Multi-user mode (header auth) — ownership boundary ───────────────────
