@@ -6,7 +6,7 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon } from "lucide-react";
-import { SessionStateBadge } from "@/components/SessionStateBadge";
+import { awaitingStateCopy, SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { fetchConversationById, sessionReadSucceeded } from "@/hooks/useOpenSessionRow";
@@ -251,8 +251,10 @@ function SessionCard({
   const live = !unavailable && Boolean(session) && !session?.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
+  const responseStatus =
+    state?.kind === "awaiting" && !raisedAsk ? awaitingStateCopy(state).label : "Needs response";
   const status = respond
-    ? "Needs response"
+    ? responseStatus
     : statusText(unavailable, session ?? undefined, state?.kind);
   return (
     <Tooltip>
@@ -277,7 +279,10 @@ function SessionCard({
             <span className="min-w-0 truncate font-medium">{name}</span>
           </span>
           <span className={cn("truncate", ROLE_DESCRIPTION_CLASS)}>{card.involvement}</span>
-          <span data-testid="factory-role-status" className={ROLE_STATUS_CLASS}>
+          <span
+            data-testid="factory-role-status"
+            className={cn(ROLE_STATUS_CLASS, respond && "text-brand-accent")}
+          >
             {live && state && state.kind !== "awaiting" && <SessionStateBadge state={state} />}
             {status}
           </span>

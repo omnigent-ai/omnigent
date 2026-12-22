@@ -941,9 +941,9 @@ browser.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. Role and linked-session cards open the full session
-  page at every screen size through **Open chat** or **Respond**; browser Back
-  returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
+  sessions from ticket detail. Role and linked-session rows show the status beside
+  the name. Clicking the whole row opens the full session page at every screen size;
+  browser Back returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
   copies the ticket's URL. Long labels stay on one line, with the full text on hover or
   focus. Editors use **+** after the labels to open a checklist with separate key

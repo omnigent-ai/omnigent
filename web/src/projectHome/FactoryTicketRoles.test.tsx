@@ -20,6 +20,7 @@ import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
 import type { ProjectIdentity } from "@/lib/factoryApi";
+import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 
 async function pollingPolicy(enabled: boolean) {
   const info = await resolveServerInfo();
@@ -69,7 +70,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function renderRoleRows(responseReason?: "question" | "approval") {
+async function renderRoleRows(
+  responseReason?: "question" | "approval" | "terminal" | "terminal-question",
+) {
+  const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
   const title = "Helper session with a very long title describing its implementation work";
   const description =
     "Coordinates implementation, reviews the complete change, and answers detailed questions about the ticket";
@@ -105,7 +109,11 @@ async function renderRoleRows(responseReason?: "question" | "approval") {
         ? conversation("lead-session")
         : url.pathname === "/v1/sessions/helper-session"
           ? {
-              ...conversation("helper-session", { title }),
+              ...conversation("helper-session", {
+                title,
+                status: terminalWait ? "running" : "idle",
+                blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
+              }),
               pending_elicitations: responseReason === "approval" ? [{}] : [],
             }
           : url.pathname.endsWith("/sessions")
@@ -133,7 +141,7 @@ async function renderRoleRows(responseReason?: "question" | "approval") {
             ticketId="ticket"
             labels={[{ key: "assignee", value: reviewerName }]}
             ask={
-              responseReason === "question"
+              responseReason === "question" || responseReason === "terminal-question"
                 ? {
                     reason: "question",
                     question: "Which approach?",
@@ -869,6 +877,7 @@ it("aligns name and status on the first narrow row without an action column", as
   }
   for (const status of statuses) {
     expect(status.className).toBe(statuses[0].className);
+    expect(status).not.toHaveClass("text-brand-accent");
     expect(status).toHaveClass(
       "col-start-2",
       "row-start-1",
@@ -895,17 +904,21 @@ it("opens a session by clicking its row", async () => {
   client.clear();
 });
 
-it.each(["question", "approval"] as const)(
+it.each([
+  ["question", "Needs response"],
+  ["approval", "Needs response"],
+  ["terminal", "May need input"],
+  ["terminal-question", "Needs response"],
+] as const)(
   "keeps the response highlight and accessible status for a pending %s",
-  async (reason) => {
+  async (reason, expectedStatus) => {
     const { client, unmount, helper } = await renderRoleRows(reason);
-    await waitFor(() =>
-      expect(within(helper).getByTestId("factory-role-status")).toHaveTextContent(
-        /^Needs response$/,
-      ),
-    );
+    const status = within(helper).getByTestId("factory-role-status");
+    await waitFor(() => expect(status).toHaveTextContent(new RegExp(`^${expectedStatus}$`)));
     expect(helper).toHaveClass("bg-brand-accent/10");
-    expect(helper).toHaveAccessibleName(/Needs response/);
+    expect(status).toHaveClass("text-brand-accent");
+    expect(status).not.toHaveClass("text-muted-foreground");
+    expect(helper).toHaveAccessibleName(new RegExp(expectedStatus));
     expect(within(helper).queryByText("Respond")).not.toBeInTheDocument();
     expect(within(helper).queryByTestId("factory-role-action")).not.toBeInTheDocument();
     unmount();
