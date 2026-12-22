@@ -648,6 +648,7 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
     from omnigent.factory.signoffs import land_gate
     from omnigent.factory.stages import default_stages
     from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
     from tests._helpers.statements import recorded_statements
 
     factory, project = board
@@ -696,6 +697,13 @@ def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> 
             snapshot=view(person)["snapshot"],
             **kwargs,
         )
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(factory, "_access_provider", DefaultProjectAccessProvider())
+        with pytest.raises(OmnigentError, match="Approval delegation is unavailable"):
+            save()
+        with pytest.raises(OmnigentError, match="Approval delegation is unavailable"):
+            view(OWNER)
 
     for person in (OWNER, MANAGER):
         assert view(person)["approvals"][0]["action"] is None
