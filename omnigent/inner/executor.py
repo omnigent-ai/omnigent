@@ -38,6 +38,9 @@ ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 ToolCallMetadata: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ExecutorExtra: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+# ``ExecutorConfig.extra`` key carrying the server conversation id, for executors that
+# expose it to a child process.
+CONVERSATION_ID_EXTRA_KEY = "conversation_id"
 ExecutorUsage: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 CompactedMessages: TypeAlias = list[Message]
 
@@ -124,7 +127,8 @@ class ExecutorWait(ExecutorEvent):
 
     Yield after each successful prerequisite check to refresh only the idle
     watchdog. This is neither model progress nor user-visible output, and must
-    not extend the absolute turn limit or acknowledge delivery.
+    not extend the absolute turn limit or acknowledge delivery. The next turn
+    heartbeat reports the input held, so the server's receipt deadline waits.
     """
 
 
@@ -226,6 +230,8 @@ class TurnComplete(ExecutorEvent):
     continue_turn: bool = False
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
     runtime_connection: ExecutorRuntimeConnection | None = None
 
 
@@ -295,6 +301,17 @@ class CompactionComplete(ExecutorEvent):
     token_count: int
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
+
+
+@dataclass
+class ModelOptionsReported(ExecutorEvent):
+    """The models the agent itself offers in this session, for the model picker.
+
+    :param models: One row per model, ``{"id", "displayName", "isDefault"}``;
+        ``isDefault`` marks the model a reset returns to.
+    """
+
+    models: list[dict[str, object]]
 
 
 @dataclass
@@ -404,6 +421,8 @@ class ExecutorError(ExecutorEvent):
         prompt that never rendered), so the message never reached the
         transcript and its sender's queued copy is the only record of it.
         ``False`` (default) once the harness may have accepted it.
+    :param framework_context_injected: Acknowledged context insertion before a
+        later input failure. This does not confirm a successful model turn.
     """
 
     message: str
@@ -415,6 +434,7 @@ class ExecutorError(ExecutorEvent):
     remediation: str | None = None
     undelivered: bool = False
     runtime_connection: ExecutorRuntimeConnection | None = None
+    framework_context_injected: bool | None = None
 
 
 def _close_stream_quietly(stream: Iterator[ProviderStreamItem]) -> None:

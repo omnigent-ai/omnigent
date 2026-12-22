@@ -116,12 +116,10 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
-- [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
 
-- [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
-  stable views and existing dialog shortcuts.
-- [Factory project Summary](./factory-summary.md) covers KPI values, activity
-  insights and recorded PR metrics under one project view.
+- [Factory Config navigation](./factory-rules.md) covers the Factory-only Config shell,
+  stable views, the access list with permission levels, and the Share action. **Config → Ticket kinds → Edit**
+  is owner-only. Once saved, tighter rules cannot be undone.
 
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.
@@ -177,6 +175,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Composer](./composer.md) covers the session and new-session composers,
   the model/effort pill, the configuration gear, slash commands, and the
   native `!` shell mode.
+- [Chrome browser](./chrome-browser.md) covers the live view of a Chrome on
+  the session's host: opening it, input, tab switching and owner-only access.
 - [Terminals](./terminals.md) covers the Chat/Terminal switcher, the agent
   terminal, shell terminals, and terminal reattachment.
 - [Native harnesses](./native-harnesses.md) is the matrix of every native
@@ -241,6 +241,7 @@ map an area, remove it here in the same change.
 - GitHub integration: `tests/e2e_ui/github/`
 - Scheduled tasks: `tests/e2e_ui/scheduled/`
 - Saved workflows and cloning: `tests/e2e_ui/workflows/`
+- Project boards (ticket comments, stage moves, new tickets): `tests/e2e_ui/projects/`
 - In-app browser: `tests/e2e_ui/browser/` (session cookie sharing is covered in
   Sessions; other browser behavior remains unmapped)
 - Desktop app: `tests/e2e_ui/desktop/`

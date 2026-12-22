@@ -8,13 +8,16 @@ is a spoof the checks catch or a caller they let through.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import update
 from starlette.requests import HTTPConnection, Request
 
+from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -28,9 +31,11 @@ from omnigent.server.routes._agent_origin import (
     require_agent_origin,
     resolve_agent_origin,
 )
+from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.factory.test_notifications import _Board
 
 _ALICE = "alice@example.com"
 _BOB = "bob@example.com"
@@ -266,11 +271,28 @@ def test_require_agent_origin_refuses_what_does_not_verify(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("loopback", [True, False], ids=["local", "remote"])
-@pytest.mark.parametrize("prefix", ["", "proxy"], ids=["root", "bare-prefix"])
-@pytest.mark.parametrize("caller", ["owner", "missing", "invalid", "other"])
+@pytest.mark.parametrize(
+    "caller,prefix,loopback,relative_path",
+    [
+        *(
+            (*case, "/v1/projects/%70roject/factory")
+            for case in product(
+                ("owner", "missing", "invalid", "other"), ("", "proxy"), (True, False)
+            )
+        ),
+        ("owner", "/internal", True, "/v1/projects/%70roject/factory"),
+        ("owner", "/internal", True, "/v1/ticket-writesx/create"),
+        ("owner", "/internalx", True, "/v1/projects"),
+    ],
+)
 async def test_forwarding_preserves_agent_origin(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str, caller: str
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    loopback: bool,
+    prefix: str,
+    caller: str,
+    relative_path: str,
 ) -> None:
     # Peer propagation must preserve legacy local access without trusting public spoofed headers.
     import httpx
@@ -283,6 +305,7 @@ async def test_forwarding_preserves_agent_origin(
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.server.app import BasePathMiddleware, _normalize_base_path
     from omnigent.server.auth import AccountAuthenticationMiddleware
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.oidc import mint_session_token
     from omnigent.server.routes._auth_helpers import require_user
 
@@ -304,7 +327,16 @@ async def test_forwarding_preserves_agent_origin(
     arguments.pop("owner")
     project = FastAPI()
     project.state.runner_tunnel_tokens = None
+    missing_route = relative_path == "/v1/ticket-writesx/create"
+    project.state.factory = None
+    if missing_route:
+        board = _Board(db_uri)
+        request.addfinalizer(board.factory.close)
+        project.state.factory = board.factory
+        board.factory.ticket_writes_enabled = True
+    project.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
 
+    @project.get("/v1/projects")
     @project.get("/v1/projects/project/factory")
     async def protected(request: Request):
         try:
@@ -316,7 +348,7 @@ async def test_forwarding_preserves_agent_origin(
         except OmnigentError as exc:
             return JSONResponse({"detail": exc.message}, status_code=exc.http_status)
 
-    routes = tuple(project.routes[-1:])
+    routes = tuple(project.routes[-2:])
     normalized = _normalize_base_path(prefix)
     monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", prefix)
     project.state.base_path = normalized
@@ -363,16 +395,18 @@ async def test_forwarding_preserves_agent_origin(
             "X-Omnigent-Plane-Token": "public-spoof",
         }
     )
-    path = normalized + "/v1/projects/%70roject/factory"
+    path = normalized + relative_path
     query = "probe=raw%2Fquery&repeat=a&repeat=b"
-    for app in (direct, public):
+    for app in (direct, public, project) if missing_route else (direct, public):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=connection.scope["client"]),
             base_url="http://planes",
         ) as client:
             response = await client.get(path + "?" + query, headers=headers)
         expected = (
-            401
+            404
+            if missing_route
+            else 401
             if caller in {"missing", "invalid"}
             else 200
             if loopback and caller == "owner"
@@ -382,7 +416,9 @@ async def test_forwarding_preserves_agent_origin(
         if expected == 200:
             assert response.json() == {"session": ids["source"], "caller": _ALICE}
 
-    assert captured == [(path.encode(), query.encode())]
+    assert captured == ([] if missing_route else [(path.encode(), query.encode())])
+    if missing_route:
+        return
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=private, client=None), base_url="http://private"
     ) as client:
@@ -602,3 +638,98 @@ def test_a_shared_runner_verifies_the_callers_filed_session_without_overflow(db_
     assert resolve_agent_origin(connection, **arguments) == AgentOrigin(
         is_agent=True, session_ids=frozenset({ids["source"]}), runner_id=_RUNNERS["token"]
     )
+
+
+@pytest.mark.parametrize(
+    ("ancestry", "main_selects", "memo_selects", "verified", "overflow"),
+    [
+        ("rejected", 17, 13, False, False),
+        ("owned", 14, 13, True, False),
+        ("missing", 12, 10, False, True),
+        ("cycle", 22, 12, False, True),
+        ("at_cap", 104, 103, True, False),
+        ("overlong", 202, 105, False, True),
+        ("shared_foreign", 219, 65, False, False),
+        ("shared_owned", 117, 65, True, False),
+    ],
+)
+def test_token_origins_memoize_ancestor_reads(
+    db_uri: str,
+    ancestry: str,
+    main_selects: int,
+    memo_selects: int,
+    verified: bool,
+    overflow: bool,
+) -> None:
+    # This real-store grid guards query amplification without changing fail-closed scope decisions.
+    from tests._helpers.statements import recorded_statements
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    survivor = conversations.create_conversation(
+        conversation_id="0" * 31 + "1", runner_id=_RUNNERS["token"]
+    )
+    permissions.grant(_ALICE, survivor.id, LEVEL_OWNER)
+    depth = {"at_cap": 32, "overlong": 33}.get(
+        ancestry, 18 if ancestry.startswith("shared_") else 2
+    )
+    parent = None
+    for index in range(depth):
+        node = conversations.create_conversation(
+            parent_conversation_id=parent,
+            conversation_id="f" * 32 if index == depth - 1 else uuid4().hex,
+            runner_id=_RUNNERS["token"] if index == depth - 1 else None,
+        )
+        if index == 0:
+            root = node
+            permissions.grant(_ALICE if verified else _BOB, root.id, LEVEL_OWNER)
+        if index == depth - 2:
+            shared_parent = node.id
+        parent = node.id
+    expected = {survivor.id, node.id} if verified else {survivor.id}
+    if ancestry.startswith("shared_"):
+        sibling = conversations.create_conversation(
+            parent_conversation_id=shared_parent,
+            conversation_id="e" * 32,
+            runner_id=_RUNNERS["token"],
+        )
+        if verified:
+            expected.add(sibling.id)
+    if ancestry in {"missing", "cycle"}:
+        with conversations._conv_engine.begin() as db_connection:
+            db_connection.execute(
+                update(SqlConversation)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == (node.id if ancestry == "missing" else root.id),
+                )
+                .values(parent_conversation_id=_UNKNOWN if ancestry == "missing" else node.id)
+            )
+    if not verified:
+        with pytest.raises(OmnigentError) as refused:
+            require_owned_session(node.id, _ALICE, conversations, permissions)
+        assert (refused.value.message, refused.value.code) == (
+            "Session is not owned or available",
+            ErrorCode.FORBIDDEN,
+        )
+    with recorded_statements(db_uri) as statements:
+        origin = resolve_agent_origin(
+            _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}),
+            owner=_ALICE,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            conversation_store=conversations,
+            permission_store=permissions,
+        )
+    assert origin == (
+        AgentOrigin(is_agent=True, overflow=True)
+        if overflow
+        else AgentOrigin(
+            is_agent=True, session_ids=frozenset(expected), runner_id=_RUNNERS["token"]
+        )
+    )
+    selects = sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+    print(f"{ancestry}: SELECTs {selects}, main {main_selects}, memo {memo_selects}")
+    assert selects == memo_selects
+    assert selects <= main_selects
+    if ancestry.startswith("shared_"):
+        assert selects < main_selects

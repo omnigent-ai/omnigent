@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -52,6 +53,8 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
+from tests._helpers.websocket import receive_json_before
+from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.helpers import make_test_terminal_instance
 
@@ -117,7 +120,10 @@ class _StubConversationStore:
     def __init__(self) -> None:
         self._conversations: dict[str, Conversation] = {}
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        del label_keys  # Rows keep every label, as an unprojected read would.
         return self._conversations.get(conversation_id)
 
     def add(self, conversation_id: str, **fields: Any) -> None:
@@ -447,6 +453,88 @@ async def test_attach_terminal_allows_owner_for_interactive_proxy(
     ]
     assert b"whoami\n" in conn.received
     assert _connected_attach_user_ids(debug_log_rows) == ["alice@example.com"]
+
+
+class _CountingConversationStore(_StubConversationStore):
+    """Counts session reads and keeps label writes, for the attach's provenance check."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads: list[str] = []
+
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        self.reads.append(conversation_id)
+        return super().get_conversation(conversation_id, label_keys=label_keys)
+
+    def set_labels(self, conversation_id: str, labels: dict[str, str]) -> None:
+        conversation = self._conversations[conversation_id]
+        conversation.labels = {**conversation.labels, **labels}
+
+
+def _interactive_attach(conv_store: Any, perm_store: Any, user: str) -> None:
+    app = FastAPI()
+    app.include_router(
+        create_terminal_attach_router(
+            auth_provider=UnifiedAuthProvider(source="header"),
+            permission_store=perm_store,
+            conversation_store=conv_store,
+        ),
+        prefix="/v1",
+    )
+    set_runner_ws_factory(_FakeRunnerWSFactory(_FakeRunnerWSConn(wait_close_after=1)))
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_alice/resources/terminals/terminal_bash_s1/attach",
+        headers={"X-Forwarded-Email": user},
+    ) as ws:
+        ws.send_bytes(b"whoami\n")
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+async def test_an_interactive_attach_reads_its_session_once(tracked: bool) -> None:
+    """The provenance check reuses the row the access check read."""
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+
+    conv_store = _CountingConversationStore()
+    conv_store.add("conv_alice", labels={PROVENANCE_TRACKED_LABEL_KEY: "1"} if tracked else {})
+    perm_store = _StubPermissionStore()
+    perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_OWNER)
+
+    _interactive_attach(conv_store, perm_store, "alice@example.com")
+
+    assert conv_store.reads == ["conv_alice"]
+
+
+async def test_an_ownership_change_after_an_attach_is_authorized_still_marks_it() -> None:
+    """The reused row carries no ownership: the provenance check reads the grant itself."""
+    from omnigent.chrome_browser_desktop_binding import (
+        FOREIGN_INPUT_LABEL_KEY,
+        PROVENANCE_TRACKED_LABEL_KEY,
+    )
+    from omnigent.server.routes import terminal_attach
+
+    conv_store = _CountingConversationStore()
+    conv_store.add("conv_alice", labels={PROVENANCE_TRACKED_LABEL_KEY: "1"})
+    perm_store = _StubPermissionStore()
+    perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_OWNER)
+    require_access = terminal_attach.require_access
+
+    async def then_moved(*args: Any, **kwargs: Any) -> Any:
+        authorized = await require_access(*args, **kwargs)
+        # The session changes hands between the access check and the provenance check.
+        perm_store.add_grant("alice@example.com", "conv_alice", LEVEL_EDIT)
+        return authorized
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(terminal_attach, "require_access", then_moved)
+        _interactive_attach(conv_store, perm_store, "alice@example.com")
+
+    conversation = conv_store.get_conversation("conv_alice")
+    assert conversation is not None
+    assert conversation.labels.get(FOREIGN_INPUT_LABEL_KEY) == "1"
 
 
 async def test_attach_terminal_attributes_logs_with_permissions_disabled(
@@ -817,36 +905,6 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
     )
 
 
-async def test_attach_terminal_runner_close_propagates_close_code(
-    app: FastAPI,
-) -> None:
-    """
-    A runner-side WS close with code 4404 (terminal not found) is
-    mirrored on the browser side so the UI can show "no such
-    terminal" instead of a generic disconnect.
-
-    :param app: The FastAPI app fixture.
-    """
-    from websockets.exceptions import ConnectionClosedError
-    from websockets.frames import Close
-
-    class _ImmediateCloseConn(_FakeRunnerWSConn):
-        async def recv(self) -> bytes | str:
-            close = Close(4404, "terminal not found or not running")
-            raise ConnectionClosedError(close, None, None)
-
-    factory = _FakeRunnerWSFactory(_ImmediateCloseConn())
-    set_runner_ws_factory(factory)
-
-    with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_missing/attach"
-    ) as ws:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            ws.receive_bytes()
-
-    assert exc_info.value.code == 4404
-
-
 # ── WS attach: local fallback when no ws factory ─────────
 
 
@@ -949,3 +1007,78 @@ async def test_attach_terminal_local_fallback_await_launch_waits_for_registratio
 
     assert calls == [str(tmp_path / "zsh-u1.sock")]
     assert len(lookups) == 2
+
+
+@contextlib.contextmanager
+def _served_on_loopback(app: FastAPI) -> Iterator[int]:
+    """Serve *app* through real uvicorn on a free loopback port; yield the port."""
+    import threading
+    import time
+
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + budget(15.0)
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start")
+        time.sleep(0.05)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("runner_code", "browser_code"),
+    [(1006, 1011), (1005, 1011), (4404, 4404)],
+)
+async def test_a_runner_close_ends_the_live_attach_with_a_code_it_can_send(
+    app: FastAPI, runner_code: int, browser_code: int
+) -> None:
+    """A runner close ends the live attach with a close frame a client can receive."""
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    conn = _FakeRunnerWSConn(
+        close_code=runner_code, close_reason="tunnel aborted", wait_close_after=1
+    )
+    set_runner_ws_factory(_FakeRunnerWSFactory(conn))
+
+    with _served_on_loopback(app) as port:
+        url = f"ws://127.0.0.1:{port}/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        async with connect(url) as ws:
+            await ws.send(b"whoami\n")
+            with pytest.raises(ConnectionClosed) as closed:
+                await asyncio.wait_for(ws.recv(), timeout=budget(5.0))
+
+    assert closed.value.rcvd is not None, "the attach ended without a close frame"
+    assert closed.value.rcvd.code == browser_code
+
+
+def test_a_runner_send_failure_closes_the_live_attach(app: FastAPI) -> None:
+    """A send failure closes the client even while the runner's receive side waits."""
+    from websockets.exceptions import ConnectionClosed
+
+    class _SendClosedRunnerWSConn(_FakeRunnerWSConn):
+        async def send(self, data: str | bytes) -> None:
+            raise ConnectionClosed(rcvd=None, sent=None)
+
+        async def recv(self) -> str | bytes:
+            return await asyncio.Future()
+
+    set_runner_ws_factory(_FakeRunnerWSFactory(_SendClosedRunnerWSConn()))
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as ws:
+        ws.send_bytes(b"whoami\n")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            receive_json_before(ws, time.monotonic() + budget(5.0))
+
+    assert closed.value.code == 1011

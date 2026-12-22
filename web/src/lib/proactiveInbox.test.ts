@@ -117,11 +117,13 @@ describe("API calls", () => {
   it("asks for the next page of one status", async () => {
     mockFetch.mockResolvedValue(response({ data: [], next_cursor: null, unread_count: 0 }));
 
-    const result = await listSuggestions("10:abc", ["unread"]);
+    const { signal } = new AbortController();
+    const result = await listSuggestions("10:abc", ["unread"], signal);
 
     expect(mockFetch.mock.calls[0][0]).toBe(
       "/v1/inbox/items?limit=50&status=unread&after=10%3Aabc",
     );
+    expect(mockFetch.mock.calls[0][1]?.signal).toBe(signal);
     expect(result.unreadCountCapped).toBe(false);
   });
 
@@ -266,5 +268,20 @@ describe("suggestionPreview", () => {
     expect(suggestionPreview("- item")).toBe("item");
     expect(suggestionPreview("x".repeat(10), 5)).toBe("xxxx…");
     expect(suggestionPreview("")).toBe("");
+  });
+
+  it("keeps leading characters that only look like markers", () => {
+    // A hyphen or "N." not followed by whitespace is content, not a list or
+    // heading marker, so dropping it would corrupt the preview.
+    expect(suggestionPreview("-10% drop in signups")).toBe("-10% drop in signups");
+    expect(suggestionPreview("3.5 hours until the deploy window")).toBe(
+      "3.5 hours until the deploy window",
+    );
+    expect(suggestionPreview("-5°C tonight")).toBe("-5°C tonight");
+    // Real markers (followed by a space) are still stripped.
+    expect(suggestionPreview("1. First item")).toBe("First item");
+    expect(suggestionPreview("> quoted")).toBe("quoted");
+    // A marker-only line (thematic break) still collapses and is skipped.
+    expect(suggestionPreview("---\nActual content")).toBe("Actual content");
   });
 });

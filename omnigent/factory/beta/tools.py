@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.errors import OmnigentError
+from omnigent.factory.access import agent_caller
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import (
     AttributionOptions,
@@ -42,11 +43,21 @@ from omnigent.factory.beta.memory import (
     validate_path,
 )
 from omnigent.factory.beta.pr_metrics import RecordLineStats, record_tool
+from omnigent.factory.beta.slack_threads import (
+    ReplyRecord,
+    ReplySlot,
+)
+from omnigent.factory.beta.slack_threads import (
+    record_tool as record_slack_reply,
+)
+from omnigent.factory.beta.slack_threads import (
+    slot_tool as reserve_slack_reply,
+)
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.factory.notifications import tool_turn, turn_level
+from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -93,6 +104,26 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "slack_thread_reply_slot": BetaTool(
+        "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
+        "router session may call. Give the ticket UUID and exact text to post. "
+        "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
+        ReplySlot.model_json_schema(),
+        reserve_slack_reply,
+        min_level=LEVEL_EDIT,
+    ),
+    "slack_thread_reply_record": BetaTool(
+        "Record a reserved Slack post's outcome. Only the current router session may call. "
+        "Pass the returned reservation, ok, and Slack's slack_ts when successful. "
+        "Pass attempt back only if the slot returned one. "
+        "For a 429 after_waiting refusal before send, pass ok=false, "
+        "refused_before_send=true and retry_after seconds; reserve again after waiting. "
+        "Other failed or uncertain attempts are never retryable.",
+        ReplyRecord.model_json_schema(),
+        record_slack_reply,
+        min_level=LEVEL_EDIT,
+    ),
     "line_stats_record": BetaTool(
         "Record line counts computed on your checkout for up to 50 full commit SHAs. "
         "Existing counts are kept. A rate limit may leave a committed prefix: honor "
@@ -126,8 +157,9 @@ TOOLS: dict[str, BetaTool] = {
         attribution_tool,
     ),
     "kpis_set": BetaTool(
-        "Replace KPI definitions with a new revision. Only the current Lead acting for "
-        "the owner may call, when the owner asked. Read first and pass base_revision. "
+        "Replace KPI definitions with a new revision. Only the current Lead may call, "
+        "under its own role's authority; the asker is recorded for audit. Read first "
+        "and pass base_revision. "
         "Needs Manager access. A role cannot set its own KPIs.",
         {
             **SetProjectKpis.model_json_schema(),
@@ -141,7 +173,7 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
-        "Needs Editor access.",
+        "It replaces this session's earlier proposals that still wait. Needs Editor access.",
         {
             "type": "object",
             "properties": {"text": {"type": "string"}},
@@ -196,11 +228,11 @@ class BetaToolProvider:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
-        del request  # Beta tools use the verified actor and do not issue session requests.
         tool = TOOLS.get(name)
         if tool is None:
             return _result(f"Unknown Factory tool {name!r}", error=True)
-        return await asyncio.to_thread(self._run, tool, conversation, arguments, actor)
+        owner = getattr(request.state, "factory_credential_owner", None) if request else None
+        return await asyncio.to_thread(self._run, tool, conversation, arguments, actor, owner)
 
     def _run(
         self,
@@ -208,6 +240,7 @@ class BetaToolProvider:
         conversation: Conversation,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        credential_owner: str | None = None,
     ) -> dict[str, Any]:
         runtime = self._runtime
         project_id = conversation.project_id
@@ -221,8 +254,19 @@ class BetaToolProvider:
             project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
-        level = turn_level(runtime, project, turn)
-        if level is None or level < tool.min_level:
+        try:
+            caller = agent_caller(
+                runtime,
+                project,
+                conversation.id,
+                turn.user_id,
+                turn.level_cap,
+                conversation=conversation,
+                credential_owner=credential_owner,
+            )
+        except OmnigentError as exc:
+            return _result(exc.message, error=True)
+        if caller.level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
@@ -298,8 +342,10 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         raise BetaStoreError("Only the current session of a project role can change memory.")
     path = _memory_path(options.path, role)
     if writing:
+        if in_prefix(path, "/project") and role != "orchestrator":
+            raise BetaStoreError("Only the Lead writes shared memory; send it a suggestion.")
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
-            raise BetaStoreError("A role writes only shared memory and its own role's memory")
+            raise BetaStoreError("A role cannot change another role's memory")
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
             return "Memory saved."
@@ -309,7 +355,8 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 
 
 _PATH_HELP = (
-    "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
+    "Only the Lead writes under /project/; other roles send the Lead a suggestion. "
+    "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
 )
