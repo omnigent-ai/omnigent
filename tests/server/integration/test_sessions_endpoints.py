@@ -1730,13 +1730,14 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    A Claude turn waiting on its background agent reads ``running`` and names the agent.
+    A waiting turn reads ``running`` and says it waits; a Claude hold also names its agent.
 
     Released headless ``-p`` clients stop polling on any status but ``running`` /
-    ``launching``, so the hold keeps the collapsed status and signals itself only
-    through the additive ``background_agents`` field. Any other ``waiting`` (an
-    SDK orchestrator parked on sub-agents) names no agents. The list row reads
-    ``running`` for both.
+    ``launching``, so a waiting turn keeps the collapsed status and signals itself
+    through additive fields: ``waiting`` for every wait, and ``background_agents``
+    for a claude-native hold. Any other ``waiting`` (a parent parked on sub-agents
+    it started with ``sys_session_send``) names no agents. The list row reads
+    ``running`` for both, and a finished wait clears ``waiting``.
     """
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.schemas import BackgroundTaskInfo
@@ -1754,13 +1755,20 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
         sessions_module._publish_status(sid, "waiting")
         parked = (await client.get(f"/v1/sessions/{sid}")).json()
 
+        sessions_module._publish_status(sid, "idle")
+        settled = (await client.get(f"/v1/sessions/{sid}")).json()
+
         assert held["status"] == "running"
+        assert held["waiting"] is True
         assert [(a["id"], a["description"]) for a in held["background_agents"]] == [
             ("a1", "Audit")
         ]
         assert row["status"] == "running"
         assert parked["status"] == "running"
+        assert parked["waiting"] is True
         assert parked.get("background_agents") is None
+        assert settled["status"] == "idle"
+        assert settled["waiting"] is False
     finally:
         sessions_module._session_status_cache.pop(sid, None)
         sessions_module._session_background_agents_cache.pop(sid, None)
