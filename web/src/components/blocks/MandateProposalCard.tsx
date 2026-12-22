@@ -3,7 +3,13 @@
 // the proposal from the session's own project by id; it never trusts text in the reply.
 
 import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
-import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  queryOptions,
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { CheckIcon, ChevronRightIcon, CopyIcon, ScrollTextIcon } from "lucide-react";
 import { FenceCardContext } from "@/components/ai-elements/message";
 import { Button } from "@/components/ui/button";
@@ -206,7 +212,16 @@ export function MandateProposalCard({
     if (next !== "dismissed")
       void client.invalidateQueries({ queryKey: factoryKeys.settings(tracked) });
   };
+  // Keyed to the proposal, so a card mounted in place of the one that sent it stays busy, shows
+  // its error and knows its own save.
+  const resolveKey = ["factory", tracked ?? "", "mandate-proposal-resolve", proposalId];
+  const lastResolve = useMutationState({
+    filters: { mutationKey: resolveKey, exact: true },
+    select: (mutation) => mutation.state,
+  }).at(-1);
+  const resolving = lastResolve?.status === "pending";
   const resolve = useMutation({
+    mutationKey: resolveKey,
     mutationFn: async (action: { accept: boolean; edited?: string }) => {
       if (!action.accept) {
         await dismissMandateProposal(tracked!, proposalId);
@@ -234,11 +249,12 @@ export function MandateProposalCard({
     },
   });
 
-  // Not while this card's own accept is in flight: a list read landing then already lacks the
-  // proposal, which the server removes once the edit saves.
-  if (editingOpen && !resolve.isPending && cardState !== null && cardState !== "pending") {
+  // Not while its accept is in flight: a list read landing then already lacks the proposal,
+  // which the server removes once the edit saves. One this page saved just closes.
+  if (editingOpen && !resolving && cardState !== null && cardState !== "pending") {
     setEditing(false);
-    setLostDraft({ text: draft, replaced: cardState === "replaced" });
+    if (lastResolve?.status !== "success")
+      setLostDraft({ text: draft, replaced: cardState === "replaced" });
   }
 
   // Nothing to show here: another session, another project, Factory off or an unknown id.
@@ -304,7 +320,7 @@ export function MandateProposalCard({
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           aria-invalid={tooLarge || undefined}
-          readOnly={resolve.isPending}
+          readOnly={resolving}
           className="min-h-48 max-h-[55dvh] font-mono text-sm"
         />
       ) : text === null ? null : settled ? (
@@ -365,11 +381,11 @@ export function MandateProposalCard({
       {editing && tooLarge && (
         <p className="text-sm text-destructive">Too long for a mandate. Shorten it to save.</p>
       )}
-      {resolve.isError && (
+      {lastResolve?.status === "error" && (
         <p role="alert" className="text-sm text-destructive">
-          {factoryFilesUnsupported(resolve.error)
+          {factoryFilesUnsupported(lastResolve.error)
             ? "This server can’t save an edited proposal yet. Accept it as written, or change the mandate in Edit mandate."
-            : writeErrorMessage(resolve.error)}
+            : writeErrorMessage(lastResolve.error)}
         </p>
       )}
       {open && canAccept && (
@@ -380,7 +396,7 @@ export function MandateProposalCard({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={resolve.isPending}
+                disabled={resolving}
                 onClick={() => setEditing(false)}
               >
                 Cancel
@@ -388,7 +404,7 @@ export function MandateProposalCard({
               <Button
                 type="button"
                 size="sm"
-                loading={resolve.isPending}
+                loading={resolving}
                 disabled={tooLarge}
                 onClick={() => resolve.mutate({ accept: true, edited: draft })}
               >
@@ -401,7 +417,7 @@ export function MandateProposalCard({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={resolve.isPending}
+                disabled={resolving}
                 onClick={() => resolve.mutate({ accept: false })}
               >
                 Dismiss
@@ -410,7 +426,7 @@ export function MandateProposalCard({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={resolve.isPending}
+                disabled={resolving}
                 onClick={() => {
                   setDraft(text ?? "");
                   setEditing(true);
@@ -421,7 +437,7 @@ export function MandateProposalCard({
               <Button
                 type="button"
                 size="sm"
-                loading={resolve.isPending}
+                loading={resolving}
                 onClick={() => resolve.mutate({ accept: true })}
               >
                 Accept

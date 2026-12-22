@@ -1,6 +1,6 @@
 // Guards the cards a Factory role's newest reply pins at the end of its chat, and their stubs.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
@@ -57,12 +57,14 @@ const teamText = (title = "Your team") =>
     ],
   })}`;
 
-/** Serves the project's settings, roster and waiting proposals; accepts and dismisses them. */
+/** Serves the project's settings, roster and waiting proposals; accepts and dismisses them. An
+ * `acceptGate` holds accept responses until it resolves. */
 function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = false } = {}) {
   const state = {
     pending: [...pending],
     outcomes: new Map<string, string>(),
     requests: [] as string[],
+    acceptGate: undefined as Promise<void> | undefined,
   };
   const proposals = `${PROJECT}/factory/mandate-proposals`;
   vi.stubGlobal(
@@ -113,7 +115,9 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = fal
           })),
           next_cursor: null,
         });
-      const action = new RegExp(`^${proposals}/([^/]+)(?:/(accept|dismiss))?$`).exec(url.pathname);
+      const action = new RegExp(`^${proposals}/([^/]+)(?:/(accept|accept-edited|dismiss))?$`).exec(
+        url.pathname,
+      );
       if (action) {
         const [, id, verb] = action;
         if (verb === undefined) {
@@ -122,9 +126,16 @@ function serve({ level = LEVEL_MANAGE, pending = [PROPOSAL], sharedRefused = fal
             ? json({ id, state: outcome, text: "## Goals\nShip daily." })
             : json({ error: { code: "not_found", message: "Not found" } }, 404);
         }
+        if (verb === "dismiss") {
+          state.pending = state.pending.filter((item) => item !== id);
+          state.outcomes.set(id!, "dismissed");
+          return json({ dismissed: true });
+        }
+        const edited = verb === "accept-edited";
         state.pending = state.pending.filter((item) => item !== id);
-        state.outcomes.set(id!, verb === "accept" ? "accepted" : "dismissed");
-        return json(verb === "accept" ? { accepted: true } : { dismissed: true });
+        state.outcomes.set(id!, edited ? "edited" : "accepted");
+        if (state.acceptGate) await state.acceptGate;
+        return json({ accepted: true, edited });
       }
       throw new Error(`Unexpected request: ${method} ${url.pathname}`);
     }),
@@ -363,6 +374,41 @@ describe("the pinned Factory cards", () => {
     // Cancelling ends the edit, so a card mounted later opens without it.
     fireEvent.click(within(inline).getByRole("button", { name: "Cancel" }));
     expect(within(inline).queryByRole("textbox")).toBeNull();
+    rerender(blocks);
+    const again = proposalCard(await pinned());
+    expect(await within(again).findByRole("button", { name: "Edit" })).toBeEnabled();
+    expect(within(again).queryByRole("textbox")).toBeNull();
+  });
+
+  it("keep a save in flight when a newer message moves the proposal back into its reply", async () => {
+    const server = serve();
+    let release = () => {};
+    server.acceptGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const saves = () =>
+      server.requests.filter((request) => request.endsWith(`/${PROPOSAL}/accept-edited`));
+    const blocks = [said("u1"), replied("t1", proposalText())];
+    const { rerender } = renderChat(blocks);
+    const tray = await pinned();
+    fireEvent.click(await within(proposalCard(tray)).findByRole("button", { name: "Edit" }));
+    fireEvent.change(within(proposalCard(tray)).getByRole("textbox", { name: "Edited mandate" }), {
+      target: { value: "## Goals\nShip at noon." },
+    });
+    fireEvent.click(within(proposalCard(tray)).getByRole("button", { name: "Save as mandate" }));
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    rerender([...blocks, said("u2")]);
+    await waitFor(() => expect(screen.queryByTestId("pinned-factory-cards")).toBeNull());
+    // The card mounted in its place waits on that save instead of offering another.
+    const inline = proposalCard(document.body);
+    expect(within(inline).getByRole("textbox", { name: "Edited mandate" })).toHaveAttribute(
+      "readonly",
+    );
+    expect(within(inline).getByRole("button", { name: /Save as mandate/ })).toBeDisabled();
+    await act(async () => release());
+    expect(await within(inline).findByText("· Accepted with edits")).toBeInTheDocument();
+    expect(within(inline).queryByText(/Your edits weren’t saved/)).toBeNull();
+    expect(saves()).toHaveLength(1);
   });
 
   it("don't pin for a viewer who can't manage the project", async () => {
