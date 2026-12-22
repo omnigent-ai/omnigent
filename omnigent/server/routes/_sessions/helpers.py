@@ -31,6 +31,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC
+from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -113,7 +114,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -6869,6 +6870,7 @@ async def _get_runner_client_impl(
     *,
     conversation: Conversation | None = None,
     for_control: bool = False,
+    raise_wrong_replica: bool = False,
 ) -> httpx.AsyncClient | None:
     """
     Get an HTTP client for the runner bound to a session.
@@ -6882,6 +6884,7 @@ async def _get_runner_client_impl(
         ``None`` for in-process setups.
     :param conversation: An already-loaded conversation to reuse for routing.
     :param for_control: Route stop, interrupt, and teardown without admitting execution.
+    :param raise_wrong_replica: Re-raise wrong-replica errors; bound control ancestor labels.
     :returns: An ``httpx.AsyncClient`` pointed at the runner,
         or ``None`` if no runner is available.
     """
@@ -6895,12 +6898,16 @@ async def _get_runner_client_impl(
                 if for_control
                 else runner_router.client_for_session_resources
             )
+            if for_control and raise_wrong_replica:
+                resolve = partial(resolve, label_keys=ROUTING_LABEL_KEYS)
             if conversation is None:
                 routed = await asyncio.to_thread(resolve, session_id)
             else:
                 routed = await asyncio.to_thread(resolve, session_id, conversation=conversation)
             return routed.client
         except (LookupError, httpx.HTTPError, OmnigentError) as exc:
+            if raise_wrong_replica and isinstance(exc, WrongReplicaError):
+                raise
             if isinstance(exc, RuntimeSupportError) or (
                 isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
             ):

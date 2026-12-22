@@ -2857,7 +2857,19 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+        codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
+        runner_client = None
+        resolved_early = False
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
+            if body.type == _INTERRUPT_TYPE and not codex_child:
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    conversation=conv,
+                    for_control=True,
+                    raise_wrong_replica=True,
+                )
+                resolved_early = True
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv)
@@ -2874,7 +2886,6 @@ def register_events_routes(
         if body.type == _INTERRUPT_TYPE or stop_codex_side_chat:
             target_session_id = session_id
             interrupt_payload: dict[str, Any] = {"type": "interrupt"}
-            codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
             response_id = None
             queued_pending_ids: list[str] = []
             # The turn this Stop targets, named on ``session.interrupted`` so a
@@ -2927,11 +2938,12 @@ def register_events_routes(
                 # Captured before the forward: by the time the runner answers, a
                 # newer turn may own the session's active response id.
                 stopped_turn_id = _session_active_response_cache.get(session_id)
-            runner_client = await _get_runner_client(
-                target_session_id,
-                runner_router,
-                for_control=True,
-            )
+            if not resolved_early:
+                runner_client = await _get_runner_client(
+                    target_session_id,
+                    runner_router,
+                    for_control=True,
+                )
             interrupt_delivered = False
             interrupt_refused = False
             if runner_client is not None:

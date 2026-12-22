@@ -157,6 +157,7 @@ def _route_to_runner(monkeypatch: pytest.MonkeyPatch, runner: httpx.AsyncClient)
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient:
         assert conversation is None or conversation.id == session_id
         return runner
@@ -12219,6 +12220,7 @@ async def _post_interrupt_with_runner(
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient | None:
         """Resolve every session to the fake runner (or to none)."""
         assert conversation is None or conversation.id == session_id
@@ -12888,6 +12890,7 @@ async def test_interrupt_forward_failure_keeps_queued_native_messages_pending(
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient | None:
         """Resolve every session to the failing fake runner (or to none)."""
         del session_id, runner_router, conversation
