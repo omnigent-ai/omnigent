@@ -181,7 +181,7 @@ function serve({
         {
           id: PROJECT_ID,
           name: "Payments",
-          config: { factory: { enabled: optedIn }, ...projectConfig },
+          config: owned ? { factory: { enabled: optedIn }, ...projectConfig } : {},
         },
       ];
     }
@@ -3358,7 +3358,7 @@ describe("the Team's layout", () => {
   );
 
   it.each([true, false])(
-    "uses inherited Cost control for routing eligibility without saving project defaults (owner: %s)",
+    "uses visible Cost control for routing eligibility without saving project defaults (owner: %s)",
     async (owner) => {
       const recorded = serve({
         owned: owner,
@@ -3371,13 +3371,35 @@ describe("the Team's layout", () => {
       pick(dialog, "Designer");
       const cost = await within(dialog).findByRole("combobox", { name: "Cost control" });
       expect(cost).toHaveTextContent("Project default");
-      expect(
-        await within(dialog).findByRole("combobox", { name: "Subagent routing" }),
-      ).toHaveTextContent("Project default");
+      if (owner) {
+        expect(
+          await within(dialog).findByRole("combobox", { name: "Subagent routing" }),
+        ).toHaveTextContent("Project default");
+      } else {
+        expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
+        expect(dialog).toHaveTextContent(
+          "Project defaults are hidden. For supported native agents, Subagent routing is shown when Cost control is on for this role. Saved routing settings can always be cleared.",
+        );
+        await pickOption(dialog, "Cost control", "On");
+        expect(
+          within(dialog).getByRole("combobox", { name: "Subagent routing" }),
+        ).toHaveTextContent("Project default");
+      }
       await pickOption(dialog, "Cost control", "Off");
       expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
-      await pickOption(dialog, "Cost control", "Project default");
+      await pickOption(dialog, "Cost control", owner ? "Project default" : "On");
       await pickOption(dialog, "Subagent routing", "Off");
+      if (!owner) {
+        await pickOption(dialog, "Cost control", "Project default");
+        expect(
+          within(dialog).getByRole("combobox", { name: "Subagent routing" }),
+        ).toHaveTextContent("Off");
+        await pickOption(dialog, "Subagent routing", "Project default");
+        expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
+        await pickOption(dialog, "Cost control", "On");
+        await pickOption(dialog, "Subagent routing", "Off");
+        await pickOption(dialog, "Cost control", "Project default");
+      }
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(JSON.parse(writes(recorded)[0].body!)).toEqual({

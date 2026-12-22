@@ -3,8 +3,6 @@
 // what runs with their credentials and where, and no mode that skips approval.
 
 import type { ReactNode } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
-import { projectByIdKey, type Project } from "@/lib/projectsApi";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -207,12 +205,6 @@ export function IdentitySessionSettings({
 }) {
   const info = useServerInfo();
   const project = useProjectConfig(owner ? projectId : null);
-  // The page already loads shared projects; observe its record without another request.
-  const sharedProject = useQuery<Project>({
-    queryKey: projectByIdKey(projectId),
-    queryFn: skipToken,
-  });
-  const projectConfig = owner ? project.data : sharedProject.data?.config;
   const permission = owner && agentChanged ? undefined : savedPermission;
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
@@ -244,7 +236,7 @@ export function IdentitySessionSettings({
   const routingFields = (harness: string | null | undefined) => {
     const canonical = canonicalNativeHarness(harness ?? "");
     const routingEnabled = info !== "loading" && info.smart_routing_enabled;
-    const costControl = text("cost_control") || projectConfig?.cost_control;
+    const costControl = text("cost_control") || (owner ? project.data?.cost_control : undefined);
     // Role sessions start at the top level; native spawn hooks need a routed launch.
     const subagentEligible =
       (!canonical && costControl === "on") ||
@@ -289,6 +281,12 @@ export function IdentitySessionSettings({
       )}
     >
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
+      {!owner && (
+        <p className="text-muted-foreground">
+          Project defaults are hidden. For supported native agents, Subagent routing is shown when
+          Cost control is on for this role. Saved routing settings can always be cleared.
+        </p>
+      )}
       {!owner && ownerLines.length > 0 && (
         <p className="text-muted-foreground">
           Set by owner:{" "}
