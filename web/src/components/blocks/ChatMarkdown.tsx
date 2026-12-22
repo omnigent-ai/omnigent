@@ -43,6 +43,7 @@ import {
 } from "@/components/ai-elements/streamdown-security";
 import {
   InlineCodeFileReference,
+  InsideMarkdownLinkContext,
   MarkdownFileLink,
   STREAMDOWN_LINK_CLASS,
   ProseFileReference,
@@ -104,6 +105,7 @@ import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope"
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
+import { useOutputFilePathMenu } from "@/shell/fileCommands/FilePathContextMenu";
 
 /** What Streamdown marks its links with, which the chat's link styles select. */
 const STREAMDOWN_LINK_DATA = { "data-streamdown": "link" };
@@ -656,6 +658,14 @@ function FileMentionPill({
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  return (
+    <InsideMarkdownLinkContext.Provider value={true}>
+      <MarkdownLinkContent {...props} />
+    </InsideMarkdownLinkContext.Provider>
+  );
+}
+
+function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;
@@ -1113,6 +1123,7 @@ export function FilePathAwareMessageResponse({
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
+  const outputPathMenu = useOutputFilePathMenu();
   const mentionForms = useMemo(
     () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
     [roleMentions, personMentions],
@@ -1215,20 +1226,23 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
-        {...props}
-        components={components}
-        remarkPlugins={remarkPlugins}
-        rehypePluginsAfterSanitizing={finalRehypePlugins}
-        markFileLinks
-        // The shown text can trail the latest by one interval after the stream ends.
-        isStreaming={isStreaming || throttledText !== normalizedText}
-      >
-        {isString ? throttledText : children}
-      </MessageResponse>
+      <div className="contents" onContextMenu={outputPathMenu.onContextMenu}>
+        <MessageResponse
+          // Streamdown's memo ignores plugin changes, so a command published after
+          // the first render needs a fresh tree.
+          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          {...props}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          rehypePluginsAfterSanitizing={finalRehypePlugins}
+          markFileLinks
+          // The shown text can trail the latest by one interval after the stream ends.
+          isStreaming={isStreaming || throttledText !== normalizedText}
+        >
+          {isString ? throttledText : children}
+        </MessageResponse>
+        {outputPathMenu.menu}
+      </div>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}

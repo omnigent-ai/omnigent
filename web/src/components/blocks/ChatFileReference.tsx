@@ -1,21 +1,14 @@
 import type React from "react";
-import { useMemo } from "react";
-import { CopyIcon } from "lucide-react";
-import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
-import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
-import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
-import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
-import { toast } from "sonner";
+import { createContext, useContext, useMemo } from "react";
+import {
+  FilePathContextMenu,
+  WorkspaceFileLinkContextMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
+import { isOutputFilePath } from "@/shell/fileCommands/outputFilePath";
 import {
   INLINE_CODE_LINE_NOTE_ATTR,
   PROSE_FILE_REFERENCE_ENDS_ATTR,
 } from "@/components/ai-elements/streamdown-security";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
 import { showToast } from "@/components/ui/toast";
 import {
   resolveReferenceCandidate,
@@ -23,7 +16,7 @@ import {
   useFileReference,
 } from "@/hooks/useFileReference";
 import { looksLikeWorkspaceFilePath } from "@/hooks/useWorkspaceChangedFiles";
-import { copyText } from "@/lib/clipboard";
+import { absoluteWorkspacePath } from "@/lib/composerContext";
 import {
   findProseFileReferences,
   mergeProseExtents,
@@ -35,6 +28,8 @@ import { cn } from "@/lib/utils";
 import { MessageVideo } from "./MessageVideo";
 import { isVideoFile } from "@/lib/video";
 import { useChatLinkWorkspacePaths, useFileViewerConversationId } from "@/shell/FileViewerContext";
+
+export const InsideMarkdownLinkContext = createContext(false);
 
 export type WithHastNode<T> = T & { node?: unknown };
 
@@ -73,34 +68,33 @@ export function InlineCodeFileReference({
     [reference, lineNote],
   );
   const cited = reference?.citation.path ?? "";
-  const { open, verified } = useFileReference(reference, {
+  const insideLink = useContext(InsideMarkdownLinkContext);
+  const { root } = useChatLinkWorkspacePaths();
+  const { open, verified, copyPath } = useFileReference(reference, {
     position,
     openWhileAsleep: looksLikeWorkspaceFilePath(cited) || isVideoFile(cited) || /^[~/]/.test(cited),
   });
 
-  if (open) {
-    const shortLabel = shortFileCitationLabel(text);
-    return (
-      <code
-        role="button"
-        tabIndex={0}
-        data-streamdown="inline-code"
-        className={cn(
-          "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
-          className,
-        )}
-        aria-label={shortLabel ? text : undefined}
-        title={shortLabel ? text : undefined}
-        data-unverified={verified ? undefined : ""}
-        onClick={open}
-        onKeyDown={activateOnKey(open)}
-        {...codeProps}
-      >
-        {shortLabel ?? children}
-      </code>
-    );
-  }
-  return (
+  const shortLabel = open ? shortFileCitationLabel(text) : null;
+  const code = open ? (
+    <code
+      role="button"
+      tabIndex={0}
+      data-streamdown="inline-code"
+      className={cn(
+        "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
+        className,
+      )}
+      aria-label={shortLabel ? text : undefined}
+      title={shortLabel ? text : undefined}
+      data-unverified={verified ? undefined : ""}
+      onClick={open}
+      onKeyDown={activateOnKey(open)}
+      {...codeProps}
+    >
+      {shortLabel ?? children}
+    </code>
+  ) : (
     <code
       className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-ui", className)}
       data-streamdown="inline-code"
@@ -108,6 +102,14 @@ export function InlineCodeFileReference({
     >
       {children}
     </code>
+  );
+  const pathShaped = !insideLink && (open || isOutputFilePath(text));
+  return pathShaped ? (
+    <FilePathContextMenu copyPath={copyPath || absoluteWorkspacePath(text, root) || text}>
+      {code}
+    </FilePathContextMenu>
+  ) : (
+    code
   );
 }
 
@@ -147,9 +149,9 @@ export function ProseFileReference({
   }
   return (
     <>
-      <FileLinkContextMenu
+      <WorkspaceFileLinkContextMenu
         copyPath={resolved.copyPath}
-        targetPath={resolved.path || null}
+        path={resolved.path || null}
         directory={resolved.status === "folder"}
         onOpen={resolved.open}
       >
@@ -165,7 +167,7 @@ export function ProseFileReference({
         >
           {linked}
         </a>
-      </FileLinkContextMenu>
+      </WorkspaceFileLinkContextMenu>
       {tail}
     </>
   );
@@ -219,9 +221,9 @@ export function MarkdownFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FileLinkContextMenu
+        <WorkspaceFileLinkContextMenu
           copyPath={copyPath}
-          targetPath={targetPath}
+          path={targetPath}
           directory={false}
           onOpen={null}
         >
@@ -238,20 +240,20 @@ export function MarkdownFileLink({
           >
             {children}
           </span>
-        </FileLinkContextMenu>
+        </WorkspaceFileLinkContextMenu>
       );
     }
     return (
-      <FileLinkContextMenu
+      <WorkspaceFileLinkContextMenu
         copyPath={copyPath}
-        targetPath={targetPath}
+        path={targetPath}
         directory={resolved.status === "folder"}
         onOpen={null}
       >
         <span className={className} title={title ?? path}>
           {children}
         </span>
-      </FileLinkContextMenu>
+      </WorkspaceFileLinkContextMenu>
     );
   }
 
@@ -262,9 +264,9 @@ export function MarkdownFileLink({
       : null;
 
   const link = (
-    <FileLinkContextMenu
+    <WorkspaceFileLinkContextMenu
       copyPath={copyPath}
-      targetPath={targetPath}
+      path={targetPath}
       directory={resolved.status === "folder"}
       onOpen={resolved.open}
     >
@@ -282,7 +284,7 @@ export function MarkdownFileLink({
       >
         {shortLabel ?? children}
       </a>
-    </FileLinkContextMenu>
+    </WorkspaceFileLinkContextMenu>
   );
   if (!conversationId || resolved.status !== "file" || !isVideoFile(resolved.path)) return link;
   return (
@@ -322,83 +324,4 @@ function citesSamePlace(
 export function useMentionedFile(path: string): (() => void) | null {
   const reference = useMemo(() => parseFileReference(path, "link"), [path]);
   return useFileReference(reference, { openWhileAsleep: true }).open;
-}
-
-function FileLinkContextMenu({
-  copyPath,
-  targetPath,
-  directory,
-  onOpen,
-  children,
-}: {
-  copyPath: string;
-  targetPath: string | null;
-  directory: boolean;
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const hostMounted = useFileActionHostMounted();
-  if (!hostMounted || targetPath === null) {
-    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
-  }
-  return (
-    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
-      {children}
-    </FileCommandsMenu>
-  );
-}
-
-function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
-  const copyPath = () =>
-    void copyText(path).then(
-      () => toast.success("Copied path"),
-      () => toast.error("Couldn't copy the path"),
-    );
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <ContextMenuItem onSelect={copyPath}>
-          <CopyIcon />
-          Copy path
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-function FileCommandsMenu({
-  path,
-  directory,
-  onOpen,
-  children,
-}: {
-  path: string;
-  directory: boolean;
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const target = useFileCommandTarget(path, { directory });
-  if (!target) return children;
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <FileLinkMenuItems target={target} onOpen={onOpen} />
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-function FileLinkMenuItems({
-  target,
-  onOpen,
-}: {
-  target: FileCommandTarget;
-  onOpen: (() => void) | null;
-}) {
-  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
-  return commands.map((command) => (
-    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
-  ));
 }
