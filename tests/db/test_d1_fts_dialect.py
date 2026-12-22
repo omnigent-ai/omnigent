@@ -136,3 +136,17 @@ def test_uuid16_id_reads_back_as_hex_on_d1(d1_engine):
     with d1_engine.begin() as conn:
         conn.execute(ids.insert().values(id=written_id))
         assert conn.execute(sa.select(ids.c.id)).scalar_one() == written_id
+
+
+def test_nullable_uuid16_reads_back_as_none_on_d1(d1_engine):
+    """A NULL id passes through D1's binary decoder and must still read back as None."""
+    refs = sa.Table(
+        "d1_refs",
+        sa.MetaData(),
+        sa.Column("id", Uuid16(), primary_key=True),
+        sa.Column("parent_id", Uuid16(), nullable=True),
+    )
+    refs.create(d1_engine)
+    with d1_engine.begin() as conn:
+        conn.execute(refs.insert().values(id="2f62c1da9ea045dead1fe2460a94614b", parent_id=None))
+        assert conn.execute(sa.select(refs.c.parent_id)).scalar_one() is None
