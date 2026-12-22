@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import NotRequired, TypedDict
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -96,6 +97,7 @@ from omnigent.native.failure_telemetry import (
 from omnigent.native.image_content import (
     CLAUDE_NATIVE_IMAGES_HEADER,
     IMAGE_LABEL_PREFIX,
+    native_images_delivered_at,
     strip_image_labels,
 )
 from omnigent.native.input_completion import armed, observe
@@ -2370,6 +2372,7 @@ def _external_conversation_item_event(item: ClaudeTranscriptItem) -> dict[str, o
             ),
             **({"agent_message_candidate": True} if item.agent_message_candidate else {}),
             **({"native_image_count": item.native_image_count} if item.native_image_count else {}),
+            **({"native_images_only": True} if item.native_images_only else {}),
         },
     }
 
@@ -6249,6 +6252,7 @@ async def _forward_available_items(
                 session_id=session_id,
                 item=mirrored,
                 input_boundaries=dedupe.input_boundaries,
+                bridge_dir=bridge_dir,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6808,13 +6812,39 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
     )
 
 
+# Clients whose server stamps the flag, so it acknowledges an off-flag image-only echo unrecorded.
+_stamping_servers: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
+
+
 def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response) -> None:
     """Take the flag the server stamps on its reply to a mirrored item, so a flip is heard."""
     stamped = response.headers.get(CLAUDE_NATIVE_IMAGES_HEADER)
     if stamped in ("0", "1"):
+        _stamping_servers[client] = True
         from omnigent.runner.journal_tools import record_server_features
 
         record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: stamped == "1"})
+
+
+# The bridge's last native-image delivery each client has taken as an on answer.
+_native_delivery_heard: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+def _heard_native_image_delivery(client: httpx.AsyncClient, bridge_dir: Path | None) -> bool:
+    """
+    Whether the bridge pasted recorded native images since this client last checked.
+
+    The server records native delivery only while its flag is on, so a delivery the
+    client hasn't yet heard of means on, even before a stamped reply says so.
+    """
+    delivered_at = native_images_delivered_at(bridge_dir) if bridge_dir is not None else None
+    if delivered_at is None or delivered_at <= _native_delivery_heard.get(client, 0.0):
+        return False
+    _native_delivery_heard[client] = delivered_at
+    from omnigent.runner.journal_tools import record_server_features
+
+    record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: True})
+    return True
 
 
 def _image_labels(count: int) -> str:
@@ -6877,21 +6907,32 @@ async def _reference_user_images(
     *,
     session_id: str,
     item: ClaudeTranscriptItem,
+    bridge_dir: Path | None = None,
 ) -> ClaudeTranscriptItem | None:
     """
     Mirror a user message's images as session files while the server's flag is on.
 
     Off, the images are dropped and their labels stay in the text, as hosts without
-    this mirroring sent them, and a message of images alone is not mirrored at all
-    (``None``), as before those messages were read.
+    this mirroring sent them. A message of images alone goes as its labels marked
+    ``native_images_only``, which a stamping server records only while its flag is on;
+    without *bridge_dir* (a sub-agent's) or for a server that doesn't stamp, it is not
+    mirrored at all (``None``), as before those messages were read. A native-image
+    delivery the bridge recorded since this client last checked counts as on.
     """
     content = _user_image_content(item)
     if content is None:
         return item
     labelled = _labelled_content(item, content)
-    if not await _server_attaches_claude_images(client):
+    if not await _server_attaches_claude_images(client) and not _heard_native_image_delivery(
+        client, bridge_dir
+    ):
         if all(_is_inline_image(block) for block in content):
-            return None
+            if bridge_dir is None or not _stamping_servers.get(client, False):
+                # A sub-agent's, or one for a server too old to skip it unrecorded.
+                return None
+            # The server, which knows the live flag, records it only if it is on, so an
+            # answer gone stale after a turn-on still matches the queued chat message.
+            return replace(_with_mirrored_content(item, labelled), native_images_only=True)
         return _with_mirrored_content(item, labelled)
     referenced = await reference_inline_images(
         client,
@@ -6911,6 +6952,7 @@ async def _post_external_conversation_item(
     session_id: str,
     item: ClaudeTranscriptItem,
     input_boundaries: ClaudeInputBoundaries | None = None,
+    bridge_dir: Path | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6924,7 +6966,9 @@ async def _post_external_conversation_item(
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
-    referenced = await _reference_user_images(client, session_id=session_id, item=item)
+    referenced = await _reference_user_images(
+        client, session_id=session_id, item=item, bridge_dir=bridge_dir
+    )
     if referenced is None:
         return
     item = referenced

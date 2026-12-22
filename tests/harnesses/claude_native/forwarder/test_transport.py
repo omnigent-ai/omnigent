@@ -18,7 +18,10 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
     record_hook_event,
 )
-from omnigent.native.image_content import CLAUDE_NATIVE_IMAGES_HEADER
+from omnigent.native.image_content import (
+    CLAUDE_NATIVE_IMAGES_HEADER,
+    record_native_images_delivered,
+)
 from omnigent.runner import journal_tools
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
@@ -271,6 +274,73 @@ async def test_a_reply_stamped_off_stops_the_mirror_at_the_next_image_without_a_
     assert delivered[-1]["data"]["item_data"]["content"] == [
         {"type": "input_text", "text": "[Image #1] describe"}
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server", ["stamping", "older"])
+async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: Path) -> None:
+    """
+    Under a cached off answer, an image alone goes as its labels to a server that stamps
+    the flag, which records it only if the flag is on, so a turn-on the cache hasn't
+    heard of still matches its queued message. An older server is sent nothing. A
+    native-image paste the bridge recorded since means on, with no read: Polly's
+    off-then-on case on one client, with no reconnect.
+    """
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    text = ClaudeTranscriptItem(
+        source_id="text",
+        item_type="message",
+        response_id="turn",
+        data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    )
+
+    def image_alone(source_id: str) -> ClaudeTranscriptItem:
+        return ClaudeTranscriptItem(
+            source_id=source_id,
+            item_type="message",
+            response_id="turn",
+            data={"role": "user", "content": [image]},
+        )
+
+    requests: list[tuple[str, str]] = []
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(False)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        headers = {CLAUDE_NATIVE_IMAGES_HEADER: "0"} if server == "stamping" else {}
+        return httpx.Response(202, headers=headers)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        post = forwarder._post_external_conversation_item
+        await post(client, session_id="parent", item=text, bridge_dir=tmp_path)
+        requests.clear()
+        await post(client, session_id="parent", item=image_alone("first"), bridge_dir=tmp_path)
+        events = "/v1/sessions/parent/events"
+        if server == "stamping":
+            assert requests == [("GET", "/v1/info"), ("POST", events)]
+            assert delivered[-1]["data"]["native_images_only"] is True
+            assert delivered[-1]["data"]["item_data"]["content"] == [
+                {"type": "input_text", "text": "[Image #1]"}
+            ]
+        else:
+            assert requests == [("GET", "/v1/info")]
+        # A chat image the server recorded for native delivery is pasted: the flag is on.
+        record_native_images_delivered(tmp_path)
+        requests.clear()
+        await post(client, session_id="parent", item=image_alone("second"), bridge_dir=tmp_path)
+
+    assert ("GET", "/v1/info") not in requests
+    assert delivered[-1]["data"]["item_data"]["content"] == [
+        {"type": "input_image", "file_id": "stored-image", "filename": "image.png"}
+    ]
+    assert "native_images_only" not in delivered[-1]["data"]
 
 
 def _two_image_item() -> ClaudeTranscriptItem:

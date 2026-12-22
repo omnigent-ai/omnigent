@@ -1,10 +1,12 @@
 """Image values shared by native harnesses, transcript forwarders and session routes."""
 
+import contextlib
 import hashlib
 import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from omnigent.util.json_types import JsonObject
@@ -23,6 +25,26 @@ class NativeUserInput:
 
     def __bool__(self) -> bool:
         return bool(self.text or self.image_paths)
+
+
+# Touched in a Claude bridge directory whenever images recorded for native delivery are
+# pasted, which the server records only while ``claude_native_images`` is on.
+_NATIVE_IMAGES_DELIVERED = "native_images_delivered"
+
+
+def record_native_images_delivered(bridge_dir: Path) -> None:
+    """Note that images recorded for native delivery were just pasted into Claude Code."""
+    # Only a hint to the transcript forwarder; its next stamped reply also says on.
+    with contextlib.suppress(OSError):
+        (bridge_dir / _NATIVE_IMAGES_DELIVERED).touch()
+
+
+def native_images_delivered_at(bridge_dir: Path) -> float | None:
+    """When images recorded for native delivery were last pasted, or ``None``."""
+    try:
+        return (bridge_dir / _NATIVE_IMAGES_DELIVERED).stat().st_mtime
+    except OSError:
+        return None
 
 
 def image_file_id(session_id: str, content: bytes) -> str:

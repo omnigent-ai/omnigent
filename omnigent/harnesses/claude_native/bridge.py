@@ -107,6 +107,7 @@ from omnigent.native.image_content import (
     IMAGE_LABEL_PREFIX,
     NativeUserInput,
     input_image_from_base64,
+    record_native_images_delivered,
     strip_leading_image_labels,
 )
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
@@ -1084,6 +1085,8 @@ class ClaudeTranscriptItem:
     :param native_image_count: Images Claude Code attached to a user message, counted
         before the mirror stored or left them out; the server matches the echo to its
         queued message by it.
+    :param native_images_only: A message of images alone mirrored as their labels; a
+        server with ``claude_native_images`` off acknowledges it without recording it.
     """
 
     source_id: str
@@ -1096,6 +1099,7 @@ class ClaudeTranscriptItem:
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
     native_image_count: int = 0
+    native_images_only: bool = False
 
     transcript_path: str | None = field(default=None, compare=False)
     transcript_offset: int | None = field(default=None, compare=False)
@@ -5887,7 +5891,10 @@ def _paste_and_submit(
             terminal_paste.paste_image_paths(socket_path, tmux_target, image_paths)
         except ValueError as exc:
             raise ClaudeMessageNotAccepted(str(exc)) from exc
-        return _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
+        pane = _wait_for_image_draft(socket_path, tmux_target, len(image_paths))
+        # Only recorded native images are pasted, so the forwarder hears the flag is on.
+        record_native_images_delivered(bridge_dir)
+        return pane
 
     def paste_and_wait() -> tuple[bool, str, int, int, float]:
         if image_paths:

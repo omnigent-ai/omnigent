@@ -1582,6 +1582,13 @@ def register_events_routes(
             flags = getattr(request.app.state, "feature_flags", None)
             images_on = flags is not None and flags.enabled(Feature.CLAUDE_NATIVE_IMAGES)
             response.headers[CLAUDE_NATIVE_IMAGES_HEADER] = "1" if images_on else "0"
+            if (
+                not images_on
+                and not isinstance(body, list)
+                and body.data.get("native_images_only") is True
+            ):
+                # Off, a message of images alone is not recorded, as before hosts read them.
+                return {"queued": False}
         with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 # A sub-agent transcript arrives as one array of up to 100 items with a
