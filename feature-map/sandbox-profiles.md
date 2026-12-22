@@ -90,8 +90,8 @@ integration evidence separately; the browser test does not exercise them.
 - In the home composer's [project mode](composer.md#how-to-get-to-it-user-pov) the
   picker shows the provider's default and can't change, ahead of any remembered pick,
   because the project's sandboxes use the default. A provider with no default, or a
-  default it no longer lists, is refused before anything is created, and the picker
-  reads **No default profile**.
+  default it no longer lists, is refused before anything is created. If it lists
+  profiles, the picker reads **No default profile**; if none, **No profiles available**.
 - Discovery is scoped to the selected provider so unrelated outages do not block
   ordinary launches. Listing is advisory; the server reauthorizes selection.
 - A stale or revoked choice requires explicit reselection. Saved sessions cannot

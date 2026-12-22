@@ -15533,9 +15533,7 @@ describe("starter card project mode", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
 
     const error = await screen.findByTestId("home-project-error");
-    expect(error).toHaveTextContent(
-      "The project couldn’t be created. Try again. Your prompt is kept.",
-    );
+    expect(error).toHaveTextContent("The project couldn’t be created. Try again.");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
     fireEvent.click(screen.getByTestId("home-project-retry"));
     await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
@@ -15605,9 +15603,9 @@ describe("starter card project mode", () => {
     });
     expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Creating project…");
     await act(async () => finish({ project: CREATED, factory: false }));
-    expect(screen.getByTestId("home-project-error")).toHaveTextContent(
-      "The project was created, but Factory is off, so no Lead was started. Try again appears once Factory is back on for you. Your prompt is kept.",
-    );
+    const factoryOff =
+      "The project was created, but Factory was off so no lead session was started.";
+    expect(screen.getByTestId("home-project-error").textContent).toBe(factoryOff);
     // No Factory work while it's off: no retry, and the saved settings stay locked.
     expect(screen.queryByTestId("home-project-retry")).toBeNull();
     expect(screen.getByTestId("home-project-close")).toBeDisabled();
@@ -15623,7 +15621,9 @@ describe("starter card project mode", () => {
 
     // Back on, Try again only sets up Factory for the saved project, then briefs its Lead.
     rerenderWith(FACTORY_IDEAS_INFO);
-    fireEvent.click(await screen.findByTestId("home-project-retry"));
+    const retry = await screen.findByTestId("home-project-retry");
+    expect(screen.getByTestId("home-project-error")).toHaveTextContent(factoryOff);
+    fireEvent.click(retry);
     await waitFor(() =>
       expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
         leadSessionId: "lead_1",

@@ -785,8 +785,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   disabled Create. In a sandbox, the profile picker shows and keeps the
   provider's default profile, which the project's sandboxes use; a provider
   without a default, or whose default it no longer lists, is refused the same
-  way, and the picker reads **No default profile**. File tags work only when the
-  project uses the current folder. Create makes the folder and project, then
+  way; if it lists profiles, the picker reads **No default profile**. File tags
+  work only when the project uses the current folder. Create makes the folder
+  and project, then
   opens its Lead with the prompt and tags. A failed create keeps the prompt and
   offers **Try again**; once the project is saved, its settings, card and ✕ stay
   locked until the retry. If Factory turns off for you mid-create, the saved
