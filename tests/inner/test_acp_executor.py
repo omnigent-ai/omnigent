@@ -23,6 +23,7 @@ import os
 import shlex
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -1805,6 +1806,16 @@ def _omnigent_call(tool: str) -> dict[str, object]:
     return {"name": f"mcp_omnigent_{tool}", "title": f"MCP Tool {tool}", "kind": "execute"}
 
 
+def _routed_omnigent_call(tool: str) -> dict[str, object]:
+    """agy's generic MCP tool routed to the Omnigent relay's ``tool``, as agy 1.6.2 sends it."""
+    return {
+        "name": "call_mcp_tool",
+        "title": f"MCP Tool {tool}",
+        "kind": "execute",
+        "rawInput": {"Arguments": {}, "ServerName": "omnigent", "ToolName": tool},
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
 @pytest.mark.parametrize(
@@ -1812,8 +1823,9 @@ def _omnigent_call(tool: str) -> dict[str, object]:
     [
         _omnigent_call("list_comments"),
         _omnigent_call("sys_journal_write_status"),
+        _routed_omnigent_call("list_comments"),
     ],
-    ids=["read-tool", "journal-write"],
+    ids=["read-tool", "journal-write", "routed-read-tool"],
 )
 async def test_omnigent_read_tools_are_answered_without_a_card(
     mode: str, tool_call: dict[str, object]
@@ -1828,14 +1840,17 @@ async def test_omnigent_read_tools_are_answered_without_a_card(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
 @pytest.mark.parametrize("tool", ["sys_terminal_send", "sys_session_create"])
-async def test_omnigent_tools_that_act_still_ask(mode: str, tool: str) -> None:
+@pytest.mark.parametrize("call", [_omnigent_call, _routed_omnigent_call], ids=["named", "routed"])
+async def test_omnigent_tools_that_act_still_ask(
+    mode: str, tool: str, call: Callable[[str], dict[str, object]]
+) -> None:
     """An Omnigent tool that acts keeps its card outside bypassPermissions, as in claude-sdk.
 
     **What breaks if this fails**: agy types into a terminal or starts a session unasked.
     """
     ex = _bridged_stance_executor(mode)
     ex._elicitation_handler = AsyncMock(return_value=False)
-    assert await ex._decide_permission({"toolCall": _omnigent_call(tool)}) == (False, None)
+    assert await ex._decide_permission({"toolCall": call(tool)}) == (False, None)
     ex._elicitation_handler.assert_awaited_once()
 
 
@@ -1886,16 +1901,8 @@ async def test_a_servers_alias_that_reads_like_the_relays_is_not_omnigents() -> 
         ),
         ({"name": "list_comments", "kind": "execute"}, "refused"),
         ({"title": "mcp_omnigent_list_comments", "kind": "execute"}, "refused"),
-        (
-            {
-                "name": "call_mcp_tool",
-                "kind": "execute",
-                "rawInput": {"ServerName": "omnigent", "ToolName": "list_comments"},
-            },
-            "refused",
-        ),
     ],
-    ids=["routing-arguments", "raw-tool", "bare-name", "title-only", "generic-mcp-tool"],
+    ids=["routing-arguments", "raw-tool", "bare-name", "title-only"],
 )
 async def test_a_command_that_names_an_omnigent_tool_is_not_answered(
     tool_call: dict[str, object], outcome: str

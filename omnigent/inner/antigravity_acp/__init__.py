@@ -130,6 +130,8 @@ ANTIGRAVITY_PERMISSION_STANCE = AcpPermissionStance(
     auto_edit_modes=frozenset({"acceptEdits"}),
 )
 
+# agy's generic MCP tool, whose input names the server and tool it routes to.
+_GENERIC_MCP_TOOL = "call_mcp_tool"
 # agy's argument keys for a command and for a file or directory target, renamed onto the
 # keys the generic identity reads.
 _AGY_ARGUMENT_KEYS = {
@@ -142,16 +144,41 @@ _AGY_ARGUMENT_KEYS = {
 }
 
 
+def _routed_mcp_call(
+    adapted: dict[str, object], raw: object
+) -> tuple[dict[str, object], str | None]:
+    """agy's generic ``call_mcp_tool``, named ``mcp_<server>_<tool>`` with the tool's own input.
+
+    agy routes the call by ``ServerName`` and ``ToolName`` and passes ``Arguments`` to the
+    tool, so the call resolves exactly like agy's own ``mcp_<server>_<tool>`` name. A routing
+    it can't read gets an empty kind, which the identity refuses.
+    """
+    if raw is None:
+        # A request that repeats only the name is judged by the call that announced it.
+        return adapted, None
+    server = raw.get("ServerName") if isinstance(raw, dict) else None
+    tool = raw.get("ToolName") if isinstance(raw, dict) else None
+    arguments = raw.get("Arguments", {}) if isinstance(raw, dict) else None
+    if not (isinstance(server, str) and server and isinstance(tool, str) and tool) or not (
+        isinstance(arguments, dict)
+    ):
+        return {**adapted, "kind": ""}, None
+    return {**adapted, "rawInput": dict(arguments)}, f"mcp_{server}_{tool}"
+
+
 def antigravity_tool_call(tool_call: Mapping[str, object]) -> tuple[dict[str, object], str | None]:
     """Put an agy tool call on the generic identity's keys, with agy's MCP tool name.
 
     The identity still comes from ACP's kind. Two keys for one target leave it unreadable,
     so the call fails closed. A search is a read of the path it names.
-    agy's own ``name`` is offered as the machine name only for an MCP call, where it
-    names the server and tool (``mcp_<server>_<tool>``) or the generic ``call_mcp_tool``.
+    agy's own ``name`` is offered as the machine name only for an MCP call: its
+    ``mcp_<server>_<tool>`` name, or the server and tool its ``call_mcp_tool`` routes to.
     """
     adapted = dict(tool_call)
     raw = tool_call.get("rawInput")
+    name = tool_call.get("name")
+    if name == _GENERIC_MCP_TOOL:
+        return _routed_mcp_call(adapted, raw)
     if isinstance(raw, dict):
         args = dict(raw)
         for agy_key, key in _AGY_ARGUMENT_KEYS.items():
@@ -162,8 +189,7 @@ def antigravity_tool_call(tool_call: Mapping[str, object]) -> tuple[dict[str, ob
         adapted["rawInput"] = args
     if adapted.get("kind") == "search":
         adapted["kind"] = "read"
-    name = tool_call.get("name")
-    mcp_name = isinstance(name, str) and (name == "call_mcp_tool" or name.startswith("mcp_"))
+    mcp_name = isinstance(name, str) and name.startswith("mcp_")
     return adapted, name if mcp_name else None
 
 
