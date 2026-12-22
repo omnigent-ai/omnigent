@@ -1,4 +1,4 @@
-// Guards Factory component flows, including reported share levels, through real hooks and HTTP adapters.
+// Guards Factory flows, including bounded sharing, named access rows and reported levels, through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -593,7 +593,7 @@ function BoardView() {
 }
 
 /** Opens the share dialog as the project menu's Share does, for its own journeys. */
-function ShareOpener() {
+function ShareOpener({ owner = true }: { owner?: boolean }) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -604,7 +604,7 @@ function ShareOpener() {
         <FactoryShareDialog
           projectId={PROJECT_ID}
           projectName="Payments"
-          owner
+          owner={owner}
           onClose={() => setOpen(false)}
         />
       )}
@@ -2500,52 +2500,91 @@ it("keeps ticket search through permission changes and a phone header remount", 
   expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
 });
 
-it.each<{ levels?: FactoryShareLevel[] }>([
+it.each<{ levels?: FactoryShareLevel[]; owner?: boolean }>([
   {},
   { levels: ["viewer"] },
   { levels: ["viewer", "editor"] },
   { levels: ["viewer", "editor", "manager"] },
   { levels: [] },
-])("offers reported share levels while preserving stored access ($levels)", async ({ levels }) => {
-  const server = serve();
-  server.grantableLevels = levels;
-  server.shares = [{ user_id: PERSON, level: "editor", factory_enabled: true }];
-  await resolveIdentity();
-  mount(<ShareOpener />);
-  fireEvent.click(screen.getByRole("button", { name: "Share" }));
-  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
-  await within(dialog).findByText(PERSON);
-  expect(within(dialog).getByLabelText(`Level for ${PERSON}`)).toHaveTextContent("Editor");
-  const selector = within(dialog).getByRole("combobox", { name: "Level for the new share" });
-  if (levels?.length === 0) {
-    expect(selector).toBeDisabled();
-    expect(within(dialog).getByRole("button", { name: "Share" })).toBeDisabled();
-    expect(within(dialog).getByRole("status")).toHaveTextContent(
-      "Sharing is turned off on this server.",
-    );
-  } else {
-    fireEvent.click(selector);
+  { levels: ["viewer", "editor", "manager"], owner: false },
+])(
+  "offers reported share levels while preserving stored access ($levels, $owner)",
+  async ({ levels, owner }) => {
+    const server = serve();
+    server.grantableLevels = levels;
+    const otherShares: FactoryShare[] = Array.from({ length: 16 }, (_, index) => ({
+      user_id: `person-${index}@example.test`,
+      level: "viewer",
+      factory_enabled: true,
+    }));
+    server.shares = [{ user_id: PERSON, level: "editor", factory_enabled: true }, ...otherShares];
+    await resolveIdentity();
+    mount(<ShareOpener owner={owner} />);
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+    await within(dialog).findByText(PERSON);
+    expect(dialog).toHaveClass("flex", "flex-col", "max-h-[min(85dvh,40rem)]");
+    expect(dialog).not.toHaveClass("grid");
+    expect(dialog).not.toHaveClass("overflow-hidden");
+    expect(dialog).not.toHaveClass("overflow-y-auto");
+    const people = within(dialog).getByRole("list", { name: "People with access" });
+    const scroller = people.parentElement!;
+    expect(scroller.parentElement).toBe(dialog);
+    expect(scroller).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+    expect(dialog.querySelectorAll(".overflow-y-auto")).toHaveLength(1);
+    expect(within(people).getAllByRole("listitem")).toHaveLength(17);
+    expect(within(dialog).queryByText(/^(The project owner|You|Owner)$/)).toBeNull();
     expect(
-      screen.getAllByRole("option").map((option) => option.textContent?.toLowerCase()),
-    ).toEqual(levels ?? ["viewer", "editor", "manager"]);
-    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
-  }
-  if (levels?.length === 1) {
-    expect(
-      within(dialog).getByText("Only read-only sharing is available for this project."),
-    ).toBeVisible();
-    // A stored Editor share can still be lowered in place to an allowed level.
-    fireEvent.click(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }));
-    expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
-    await waitFor(() =>
-      expect(server.shares).toEqual([{ user_id: PERSON, level: "viewer", factory_enabled: true }]),
-    );
-  }
-  fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
-  await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
-  expect(server.shares).toEqual([]);
-});
+      within(dialog).getByRole("heading", { name: "Share Payments" }).parentElement,
+    ).toHaveClass("shrink-0");
+    const userField = within(dialog).getByRole("combobox", { name: "User ID" });
+    const form = userField.closest("form")!;
+    expect(form.parentElement).toBe(dialog);
+    expect(form).toHaveClass("shrink-0", "flex-wrap");
+    expect(userField.parentElement!.parentElement).toHaveClass("basis-full", "sm:basis-0");
+    if (levels?.length !== 0) {
+      fireEvent.change(userField, { target: { value: "reader" } });
+      const suggestions = await within(dialog).findByRole("listbox");
+      expect(form).toContainElement(suggestions);
+      expect(scroller).not.toContainElement(suggestions);
+      fireEvent.keyDown(userField, { key: "Escape" });
+      fireEvent.change(userField, { target: { value: "" } });
+    }
+    expect(within(dialog).getByLabelText(`Level for ${PERSON}`)).toHaveTextContent("Editor");
+    const selector = within(dialog).getByRole("combobox", { name: "Level for the new share" });
+    if (levels?.length === 0) {
+      expect(selector).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Share" })).toBeDisabled();
+      expect(within(dialog).getByRole("status")).toHaveTextContent(
+        "Sharing is turned off on this server.",
+      );
+    } else {
+      fireEvent.click(selector);
+      expect(
+        screen.getAllByRole("option").map((option) => option.textContent?.toLowerCase()),
+      ).toEqual(levels ?? ["viewer", "editor", "manager"]);
+      fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+    }
+    if (levels?.length === 1) {
+      expect(
+        within(dialog).getByText("Only read-only sharing is available for this project."),
+      ).toBeVisible();
+      // A stored Editor share can still be lowered in place to an allowed level.
+      fireEvent.click(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }));
+      expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+      await waitFor(() =>
+        expect(server.shares.find((share) => share.user_id === PERSON)?.level).toBe("viewer"),
+      );
+    }
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
+    await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+    expect(server.shares).toEqual(otherShares);
+  },
+);
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {
