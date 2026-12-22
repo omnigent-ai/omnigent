@@ -25,7 +25,12 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseQueryResult,
+  useQuery,
+} from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
@@ -1429,17 +1434,39 @@ describe("FileViewer — a selection to comment on, made in the Changes review",
     anchor_content: "hello",
     text: "old\nhello\n",
   });
-  const setContent = (content: string, { isFetching = false } = {}) =>
+  const setContent = (content: string) =>
     vi.mocked(useFileContent).mockReturnValue({
       data: { content, path: "file1.py" },
-      isFetching,
+      isFetching: false,
+      dataUpdatedAt: 0,
     } as ReturnType<typeof useFileContent>);
+  // The real query, over a fresh copy cached before the selection (as a prefetch leaves it) and
+  // then these reads, where null is a read that fails.
+  const serveFile = (cached: string, reads: (string | null)[]) => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryKey = ["file-content", "conv_1", "file1.py"];
+    const file = (content: string) => ({ content, path: "file1.py" });
+    queryClient.setQueryData(queryKey, file(cached), { updatedAt: Date.now() - 1_000 });
+    const read = vi.fn();
+    for (const next of reads) {
+      read.mockImplementationOnce(async () => {
+        if (next === null) throw new Error("offline");
+        return file(next);
+      });
+    }
+    vi.mocked(useFileContent).mockImplementation(
+      () =>
+        useQuery({ queryKey, queryFn: read, staleTime: 5_000 }) as unknown as ReturnType<
+          typeof useFileContent
+        >,
+    );
+    return { queryClient, queryKey, read };
+  };
   beforeEach(() => useCommentsMock.mockReturnValue(makeCommentsQuery([])));
   afterEach(() => setContent(""));
 
   it("opens a new comment on the selected text, in the file's source rather than its diff", async () => {
-    // The file changed since the selection, so its offsets are found again in the loaded text.
-    setContent("newer\nhello\n");
+    setContent("old\nhello\n");
     writeFileViewPreferences({ ...DEFAULT_FILE_VIEW_PREFERENCES, diffActive: true });
 
     const position = { line: 2 };
@@ -1448,7 +1475,7 @@ describe("FileViewer — a selection to comment on, made in the Changes review",
 
     const panel = screen.getByTestId("comments-panel");
     expect(panel).toHaveAttribute("data-active-comment-id", "");
-    expect(panel).toHaveAttribute("data-active-start", "6");
+    expect(panel).toHaveAttribute("data-active-start", "4");
     expect(panel).toHaveAttribute("data-active-anchor", "hello");
     expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
     expect(screen.queryByTestId("diff-viewer")).toBeNull();
@@ -1456,15 +1483,52 @@ describe("FileViewer — a selection to comment on, made in the Changes review",
     expect(isFilePositionPending(position)).toBe(true);
   });
 
-  it("starts no comment when the selected text is no longer in the file", async () => {
-    setContent("old\ngoodbye\n");
+  it("rereads a cached copy that differs, and finds the selected text again in the new read", async () => {
+    const { queryClient, read } = serveFile("old\nhello\n...", ["newer\nhello\n"]);
 
-    renderViewer({ open: true, commentSelection: newRequest() });
-    await act(async () => {});
+    renderViewer({ open: true, commentSelection: newRequest(), queryClient });
 
+    await waitFor(() =>
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "6"),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("says the text changed only once a reread no longer has it", async () => {
+    const { queryClient, read } = serveFile("old\ngoodbye\n", ["old\ngoodbye\n"]);
+
+    renderViewer({ open: true, commentSelection: newRequest(), queryClient });
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "The selected text has changed. Select it again to comment.",
+      ),
+    );
+    expect(read).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("comments-panel")).toBeNull();
-    expect(toast.error).toHaveBeenCalledWith(
-      "The selected text has changed. Select it again to comment.",
+  });
+
+  it("keeps the selection through a failed reread of a copy that differs", async () => {
+    const { queryClient, queryKey, read } = serveFile("old\ngoodbye\n", [null, "old\nhello\n"]);
+    renderViewer({ open: true, commentSelection: newRequest(), queryClient });
+    await waitFor(() => expect(queryClient.getQueryState(queryKey)?.status).toBe("error"));
+    // The query tells its observers on a timer, so let the failed read render.
+    await act(
+      () =>
+        new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        }),
+    );
+
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    // A later poll reads the file.
+    await act(() => queryClient.refetchQueries({ queryKey }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "4"),
     );
   });
 
@@ -1480,22 +1544,6 @@ describe("FileViewer — a selection to comment on, made in the Changes review",
     await act(async () => {});
 
     expect(screen.queryByTestId("comments-panel")).toBeNull();
-  });
-
-  it("waits for a refetch before using a cached copy that differs from the selected text", async () => {
-    setContent("old\ngoodbye\n", { isFetching: true });
-    const request = newRequest();
-    const { rerender } = renderViewer({ open: true, commentSelection: request });
-    await act(async () => {});
-
-    expect(screen.queryByTestId("comments-panel")).toBeNull();
-    expect(toast.error).not.toHaveBeenCalled();
-
-    setContent("old\nhello\n");
-    rerender(viewerTree({ open: true, commentSelection: request }));
-    await act(async () => {});
-
-    expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-start", "4");
   });
 });
 

@@ -1444,13 +1444,22 @@ function FileViewerBody({
     projectPaging?.pageCount,
   ]);
 
-  // A handed-off selection starts its comment once, in the file's current text: a cached copy
-  // that differs waits for its refetch. It bypasses handleSetActiveSelection, which would stop
-  // the cited lines scrolling into view.
-  const fileFetching = fileQuery.isFetching;
+  // A handed-off selection starts its comment once, in the file's current text. A cached copy
+  // that differs is reread first; only a read that succeeds after that shows the text moved.
+  // It bypasses handleSetActiveSelection, which would stop the cited lines scrolling into view.
+  const { isFetching: fileFetching, dataUpdatedAt: fileReadAt, refetch: refetchFile } = fileQuery;
+  const selectionReread = useRef<{ request: CommentSelectionRequest; readAt: number } | null>(null);
   useEffect(() => {
     if (!commentSelection || commentSelection.path !== path || fileQuery.data === undefined) return;
-    if (fileContent !== commentSelection.text && fileFetching) return;
+    if (fileContent !== commentSelection.text) {
+      const reread = selectionReread.current;
+      if (reread?.request !== commentSelection) {
+        selectionReread.current = { request: commentSelection, readAt: fileReadAt };
+        void refetchFile();
+        return;
+      }
+      if (fileFetching || fileReadAt === reread.readAt) return;
+    }
     if (!takeCommentSelection(commentSelection)) return;
     const outcome = resolveCommentSelection(commentSelection, fileContent);
     if (outcome.kind === "moved") {
@@ -1460,7 +1469,7 @@ function FileViewerBody({
     commentsInitializedRef.current = true;
     setCommentsOpen(true);
     setActiveSelection(outcome.selection);
-  }, [commentSelection, path, fileQuery.data, fileContent, fileFetching]);
+  }, [commentSelection, path, fileQuery.data, fileContent, fileFetching, fileReadAt, refetchFile]);
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);

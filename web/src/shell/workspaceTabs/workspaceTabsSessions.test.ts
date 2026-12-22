@@ -168,18 +168,20 @@ describe("openWorkspaceFileComment", () => {
     text: "first\nsecond\n",
   });
 
-  it("asks a dirty tab already on the selected lines first; Keep editing hands it nothing", async () => {
+  it("asks a dirty tab already on the selected lines first; Keep editing leaves its request be", async () => {
     const session = workspaceTabsSession("s1");
     const tab = fileTab("a.md");
-    await openWorkspaceFile("s1", "a.md", { line: 2 }, "user");
+    await openWorkspaceFileComment("s1", lineTwoRequest());
+    const earlier = session.fileRequest(tab.id);
     const guard = vi.fn().mockResolvedValue("cancel");
     session.registerLeaveGuard(tab.id, guard);
 
-    const result = await openWorkspaceFileComment("s1", lineTwoRequest());
+    const result = await openWorkspaceFileComment("s1", { ...lineTwoRequest(), id: "r3" });
 
     expect(result).toEqual({ ok: false, cancelled: true });
     expect(guard).toHaveBeenCalledTimes(1);
-    expect(session.fileRequest(tab.id)?.commentSelection).toBeUndefined();
+    expect(earlier?.commentSelection?.id).toBe("r2");
+    expect(session.fileRequest(tab.id)).toBe(earlier);
   });
 
   it("hands a dirty tab on the selected lines the selection once its edits are discarded", async () => {
