@@ -33,6 +33,7 @@ from omnigent.entities.conversation import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import Feature, factory_may_be_enabled, resolve_feature_flags
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -300,6 +301,8 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    # Automation can record a sender without being a person's input.
+    user_authored: bool = False
 
     async def is_disconnected(self) -> bool:
         return False
@@ -645,6 +648,7 @@ async def deliver_turn_result(
             headers=Headers(),
             first=False,
             automatic=automatic,
+            user_authored=False,
             # A held turn isn't delivered yet, so its caller's claim stays retryable.
             delivery_claim=(
                 replace(delivery_claim, complete=False)
@@ -805,6 +809,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        user_authored: bool = False,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
@@ -851,6 +856,13 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    user_authored=user_authored
+                    and not (
+                        factory_delivery
+                        or headers.get(ORCHESTRATION_SOURCE_HEADER)
+                        or headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+                        or event.workflow_run_id is not None
+                    ),
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
@@ -1720,6 +1732,13 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                user_authored=bool(
+                    options
+                    and options.user_authored
+                    and not (
+                        options.factory_delivery or options.automatic or options.scheduled_run
+                    )
+                ),
             )
             event = SessionEventInput(
                 type=item.type,
@@ -1990,6 +2009,7 @@ class ManagedStartupInputs:
                         user_id=user_id,
                         headers=Headers(),
                         first=False,
+                        user_authored=False,
                         delivery_claim=DeliveryClaim(
                             session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
                         ),

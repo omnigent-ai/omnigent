@@ -68,6 +68,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,
@@ -79,6 +80,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
@@ -87,6 +89,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "reduced_ui_polling": True,
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
+        "pull_request_metadata_sdk": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
@@ -682,6 +685,7 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
+        Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:

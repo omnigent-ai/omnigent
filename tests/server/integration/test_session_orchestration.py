@@ -687,7 +687,7 @@ async def test_native_factory_actor_io(
             factory=app.state.factory,
         )
     expected = (
-        (1, 2, 1)
+        (1, 1, 1)
         if scope == "active"
         else ((1, 0, 0) if scope in ("project-off", "owner-off") else (0, 0, 0))
     )

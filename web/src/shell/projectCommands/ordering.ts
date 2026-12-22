@@ -153,17 +153,20 @@ export interface ProjectExpansionCommand {
  */
 export function projectExpansionCommands({
   projectNames,
+  expandableProjectNames = projectNames,
   expandedProjects,
   sectionCollapsed,
 }: {
   projectNames: readonly string[];
+  /** The folders Expand all opens; defaults to every listed folder. */
+  expandableProjectNames?: readonly string[];
   expandedProjects: readonly string[];
   sectionCollapsed: boolean;
 }): ProjectExpansionCommand[] {
   if (sectionCollapsed || projectNames.length === 0) return [];
   const expanded = projectNames.filter((name) => expandedProjects.includes(name)).length;
   const commands: ProjectExpansionCommand[] = [];
-  if (expanded < projectNames.length) {
+  if (expandableProjectNames.some((name) => !expandedProjects.includes(name))) {
     commands.push({ id: "expand-all", menuLabel: "Expand all", label: "Expand All Projects" });
   }
   if (expanded > 0) {

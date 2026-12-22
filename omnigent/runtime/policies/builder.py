@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any, TypeVar
 
@@ -122,6 +122,14 @@ _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     ),
 )
 
+_CHECK_SCHEDULED_TASK_UPDATES_SPEC = replace(
+    _CHECK_SCHEDULED_TASK_CHANGE_SPEC, config={"allow_routine_changes": "true"}
+)
+
+_CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC = replace(
+    _CHECK_SCHEDULED_TASK_CHANGE_SPEC, config={"require_sdk_preapproval": "true"}
+)
+
 # Native Claude Code and Codex run a valid reminder without the review, like their timers.
 _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
@@ -156,9 +164,14 @@ def _required_approval_specs(
     :param harness: The harness the session runs, e.g. ``"claude-native"``.
     :returns: The guard specs, in evaluation order.
     """
-    from omnigent.server.scheduled.harness_settings import session_skips_scheduled_task_review
+    from omnigent.server.scheduled.harness_settings import scheduled_task_review
 
-    if conversation is not None and session_skips_scheduled_task_review(conversation, harness):
+    review = scheduled_task_review(conversation, harness) if conversation is not None else "ask"
+    if review == "check_sdk_mode":
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC)
+    if review == "check_updates":
+        return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_UPDATES_SPEC)
+    if review == "check":
         return (_ASK_ON_ADD_POLICY_SPEC, _CHECK_SCHEDULED_TASK_CHANGE_SPEC)
     if canonicalize_harness(harness) in _UNREVIEWED_REMINDER_HARNESSES:
         return (_ASK_ON_ADD_POLICY_SPEC, _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC)

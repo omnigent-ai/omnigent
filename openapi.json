@@ -1538,6 +1538,11 @@
       "ChromeBrowserCopySignInsRequest": {
         "description": "Optional body for copying sign-ins.",
         "properties": {
+          "all_sites": {
+            "default": false,
+            "title": "All Sites",
+            "type": "boolean"
+          },
           "domains": {
             "anyOf": [
               {
@@ -5552,6 +5557,45 @@
           "transport"
         ],
         "title": "MCPServerSummary",
+        "type": "object"
+      },
+      "MainSessionChoice": {
+        "additionalProperties": false,
+        "description": "Body naming the caller's new Main session.",
+        "properties": {
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "MainSessionChoice",
+        "type": "object"
+      },
+      "MainSessionState": {
+        "description": "The caller's Main session.",
+        "properties": {
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's Main session, or `None` when they have none: never created, archived, or deleted.",
+            "title": "Session Id"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "MainSessionState",
         "type": "object"
       },
       "ManagedMemorySettings": {
@@ -11876,7 +11920,7 @@
               }
             ],
             "default": null,
-            "description": "Optional active response id for terminal-backed integrations, e.g. `\"codex_turn_abc123\"`.",
+            "description": "Id of the turn the Stop targeted, when the server knew it, e.g. `\"resp_abc123\"` or `\"codex_turn_abc123\"`. Clients ignore the event for display when it names a different active turn.",
             "title": "Response Id"
           }
         },
@@ -16382,6 +16426,18 @@
             "description": "Fixed resource type, always `\"side_chat\"`.",
             "title": "Object",
             "type": "string"
+          },
+          "source_response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The parent response the side chat was forked from, e.g. `\"resp_abc123\"`; the parent's transcript links the side chat under it. `None` when the side chat was not started from a response.",
+            "title": "Source Response Id"
           },
           "title": {
             "anyOf": [
@@ -22068,6 +22124,66 @@
         "summary": "Info",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/main-session": {
+      "get": {
+        "operationId": "read_main_session_v1_main_session_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MainSessionState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Main Session",
+        "tags": [
+          "main_session"
+        ]
+      },
+      "put": {
+        "operationId": "choose_main_session_v1_main_session_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MainSessionChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MainSessionState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Choose Main Session",
+        "tags": [
+          "main_session"
         ]
       }
     },
