@@ -35,6 +35,7 @@ from omnigent.factory.session_overlay import (
     uses_sandbox_placement,
     with_project_defaults,
 )
+from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
@@ -363,11 +364,12 @@ class PlacementChoices:
                     raise _unlisted()
             elif not any(item["choice"] == choice for item in self.agent_choices):
                 raise _unlisted()
-            changes["agent_id"] = (
+            selected_agent_id = (
                 self.sources[choice["identity_id"]].agent_id
                 if choice["from"] == "identity"
                 else choice.get("agent_id")
             )
+            changes["agent_id"] = parse_id(selected_agent_id) if selected_agent_id else None
         overrides = dict(self.identity.session_overrides)
         if changes.get("agent_id", self.identity.agent_id) != self.identity.agent_id:
             overrides.pop("harness", None)

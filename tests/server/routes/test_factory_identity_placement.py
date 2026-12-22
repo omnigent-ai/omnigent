@@ -253,11 +253,12 @@ async def test_choice_resource_grid_and_sparse_copy(
             json={"agent": {"from": "server", "agent_id": acp_id}, "expected": fresh},
         )
         assert native_override.status_code == 200, native_override.text
-        for harness, model, valid in (
-            ("claude-native", "example-model", True),
-            (None, "example-model", False),
-            ("acp", "example-model", False),
-            ("acp", "model-a", True),
+        for harness, model, valid, reselected_agent in (
+            ("claude-native", "example-model", True, None),
+            (None, "example-model", False, None),
+            ("acp", "example-model", False, None),
+            ("acp", "model-a", True, None),
+            ("claude-native", "example-model", True, str(uuid.UUID(acp_id))),
         ):
             overrides = {**kept, "model": model}
             if harness is None:
@@ -272,9 +273,21 @@ async def test_choice_resource_grid_and_sparse_copy(
             repaired = await client.put(
                 url,
                 headers=AS_BOB,
-                json={"placement": {"from": "project"}, "expected": current["expected"]},
+                json={
+                    "placement": {"from": "project"},
+                    "expected": current["expected"],
+                    **(
+                        {"agent": {"from": "server", "agent_id": reselected_agent}}
+                        if reselected_agent
+                        else {}
+                    ),
+                },
             )
             assert repaired.status_code == (200 if valid else 422), repaired.text
+            if reselected_agent:
+                stored = identities.get_identity(project_id, identity_id)
+                assert stored is not None and stored.agent_id == acp_id
+                assert stored.session_overrides["harness"] == harness
             if not valid:
                 assert "model" in repaired.text.lower(), repaired.text
     identities.update_identity(

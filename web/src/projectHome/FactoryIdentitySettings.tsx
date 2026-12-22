@@ -71,7 +71,7 @@ const OFFERED_MODES: Record<
 > = {
   "claude-native": {
     modes: CLAUDE_NATIVE_PERMISSION_MODES,
-    offer: ["default", "plan", "acceptEdits", "auto"],
+    offer: ["plan", "default", "acceptEdits", "auto"],
   },
   "codex-native": {
     modes: CODEX_NATIVE_APPROVAL_MODES,
@@ -499,7 +499,10 @@ function OwnerSettings({
       harness === "codex-native" && nextHarness === "codex-native" && mode === "default"
         ? "approve-for-me"
         : mode;
-    if (!offered.some((option) => option.value === comparableMode)) {
+    const inheritedMode =
+      !next && projectConfig?.harness ? projectConfig.permission_mode : undefined;
+    const canInherit = !mode && offered.some((option) => option.value === inheritedMode);
+    if (!canInherit && !offered.some((option) => option.value === comparableMode)) {
       changed = withOverride(changed, "permission_mode", offered[0]?.value);
     }
     onChange(changed);

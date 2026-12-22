@@ -469,7 +469,7 @@ describe("a role's session settings", () => {
       await waitFor(() => expect(writes(recorded)).toHaveLength(2));
       expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
         agent_id: null,
-        session_overrides: { permission_mode: "default" },
+        session_overrides: { permission_mode: "plan" },
       });
       expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default");
     },
@@ -572,8 +572,8 @@ describe("a role's session settings", () => {
       expect(offered.filter((mode) => APPROVAL_SKIPPING_MODES.has(mode))).toEqual([]);
     }
     expect(identityPermissionModes("claude-native").map((mode) => mode.label)).toEqual([
-      "Manual",
       "Plan",
+      "Manual",
       "Accept edits",
       "Auto",
     ]);
@@ -870,12 +870,12 @@ describe("a role's session settings", () => {
     await pickOption(dialog, "Agent", "Claude Code");
     expect(dialog).not.toHaveTextContent("Harness: codex-native");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
-      "Manual",
+      "Plan",
     );
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
-      "Manual",
       "Plan",
+      "Manual",
       "Accept edits",
       "Auto",
     ]);
@@ -1109,8 +1109,8 @@ describe("a role's session settings", () => {
     pick(dialog, "Designer");
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
-      "Manual",
       "Plan",
+      "Manual",
       "Accept edits",
       "Auto",
     ]);
@@ -1186,6 +1186,35 @@ describe("a role's session settings", () => {
     const dialog = renderSettings(agentId, overrides);
     expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(label);
   });
+
+  it.each([
+    { projectMode: "plan", savedMode: null, label: "Project default · Plan" },
+    { projectMode: "read-only", savedMode: "plan", label: "Plan" },
+  ])(
+    "keeps Project default inheritance only for an offered project mode ($projectMode)",
+    async ({ projectMode, savedMode, label }) => {
+      const recorded = serve({
+        owned: true,
+        projectConfig: {
+          agent_id: "ag_claude",
+          harness: "claude-native",
+          permission_mode: projectMode,
+        },
+        identities: [LEAD, { ...DESIGNER, agent_id: "ag_claude", session_overrides: {} }],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      await pickOption(dialog, "Agent", "Project default");
+      expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(label);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+        agent_id: null,
+        ...(savedMode && { session_overrides: { permission_mode: savedMode } }),
+      });
+    },
+  );
 
   it.each([
     { label: "Cursor", agentId: "ag_cursor", mode: "ask", currentMode: "acceptEdits" },
