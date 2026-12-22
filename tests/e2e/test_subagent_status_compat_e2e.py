@@ -21,6 +21,7 @@ import pytest
 from packaging.version import Version
 
 from omnigent.harnesses.claude_native import forwarder
+from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
 from tests.e2e.conftest import create_runner_bound_session, register_inline_agent
 
 
@@ -53,6 +54,7 @@ def test_large_tool_mirror_crosses_real_server_body_limit(
         json={"labels": {"omnigent.wrapper": "claude-code-native-ui"}},
     ).raise_for_status()
     output = character * (MAX_SESSION_EVENT_REQUEST_BYTES // encoded_bytes + 1)
+    expected_prefix = character * (MAX_TOOL_OUTPUT_BYTES // len(character.encode("utf-8")))
     records = [
         {
             "type": "user",
@@ -150,6 +152,7 @@ asyncio.run(run())
         tool_items = [item for item in stored if item.get("type") == "function_call_output"]
         replies = [item for item in stored if item.get("role") == "assistant"]
         assert len(tool_items) == len(replies) == 1, stored
+        assert tool_items[0]["output"].startswith(expected_prefix)
         assert "output truncated by omnigent" in tool_items[0]["output"]
         assert "AFTER_LARGE_TOOL" in json.dumps(replies[0]["content"])
         assert transcript.read_bytes() == original

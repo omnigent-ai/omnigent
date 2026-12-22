@@ -1,3 +1,4 @@
+import { ApiError } from "./apiError";
 // Unit tests for `projectsApi.ts` — the `/v1/projects` first-class CRUD
 // client. Happy-path requests with a mocked `fetch`, plus error-path coverage
 // that surfaces the server's structured `{error: {message}}` shape.
@@ -5,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProject,
+  projectAfterCreateConflict,
   deleteProjectTickets,
   clearProjectTickets,
   deleteProject,
@@ -45,6 +47,30 @@ describe("listProjects", () => {
   });
 });
 
+describe("projectAfterCreateConflict", () => {
+  it("refetches projects and reuses the matching row after a conflict", async () => {
+    const project = { id: "existing", name: "Roadmap" };
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [project] }));
+    await expect(
+      projectAfterCreateConflict("Roadmap", new ApiError("exists", 409, null)),
+    ).resolves.toEqual(project);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
+  });
+
+  it.each([403, 500])("does not refetch after a %s create failure", async (status) => {
+    const error = new ApiError("failed", status, null);
+    await expect(projectAfterCreateConflict("Roadmap", error)).rejects.toBe(error);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict when the refreshed list has no matching project", async () => {
+    const error = new ApiError("exists", 409, null);
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [] }));
+    await expect(projectAfterCreateConflict("Roadmap", error)).rejects.toBe(error);
+  });
+});
+
 describe("createProject", () => {
   it("POSTs the name and returns the project", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", name: "New" }));
@@ -66,7 +92,10 @@ describe("createProject", () => {
         },
       ),
     );
-    await expect(createProject("New")).rejects.toThrow("already exists");
+    await expect(createProject("New")).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("already exists"),
+    });
   });
 
   it("surfaces FastAPI detail when runtime validation rejects the project", async () => {
@@ -96,14 +125,17 @@ describe("createProject", () => {
     await expect(createProject("x".repeat(101))).rejects.toThrow(/^422 /);
   });
 
-  it("includes config and Factory intent in the body when provided", async () => {
+  it.each([
+    ["without Factory intent", undefined, {}],
+    ["with Factory intent", true, { factory_enabled: true }],
+  ] as const)("includes config in the body %s", async (_case, factoryEnabled, factoryBody) => {
     fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", name: "New" }));
-    await createProject("New", { host_id: "h1", agent_id: "ag_1" }, true);
+    await createProject("New", { host_id: "h1", agent_id: "ag_1" }, factoryEnabled);
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toEqual({
       name: "New",
       config: { host_id: "h1", agent_id: "ag_1" },
-      factory_enabled: true,
+      ...factoryBody,
     });
   });
 });

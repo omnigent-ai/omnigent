@@ -39,7 +39,7 @@ export interface TabSettingsChange {
 }
 
 export function readWorkspaceTabSettings(): WorkspaceTabSettings {
-  return { pinned: readPinnedWorkspaceTabs(), initial: readInitialWorkspaceTab() };
+  return { pinned: readPinnedWorkspaceTabs("tabs"), initial: readInitialWorkspaceTab("tabs") };
 }
 
 // One string per settings value, so the hook's snapshot is stable between changes.
