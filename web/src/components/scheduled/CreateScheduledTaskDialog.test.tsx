@@ -122,10 +122,15 @@ const savedWorkflowsList = vi.hoisted(() => ({
 vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: savedWorkflowsList.current, refresh: () => {} }),
 }));
+// Ids the server declares workspace_trust_preanswered for on /v1/harnesses.
+const workspaceTrustCapability = vi.hoisted(() => ({
+  harnesses: new Set<string>(["claude-native", "codex-native", "cursor-native", "kimi-native"]),
+}));
 // Partial: the policy picker's module graph reads the rest of this module.
 vi.mock("@/lib/agentLabels", async (original) => ({
   ...(await original<typeof AgentLabelsModule>()),
   useBrainHarnessLabels: () => ({}),
+  useWorkspaceTrustPreAnsweredHarnesses: () => workspaceTrustCapability.harnesses,
 }));
 // The project field (and the shared ProjectPicker inside it) lists projects
 // from this hook.
@@ -559,6 +564,159 @@ function scheduledTask(overrides: Partial<ScheduledTasksApiModule.ScheduledTask>
     ...overrides,
   } satisfies ScheduledTasksApiModule.ScheduledTask;
 }
+
+describe("workspace-trust notice", () => {
+  beforeEach(() => {
+    workspaceTrustCapability.harnesses = new Set([
+      "claude-native",
+      "codex-native",
+      "cursor-native",
+      "kimi-native",
+    ]);
+  });
+
+  it("stays hidden when the server does not declare the capability for the harness", () => {
+    workspaceTrustCapability.harnesses = new Set();
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick claude harness" }));
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it("stays hidden for an agent whose harness asks its own trust", () => {
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick polly" }));
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it.each([
+    ["pi-native", "pi-native-ui"],
+    ["goose-native", "goose-native-ui"],
+  ])("stays hidden for %s", (harness, name) => {
+    vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
+      data: [...AGENTS, testAgent(`ag_${harness}`, name, { harness })],
+    } as ReturnType<typeof agentsHook.useAvailableAgents>);
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: `pick ${harness}` }));
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it("collapses the disclosure into one short line that opens the full copy", () => {
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick claude harness" }));
+
+    const trigger = screen.getByTestId("task-workspace-trust-trigger");
+    expect(trigger).toHaveTextContent("Claude Code trusts this folder automatically");
+    expect(trigger).toHaveTextContent("Details");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("task-workspace-trust")).toBeNull();
+
+    fireEvent.click(within(trigger).getByText("Details"));
+    const notice = screen.getByTestId("task-workspace-trust");
+    expect(notice).toHaveTextContent(
+      "Omnigent automatically trusts this folder for Claude Code and skips its trust prompt",
+    );
+    expect(notice).toHaveTextContent(
+      "the repository's Claude Code config and hooks (including future changes to them) run without asking you first",
+    );
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(trigger).toHaveTextContent("Hide");
+    // A new automation's folder is not known yet, so no dismissal is offered.
+    expect(screen.queryByTestId("task-workspace-trust-dismiss")).toBeNull();
+  });
+
+  it("follows the harness the automation runs with", () => {
+    vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
+      data: [...AGENTS, testAgent("ag_codex", "codex-native-ui", { harness: "codex-native" })],
+    } as ReturnType<typeof agentsHook.useAvailableAgents>);
+    renderDialog();
+
+    fireEvent.click(screen.getByRole("button", { name: "pick codex-native" }));
+    const trigger = screen.getByTestId("task-workspace-trust-trigger");
+    expect(trigger).toHaveTextContent("Codex trusts this folder automatically");
+    fireEvent.click(trigger);
+    const notice = screen.getByTestId("task-workspace-trust");
+    expect(notice).toHaveTextContent("trusts this folder for Codex");
+    expect(notice).toHaveTextContent("the repository's Codex config and hooks");
+  });
+
+  it("shows the disclosure while editing a saved automation", () => {
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ agentId: "ag_claude_native" })}
+        />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.getByTestId("task-workspace-trust-trigger")).toHaveTextContent(
+      "trusts this folder automatically",
+    );
+  });
+
+  it("dismisses for the edited automation's folder", () => {
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: "ag_claude_native",
+            hostId: "host_1",
+            workspace: "/home/me/repo",
+          })}
+        />
+      </CapabilitiesProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("task-workspace-trust-trigger"));
+    fireEvent.click(screen.getByTestId("task-workspace-trust-dismiss"));
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(
+      localStorage.getItem("omnigent:workspace-trust:dismissed:host:host_1|/home/me/repo"),
+    ).toBe("true");
+  });
+
+  it("honours a dismissal recorded for the same folder", () => {
+    localStorage.setItem("omnigent:workspace-trust:dismissed:host:host_1|/home/me/repo", "true");
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: "ag_claude_native",
+            hostId: "host_1",
+            workspace: "/home/me/repo",
+          })}
+        />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it("puts the full disclosure beside the workspace field in advanced settings", () => {
+    // The test render helper opens Advanced settings, where the workspace field lives.
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick claude harness" }));
+
+    const fieldTrigger = screen.getByTestId("task-workspace-trust-field-trigger");
+    expect(fieldTrigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(fieldTrigger);
+    expect(screen.getByTestId("task-workspace-trust-field")).toHaveTextContent(
+      "Omnigent automatically trusts this folder for Claude Code",
+    );
+  });
+});
 
 describe("cost limit", () => {
   it.each(["", "2.5"])("creates with an optional cost limit (%s)", async (value) => {

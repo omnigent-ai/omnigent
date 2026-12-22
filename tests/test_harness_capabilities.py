@@ -110,6 +110,27 @@ def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
 
 
+def test_workspace_trust_preanswered_is_declared_by_the_four_native_harnesses() -> None:
+    # Only harnesses whose runner answers the workspace trust prompt at launch
+    # (or in the pane) may claim it; the web folder-trust notice keys off this.
+    declared = {
+        harness
+        for harness, capability in harness_capabilities().items()
+        if capability.workspace_trust_preanswered
+    }
+    assert declared == {"claude-native", "codex-native", "cursor-native", "kimi-native"}
+    caps = harness_capabilities()
+    for harness in ("pi-native", "antigravity-native", "devin-native"):
+        assert caps[harness].workspace_trust_preanswered is None, harness
+
+
+def test_workspace_trust_preanswered_is_emitted_only_when_true() -> None:
+    caps = harness_capabilities()
+    assert caps["claude-native"].as_dict()["workspace_trust_preanswered"] is True
+    assert "workspace_trust_preanswered" not in caps["pi-native"].as_dict()
+    assert "workspace_trust_preanswered" not in caps["devin-native"].as_dict()
+
+
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
     # The harness bench live-probes these four and declares them SUPPORTED for
     # interrupt + streaming; the capability declaration must match so the bench

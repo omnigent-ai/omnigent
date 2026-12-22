@@ -312,6 +312,7 @@ import {
   isAutoHarness,
   SMART_ROUTING_LABEL,
   useBrainHarnessLabels,
+  useWorkspaceTrustPreAnsweredHarnesses,
 } from "@/lib/agentLabels";
 import {
   SMART_ROUTING_ARMS,
@@ -337,6 +338,12 @@ import {
   nativeCodingAgentForAvailableAgent,
   nativeWrapperLabelsForAgent,
 } from "@/lib/nativeCodingAgents";
+import {
+  workspaceTrustDisclosureCopy,
+  workspaceTrustFolderKey,
+  workspaceTrustPreAnswered,
+} from "@/lib/workspaceTrustDisclosure";
+import { WorkspaceTrustNotice } from "@/components/composer/WorkspaceTrustNotice";
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   CLAUDE_NATIVE_PERMISSION_MODES,
@@ -4058,6 +4065,14 @@ function NewChatLandingContent({
   // The selected native harness persists and restores harness-specific model,
   // effort, and permission knobs.
   const selectedNativeHarness = nativeCodingAgentForAvailableAgent(selectedAgent)?.harness ?? null;
+  const selectedNativeCodingAgent = nativeCodingAgentForAvailableAgent(selectedAgent);
+  // Only harnesses whose workspace trust Omnigent answers at launch show the notice.
+  const workspaceTrustPreAnsweredHarnesses = useWorkspaceTrustPreAnsweredHarnesses();
+  const workspaceTrustDisclosure =
+    selectedNativeCodingAgent &&
+    workspaceTrustPreAnswered(selectedNativeCodingAgent.harness, workspaceTrustPreAnsweredHarnesses)
+      ? workspaceTrustDisclosureCopy(selectedNativeCodingAgent.displayName)
+      : null;
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -7977,6 +7992,16 @@ function NewChatLandingContent({
               </div>
             </PopoverContent>
           </Popover>
+          {workspaceTrustDisclosure && selectedNativeCodingAgent && (
+            <WorkspaceTrustNotice
+              disclosure={workspaceTrustDisclosure}
+              displayName={selectedNativeCodingAgent.displayName}
+              testId="new-chat-landing-workspace-trust"
+              folderKey={workspaceTrustFolderKey({
+                repoUrls: sandboxRepoSelections.map((repo) => repo.url),
+              })}
+            />
+          )}
           <SandboxProfilePicker
             provider={effectiveSandboxProvider}
             // A project shows the default its sandboxes use; ✕ brings back the composer's pick.
@@ -8096,6 +8121,17 @@ function NewChatLandingContent({
               </MenuItem>
             </PopoverContent>
           </Popover>
+          {workspaceTrustDisclosure && selectedNativeCodingAgent && (
+            <WorkspaceTrustNotice
+              disclosure={workspaceTrustDisclosure}
+              displayName={selectedNativeCodingAgent.displayName}
+              testId="new-chat-landing-workspace-trust"
+              folderKey={workspaceTrustFolderKey({
+                hostId: selectedHostId,
+                folderPath: workspaceTrimmed,
+              })}
+            />
+          )}
           {/* Worktree selection stays a separate real action from the directory picker. */}
           {(!workspaceLoading || cachedWorkspace !== null) &&
             (noExecutionTargetSelected || workspaceIsGit) && (
