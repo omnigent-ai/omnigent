@@ -11,6 +11,7 @@ import {
   GitCompareIcon,
   GitForkIcon,
   GitPullRequestIcon,
+  KanbanIcon,
   ListChecksIcon,
   InfoIcon,
   ListIcon,
@@ -63,6 +64,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { activeUiFeatureOverrides } from "@/lib/uiFeatureOverrides";
 import { openFeatureFlagsPicker } from "@/store/featureFlagsPicker";
 import { cn } from "@/lib/utils";
@@ -72,7 +74,11 @@ import { TerminalSplitControls } from "./TerminalSplitControls";
 import { ViewModeMenuItems, ViewModeToggle } from "./ViewModeToggle";
 import { useChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import { SidebarOpenButton } from "./SidebarOpenButton";
-import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
+import {
+  MobileHeaderButton,
+  MobileHeaderButtonGroup,
+  MobileHeaderLink,
+} from "./MobileHeaderButton";
 import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
 
@@ -424,6 +430,7 @@ export function ChatHeader({
   // A split beside the chat gives the switch to the agent pane's strip.
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
+  const factoryEnabled = useFactoryFeature();
   const overrides = activeUiFeatureOverrides(info);
   const overrideNames = overrides.map(({ label, value }) => `${label} ${value ? "On" : "Off"}`);
   const overrideLabel = `UI feature flags overridden: ${overrideNames.join(", ")}`;
@@ -757,6 +764,19 @@ export function ChatHeader({
       </div>
 
       <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden md:group-has-[[data-factory-project-header]]/project-header:shrink-0">
+        {!pending && conversationId && !isChildSession && factoryEnabled && projectLinkTo && (
+          <MobileHeaderLink
+            to={projectLinkTo}
+            variant="outline"
+            size="sm"
+            aria-label="View board"
+            title="View board"
+            className="shrink-0 gap-1.5 whitespace-nowrap"
+          >
+            <KanbanIcon aria-hidden className="size-4" />
+            {!isMobile && <span>View board</span>}
+          </MobileHeaderLink>
+        )}
         {overrides.length > 0 && (
           <Tooltip>
             <TooltipTrigger asChild>

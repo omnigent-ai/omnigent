@@ -559,6 +559,7 @@ the header menu), and each place is a separate entry point.
   board. Other Factory tools follow Omnigent policy only. The skill asks one
   question per turn (goal, scope, review, then the plan), skipping what the brief
   answers, and ends each on a question block.
+  Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
