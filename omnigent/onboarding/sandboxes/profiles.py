@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from omnigent.onboarding.sandboxes.types import SandboxError
 
@@ -26,6 +26,17 @@ class ProviderSandboxProfile(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
     revision: str = Field(min_length=1, max_length=64)
+    # Canonical harness ids the profile's image ships. ``None`` means the provider
+    # doesn't say, so nothing is gated. Checked when a session is created; saved
+    # references keep only id, name, description and revision, so ``select_profile``
+    # receives ``None`` here and should match on id and revision.
+    harnesses: tuple[str, ...] | None = Field(default=None, max_length=64)
+
+    @field_validator("harnesses", mode="before")
+    @classmethod
+    def _harnesses_from_list(cls, value: object) -> object:
+        # Strict mode rejects list -> tuple, and catalogs and JSON round trips use lists.
+        return tuple(value) if isinstance(value, list) else value
 
 
 class SandboxProfileSummary(ProviderSandboxProfile):

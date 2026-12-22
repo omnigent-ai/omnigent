@@ -368,6 +368,7 @@ import {
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
   CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
+  canonicalNativeHarness,
   CURSOR_NATIVE_DEFAULT_EXEC_MODE,
   CURSOR_NATIVE_EXEC_MODES,
   DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -579,6 +580,19 @@ function createdHarnessOptions({
     options.routing = costControlMode === "on" ? "on" : "off";
   }
   return Object.keys(options).length > 0 ? options : null;
+}
+
+/** Why a sandbox target can't run a harness row: a short badge and the full explanation. */
+interface HarnessBlockedReason {
+  badge: string;
+  message: string;
+}
+
+function notInstalledOnProfileMessage(
+  name: string | undefined,
+  profileName: string | undefined,
+): string {
+  return `${name ?? "This harness"} isn't installed on the ${profileName ?? "selected"} sandbox profile. Choose another harness or profile.`;
 }
 
 /** Use a local-friendly label only when the desktop shell proves the host id is this machine. */
@@ -1468,7 +1482,7 @@ export function AgentHarnessPicker({
   cyclePreview?: ComposerConfigSection;
   onDismissCyclePreview?: () => void;
   /** Agent id → why the target can't run it; those rows render disabled. */
-  blockedReasons?: ReadonlyMap<string, string>;
+  blockedReasons?: ReadonlyMap<string, HarnessBlockedReason>;
   /** Called with the ids of rows the menu is about to show. */
   onPrefetchEntries?: (agentIds: string[]) => void;
   /** Set when the deployment curates New Chat: exactly these rows, in this
@@ -1648,10 +1662,10 @@ export function AgentHarnessPicker({
       blockedReason !== undefined || (!readiness.selectable && readiness.fallbackRelevant);
     const warning =
       blockedReason !== undefined
-        ? "No models available"
+        ? blockedReason.badge
         : harnessWarningBadgeText(readiness.reason, collapsedBadge);
     const warningMessage =
-      blockedReason ??
+      blockedReason?.message ??
       harnessWarningMessage(agent.display_name, host?.name, readiness.reason, agent.harness);
     return (
       <HarnessPickerEntry
@@ -3282,12 +3296,15 @@ function NewChatLandingContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- a pick changes the stored value
     [effectiveSandboxProvider, sandboxProfilePicks],
   );
-  const { launchError: sandboxProfileError, selection: selectedSandboxProfile } =
-    useSandboxProfileCatalog(
-      sandboxSelected ? effectiveSandboxProvider : null,
-      sandboxProfile,
-      rememberedSandboxProfileId,
-    );
+  const {
+    launchError: sandboxProfileError,
+    selection: selectedSandboxProfile,
+    current: currentSandboxProfile,
+  } = useSandboxProfileCatalog(
+    sandboxSelected ? effectiveSandboxProvider : null,
+    sandboxProfile,
+    rememberedSandboxProfileId,
+  );
   const sandboxMultiRepo =
     info !== "loading" &&
     effectiveSandboxProvider !== null &&
@@ -4229,22 +4246,60 @@ function NewChatLandingContent({
       cacheUser,
       sandboxPreviewsOffered,
     );
+  // Harnesses the selected profile declares; null when it doesn't say, so nothing is gated.
+  const sandboxProfileHarnesses = useMemo(() => {
+    const declared = sandboxSelected ? currentSandboxProfile?.harnesses : null;
+    return declared ? new Set(declared.map(canonicalNativeHarness)) : null;
+  }, [sandboxSelected, currentSandboxProfile]);
+  const sandboxProfileName = currentSandboxProfile?.name;
   const sandboxBlockedReasons = useMemo(
     () =>
       new Map(
-        harnessEntries.flatMap((agent) => {
+        harnessEntries.flatMap((agent): [string, HarnessBlockedReason][] => {
+          const harness = nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent.harness;
+          if (
+            sandboxProfileHarnesses !== null &&
+            harness &&
+            !sandboxProfileHarnesses.has(canonicalNativeHarness(harness))
+          ) {
+            return [
+              [
+                agent.id,
+                {
+                  badge: "Not installed",
+                  message: notInstalledOnProfileMessage(agent.display_name, sandboxProfileName),
+                },
+              ],
+            ];
+          }
           if (!sandboxUnsupportedAgents.has(agent.id)) return [];
           const reason = sandboxUnsupportedAgents.get(agent.id);
-          return [[agent.id, reason ?? noReachableModelsMessage(agent.display_name)] as const];
+          return [
+            [
+              agent.id,
+              {
+                badge: "No models available",
+                message: reason ?? noReachableModelsMessage(agent.display_name),
+              },
+            ],
+          ];
         }),
       ),
-    [sandboxUnsupportedAgents, harnessEntries],
+    [sandboxUnsupportedAgents, harnessEntries, sandboxProfileHarnesses, sandboxProfileName],
   );
+
   const sandboxHasModelCatalog = sandboxInferenceConfigured || sandboxDefaultModelsEnabled;
   const sandboxBlockedName =
     selectedNativeHarness === null && pickedHarness !== null
       ? (brainHarnessLabelsAll[pickedHarness] ?? pickedHarness)
       : selectedAgent?.display_name;
+  // Agents can switch brains, so the submit check covers the harness that would launch.
+  const sandboxProfileHarnessError =
+    sandboxProfileHarnesses !== null &&
+    previewHarness !== null &&
+    !sandboxProfileHarnesses.has(canonicalNativeHarness(previewHarness))
+      ? notInstalledOnProfileMessage(sandboxBlockedName, sandboxProfileName)
+      : null;
   const sandboxCatalogError = sandboxSelectedUnsupported
     ? (sandboxModels.data?.error ?? noReachableModelsMessage(sandboxBlockedName))
     : sandboxBoundCatalogError;
@@ -6530,12 +6585,17 @@ function NewChatLandingContent({
     }
     if (
       pickerSelectionError !== null ||
+      sandboxProfileHarnessError !== null ||
       sandboxCatalogError !== null ||
       launchProfileError !== null
     ) {
       return {
         field: "other",
-        message: pickerSelectionError ?? sandboxCatalogError ?? launchProfileError,
+        message:
+          pickerSelectionError ??
+          sandboxProfileHarnessError ??
+          sandboxCatalogError ??
+          launchProfileError,
       };
     }
     if (floating && panel.pending)
@@ -9461,6 +9521,15 @@ function NewChatLandingContent({
               </p>
             )}
 
+            {sandboxProfileHarnessError && (
+              <p
+                className="text-sm text-destructive"
+                role="alert"
+                data-testid="sandbox-profile-harness-error"
+              >
+                {sandboxProfileHarnessError}
+              </p>
+            )}
             {sandboxCatalogError && (
               <p
                 className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive"

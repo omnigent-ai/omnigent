@@ -234,6 +234,29 @@ async def test_create_without_a_selection_takes_the_default_profile(env, transpo
     assert env.recording.resumes == [("profile-sandbox-1", _PROVIDER_CONFIG)]
 
 
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_create_refuses_a_harness_the_profile_does_not_ship(env, transport):
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+        update={"harnesses": ("claude-native", "pi-native")}
+    )
+    selection = {
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+    before = env.persisted()
+    response = await env.create(transport, **selection)
+    assert response.status_code == 412, response.text
+    assert response.json()["error"]["code"] == "harness_not_configured"
+    assert "Provider build sandbox" in response.json()["error"]["message"]
+    assert env.persisted() == before
+    assert env.recording.allocations == []
+
+    # A shipped harness passes the check; the launch itself is covered elsewhere.
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": ("codex",)})
+    response = await env.create(transport, **selection)
+    assert response.status_code == 201, response.text
+
+
 async def _hostless_session(env: _Env) -> str:
     response = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
     assert response.status_code == 201, response.text

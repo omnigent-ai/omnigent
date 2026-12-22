@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harness_aliases import native_terminal_name
+from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.harness_availability import HARNESS_TMUX_UNAVAILABLE, harness_launch_availability
 from omnigent.host.frames import CAP_CODEX_PLAN_AT_LAUNCH
 from omnigent.stores import ConversationStore
@@ -80,6 +80,30 @@ async def validate_create_harness_readiness(
     raise OmnigentError(
         f"Harness {harness!r} is not configured on the target host ({reason}). "
         "Install or configure the harness on that host, or choose an available harness.",
+        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+    )
+
+
+def validate_sandbox_profile_harness(
+    *, harness: str | None, sandbox_profile: Mapping[str, Any] | None
+) -> None:
+    """Refuse a harness the selected sandbox profile says its image doesn't ship.
+
+    A new sandbox has no host readiness report yet, so the profile's declaration is
+    the only signal before launch. Profiles that declare nothing are not gated.
+    """
+    if not harness or harness == "auto" or sandbox_profile is None:
+        return
+    shipped = sandbox_profile.get("harnesses")
+    if shipped is None:
+        return
+    canonical = canonicalize_harness(harness)
+    if canonical in {canonicalize_harness(item) for item in shipped}:
+        return
+    raise OmnigentError(
+        f"Harness {harness!r} isn't installed on the "
+        f"{sandbox_profile.get('name') or sandbox_profile.get('id')!r} sandbox profile. "
+        "Choose another harness or sandbox profile.",
         code=ErrorCode.HARNESS_NOT_CONFIGURED,
     )
 
