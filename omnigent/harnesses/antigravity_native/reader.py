@@ -894,6 +894,59 @@ def _resolve_cascade_id(bridge_dir: Path) -> str | None:
     return _running_root_cascade_id(summaries) or state.conversation_id
 
 
+async def _running_root_divergence_seed(
+    bridge_dir: Path,
+    cascade_id: str,
+    port: int,
+    *,
+    skip_cascade_ids: frozenset[str],
+) -> int | None:
+    """
+    Return the adoption/rotation seed for a discovered cascade off bridge state, or ``None``.
+
+    Discovery (:func:`_resolve_cascade_id`) binds agy's RUNNING root cascade, which
+    after a reader (re)start can differ from the conversation persisted in bridge
+    state: the TUI minted a fresh root (its first typed turn, or a ``/clear``) while
+    the restart landed before the live adoption/rotation ran. Binding that root
+    directly would mirror its events into the stale session and leave bridge state
+    and the session's ``external_session_id`` pointing at the old conversation.
+
+    A non-``None`` seed makes :func:`supervise_reader` report the divergence like a
+    rotation, so :func:`run_reader_with_bridge` runs the SAME adoption/rotation path
+    it runs for a live ``/clear`` — adoption rewrites bridge state in place and
+    records the external id; rotation forks a replacement session. The seed carries
+    the same distinction that loop derives from the bound cascade's committed turns:
+    ``0`` when the persisted conversation was never typed into (the cold-start
+    ``StartCascade`` phantom → adopt in place) and ``1`` when it had user input (a
+    genuine ``/clear`` → fork). An unreadable summaries body conservatively reports
+    ``0``: adopting still repairs the stale state without forking on a read fault.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param cascade_id: The cascade id discovery bound (the running root).
+    :param port: The validated connect-RPC port discovery bound.
+    :param skip_cascade_ids: Cascade ids a prior rotation attempt failed on; the
+        reader keeps serving those bindings instead of re-signalling them.
+    :returns: ``0`` or ``1`` when discovery diverged from bridge state, else ``None``.
+    """
+    if cascade_id in skip_cascade_ids:
+        return None
+    state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+    if state is None or is_placeholder_conversation_id(state.conversation_id):
+        return None
+    if state.conversation_id == cascade_id:
+        return None
+    was_typed_into = False
+    try:
+        body = await asyncio.to_thread(get_all_cascade_trajectories, port)
+    except (httpx.HTTPError, ValueError):
+        body = None
+    summaries = body.get("trajectorySummaries") if isinstance(body, dict) else None
+    persisted = summaries.get(state.conversation_id) if isinstance(summaries, dict) else None
+    if isinstance(persisted, dict):
+        was_typed_into = _parse_activity_timestamp(persisted.get("lastUserInputTime")) is not None
+    return 1 if was_typed_into else 0
+
+
 def _resolve_rpc_port(cascade_id: str) -> int | None:
     """
     Return the agy connect-RPC port that hosts ``cascade_id``, or ``None``.
@@ -1250,9 +1303,11 @@ async def supervise_reader(
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed to bind;
         the rotation detector never re-signals them (prevents a hot
         detect/rotate-fail loop — the reader keeps the old binding instead).
-    :returns: The detected new cascade id when a ``/clear`` rotation was observed
-        (the caller rotates + rebinds), or ``None`` when the reader body ended on
-        its own (``stop`` fired / both paths exited).
+    :returns: The detected new cascade id when a ``/clear`` rotation was observed,
+        or when discovery bound a running root that bridge state does not name
+        (the caller reconciles both through adoption/rotation + rebind), or
+        ``None`` when the reader body ended on its own (``stop`` fired / both
+        paths exited).
     """
     should_stop: StopPredicate = stop if stop is not None else (lambda: False)
 
@@ -1267,6 +1322,24 @@ async def supervise_reader(
     if discovered is None:
         return None
     cascade_id, port = discovered
+    divergence_seed = await _running_root_divergence_seed(
+        bridge_dir, cascade_id, port, skip_cascade_ids=skip_cascade_ids
+    )
+    if divergence_seed is not None:
+        # Discovery bound a running root that bridge state does not name. Do not
+        # start the body on it: report it like a rotation so the caller runs the
+        # adoption/rotation path (bridge state, external id and destination
+        # session all move to the new cascade) before anything mirrors into the
+        # stale binding. The interrupt still targets the running cascade — after
+        # the reconcile, the rebound run discovers it from the updated state.
+        _logger.info(
+            "agy reader discovered running root %s diverging from bridge state; "
+            "reconciling through the adoption/rotation path",
+            cascade_id,
+        )
+        if committed_steps_out is not None and not committed_steps_out:
+            committed_steps_out.append(divergence_seed)
+        return cascade_id
 
     # One set of cross-poll/cross-frame trackers per reader run, shared by BOTH
     # the stream path and the poll fallback so a fall-through after a partial
@@ -1478,8 +1551,10 @@ async def supervise_reader(
     # cascade. The caller uses a count of 0 to distinguish "first TUI-minted
     # cascade adoption" (the cold-start StartCascade phantom never took a turn)
     # from a genuine ``/clear`` (the bound cascade HAD turns) — see
-    # :func:`run_reader_with_bridge`.
-    if committed_steps_out is not None:
+    # :func:`run_reader_with_bridge`. A running-root divergence returns before the
+    # body starts with the same 0/1 distinction already seeded, so the caller
+    # reconciles it through the same path.
+    if committed_steps_out is not None and not committed_steps_out:
         committed_steps_out.append(len(state.seen))
     return rotation_holder[0] if rotation_holder else None
 

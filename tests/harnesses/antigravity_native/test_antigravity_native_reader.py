@@ -67,6 +67,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 )
 from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction
+from tests._helpers.polling import poll_until_async
 
 # ---------------------------------------------------------------------------
 # Fixtures + scaffolding
@@ -4542,7 +4543,9 @@ async def test_supervise_reader_returns_new_cascade_on_rotation(
     monkeypatch.setattr(
         reader, "get_all_cascade_trajectories", lambda port: _rotation_body(new_cascade)
     )
-    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript([]))
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
+    )
     monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[]]))
     monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
 
@@ -4584,7 +4587,9 @@ async def test_supervise_reader_skips_failed_rotation_cascade(
     monkeypatch.setattr(
         reader, "get_all_cascade_trajectories", lambda port: _rotation_body(skipped)
     )
-    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript([]))
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
+    )
     monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[]]))
     monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
 
@@ -5104,6 +5109,267 @@ async def test_run_reader_with_bridge_keeps_old_binding_when_rotation_fails(
     assert supervise_calls[1] == (_SESSION_ID, frozenset({failed_cascade}))
     # No session took the cascade, so nothing is recorded for a later resume.
     assert recorded_external == []
+
+
+# ---------------------------------------------------------------------------
+# run_reader_with_bridge rebind loop — running-root divergence at discovery
+# ---------------------------------------------------------------------------
+
+
+_DIVERGENT_ROOT = "c2d9f0a1-3b4e-4f56-8a9b-0c1d2e3f4a5b"
+
+
+def _divergence_body(*, persisted_typed_into: bool) -> dict[str, Any]:
+    """A summaries body where a RUNNING root differs from bridge state's conversation.
+
+    Bridge state names ``_CASCADE_ID``; ``_DIVERGENT_ROOT`` is the TUI-minted root
+    agy currently reports RUNNING. ``persisted_typed_into`` decides whether the
+    persisted conversation had user input (a genuine ``/clear``) or was never used
+    (the cold-start phantom).
+    """
+    persisted = (
+        _summary(last_user_input_time="2026-06-23T17:34:54.152668Z")
+        if persisted_typed_into
+        else _summary()
+    )
+    return {
+        "trajectorySummaries": {
+            _CASCADE_ID: persisted,
+            _DIVERGENT_ROOT: {
+                **_summary(last_user_input_time="2026-06-23T18:00:00.000000Z"),
+                "status": "CASCADE_RUN_STATUS_RUNNING",
+            },
+        }
+    }
+
+
+def _patch_divergent_discovery(
+    monkeypatch: pytest.MonkeyPatch, *, persisted_typed_into: bool
+) -> None:
+    """Bind discovery to the running root while bridge state still names the old cascade."""
+    body = _divergence_body(persisted_typed_into=persisted_typed_into)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda port: body)
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
+    )
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[]]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persisted_typed_into", [False, True])
+async def test_supervise_reader_reports_a_divergent_running_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    persisted_typed_into: bool,
+) -> None:
+    """Discovery binding a root off bridge state must not start the body on it.
+
+    After a reader restart the TUI's running root can differ from the conversation
+    persisted in bridge state (its first typed turn, or a post-``/clear`` root).
+    Binding it directly would mirror its events into the stale session, so
+    ``supervise_reader`` must report it like a rotation instead — seeding the same
+    committed-turn distinction the caller's adoption/rotation path keys on — and
+    mirror nothing until the rebind.
+    """
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=persisted_typed_into)
+    sink = cast(_PostSink, reader.post_session_event_with_retry)
+    committed: list[int] = []
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    result = await reader.supervise_reader(
+        _bridge_dir(tmp_path),
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, object()),
+        on_pending_interaction=cast(Any, _noop_pending),
+        poll_interval_s=0.0,
+        detect_rotation_interval_s=0.0,
+        stop=_stop_after(2),
+        committed_steps_out=committed,
+    )
+
+    assert result == _DIVERGENT_ROOT
+    # The seed drives the caller's branch: 0 = never used → adopt in place,
+    # 1 = had user input → fork a replacement session.
+    assert committed == [1 if persisted_typed_into else 0]
+    # The body never ran: nothing mirrored into the stale binding.
+    assert sink.posts == []
+
+
+@pytest.mark.asyncio
+async def test_supervise_reader_binds_a_skipped_divergent_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A divergent root a prior rotation failed on is bound without re-signalling."""
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
+    sink = cast(_PostSink, reader.post_session_event_with_retry)
+    committed: list[int] = []
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    result = await reader.supervise_reader(
+        _bridge_dir(tmp_path),
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, object()),
+        on_pending_interaction=cast(Any, _noop_pending),
+        poll_interval_s=0.0,
+        stop=_stop_after(2),
+        skip_cascade_ids=frozenset({_DIVERGENT_ROOT}),
+        committed_steps_out=committed,
+    )
+
+    assert result is None
+    assert committed == [0]
+    assert sink.posts == []
+
+
+@pytest.mark.asyncio
+async def test_run_reader_with_bridge_adopts_a_divergent_running_root_in_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A reader restart onto a TUI-minted root off a never-used binding adopts it.
+
+    Bridge state names the cold-start phantom (never typed into); the TUI minted
+    its own running root and the reader restart landed before the live adoption.
+    Discovery binds the new root, so the loop must adopt it in the SAME session —
+    bridge state and the session's external id move to it, and its events mirror
+    into that session — before anything binds it for mirroring.
+    """
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=False)
+    planner = _load("planner_response_text")
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[planner]]))
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    recorded_external: list[tuple[str, str]] = []
+
+    async def _fake_record_external(client: object, session_id: str, cascade_id: str) -> None:
+        recorded_external.append((session_id, cascade_id))
+
+    monkeypatch.setattr(reader, "_record_external_session_id", _fake_record_external)
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
+        lambda *a, **k: None,
+    )
+
+    bridge_dir = _bridge_dir(tmp_path)
+    reader_task = asyncio.create_task(
+        reader.run_reader_with_bridge(
+            base_url="http://test",
+            headers={},
+            auth=None,
+            session_id=_SESSION_ID,
+            bridge_dir=bridge_dir,
+        )
+    )
+    try:
+        await poll_until_async(lambda: bool(sink.urls), timeout_s=5)
+    finally:
+        reader_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+
+    # Bridge state and the session's external id both moved to the adopted root.
+    state = reader.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.session_id == _SESSION_ID
+    assert state.conversation_id == _DIVERGENT_ROOT
+    assert recorded_external == [(_SESSION_ID, _DIVERGENT_ROOT)]
+    # The new root's events mirrored into the SAME (correct) session.
+    assert sink.urls
+    assert {url.rsplit("/events", 1)[0] for url in sink.urls} == {f"/v1/sessions/{_SESSION_ID}"}
+
+
+@pytest.mark.asyncio
+async def test_run_reader_with_bridge_rotates_onto_a_divergent_running_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A reader restart onto a post-``/clear`` root forks the replacement session.
+
+    Bridge state names a conversation the user typed into; the TUI's running root is
+    the post-``/clear`` cascade. Discovery binds the new root, so the loop must run
+    the same rotation a live ``/clear`` runs: a replacement session takes ownership,
+    the external id is recorded on IT, bridge state rebinds, and the new root's
+    events mirror into the new session — never into the pre-clear one.
+    """
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
+    planner = _load("planner_response_text")
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[planner]]))
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    new_session = "conv_cleared"
+    rotate_calls: list[tuple[str, str]] = []
+
+    async def _fake_rotate(
+        *,
+        client: object,
+        old_session_id: str,
+        new_cascade_id: str,
+        bridge_dir: Path,
+    ) -> str | None:
+        rotate_calls.append((old_session_id, new_cascade_id))
+        # The real rotation rewrites bridge state onto the replacement session.
+        reader.write_bridge_state(
+            bridge_dir,
+            reader.AntigravityNativeBridgeState(
+                session_id=new_session, conversation_id=new_cascade_id
+            ),
+        )
+        return new_session
+
+    monkeypatch.setattr(reader, "_rotate_session_for_cascade", _fake_rotate)
+    recorded_external: list[tuple[str, str]] = []
+
+    async def _fake_record_external(client: object, session_id: str, cascade_id: str) -> None:
+        recorded_external.append((session_id, cascade_id))
+
+    monkeypatch.setattr(reader, "_record_external_session_id", _fake_record_external)
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
+        lambda *a, **k: None,
+    )
+
+    bridge_dir = _bridge_dir(tmp_path)
+    reader_task = asyncio.create_task(
+        reader.run_reader_with_bridge(
+            base_url="http://test",
+            headers={},
+            auth=None,
+            session_id=_SESSION_ID,
+            bridge_dir=bridge_dir,
+        )
+    )
+    try:
+        await poll_until_async(lambda: bool(sink.urls), timeout_s=5)
+    finally:
+        reader_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+
+    assert rotate_calls == [(_SESSION_ID, _DIVERGENT_ROOT)]
+    state = reader.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.session_id == new_session
+    assert state.conversation_id == _DIVERGENT_ROOT
+    # The post-/clear cascade is recorded on the REPLACEMENT session for --resume.
+    assert recorded_external == [(new_session, _DIVERGENT_ROOT)]
+    # Its events mirrored into the new session, never the pre-clear one.
+    assert sink.urls
+    assert {url.rsplit("/events", 1)[0] for url in sink.urls} == {f"/v1/sessions/{new_session}"}
 
 
 class _BlockingStream:
