@@ -15,7 +15,11 @@ import {
   rehypeSourceOffsets,
 } from "./markdownPreviewSource";
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => {
+  const useCanEdit = vi.fn();
+  // A read-only viewer can't comment either.
+  return { useCanEdit, useCanComment: vi.fn((id: string) => useCanEdit(id)) };
+});
 
 const painted = new Map<string, string[]>();
 
