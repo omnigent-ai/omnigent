@@ -57,7 +57,7 @@ PROJECT_PATHS = frozenset(
 SESSION_PATHS = frozenset({"/v1/sessions", "/v1/hosts", "/v1/sessions/projects"})
 
 
-def _build_route_app(db_uri: str, root: Path, source: str):
+def _build_route_app(db_uri: str, root: Path, source: str, *, plane="all"):
     artifacts = LocalArtifactStore(str(root / "artifacts"))
     accounts = SqlAlchemyAccountStore(db_uri)
     if source == "accounts":
@@ -96,6 +96,7 @@ def _build_route_app(db_uri: str, root: Path, source: str):
     # The real cipher is lazy; enumerating routes never calls its external KMS service.
     cipher = KmsSecretCipher("route-inventory")
     return create_app(
+        plane=plane,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
