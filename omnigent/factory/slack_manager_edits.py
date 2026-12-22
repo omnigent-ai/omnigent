@@ -6,6 +6,13 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.managed_tasks import (
+    managed_run_problem,
+    managed_task_message,
+    managed_tasks,
+    management_documents,
+    watcher_target,
+)
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -32,6 +39,40 @@ def manager_mutation_guard(
 
     A project opt-out keeps its watchers managed: they stay inert and cannot run.
     """
+    marker = watcher_target(task.prompt)
+    if marker is not None and marker.kind == "connection_rule":
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            factory is None
+            or not factory.may_be_enabled()
+            or not factory.enabled_for(task.user_id)
+        ):
+            return None
+
+        runtime = factory
+        project = runtime.project(marker.project_id, refresh_gate=False)
+        opted_in = project is not None and factory_enabled(project.config)
+
+        def rule_guard(current: ScheduledTask) -> None:
+            if current.prompt != task.prompt or current.user_id != task.user_id:
+                raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
+            with runtime.beta._session("resolve_managed_automation") as session:
+                documents = management_documents(session, [(current.id, current.prompt)])
+                ownership = managed_tasks(
+                    session, [(current.id, current.prompt)], documents=documents
+                ).get(current.id)
+            if ownership is not None:
+                payload = documents.get(marker)
+                problem = (
+                    managed_run_problem(ownership, payload, current.id, opted_in)
+                    if action == "run"
+                    else managed_task_message(ownership)
+                )
+                if problem is not None:
+                    raise OmnigentError(problem, code=ErrorCode.CONFLICT)
+
+        rule_guard(task)
+        return rule_guard
     target = factory_target(task.prompt)
     if target is None:
         return None

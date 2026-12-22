@@ -32,6 +32,7 @@ from fastapi import FastAPI
 from omnigent.automations_availability import AUTOMATIONS_HEADER
 from omnigent.db.utils import builtin_agent_id
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -79,8 +80,11 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server import test_factory_connection_rule_ownership as connection_rule_ownership
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import FakeSandboxLauncher
+
+factory_connections = connection_rule_ownership.connections
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
@@ -5609,6 +5613,34 @@ async def test_run_now_404_for_nonowned_task(
         f"/v1/scheduled-tasks/{created['id']}/run", headers=_headers("bob@example.com")
     )
     assert resp.status_code == 404, resp.text
+
+
+async def test_nonowner_cannot_run_active_current_managed_watcher(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    factory_connections: Any,
+    db_uri: str,
+) -> None:
+    """A signed-in non-owner must not create a run for an otherwise runnable managed watcher."""
+    owner, other = "owner@example.test", "other@example.test"
+    _make_user(db_uri, owner)
+    _make_user(db_uri, other)
+    factory_request, _, _, store, _ = factory_connections
+    task, _ = connection_rule_ownership._owned(factory_connections, "jira", "current", owner=owner)
+    assert task.user_id == owner and task.state == "active"
+    guard = manager_mutation_guard(factory_request, task, "run")
+    assert guard is not None
+    guard(task)
+    previous_factory = auth_app.state.factory
+    auth_app.state.factory = factory_request.app.state.factory
+    try:
+        response = await auth_client.post(
+            f"/v1/scheduled-tasks/{task.id}/run", headers=_headers(other)
+        )
+        assert response.status_code == 404, response.text
+        assert store.list_runs(task.id)[0] == []
+    finally:
+        auth_app.state.factory = previous_factory
 
 
 async def test_run_now_503_when_scheduler_not_running(
