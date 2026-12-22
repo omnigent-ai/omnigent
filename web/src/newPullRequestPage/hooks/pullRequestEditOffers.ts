@@ -8,10 +8,12 @@ import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRou
 
 import { type PullRequestCapabilities, pullRequestEditCapabilities } from "./usePullRequests";
 
-/** Whether the session's host serves each optional edit: labels, reviewers and merging. */
+/** Whether the session's host serves each optional edit: labels, reviewers, details, uploads and merging. */
 export interface PullRequestEditsServed {
   labels: boolean;
   reviewers: boolean;
+  details: boolean;
+  attachments: boolean;
   merging: boolean;
 }
 
@@ -24,11 +26,16 @@ export function usePullRequestEditsServed(sessionId: string): PullRequestEditsSe
   const updatesReviewers = usePullRequestMethodServed(sessionId, "updateReviewers");
   const readsMergeOptions = usePullRequestMethodServed(sessionId, "getMergeOptions");
   const merges = usePullRequestMethodServed(sessionId, "mergePullRequest");
+  const details = usePullRequestMethodServed(sessionId, "updatePullRequestDetails");
+  const attachments = usePullRequestMethodServed(sessionId, "uploadAttachment");
   const labels = listsLabels && updatesLabels;
   const reviewers = listsCandidates && updatesReviewers;
   const merging = readsMergeOptions && merges;
   // One identity while the answers hold, so callbacks built on it stay put.
-  return useMemo(() => ({ labels, reviewers, merging }), [labels, reviewers, merging]);
+  return useMemo(
+    () => ({ labels, reviewers, details, attachments, merging }),
+    [labels, reviewers, details, attachments, merging],
+  );
 }
 
 /** The edits a PR's read allows, less those its session's host doesn't serve. */
@@ -41,6 +48,7 @@ export function offeredEditCapabilities(
     ...allowed,
     labels: allowed.labels && served.labels,
     reviewers: allowed.reviewers && served.reviewers,
+    details: allowed.details && served.details,
     merging: allowed.merging && served.merging,
   };
 }

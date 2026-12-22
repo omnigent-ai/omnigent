@@ -83,6 +83,8 @@ export const PROACTIVE_AGENT_SCOPE_COPY = {
   workspace: `Let ${PROACTIVE_AGENT_DISPLAY_NAME} post follow-ups, related information, and reminders to each user's Inbox. Users can turn it off for themselves.`,
 } as const;
 export const SUGGESTION_PAGE_SIZE = 50;
+/** React Query root shared by every suggestion-list variant for one viewer. */
+export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {
@@ -124,11 +126,12 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
 export async function listSuggestions(
   after: string | null,
   statuses: readonly SuggestionStatus[] = OPEN_SUGGESTION_STATUSES,
+  signal?: AbortSignal,
 ): Promise<SuggestionPage> {
   const params = new URLSearchParams({ limit: String(SUGGESTION_PAGE_SIZE) });
   for (const status of statuses) params.append("status", status);
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/inbox/items?${params}`);
+  const res = await authenticatedFetch(`/v1/inbox/items?${params}`, { signal });
   if (!res.ok) throw await apiErrorFromResponse(res);
   const page = (await res.json()) as {
     data: SuggestionWire[];
@@ -183,6 +186,67 @@ export async function updateSuggestion(
     unreadCount: reply.unread_count,
     unreadCountCapped: reply.unread_count_capped === true,
   };
+}
+
+/** The server's reply to one mark-read batch. */
+export interface MarkReadBatchResult {
+  /** The suggestions this batch marked read. */
+  markedIds: string[];
+  /** Pass to the next call; `null` once no unread suggestion is left past this batch. */
+  nextCursor: string | null;
+  unreadCount: number;
+  unreadCountCapped: boolean;
+}
+
+/**
+ * Mark one bounded batch of the viewer's unread suggestions read, or only
+ * *agentId*'s, starting after *after*. Needs `inbox_mark_all_read` in the
+ * server info.
+ */
+export async function markAllSuggestionsRead(
+  agentId: string | null,
+  after: string | null = null,
+): Promise<MarkReadBatchResult> {
+  const body: Record<string, string> = {};
+  if (agentId !== null) body.agent_id = agentId;
+  if (after !== null) body.after = after;
+  const res = await authenticatedFetch("/v1/inbox/items/mark-read", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const reply = (await res.json()) as {
+    marked_ids: string[];
+    next_cursor: string | null;
+    unread_count: number;
+    unread_count_capped?: boolean;
+  };
+  return {
+    markedIds: reply.marked_ids,
+    nextCursor: reply.next_cursor,
+    unreadCount: reply.unread_count,
+    unreadCountCapped: reply.unread_count_capped === true,
+  };
+}
+
+/**
+ * Write a mark-read batch into cached pages: the items it marked read, and
+ * every page's total set to the server's count after it.
+ */
+export function reconcileMarkAllRead(
+  pages: SuggestionPage[],
+  saved: MarkReadBatchResult,
+): SuggestionPage[] {
+  const marked = new Set(saved.markedIds);
+  return pages.map((page) => ({
+    ...page,
+    unreadCount: saved.unreadCount,
+    unreadCountCapped: saved.unreadCountCapped,
+    data: page.data.map((item) =>
+      marked.has(item.id) && item.status === "unread" ? { ...item, status: "read" } : item,
+    ),
+  }));
 }
 
 /** The status an update moves an item to, matching the server's rules. */
@@ -319,7 +383,9 @@ export function suggestionKindLabel(kind: SuggestionKind): string {
 export function suggestionPreview(bodyMd: string, maxChars = 200): string {
   const line = bodyMd
     .split("\n")
-    .map((part) => part.replace(/^\s*(?:[#>*-]+|\d+\.)\s*/, "").trim())
+    // Only strip a leading markdown marker when it's a real prefix (followed by
+    // whitespace or end of line), so content like "-5°C" / "3.5 h" stays intact.
+    .map((part) => part.replace(/^\s*(?:[#>*-]+|\d+\.)(?=\s|$)\s*/, "").trim())
     .find(Boolean);
   if (!line) return "";
   return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;

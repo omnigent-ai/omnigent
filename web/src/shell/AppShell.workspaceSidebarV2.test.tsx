@@ -21,12 +21,14 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
+import { PROJECT_ID_PARAM } from "@/projectHome/projectHomeNavigation";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { isMacPlatform } from "@/lib/hotkeys";
-import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import type { TabsRecord } from "@/components/BrowserPane/agentTools/tabStore";
 import { type BrowserActionOutcome, emitBrowserActionSettled } from "@/lib/browserActionBus";
 import type { AgentBrowserTabRequest } from "@/components/BrowserPane/agentTools/useRevealBrowserOnAgentTabs";
@@ -83,6 +85,12 @@ vi.mock("./fileCommands/FileActionHost", () => ({
     if (fileActionHost.throws) throw new Error("file action host broke");
     return <div data-testid="file-action-host" />;
   },
+}));
+
+// The chat PR link host has its own suite; these tests check that it mounts only with Pull
+// Requests v2, so a link asked for from a chat PR link's menu runs.
+vi.mock("./pullRequestLinks/PullRequestLinkHost", () => ({
+  PullRequestLinkHost: () => <div data-testid="pull-request-link-host" />,
 }));
 
 // Go to File has its own suites; these tests check where it mounts and what it's handed.
@@ -188,6 +196,8 @@ vi.mock("@/hooks/useAgents", () => ({
 vi.mock("./Sidebar", () => ({
   Sidebar: () => <div data-testid="sidebar" />,
   isMobileViewport: vi.fn(() => false),
+  // A project page's header asks for its folder menu.
+  useProjectFolderMenu: () => ({ actions: {}, dialogs: null }),
 }));
 vi.mock("./PullRequestPanel", () => ({
   selectPullRequestInPanel: vi.fn(),
@@ -230,8 +240,7 @@ import { TEMP_CONV_ID_PREFIX } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
 import { openTasksTab, showTasksTabBesideChat } from "@/store/sessionTasksActions";
 import { AppShell } from "./AppShell";
-import { setSplitOnScreen } from "./chatPaneToolbarHost";
-import { FileViewerContext, useOpenGithubTab } from "./FileViewerContext";
+import { FileViewerContext, useOpenGithubTab, useShowPullRequests } from "./FileViewerContext";
 import { isMobileViewport } from "./Sidebar";
 import * as workspaceTabsSessions from "./workspaceTabs/workspaceTabsSessions";
 
@@ -308,6 +317,7 @@ function resizeTo(width: number) {
 
 function ChatProbe() {
   const openGithubTab = useOpenGithubTab();
+  const showPullRequests = useShowPullRequests();
   const openFile = useContext(FileViewerContext)?.openFile;
   const location = useLocation();
   const navigate = useNavigate();
@@ -339,6 +349,31 @@ function ChatProbe() {
       <button type="button" onClick={() => openFile?.("src/app.ts", { line: 3 })}>
         Open cited file
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          showPullRequests?.({ kind: "pull", url: LINKED_PR, list: true }, { classic: "open" })
+        }
+      >
+        Show linked PR
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          showPullRequests?.(
+            { kind: "pull", url: LINKED_PR, list: true },
+            { classic: "open", background: true },
+          )
+        }
+      >
+        Show linked PR behind
+      </button>
+      <button
+        type="button"
+        onClick={() => showPullRequests?.({ kind: "overview" }, { classic: "stay" })}
+      >
+        Show all PRs in place
+      </button>
     </>
   );
 }
@@ -354,6 +389,7 @@ function renderShell(info: ServerInfo | "loading", entry = "/c/conv_ws") {
               <Routes>
                 <Route element={<AppShell />}>
                   <Route path="c/:conversationId" element={<ChatProbe />} />
+                  <Route path="projects/:projectName" element={<p>Project home</p>} />
                 </Route>
               </Routes>
             </MemoryRouter>
@@ -447,13 +483,19 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findAllByTestId("file-action-host")).toHaveLength(1);
   });
 
-  it("keeps the classic sidebar, which has gadget tabs, when the server has gadgets too", async () => {
+  it("shows the tabs sidebar, which has space tabs, when the server has spaces too", async () => {
     setViewport(DESKTOP);
     const info = withFlag(true);
-    renderShell({ ...info, features: { ...info.features, gadgets: true } });
+    renderShell({ ...info, features: { ...info.features, spaces: true } });
 
-    expect(await screen.findByRole("tab", { name: /^Files$/ })).toBeInTheDocument();
-    expect(screen.queryByTestId("tabs-host")).toBeNull();
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: /^Files$/ })).toBeNull();
+    // A space opened from the sidebar fills the window and leaves the sidebar as it is.
+    expect(tabs.host).toMatchObject({
+      sidebarOpen: expect.any(Boolean),
+      onMaximizeKeepingSidebar: expect.any(Function),
+      onOpenSidebar: expect.any(Function),
+    });
   });
 
   it("keeps the shell when the file action host throws", async () => {
@@ -485,6 +527,17 @@ describe("workspace_sidebar_v2", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open linked PR" }));
     fireEvent.click(screen.getByRole("button", { name: "Open cited file" }));
     expectTabsUntouched();
+  });
+
+  it.each([
+    ["mounts with Pull Requests v2", true],
+    ["stays out without Pull Requests v2", false],
+  ] as const)("runs chat PR link requests once for the window: %s", async (_, pullRequestsV2) => {
+    setViewport(DESKTOP);
+    const info = withFlag(true);
+    renderShell({ ...info, features: { ...info.features, pull_requests_v2: pullRequestsV2 } });
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(screen.queryAllByTestId("pull-request-link-host")).toHaveLength(pullRequestsV2 ? 1 : 0);
   });
 
   it("mounts Go to File for the session with the flag on", async () => {
@@ -607,8 +660,30 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
   });
 
+  it("keeps the session's own tab when a session with tasks opens", async () => {
+    const initialChatState = useChatStore.getState();
+    useChatStore.setState({
+      todos: [{ content: "Only item", status: "pending", activeForm: "" }],
+    });
+    onTestFinished(() => useChatStore.setState(initialChatState));
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
+    vi.mocked(workspaceTabsSessions.openWorkspacePage).mockClear();
+
+    // A click goes through the same route to the tabs sidebar, so once it has shown Tasks, any
+    // call the session opening made would have landed too: the click's must be the only one.
+    act(() => openTasksTab("conv_ws"));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.openWorkspacePage).toHaveBeenCalledWith("conv_ws", "tasks"),
+    );
+    const tasksCalls = vi
+      .mocked(workspaceTabsSessions.openWorkspacePage)
+      .mock.calls.filter(([, page]) => page === "tasks");
+    expect(tasksCalls).toHaveLength(1);
+  });
+
   it.each([
-    ["keeps it collapsed when the session opens", "session-open", "Expand right panel"],
+    ["reveals it for the agent's first plan", "first-plan", "Collapse right panel"],
     ["reveals it for a click", "click", "Collapse right panel"],
   ] as const)(
     "shows the Tasks page in a collapsed sidebar, and %s",
@@ -624,9 +699,7 @@ describe("workspace_sidebar_v2", () => {
       expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
 
       act(() =>
-        requestedBy === "click"
-          ? openTasksTab("conv_ws")
-          : showTasksTabBesideChat("conv_ws", requestedBy),
+        requestedBy === "click" ? openTasksTab("conv_ws") : showTasksTabBesideChat("conv_ws"),
       );
 
       await waitFor(() =>
@@ -636,54 +709,19 @@ describe("workspace_sidebar_v2", () => {
     },
   );
 
-  it.each([
-    ["follows the flag", { floating_panes: true }, "fine", true],
-    ["stays off when the server says off", { floating_panes: false }, "fine", false],
-    ["stays off on an older server without it", {}, "fine", false],
-    ["stays off on a touch client", { floating_panes: true }, "coarse", false],
-  ] as const)("marks the shell for floating panes: %s", (_, features, pointer, floating) => {
-    setViewport(DESKTOP, pointer);
-    const info = withFlag(true);
-    const { floating_panes: _withoutIt, ...base } = info.features ?? {};
-    renderShell({ ...info, features: { ...base, ...features } });
-
-    const shell = document.querySelector(".app-shell");
-    if (floating) expect(shell).toHaveAttribute("data-floating-panes", "");
-    else expect(shell).not.toHaveAttribute("data-floating-panes");
-    // The session column is marked, so the styling cards its chat page and nothing else.
+  it("marks the session column as the chat's", () => {
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
     expect(document.querySelector("[data-main-view]")).toHaveAttribute("data-main-view", "chat");
   });
 
-  // Only floating panes draw a split as cards of its own; without them the chat keeps its card.
-  it.each([
-    ["floats as its own cards", true, "terminal"],
-    ["shows without floating panes", false, "chat"],
-  ] as const)(
-    "gives the column the view it has while a split on screen beside the chat %s",
-    (_case, floating, splitView) => {
-      setViewport(DESKTOP);
-      renderShell({
-        ...withFlag(true),
-        features: { ...withFlag(true).features, floating_panes: floating },
-      });
-      const column = () => document.querySelector("[data-main-view]");
-      expect(column()).toHaveAttribute("data-main-view", "chat");
-
-      act(() => setSplitOnScreen("conv_ws", true));
-      expect(column()).toHaveAttribute("data-main-view", splitView);
-      act(() => setSplitOnScreen("conv_ws", false));
-      expect(column()).toHaveAttribute("data-main-view", "chat");
-    },
-  );
-
   it("reserves the header's room for the rail only while the rail sits inline", async () => {
     setViewport(1000);
-    renderShell({
-      ...withFlag(true),
-      features: { ...withFlag(true).features, floating_panes: true },
-    });
-    const column = () => document.querySelector<HTMLElement>("[data-main-view]")!;
-    const offset = () => column().style.getPropertyValue("--workspace-panel-offset");
+    renderShell(withFlag(true));
+    const offset = () =>
+      document
+        .querySelector<HTMLElement>(".chat-header")!
+        .style.getPropertyValue("--workspace-panel-offset");
     expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
     expect(tabs.host).toMatchObject({ placement: "drawer" });
     expect(offset()).toBe("0px");
@@ -700,6 +738,26 @@ describe("workspace_sidebar_v2", () => {
     resizeTo(DESKTOP);
     await waitFor(() => expect(tabs.host).toMatchObject({ placement: "rail" }));
     expect(Number.parseFloat(offset())).toBeGreaterThan(0);
+  });
+
+  it("keeps the header clear of a Factory board's tools column on its project page only", async () => {
+    setViewport(DESKTOP);
+    act(() => useProjectToolsColumnStore.getState().setWidth("calc(448px + 3.25rem)"));
+    onTestFinished(() => useProjectToolsColumnStore.getState().setWidth(null));
+    // The header itself leaves room on its right for the tools column.
+    const offset = () =>
+      document
+        .querySelector<HTMLElement>(".chat-header")!
+        .style.getPropertyValue("--workspace-panel-offset");
+    const project = renderShell(withFlag(true), `/projects/Payments?${PROJECT_ID_PARAM}=p1`);
+    expect(await screen.findByText("Project home")).toBeInTheDocument();
+    expect(offset()).toBe("calc(448px + 3.25rem)");
+    project.unmount();
+
+    // A session page leaves a stale width alone.
+    renderShell(withFlag(true));
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(offset()).not.toContain("3.25rem");
   });
 
   it("shows the tabs in the Workspace drawer in a narrow desktop window", async () => {
@@ -1212,5 +1270,63 @@ describe("⇧⌘F and ⌘K's full screen row", () => {
     });
     expect(pressFullScreen().defaultPrevented).toBe(false);
     expect(fullScreenRow()).toBeUndefined();
+  });
+});
+
+describe("showPullRequests", () => {
+  const SHOWN_PR = { kind: "pull", url: LINKED_PR, list: true } as const;
+
+  beforeEach(() => {
+    writeWorkspacePanelDefault("collapsed");
+    writeSessionWorkspaceState("conv_ws", { open: false });
+    setViewport(DESKTOP);
+  });
+
+  it("shows the target in its tab, and reveals and remembers the sidebar", async () => {
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show linked PR" }));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.showWorkspacePullRequests).toHaveBeenCalledWith(
+        "conv_ws",
+        SHOWN_PR,
+        { background: undefined },
+      ),
+    );
+    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
+  });
+
+  it("opens a background target behind the current tab, and leaves the sidebar as it is", async () => {
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show linked PR behind" }));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.showWorkspacePullRequests).toHaveBeenCalledWith(
+        "conv_ws",
+        SHOWN_PR,
+        { background: true },
+      ),
+    );
+    await settleRoutes();
+    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
+  });
+
+  it("opens the classic sidebar's Pull Requests for classic: open, and leaves it for stay", async () => {
+    renderShell(withFlag(false));
+    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show all PRs in place" }));
+    await settleRoutes();
+    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Show linked PR" }));
+    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
+    expect(workspaceTabsSessions.showWorkspacePullRequests).not.toHaveBeenCalled();
   });
 });

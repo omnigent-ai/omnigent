@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  pullRequestStackMembersQueryKey,
   refreshPullRequestStackMembers,
   STACK_MEMBERS_POLL_MS,
   stackMembersPollInterval,
@@ -27,6 +28,18 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   usePullRequestMethodServed: (session: string, method: string) =>
     reads.serves && session !== "" && method === "getPullRequestStack",
+}));
+const identity = vi.hoisted(() => ({
+  user: "u1" as string | null,
+  listeners: new Set<() => void>(),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getCurrentUserId: () => identity.user,
+  subscribeIdentity: (listener: () => void) => {
+    identity.listeners.add(listener);
+    return () => identity.listeners.delete(listener);
+  },
 }));
 vi.mock("@/lib/pullRequestStacks/stackMembers", async (importOriginal) => ({
   ...(await importOriginal<typeof StackMembersModule>()),
@@ -109,6 +122,7 @@ const answerWith = (answer: unknown) => {
 
 beforeEach(() => {
   reads.calls = [];
+  identity.user = "u1";
 });
 afterEach(cleanup);
 
@@ -280,5 +294,64 @@ describe("usePullRequestStackMembers", () => {
     expect(stackMembersPollInterval(answerWithParent("OPEN"))).toBe(STACK_MEMBERS_POLL_MS);
     expect(stackMembersPollInterval(answerWithParent("MERGED"))).toBe(false);
     expect(stackMembersPollInterval(null)).toBe(false);
+  });
+
+  it("reads an open stack again on its timer only in view, never on focus or reconnect", async () => {
+    // Real time still runs; the polling and staleness timers can be skipped ahead.
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ["setTimeout", "setInterval", "Date"] });
+    try {
+      useShell({});
+      answerWith(answerWithParent("OPEN"));
+      const { result } = renderHook(
+        () => usePullRequestStackMembers("s1", URL_102, STACK, REVISION),
+        { wrapper: wrapper() },
+      );
+      await waitFor(() => expect(result.current.kind).toBe("loaded"));
+      expect(reads.calls).toHaveLength(1);
+
+      // Stale by now, so only the reconnect or focus settings would read it again.
+      await act(async () => {
+        vi.advanceTimersByTime(STACK_MEMBERS_POLL_MS - 1_000);
+        window.dispatchEvent(new Event("focus"));
+        window.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+      });
+      expect(reads.calls).toHaveLength(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1_000);
+      });
+      await waitFor(() => expect(reads.calls).toHaveLength(2));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps each signed-in user's members apart, so a switch never shows the last user's", async () => {
+    expect(pullRequestStackMembersQueryKey("s1", "id", [100], "u1")).not.toEqual(
+      pullRequestStackMembersQueryKey("s1", "id", [100], "u2"),
+    );
+    useShell({});
+    const pending = heldReads();
+    const { result } = renderHook(
+      () => usePullRequestStackMembers("s1", URL_102, STACK, REVISION),
+      { wrapper: wrapper() },
+    );
+    await act(async () => pending[0]!(answerWithParent("OPEN")));
+    await waitFor(() =>
+      expect(result.current).toEqual({ kind: "loaded", answer: answerWithParent("OPEN") }),
+    );
+    await act(async () => {
+      identity.user = "u2";
+      identity.listeners.forEach((listener) => listener());
+    });
+    // While the second user's read is pending, the first user's members are gone.
+    expect(reads.calls).toHaveLength(2);
+    expect(result.current).toEqual({ kind: "loading" });
+    await act(async () => pending[1]!(answerWithParent("MERGED")));
+    await waitFor(() =>
+      expect(result.current).toEqual({ kind: "loaded", answer: answerWithParent("MERGED") }),
+    );
   });
 });

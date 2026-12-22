@@ -12,15 +12,31 @@ import {
   setNativeStackHostReadForTests,
 } from "@/lib/pullRequestStacks/nativeStackHost";
 
-const host = vi.hoisted(() => ({ served: true }));
+const host = vi.hoisted(() => ({ served: true, routeLoading: false }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   usePullRequestCapabilityServed: (_sessionId: string, capability: string) =>
-    host.served && capability === "GetPullRequestNativeStack",
+    !host.routeLoading && host.served && capability === "GetPullRequestNativeStack",
+  usePullRequestPageRoute: () => (host.routeLoading ? "loading" : null),
+}));
+const identity = vi.hoisted(() => ({
+  user: "u1" as string | null,
+  listeners: new Set<() => void>(),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getCurrentUserId: () => identity.user,
+  subscribeIdentity: (listener: () => void) => {
+    identity.listeners.add(listener);
+    return () => identity.listeners.delete(listener);
+  },
 }));
 
 import { refreshPullRequestStackMembers } from "./usePullRequestStackMembers";
-import { usePullRequestNativeStack } from "./usePullRequestNativeStack";
+import {
+  pullRequestNativeStackQueryKey,
+  usePullRequestNativeStack,
+} from "./usePullRequestNativeStack";
 
 const SESSION = "s1";
 const PR_URL = "https://github.com/acme/app/pull/102";
@@ -64,9 +80,21 @@ const wire = (viewer: string, id = "PRS_1") => ({
   } satisfies Omit<NativeStackAnswer, "stack"> & { stack: unknown },
 });
 
+/** Waits until the read again has failed, and its state has reached the hook's render. */
+async function settledAfterError(client: QueryClient) {
+  await waitFor(() => expect(client.getQueryCache().getAll()[0]?.state.status).toBe("error"));
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 10);
+    });
+  });
+}
+
 const hostRead = vi.fn<(sessionId: string, prUrl: string) => Promise<unknown>>();
 beforeEach(() => {
   host.served = true;
+  host.routeLoading = false;
+  identity.user = "u1";
   hostRead.mockReset();
   setNativeStackHostReadForTests(hostRead);
 });
@@ -160,10 +188,76 @@ describe("usePullRequestNativeStack", () => {
       read: undefined,
       members: null,
       readAt: expect.any(Number),
+      failed: true,
     });
     hostRead.mockResolvedValueOnce({ supported: false });
     const unsupported = render("c".repeat(40));
     await waitFor(() => expect(unsupported.result.current.kind).toBe("settled"));
-    expect(unsupported.result.current).toMatchObject({ read: undefined, members: null });
+    // A host without stacks is an answer, so the description's stack may act on it.
+    expect(unsupported.result.current).toMatchObject({
+      read: undefined,
+      members: null,
+      failed: false,
+    });
+  });
+
+  it("waits, asking nothing, while the page hasn't decided which route serves the read", async () => {
+    host.routeLoading = true;
+    hostRead.mockResolvedValue(wire("alice"));
+    const view = render();
+    expect(view.result.current.kind).toBe("loading");
+    expect(hostRead).not.toHaveBeenCalled();
+    host.routeLoading = false;
+    view.rerender({ head: HEAD });
+    await waitFor(() => expect(view.result.current.kind).toBe("settled"));
+    expect(hostRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each signed-in user's answer apart, so a switch never shows the last user's", async () => {
+    expect(pullRequestNativeStackQueryKey(PR_URL, SESSION, HEAD, "u1")).not.toEqual(
+      pullRequestNativeStackQueryKey(PR_URL, SESSION, HEAD, "u2"),
+    );
+    let answerBob: (answer: unknown) => void = () => {};
+    hostRead.mockResolvedValueOnce(wire("alice")).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answerBob = resolve;
+        }),
+    );
+    const view = render();
+    await waitFor(() => expect(view.result.current.kind).toBe("settled"));
+    await act(async () => {
+      identity.user = "u2";
+      identity.listeners.forEach((listener) => listener());
+    });
+    // While the second user's read is pending, the first user's answer is gone.
+    expect(view.result.current.kind).toBe("loading");
+    expect(hostRead).toHaveBeenCalledTimes(2);
+    await act(async () => answerBob(wire("bob")));
+    await waitFor(() =>
+      expect(view.result.current.kind === "settled" && view.result.current.read?.viewer).toBe(
+        "bob",
+      ),
+    );
+  });
+
+  it("keeps the last answer when a read again fails, marking failed only without one", async () => {
+    hostRead.mockResolvedValueOnce({ supported: false });
+    const { result, client } = render();
+    await waitFor(() => expect(result.current.kind).toBe("settled"));
+    hostRead.mockRejectedValueOnce(new Error("rate limited"));
+    await act(() => refreshPullRequestStackMembers(client));
+    expect(hostRead).toHaveBeenCalledTimes(2);
+    await settledAfterError(client);
+    // GitHub already said the PR isn't stacked; a failed Refresh doesn't take that back.
+    expect(result.current).toMatchObject({ kind: "settled", read: undefined, failed: false });
+
+    hostRead.mockResolvedValueOnce(wire("alice"));
+    const stacked = render("d".repeat(40));
+    await waitFor(() => expect(stacked.result.current.kind).toBe("settled"));
+    hostRead.mockRejectedValueOnce(new Error("rate limited"));
+    await act(() => refreshPullRequestStackMembers(stacked.client));
+    await settledAfterError(stacked.client);
+    expect(stacked.result.current).toMatchObject({ failed: false, read: { viewer: "alice" } });
   });
 });

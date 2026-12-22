@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 import pytest
 
@@ -15,8 +17,10 @@ import celpy
 from omnigent.policies.builtins.cel import (
     _PROGRAM_CACHE_SIZE,
     _compile,
+    _validation_duration,
     _warn_non_decision,
     cel_policy,
+    validate_cel_policy_params,
 )
 from omnigent.policies.function import FunctionPolicy, resolve_function_policy
 from omnigent.policies.types import EvaluationContext
@@ -28,6 +32,36 @@ from omnigent.spec.types import (
     PolicyAction,
     StateUpdateAction,
 )
+
+pytestmark = pytest.mark.usefixtures("restore_recursion_limit")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0s",
+        ".5s",
+        "1.s",
+        "-1h30m",
+        "+2d4h5m6.25s",
+        "1ms2us3ns",
+        "315576000000s",
+        "-315576000000s",
+        5,
+        timedelta(seconds=2),
+    ],
+)
+def test_validation_duration_preserves_values(value: str | int | timedelta) -> None:
+    """Validation retains CEL's units, fractions, sign, rounding and range boundaries."""
+    assert _validation_duration(value) == celpy.celtypes.DurationType(value)
+
+
+@pytest.mark.parametrize("value", ["", "+", "-", ".s", "1q", "1s!", "315576000001s"])
+def test_validation_duration_rejects_invalid_values(value: str) -> None:
+    """Malformed and out-of-range durations fail without the unsafe parser."""
+    with pytest.raises(ValueError):
+        _validation_duration(value)
+
 
 # ── Map return: DENY ────────────────────────────────────────────
 
@@ -307,8 +341,8 @@ def test_request_dict_data_projected_to_user_text() -> None:
     Regression for #2906: the web input gate now passes REQUEST ``data`` as
     ``{"user_content", "attachments"}``. String CEL expressions authored for the
     request phase (e.g. ``event.data.contains(...)``) must keep matching — a raw
-    map would fail-open (``.contains`` raises → abstain → ALLOW), silently
-    disabling a UI-configured DENY policy.
+    map would now fail closed on string-operation errors, denying the request
+    instead of evaluating the user's text.
     """
     evaluate = cel_policy(
         expression=(
@@ -348,12 +382,15 @@ def test_in_list() -> None:
 # ── Error handling ──────────────────────────────────────────────
 
 
-def test_eval_error_returns_none() -> None:
-    """CEL eval errors abstain (fail-open)."""
+def test_eval_error_denies() -> None:
+    """CEL evaluation errors return an explicit denial."""
     evaluate = cel_policy(
         expression='event.nonexistent == "x" ? {"result": "DENY"} : {"result": "ALLOW"}'
     )
-    assert evaluate({"type": "request", "data": "hello"}) is None
+    assert evaluate({"type": "request", "data": "hello"}) == {
+        "result": "DENY",
+        "reason": "CEL policy evaluation failed.",
+    }
 
 
 @pytest.mark.parametrize(
@@ -381,7 +418,10 @@ def test_logical_error_chains_have_bounded_representations(
     monkeypatch.setattr(celpy.CELEvalError, "__repr__", checked_repr)
     evaluate = cel_policy(expression=expression)
 
-    assert evaluate({"type": "tool_call", "data": {"records": [{} for _ in range(64)]}}) is None
+    assert evaluate({"type": "tool_call", "data": {"records": [{} for _ in range(64)]}}) == {
+        "result": "DENY",
+        "reason": "CEL policy evaluation failed.",
+    }
 
 
 @pytest.mark.parametrize("operator", ["||", "&&"])
@@ -408,7 +448,7 @@ def test_logical_operators_preserve_boolean_and_error_semantics(
     disjunction: bool | None,
     conjunction: bool | None,
 ) -> None:
-    """Decisive booleans suppress errors on either side; other errors abstain."""
+    """Decisive booleans suppress errors; unresolved evaluations deny."""
     evaluate = cel_policy(
         expression=f'({left} {operator} {right}) ? {{"result": "DENY"}} : {{"result": "ALLOW"}}'
     )
@@ -416,7 +456,7 @@ def test_logical_operators_preserve_boolean_and_error_semantics(
     expected = disjunction if operator == "||" else conjunction
 
     if expected is None:
-        assert result is None
+        assert result == {"result": "DENY", "reason": "CEL policy evaluation failed."}
     elif expected:
         assert result == {"result": "DENY", "reason": "Denied by policy."}
     else:
@@ -568,3 +608,143 @@ def test_shared_program_evaluates_concurrently() -> None:
                 "result": "ALLOW",
                 "state_updates": [{"key": "last", "action": "set", "value": f"tool_{i}"}],
             }
+
+
+@pytest.mark.parametrize(
+    ("expression", "data"),
+    [
+        ('event.data.value < 1.5 ? {"result": "DENY"} : {"result": "ALLOW"}', {"value": 1}),
+        ('event.data.missing == "blocked" ? {"result": "DENY"} : {"result": "ALLOW"}', {}),
+        (
+            'event.data.value.contains("blocked") ? {"result": "DENY"} : {"result": "ALLOW"}',
+            {"value": 1},
+        ),
+        ('{"result": event.data.missing == "blocked" ? "DENY" : "ALLOW"}', {}),
+        ('{"result": "ALLOW", event.data.missing: "unused"}', {}),
+        (
+            '{"result": "ALLOW", "reason": event.data.missing == "blocked" ? "Denied." : "OK"}',
+            {},
+        ),
+        (
+            '{"result": "ALLOW", "state_updates": [{"key": "count", "action": "set", '
+            '"value": event.data.missing == "blocked" ? 1 : 2}]}',
+            {},
+        ),
+    ],
+    ids=[
+        "int-double-comparison",
+        "missing-field",
+        "string-operation",
+        "returned-error-verdict",
+        "returned-error-key",
+        "returned-error-reason",
+        "returned-error-state-update",
+    ],
+)
+def test_evaluation_errors_deny_and_log_warning(
+    expression: str,
+    data: dict[str, object],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CEL evaluation failures deny instead of abstaining to ALLOW."""
+    evaluate = cel_policy(expression=expression)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.policies.builtins.cel"):
+        result = evaluate({"type": "tool_call", "data": data})
+
+    assert result == {"result": "DENY", "reason": "CEL policy evaluation failed."}
+    assert "CEL policy evaluation" in caplog.text
+
+
+def test_large_unread_result_field_does_not_deny(caplog: pytest.LogCaptureFixture) -> None:
+    """Extra output fields do not consume the error scan budget."""
+    evaluate = cel_policy(expression='{"result": "ALLOW", "extra": event.data.extra}')
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.policies.builtins.cel"):
+        result = evaluate({"type": "tool_call", "data": {"extra": [0] * 60_001}})
+
+    assert result == {"result": "ALLOW"}
+    assert caplog.records == []
+
+
+def test_large_valid_state_updates_do_not_exhaust_error_scan_budget(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """State updates are checked while they are converted, without a size-based denial."""
+    evaluate = cel_policy(expression='{"result": "ALLOW", "state_updates": event.data.updates}')
+    updates = [{"key": "count", "action": "set", "value": 1} for _ in range(60_001)]
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.policies.builtins.cel"):
+        result = evaluate({"type": "tool_call", "data": {"updates": updates}})
+
+    assert result is not None
+    assert result["result"] == "ALLOW"
+    assert len(result["state_updates"]) == len(updates)
+    assert caplog.records == []
+
+
+def test_unsupported_value_in_unused_field_does_not_deny(caplog: pytest.LogCaptureFixture) -> None:
+    """A value CEL cannot represent only affects expressions that read it."""
+    evaluate = cel_policy(expression='{"result": "ALLOW"}')
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.policies.builtins.cel"):
+        result = evaluate({"type": "tool_call", "data": {"name": "t", "extra": object()}})
+
+    assert result == {"result": "ALLOW"}
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        'event.data.extra == "x" ? {"result": "ALLOW"} : {"result": "ALLOW"}',
+        '{"result": "ALLOW", "reason": event.data.extra}',
+        'event.data.items.exists(i, i == "x") ? {"result": "ALLOW"} : {"result": "ALLOW"}',
+    ],
+    ids=["compared", "returned", "nested-in-list"],
+)
+def test_unsupported_value_that_is_read_still_denies(expression: str) -> None:
+    """Reading an unrepresentable value is an evaluation error, which fails closed."""
+    evaluate = cel_policy(expression=expression)
+
+    result = evaluate({"type": "tool_call", "data": {"extra": object(), "items": [object()]}})
+
+    assert result == {"result": "DENY", "reason": "CEL policy evaluation failed."}
+
+
+def test_tool_specific_expression_denies_on_event_without_that_field() -> None:
+    """A phase-specific expression that errors on another phase fails closed there."""
+    evaluate = cel_policy(
+        expression='event.data.name == "blocked" ? {"result": "DENY"} : {"result": "ALLOW"}'
+    )
+
+    assert evaluate({"type": "response", "data": "Done."}) == {
+        "result": "DENY",
+        "reason": "CEL policy evaluation failed.",
+    }
+
+
+def test_phase_guarded_expression_decides_each_phase() -> None:
+    """Guarding the phase keeps the expression's own decision on other phases."""
+    evaluate = cel_policy(
+        expression=(
+            'event.type == "tool_call" && event.data.name == "blocked" '
+            '? {"result": "DENY"} : {"result": "ALLOW"}'
+        )
+    )
+
+    assert evaluate({"type": "response", "data": "Done."}) == {"result": "ALLOW"}
+    assert evaluate({"type": "tool_call", "data": {"name": "ok"}}) == {"result": "ALLOW"}
+    assert evaluate({"type": "tool_call", "data": {"name": "blocked"}}) == {
+        "result": "DENY",
+        "reason": "Denied by policy.",
+    }
+
+
+def test_creation_rejects_expression_that_errors_on_another_phase() -> None:
+    """New policies must guard phase-specific fields, so they never meet a shape they lack."""
+    unguarded = 'event.data.name == "blocked" ? {"result": "DENY"} : {"result": "ALLOW"}'
+    guarded = 'event.type == "tool_call" && event.data.name == "blocked" ? null : null'
+
+    assert validate_cel_policy_params({"expression": unguarded}) is not None
+    assert validate_cel_policy_params({"expression": guarded}) is None

@@ -25,6 +25,8 @@ import { HOST_ACTOR } from "@/pullRequestPage/usePullRequestStateAction";
 import { hostPendingIdentity } from "@/pullRequestReviews/hostPendingRoute";
 import {
   PENDING_REVIEW_END_UNRESOLVED,
+  PENDING_DRAFTS_UNRESOLVED,
+  pendingDraftChangeUnresolved,
   pendingReviewEndUnresolved,
 } from "@/pullRequestReviews/pendingReviewChanges";
 import type { CommentEditActions } from "./commentActions";
@@ -213,6 +215,11 @@ export function usePullRequestCommentEditing(
       updateCommentEdit(key, (stored) => ({ ...stored, message: PENDING_REVIEW_END_UNRESOLVED }));
       return;
     }
+    // Nor while another draft change in the review is out or unconfirmed.
+    if (pendingReviewId && pendingDraftChangeUnresolved(owner, prUrl, hostPendingIdentity(host))) {
+      updateCommentEdit(key, (stored) => ({ ...stored, message: PENDING_DRAFTS_UNRESOLVED }));
+      return;
+    }
     const requestId = newRequestId();
     const kind = threadId ? "review" : "issue";
     const check: CommentCheckTarget = {
@@ -258,7 +265,7 @@ export function usePullRequestCommentEditing(
       },
       {
         onSuccess: () => {
-          // A change that retired meanwhile waits for Check Again; its late answer is ignored.
+          // A change that retired meanwhile waits for Check again; its late answer is ignored.
           if (!settle()) return;
           if (change === "delete") onDeleted?.();
           updateCommentEdit(key, (stored) => changeMade(stored, requestId));

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { createPortal } from "react-dom";
 import * as DropdownMenuPrimitive from "radix-ui/dropdown-menu";
 
 import { getEmbedRoot } from "@/lib/host";
@@ -281,8 +282,35 @@ const DropdownMenuSubContent = React.forwardRef<
   );
 });
 
+/**
+ * A menu that opens at a point, such as a row's right-click, until it closes. Its anchor sits with
+ * the app's other overlays: an embedded app styles only its own subtree, so one under the page's
+ * body would lose its position and pull the menu to the window's corner.
+ */
+function DropdownMenuAtPoint({
+  point,
+  onClose,
+  children,
+}: {
+  point: { x: number; y: number };
+  onClose: () => void;
+  /** The menu's `DropdownMenuContent`. */
+  children: React.ReactNode;
+}) {
+  return createPortal(
+    <DropdownMenu open modal={false} onOpenChange={(open) => !open && onClose()}>
+      <DropdownMenuTrigger asChild>
+        <span className="fixed" style={{ left: point.x, top: point.y }} data-menu-point-anchor="" />
+      </DropdownMenuTrigger>
+      {children}
+    </DropdownMenu>,
+    getEmbedRoot() ?? document.body,
+  );
+}
+
 export {
   DropdownMenu,
+  DropdownMenuAtPoint,
   DropdownMenuPortal,
   DropdownMenuTrigger,
   DropdownMenuContent,

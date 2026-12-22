@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 
 const rpc = vi.hoisted(() => ({ answer: undefined as unknown, calls: [] as unknown[][] }));
@@ -22,21 +23,11 @@ vi.mock("@/lib/pullRequestRpc", () => ({
 }));
 
 import {
-  fetchNativeStackOnHost,
+  GITHUB_NATIVE_STACK_SOURCE,
+  nativeStackAnswerFromWire,
   nativeStackMembers,
-  type NativeStackReadAnswer,
+  readStackSource,
 } from "./nativeStackHost";
-import { memberFromWire, nativeStackFromWire } from "./nativeStackWire";
-
-/** A stack read as another member's record gives one, with its members' details. */
-function nativeStackAnswerFromWire(wire: {
-  viewer: string;
-  supported?: boolean;
-  native_stack: unknown;
-}): NativeStackReadAnswer | undefined {
-  const answer = nativeStackFromWire(wire.native_stack, memberFromWire);
-  return answer && { viewer: wire.viewer, answer };
-}
 
 // A member as the shell's stack members shaping gives it.
 const member = (number: number) => ({
@@ -168,13 +159,18 @@ describe("nativeStackMembers", () => {
   });
 });
 
-describe("fetchNativeStackOnHost", () => {
+describe("readStackSource for GitHub's stacks", () => {
   it("reads the PR's stack through the session's host, by the PR's URL", async () => {
     rpc.answer = WIRE;
     rpc.calls = [];
     const signal = new AbortController().signal;
 
-    const read = await fetchNativeStackOnHost("s1", "https://github.com/acme/app/pull/102", signal);
+    const read = await readStackSource(
+      GITHUB_NATIVE_STACK_SOURCE,
+      "s1",
+      "https://github.com/acme/app/pull/102",
+      signal,
+    );
 
     expect(rpc.calls).toEqual([
       [
@@ -188,7 +184,7 @@ describe("fetchNativeStackOnHost", () => {
     expect(read?.answer.stack?.entries.nodes.map(({ position }) => position)).toEqual([1, 2]);
   });
 
-  it("reads a member the host blanked as outside the repository as a gap", async () => {
+  it("keeps a member the host blanked as outside the repository, marked so", async () => {
     const outside = { position: 1, pullRequest: null, outside_repository: true };
     rpc.answer = {
       ...WIRE,
@@ -204,16 +200,35 @@ describe("fetchNativeStackOnHost", () => {
       },
     };
 
-    const read = await fetchNativeStackOnHost("s1", "https://github.com/acme/app/pull/102");
+    const read = await readStackSource(
+      GITHUB_NATIVE_STACK_SOURCE,
+      "s1",
+      "https://github.com/acme/app/pull/102",
+    );
 
-    expect(read?.answer.stack?.entries.nodes[0]).toEqual({ position: 1, pullRequest: null });
+    expect(read?.answer.stack?.entries.nodes[0]).toEqual({
+      position: 1,
+      pullRequest: null,
+      outsideRepository: true,
+    });
+    // It never stands for a member's status.
+    const { members } = nativeStackMembers(read!, SELF);
+    expect(members.map((one) => one.number)).toEqual([102]);
   });
 
-  it("can't say for a host without stacks, which answers with no viewer", async () => {
-    rpc.answer = { object: "pull_request_native_stack", supported: false, viewer: null };
+  it.each([
+    ["without stacks, which answers with no viewer", { supported: false, viewer: null }],
+    ["that says it has none, even naming a viewer and a stack", { ...WIRE, supported: false }],
+    ["that doesn't say it has stacks", { viewer: WIRE.viewer, native_stack: WIRE.native_stack }],
+  ])("can't say for a host %s", async (_label, answer) => {
+    rpc.answer = { object: "pull_request_native_stack", ...answer };
 
     expect(
-      await fetchNativeStackOnHost("s1", "https://github.com/acme/app/pull/102"),
+      await readStackSource(
+        GITHUB_NATIVE_STACK_SOURCE,
+        "s1",
+        "https://github.com/acme/app/pull/102",
+      ),
     ).toBeUndefined();
   });
 });

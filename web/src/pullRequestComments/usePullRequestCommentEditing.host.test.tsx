@@ -1,6 +1,6 @@
-// Editing and deleting a published comment through the session's host: where the host
-// lists the method for this caller, the card offers it and sends it through the host by the
-// comment's number, once. Delete is the owner's alone; an editor's host lists only Edit.
+// A published comment's changes through the session's host: the card offers each method the host
+// lists for this caller and sends it once, by the comment's number. Delete is the owner's alone
+// (an editor's host lists only Edit), and reacting needs both reaction changes served.
 
 import { createHash } from "node:crypto";
 import type * as SonnerModule from "sonner";
@@ -151,9 +151,9 @@ describe("as the owner, whose host lists Edit and Delete", () => {
     const { result } = renderCard(OWNER);
     expect(rowLabels(result.current)).toEqual([
       "Edit",
-      "Quote Reply",
-      "Copy Link",
-      "Open in Browser",
+      "Quote reply",
+      "Copy link",
+      "Open in browser",
       "Delete…",
     ]);
   });
@@ -212,7 +212,7 @@ describe("as the owner, whose host lists Edit and Delete", () => {
     expect(host.write).toHaveBeenCalledTimes(1);
   });
 
-  it("holds an edit that may have reached GitHub until Check Again reads the PR again", async () => {
+  it("holds an edit that may have reached GitHub until Check again reads the PR again", async () => {
     host.write.mockRejectedValue(new PullRequestMaybeSentError(new TypeError("dropped")));
     const { result, readsNext } = renderCard(OWNER);
     editAndSave(result, "After");
@@ -267,20 +267,45 @@ describe("as the owner, whose host lists Edit and Delete", () => {
   });
 });
 
+describe("reacting through the host", () => {
+  const REACTABLE = {
+    ...COMMENT,
+    reactions: [{ content: "HEART" as const, count: 1, viewer_reacted: false, logins: [] }],
+    can_react: true,
+  };
+
+  it("offers Add reaction… where the host serves adding and removing one", () => {
+    const { result } = renderCard(["addReaction", "removeReaction"], REACTABLE);
+    expect(result.current.reactions.model?.canReact).toBe(true);
+    expect(rowLabels(result.current)).toContain("Add reaction…");
+  });
+
+  it.each([
+    ["only adding", ["addReaction"]],
+    ["only removing", ["removeReaction"]],
+    ["neither", []],
+  ])("shows the counts with no way to react where the host serves %s", (_label, served) => {
+    const { result } = renderCard(served, REACTABLE);
+    expect(result.current.reactions.model?.shown.reactions).toEqual(REACTABLE.reactions);
+    expect(result.current.reactions.model?.canReact).toBe(false);
+    expect(rowLabels(result.current)).not.toContain("Add reaction…");
+  });
+});
+
 describe("as an editor, whose host lists only Edit", () => {
   it("offers Edit and no Delete", () => {
     const { result } = renderCard(EDITOR);
     expect(rowLabels(result.current)).toEqual([
       "Edit",
-      "Quote Reply",
-      "Copy Link",
-      "Open in Browser",
+      "Quote reply",
+      "Copy link",
+      "Open in browser",
     ]);
   });
 
   it("offers no Edit on someone else's comment, which GitHub lets an admin account edit", () => {
     const { result } = renderCard(EDITOR, { ...COMMENT, viewer_did_author: false });
-    expect(rowLabels(result.current)).toEqual(["Quote Reply", "Copy Link", "Open in Browser"]);
+    expect(rowLabels(result.current)).toEqual(["Quote reply", "Copy link", "Open in browser"]);
   });
 
   it("sends nothing from a delete the host wouldn't make for them", () => {
@@ -302,6 +327,6 @@ describe("without the host's methods", () => {
     ],
   ] as const)("offers neither for %s", (_label, served, comment) => {
     const { result } = renderCard(served, comment);
-    expect(rowLabels(result.current)).toEqual(["Quote Reply", "Copy Link", "Open in Browser"]);
+    expect(rowLabels(result.current)).toEqual(["Quote reply", "Copy link", "Open in browser"]);
   });
 });

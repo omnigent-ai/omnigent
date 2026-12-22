@@ -7,6 +7,8 @@ tests cover the bookkeeping behind each; these check the rendered result.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 from pathlib import Path
 
@@ -15,17 +17,21 @@ from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e_ui.conftest import open_right_rail
 from tests.e2e_ui.files._diffs_review import (
+    DESKTOP,
     WIDE,
     choose_in_tree,
     commit_then_edit,
     file_header,
     follow_link,
+    longest_block_ms,
     open_diffs,
     open_find,
+    start_heartbeat,
     workspace_tab,
 )
 from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
+    _pick_comparison,
     git_session,  # noqa: F401 — shared real-host fixture
 )
 
@@ -212,25 +218,19 @@ def test_a_cited_range_and_a_cited_column_come_into_view(
     )
 
 
-def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visit(
-    page: Page,
-    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
-    tmp_path: Path,
-) -> None:
-    """Scrolling down the review, visiting another tab and coming back shows the same lines;
-    so does a place inside unchanged lines that find had to expand."""
-    base_url, session_id = git_session
-    files = {
-        f"src/file{index:02}.py": (
-            "".join(f"value_{index}_{line} = 0\n" for line in range(60)),
-            "".join(f"value_{index}_{line} = 1\n" for line in range(60)),
-        )
-        for index in range(8)
-    }
-    commit_then_edit(_repository(tmp_path), {**files, **_LONG})
-    sidebar, review = open_diffs(page, base_url, session_id)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("9 files", timeout=30_000)
-    target = review.get_by_text("value_5_10 = 1", exact=True)
+# Eight files of sixty changed lines each, so the review scrolls far past its first screen.
+_EIGHT_FILES = {
+    f"src/file{index:02}.py": (
+        "".join(f"value_{index}_{line} = 0\n" for line in range(60)),
+        "".join(f"value_{index}_{line} = 1\n" for line in range(60)),
+    )
+    for index in range(8)
+}
+
+
+def _wheel_down_to(page: Page, review: Locator, text: str) -> Locator:
+    """Wheel the review down until the line ``text`` is in view and still, and return it."""
+    target = review.get_by_text(text, exact=True)
     scroller = review.locator(".diff-review-scroll")
     scroller.hover()
     for _ in range(80):
@@ -240,6 +240,23 @@ def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visi
         page.wait_for_timeout(50)
     expect(target).to_be_in_viewport()
     _wait_until_still(target)
+    return target
+
+
+def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visit(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Scrolling down the review, visiting another tab and coming back shows the same lines;
+    so does a place inside unchanged lines that find had to expand."""
+    base_url, session_id = git_session
+    commit_then_edit(_repository(tmp_path), {**_EIGHT_FILES, **_LONG})
+    sidebar, review = open_diffs(page, base_url, session_id)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 9 viewed", timeout=30_000
+    )
+    _wheel_down_to(page, review, "value_5_10 = 1")
 
     files_tab = workspace_tab(sidebar, "Files")
     if not files_tab.count():
@@ -263,13 +280,54 @@ def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visi
     _expect_in_review(review, "line 150 marker")
 
 
+# Below the 1181px breakpoint the sidebar moves into the narrow layout's drawer.
+_NARROW = {"width": 900, "height": 900}
+
+
+def test_crossing_into_the_narrow_layout_and_back_keeps_the_readers_place(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Narrowing the window into the narrow layout and widening it again keeps the review
+    where the reader scrolled it, though the sidebar moves between the drawer and the rail."""
+    base_url, session_id = git_session
+    commit_then_edit(_repository(tmp_path), _EIGHT_FILES)
+    _sidebar, review = open_diffs(page, base_url, session_id)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 8 viewed", timeout=30_000
+    )
+    target = _wheel_down_to(page, review, "value_5_10 = 1")
+    # Keep the line visible when the drawer's header reduces the review's height.
+    target.evaluate("element => element.scrollIntoView({block: 'center', behavior: 'instant'})")
+    _wait_until_still(target)
+    scroller = review.locator(".diff-review-scroll")
+    scrolled = scroller.evaluate("(element) => element.scrollTop")
+    assert scrolled > 1_000, scrolled
+
+    # The narrow layout keeps the sidebar in its drawer; opened, it shows the same lines.
+    page.set_viewport_size(_NARROW)
+    expect(page.locator("aside.mobile-panel-drawer .diff-review-scroll")).to_have_count(1)
+    page.get_by_role("button", name=re.compile(r"^(?:Conversation|Session) actions$")).click()
+    page.get_by_role("menuitem", name=re.compile(r"^Changes")).click()
+    expect(page.get_by_test_id("workspace-tabs-drawer")).to_have_attribute("data-state", "open")
+    _expect_in_review(review, "value_5_10 = 1")
+    page.set_viewport_size(DESKTOP)
+    expect(page.locator("aside.mobile-panel-drawer .diff-review-scroll")).to_have_count(0)
+    _expect_in_review(review, "value_5_10 = 1")
+    _wait_until_still(target)
+    # Back at the same width, the same lines: where the reader left the review.
+    assert abs(scroller.evaluate("(element) => element.scrollTop") - scrolled) <= 2
+
+
 def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
-    """A file header copies its path, marks the file viewed across reloads, and its
-    collapsed context opens in place."""
+    """A file header copies its path, marks the file viewed across reloads, as the ring after
+    the toolbar's filters counts, its collapsed context opens in place, and the filter menu
+    hides the viewed file."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     page.context.grant_permissions(["clipboard-read", "clipboard-write"])
@@ -280,10 +338,25 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(page.get_by_text("Copied path")).to_be_visible()
     assert page.evaluate("navigator.clipboard.readText()").endswith("src/mod1.py")
 
+    # The toolbar leads with its filters; the file count after them is a ring of the files viewed.
+    toolbar = review.get_by_role("toolbar", name="Diff review")
+    expect(toolbar.locator(":scope > :first-child")).to_have_accessible_name(
+        "Filter changed files"
+    )
+    expect(toolbar.locator('[data-slot="separator"] + *')).to_have_attribute(
+        "data-testid", "diff-review-file-count"
+    )
+    viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")
+    expect(viewed_count).to_have_accessible_name(f"0 of {len(_MODULES)} files viewed")
+    expect(toolbar.get_by_role("progressbar")).to_have_count(1)
     viewed = review.get_by_role("button", name="Viewed src/mod1.py")
     viewed.click()
     expect(viewed).to_have_attribute("aria-pressed", "true")
     expect(review.get_by_role("button", name="Expand src/mod1.py")).to_be_visible()
+    expect(viewed_count).to_have_accessible_name(f"1 of {len(_MODULES)} files viewed")
+    expect(review.get_by_test_id("diff-review-viewed-progress")).to_have_text(
+        f"1 / {len(_MODULES)} viewed"
+    )
     # The mark is remembered for this session's changes.
     page.reload()
     open_right_rail(page)
@@ -291,11 +364,23 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
         "aria-pressed", "true", timeout=30_000
     )
     expect(review.get_by_role("button", name="Expand src/mod1.py")).to_be_visible()
+    expect(viewed_count).to_have_accessible_name(f"1 of {len(_MODULES)} files viewed")
 
     # Collapsed context opens in place.
     expect(review.get_by_text("old 0 0", exact=True)).to_have_count(0)
     review.get_by_text(re.compile(r"^\d+ unmodified lines$")).first.click()
     expect(review.get_by_text("old 0 0", exact=True)).to_be_visible()
+
+    # Show viewed files, on by default, hides the viewed file once turned off.
+    toolbar.get_by_role("button", name="Filter changed files").click()
+    show_viewed = page.get_by_role("menuitemcheckbox", name=re.compile(r"^Show viewed files"))
+    expect(show_viewed).to_be_checked()
+    show_viewed.click()
+    page.keyboard.press("Escape")
+    expect(file_header(review, "src/mod1.py")).to_have_count(0)
+    expect(review.get_by_test_id("diff-review-file-count")).to_contain_text(
+        f"1 / {len(_MODULES)} viewed · {len(_MODULES) - 1} shown"
+    )
 
 
 def test_the_review_follows_the_file_a_person_is_looking_at(
@@ -321,6 +406,47 @@ def test_the_review_follows_the_file_a_person_is_looking_at(
     files.get_by_role("button", name="Show changes").click()
     expect(file_header(review, "src/mod2.py")).to_be_in_viewport(timeout=30_000)
     expect(file_header(review, "src/mod0.py")).not_to_be_in_viewport()
+
+
+def test_the_tree_selects_the_file_the_reader_scrolls_to(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A file picked in the changed-files tree stays selected only while the review shows it: as
+    the reader scrolls on, the file whose header is pinned at the top becomes the selected row."""
+    base_url, session_id = git_session
+    commit_then_edit(_repository(tmp_path), _MODULES)
+    sidebar, review = open_diffs(page, base_url, session_id, WIDE)
+    set_rail_width(page, sidebar, 760)
+    expect(file_header(review, "src/mod0.py")).to_be_in_viewport(timeout=30_000)
+    tree = sidebar.get_by_role("complementary", name="Changed files")
+
+    def row(name: str) -> Locator:
+        return tree.get_by_role("treeitem", name=re.compile(rf"^{re.escape(name)}"))
+
+    choose_in_tree(page, sidebar, "src/mod1.py")
+    expect(row("mod1.py")).to_have_attribute("aria-selected", "true")
+
+    # The reader scrolls on, past the file they picked, to the end. The last file is too short
+    # to reach the top, so the one above it keeps its header pinned there.
+    _wheel_down_to(page, review, "new 3 40")
+    expect(file_header(review, "src/mod2.py")).to_be_in_viewport()
+    _capture_sidebar_both_schemes(page, sidebar, "tree-follows-review")
+    expect(row("mod2.py")).to_have_attribute("aria-selected", "true", timeout=10_000)
+    expect(row("mod1.py")).to_have_attribute("aria-selected", "false")
+
+
+def _capture_sidebar_both_schemes(page: Page, sidebar: Locator, name: str) -> None:
+    """Save the sidebar as ``name``-light/-dark.png under OMNIGENT_E2E_CAPTURES, when it's set."""
+    target = os.environ.get("OMNIGENT_E2E_CAPTURES")
+    if not target:
+        return
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.wait_for_timeout(200)
+        sidebar.screenshot(path=str(Path(target, f"{name}-{scheme}.png")))
+    page.emulate_media(color_scheme="light")
 
 
 # The header's box and its title and ⋯ menu, read across the diff's shadow root.
@@ -363,7 +489,8 @@ _NAME_END_SHOWN = """(menu) => {
 }"""
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+# Light only: every check is truncation geometry, which the color scheme doesn't change.
+@pytest.mark.parametrize("color_scheme", ["light"])
 def test_a_long_path_gives_up_its_folders_first(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
@@ -443,11 +570,14 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
 ) -> None:
     """As the rail narrows, the review's header and toolbar stay inside it, Commits and
     Changes stay reachable (the tabs fold into a picker at the narrowest), and the toolbar's
-    view options move into its menu."""
+    view options move into its menu. ⌘K offers the review's commands only while the rail
+    shows it."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     sidebar, review = open_diffs(page, base_url, session_id, WIDE)
-    expect(review.get_by_test_id("diff-review-file-count")).to_have_text("4 files", timeout=30_000)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 4 viewed", timeout=30_000
+    )
     header = sidebar.get_by_test_id("changes-review-header")
     toolbar = review.get_by_role("toolbar", name="Diff review")
     reached = []
@@ -459,12 +589,130 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
         _expect_fits(header)
     assert reached[0] == "tabs" and reached[-1] == "picker", reached
 
-    # At the narrowest, the toolbar's view options are in its menu.
+    # At the narrowest, the toolbar's view toggles are in its menu, its settings in Diff options.
     toolbar.get_by_role("button", name="More view options").click()
     menu = page.get_by_role("menu")
-    for label in ("Skip test files", "Hide whitespace changes", "Collapse all files"):
+    for label in ("Skip test files", "Collapse all files"):
         expect(menu.get_by_role("menuitem", name=label)).to_be_visible()
     page.keyboard.press("Escape")
+    toolbar.get_by_role("button", name="Diff options").click()
+    options = page.get_by_role("dialog", name="Diff options")
+    expect(options.get_by_role("switch", name="Hide whitespace changes")).to_be_visible()
+    page.keyboard.press("Escape")
+
+    # The review's commands go from ⌘K while the rail is hidden, and come back with it.
+    assert _palette_offers(page, "Search changed files")
+    page.locator("header.chat-header").get_by_role(
+        "button", name="Collapse right panel", exact=True
+    ).click()
+    expect(review).to_be_hidden()
+    assert not _palette_offers(page, "Search changed files")
+    open_right_rail(page)
+    expect(review).to_be_visible()
+    assert _palette_offers(page, "Search changed files")
+
+
+def _palette_offers(page: Page, label: str) -> bool:
+    """Whether ⌘K lists a row starting with ``label``; the palette closes again either way."""
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill(label)
+    rows = page.get_by_role("option", name=re.compile(rf"^{re.escape(label)}"))
+    # The rows filter as the query lands; give them a moment before reading the count.
+    with contextlib.suppress(AssertionError):
+        expect(rows.first).to_be_visible(timeout=2_000)
+    offered = rows.count() > 0
+    page.keyboard.press("Escape")
+    expect(palette).to_have_count(0)
+    return offered
+
+
+# The longest stall the page may show during an expensive step, generous for a slow CI machine.
+# It bounds the stall only; it says nothing about how the work is split.
+_LONGEST_BLOCK_MS = 2_000
+
+
+def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A review of 100 files of 10,000 changed lines each loads, and find searches all of it
+    without stalling the page's main thread for more than two seconds at a time."""
+    base_url, session_id = git_session
+    files = {
+        f"generated/review/File{index:03}.ts": (
+            "",
+            "".join(f"export const value{index}_{line} = 'large';\n" for line in range(10_000)),
+        )
+        for index in range(100)
+    }
+    commit_then_edit(_repository(tmp_path), files)
+    _sidebar, review = open_diffs(page, base_url, session_id, WIDE)
+    expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
+        "0 / 100 viewed", timeout=120_000
+    )
+
+    # One match per file: every file's 10,000 lines are loaded and searched.
+    query = open_find(page, review)
+    status = page.get_by_test_id("diff-review-find-status")
+    start_heartbeat(page)
+    query.fill("_9999 ")
+    expect(status).to_have_text(re.compile(r"^\d+ of 100$"), timeout=120_000)
+    # No stall while it searched lasted longer than the bound.
+    blocked = longest_block_ms(page)
+    assert blocked < _LONGEST_BLOCK_MS, f"find blocked the page for {blocked:.0f} ms"
+
+    # A line deep in the first file is found and brought into view.
+    query.fill("value0_5000 ")
+    expect(status).to_have_text("1 of 1", timeout=30_000)
+    expect(review.get_by_text("export const value0_5000 = 'large';")).to_be_in_viewport(
+        timeout=30_000
+    )
+
+
+# Enough files that loading every one ahead of the last takes tens of seconds on a real host.
+_SCROLLED_FILE_COUNT = 1_500
+
+
+def _scrolled_file(index: int) -> str:
+    return f"src/scroll/File{index:04}.ts"
+
+
+def test_files_scrolled_to_in_a_large_review_load_before_the_ones_above_them(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Wheeling quickly to the end of 1,500 changed files shows the files on screen within
+    seconds, though most files above them haven't loaded yet."""
+    base_url, session_id = git_session
+    files = {
+        _scrolled_file(index): ("", f"export const value{index} = 'scrolled';\n")
+        for index in range(_SCROLLED_FILE_COUNT)
+    }
+    commit_then_edit(_repository(tmp_path), files)
+    sidebar, review = open_diffs(page, base_url, session_id)
+    _pick_comparison(page, sidebar, "All branch changes")
+    last = _SCROLLED_FILE_COUNT - 1
+    last_header = file_header(review, _scrolled_file(last))
+    expect(file_header(review, _scrolled_file(0))).to_be_visible(timeout=60_000)
+
+    scroller = review.locator(".diff-review-scroll")
+    scroller.hover()
+    for _ in range(200):
+        if _in_view(last_header, scroller):
+            break
+        page.mouse.wheel(0, 4_000)
+        page.wait_for_timeout(20)
+    expect(last_header).to_be_in_viewport()
+
+    # The files on screen load next: long before every file above them could.
+    for index in (last, last - 3):
+        expect(review.get_by_text(f"export const value{index} = 'scrolled';")).to_be_visible(
+            timeout=10_000
+        )
 
 
 # The rich diff's look, read from the rendered page: an added section's bar and tint, a changed
@@ -489,9 +737,8 @@ _RICH_DIFF_STYLE = """() => {
 }"""
 
 
-@pytest.mark.parametrize(
-    ("color_scheme", "palette"), [("light", None), ("dark", None), ("dark", "dracula")]
-)
+# The dracula case makes every dark-scheme check before it switches palette.
+@pytest.mark.parametrize(("color_scheme", "palette"), [("light", None), ("dark", "dracula")])
 def test_a_markdown_rich_diff_marks_its_changes_and_skips_laying_out_far_sections(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture

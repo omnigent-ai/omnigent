@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { EXAMPLE_STACK_FORMAT, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
 import { parseStack } from "@/lib/pullRequestStacks/stackFormats";
-import type { StackParse } from "@/lib/pullRequestStacks/stackModel";
+import type { StackNode, StackParse } from "@/lib/pullRequestStacks/stackModel";
 import {
   AT_STACK_BASE,
   AT_STACK_TOP,
@@ -317,6 +317,22 @@ describe("firstInStack and lastInStack", () => {
     });
   });
 
+  it("says a neighbor in another repository with no link is there, not that it isn't pushed", () => {
+    const parse = stackOf(
+      [
+        [0, "stack/below"],
+        [1, 101],
+        [2, "stack/above"],
+      ],
+      101,
+    );
+    // GitHub's stack names members elsewhere with no link, which reads like an unpushed branch.
+    parse.nodes[0] = { ...parse.nodes[0], branch: "", external: true };
+    parse.nodes[2] = { ...parse.nodes[2], branch: "", external: true };
+    expect(previousInStack(parse)).toEqual({ kind: "unavailable", reason: IN_OTHER_REPOSITORY });
+    expect(nextInStack(parse)).toEqual({ kind: "unavailable", reason: IN_OTHER_REPOSITORY });
+  });
+
   it("can't open an end that isn't pushed or is in another repository", () => {
     const parse = stackOf(
       [
@@ -339,6 +355,27 @@ describe("foldStackRows", () => {
     segments.map((segment) =>
       segment.kind === "row" ? segment.row : [segment.rows[0], segment.rows.at(-1)],
     );
+
+  it("keeps two folded gaps of members elsewhere with no link apart", () => {
+    // GitHub's stack of 20, this PR 10th, every other member in another repository unnamed.
+    const nodes: StackNode[] = Array.from({ length: 20 }, (_, index) => ({
+      depth: index,
+      parentIndex: index === 0 ? null : index - 1,
+      branch: "",
+      ref:
+        index === 9
+          ? { url: prUrl(110), host: "github.com", repository: "acme/app", number: 110 }
+          : null,
+      external: index !== 9,
+      markers: { current: index === 9, merged: false },
+    }));
+    const gaps = foldStackRows(nodes, 9, stackRowKey, STACK_FOLDED).filter(
+      (segment) => segment.kind === "gap",
+    );
+    expect(gaps).toHaveLength(2);
+    const keys = gaps.flatMap((gap) => gap.keys);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
 
   it("shows a stack of up to twelve rows whole, and folds a longer one", () => {
     expect(shape(foldStackRows(rows(12), 5, keyOf, STACK_FOLDED))).toEqual(rows(12));
@@ -399,7 +436,8 @@ describe("foldStackRows", () => {
   });
 
   it("shows a lone folded row instead of a gap for it", () => {
-    expect(shape(foldStackRows(rows(40), 4, keyOf, STACK_FOLDED))).toEqual([
+    // The context leaves one row between it and the first row, then between it and the last.
+    expect(shape(foldStackRows(rows(40), 5, keyOf, STACK_FOLDED))).toEqual([
       1,
       2,
       3,
@@ -408,7 +446,21 @@ describe("foldStackRows", () => {
       6,
       7,
       8,
-      [9, 39],
+      9,
+      [10, 39],
+      40,
+    ]);
+    expect(shape(foldStackRows(rows(40), 34, keyOf, STACK_FOLDED))).toEqual([
+      1,
+      [2, 31],
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
       40,
     ]);
   });

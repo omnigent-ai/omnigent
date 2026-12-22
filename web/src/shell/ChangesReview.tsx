@@ -38,7 +38,12 @@ import { WORKSPACE_TOOLBAR_CLASS } from "./workspaceTabs/WorkspaceSidebarLayout"
 import { useWorkspaceAsleep } from "@/hooks/useWorkspaceChangedFiles";
 import { useForgetDiffTextWhenRevoked, useForgetWhenRevoked } from "@/hooks/useWorkingCopyChanges";
 import { BRANCH_COMMITS_KEY } from "@/lib/branchCommits";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import {
+  type FileViewPreferences,
+  readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreferences,
+} from "@/lib/fileViewPreferences";
 import { useFindSurface } from "@/lib/findRouting";
 import { type LocalComparisonView, onComparisonChosen } from "@/lib/localComparison";
 import {
@@ -89,7 +94,7 @@ import {
   useBrowseLocationChanges,
 } from "./filesPane/browseLocations";
 import { sessionChoiceCount, workingCopyComparisonsAt } from "@/lib/workingCopyComparisons";
-import { unrepresentableNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
+import { leftOutNote, WorkingCopyDiffReviewBody } from "./WorkingCopyDiffReview";
 import { useLastInteractedSurface } from "./useLastInteractedSurface";
 import {
   landingStands,
@@ -160,15 +165,24 @@ export interface ChangesReviewProps {
   sort: ChangedSort;
 }
 
-/** Layout, whitespace and wrapping, shared with the file viewer's diff. */
+type ReviewViewPreferences = Pick<
+  FileViewPreferences,
+  "diffLayout" | "hideWhitespace" | "wrapLines"
+>;
+
+/** Layout, whitespace and wrapping, shared live with every review and the file viewer's diff. */
 function useReviewViewPreferences() {
-  const [preferences, setPreferences] = useState(readFileViewPreferences);
+  const diffLayout = useFileViewPreference("diffLayout");
+  const hideWhitespace = useFileViewPreference("hideWhitespace");
+  const wrapLines = useFileViewPreference("wrapLines");
+  const preferences = useMemo(
+    () => ({ diffLayout, hideWhitespace, wrapLines }),
+    [diffLayout, hideWhitespace, wrapLines],
+  );
+  // Merged into a fresh read, so the file viewer's own choices stay as they are.
   const update = useCallback(
-    (change: Partial<Pick<typeof preferences, "diffLayout" | "hideWhitespace" | "wrapLines">>) => {
-      setPreferences((current) => ({ ...current, ...change }));
-      // Merged into a fresh read, so the file viewer's own choices stay as they are.
-      writeFileViewPreferences({ ...readFileViewPreferences(), ...change });
-    },
+    (change: Partial<ReviewViewPreferences>) =>
+      writeFileViewPreferences({ ...readFileViewPreferences(), ...change }),
     [],
   );
   return { preferences, update };
@@ -411,7 +425,7 @@ function ComparisonNotes({
   asleep: boolean;
 }) {
   const listing = hostListing(comparison);
-  const leftOut = listing ? unrepresentableNote(listing.unrepresentableNames) : null;
+  const leftOut = listing ? leftOutNote(listing) : null;
   return (
     <>
       <ComparisonStatusRow view={view} asleep={asleep} />
@@ -932,6 +946,8 @@ function ChangesReviewAt({
     [view, changes.comparison, sandboxAsleep],
   );
   const typedHead = view.revisions.custom?.head ?? "";
+  // Committed changes alone until the host's first capture: not a clean working copy yet.
+  const snapshotPending = hostListing(changes.comparison)?.snapshotPending ?? false;
   const presentation = useMemo((): DiffReviewPresentation => {
     const base = view.trigger.base;
     return {
@@ -939,7 +955,6 @@ function ChangesReviewAt({
       tree: { appearance: "reference" },
       treeRowActions: true,
       filterCommands: true,
-      fileBadges: "icons",
       codeMetrics: { fontSizePx: 10.5, lineHeightPx: 18 },
       messages: {
         empty: typedHead
@@ -947,13 +962,18 @@ function ChangesReviewAt({
               title: "No Changes",
               message: `${typedHead} has no changes since it left ${base}.`,
             }
-          : {
-              title: "Working Copy Is Clean",
-              message:
-                base === null
-                  ? "There are no changes in the working copy."
-                  : `There are no changes compared with ${base}.`,
-            },
+          : snapshotPending
+            ? {
+                title: "Reading the Working Copy",
+                message: "Uncommitted changes appear here once the host has read them.",
+              }
+            : {
+                title: "Working Copy Is Clean",
+                message:
+                  base === null
+                    ? "There are no changes in the working copy."
+                    : `There are no changes compared with ${base}.`,
+              },
         noSearchMatches: (query) => ({
           title: "No Matching Files",
           message: `No changed files match “${query}”.`,
@@ -971,7 +991,7 @@ function ChangesReviewAt({
       },
       treeColumn: CHANGES_REVIEW_TREE_WIDTH,
     };
-  }, [view.trigger.base, typedHead, renderToolbar]);
+  }, [view.trigger.base, typedHead, snapshotPending, renderToolbar]);
   // A commit's review: the same chrome, without the session comparison's notes.
   const commitPresentation = useMemo(
     (): DiffReviewPresentation => ({
@@ -1051,6 +1071,11 @@ function ChangesReviewAt({
           onChoose={(commit) => {
             setChosenCommit({ oid: commit.oid, open: true });
             setCommitFocus({ target: "commit" });
+          }}
+          // The host's snapshot of the working copy: its uncommitted changes, in Changes.
+          onChooseWorkingCopy={() => {
+            view.showLastCommit();
+            showSection("changes", false);
           }}
         />
       )}

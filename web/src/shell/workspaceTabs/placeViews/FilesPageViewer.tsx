@@ -1,5 +1,5 @@
-// A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes,
-// and Markdown (rich preview and edit), images, PDFs, 3D models and binaries in the app's viewer.
+// A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes, and
+// every kind the app's viewer previews (Markdown, HTML, notebooks, tables, media) in that viewer.
 
 import { FileDiffIcon } from "lucide-react";
 import {
@@ -7,10 +7,12 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
+import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -22,26 +24,26 @@ import {
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { type Comment, useComments } from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
 import { useFileContent } from "@/hooks/useFileContent";
+import { useSandboxResume } from "@/hooks/useSandboxResume";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
+import { isFileComment } from "@/lib/localReviewComments";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
-import {
-  type SaveStatus,
-  detectLang,
-  isBinaryPath,
-  isImageFile,
-  isModelFile,
-  isPdfFile,
-} from "@/shell/codeViewerHelpers";
+import { classifyAndRemapComments } from "@/shell/commentAnchoring";
+import { type ActiveSelection, type SaveStatus, hasRichPreview } from "@/shell/codeViewerHelpers";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
 import { type FilePosition, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { SaveStatusChip } from "@/shell/SaveStatusChip";
+import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
 
 import { WORKSPACE_SIDEBAR_LAYOUT, WORKSPACE_TOOLBAR_CLASS } from "../WorkspaceSidebarLayout";
 import { FileActionsMenu } from "./FileActionsMenu";
@@ -65,23 +67,16 @@ export interface FilesPageViewerProps {
   onShowChanges?: () => void;
   /** Opens a file picked from the path's breadcrumbs; without it they only show the path. */
   onOpenFile?: (path: string) => void;
+  /** Leaves the file for the list of every file, from the root at the start of its path. */
+  onShowAllFiles?: () => void;
   /** Registers the question the tab asks before it leaves unsaved edits; returns the unregister. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
   /** The session's permission level, which limits the app's viewer as it does elsewhere. */
   permissionLevel?: number | null;
   /** A comment whose thread a link opens; the app's viewer shows it, since the editor has no threads. */
   commentId?: string;
-}
-
-/** Whether the app's own viewer shows `path` rather than the text editor. */
-export function showsInFileViewer(path: string, contentType: string | null | undefined): boolean {
-  return (
-    detectLang(path) === "markdown" ||
-    isImageFile(path, contentType) ||
-    isPdfFile(path, contentType) ||
-    isModelFile(path, contentType) ||
-    isBinaryPath(path)
-  );
+  /** Opens a saved comment's thread, from a click on its mark in the text editor. */
+  onOpenComment?: (commentId: string) => void;
 }
 
 export function FilesPageViewer({
@@ -93,9 +88,11 @@ export function FilesPageViewer({
   onClose,
   onShowChanges,
   onOpenFile,
+  onShowAllFiles,
   registerLeaveGuard,
   permissionLevel,
   commentId,
+  onOpenComment,
 }: FilesPageViewerProps) {
   const { root: workspaceRoot } = useWorkspacePaths();
   // The path as breadcrumbs, each folder listing the files beside it.
@@ -107,14 +104,18 @@ export function FilesPageViewer({
         workspaceName={workspaceFolderName(workspaceRoot)}
         onOpenFile={onOpenFile}
         canBrowseOutside={isOwnerLevel(permissionLevel ?? null)}
+        onShowAllFiles={onShowAllFiles}
       />
     </TooltipProvider>
   );
   const file = useFileContent(conversationId, path, { visible: active });
+  const sandbox = useSandboxResume(conversationId);
   const contentType = file.data?.content_type;
-  // Markdown, media and binaries show in the app's viewer, which then draws the toolbar row.
+  const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
+  // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
   const rich =
-    file.data != null && (commentId !== undefined || showsInFileViewer(path, contentType));
+    file.data != null &&
+    (commentId !== undefined || hasRichPreview(path, contentType, { chartsEnabled }));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
     conversationId,
@@ -191,7 +192,11 @@ export function FilesPageViewer({
     >
       {!file.data || text === null ? (
         <div className="flex flex-1 items-center justify-center">
-          <Spinner aria-label={`Loading ${path}`} />
+          {sandbox.status === "none" ? (
+            <Spinner aria-label={`Loading ${path}`} />
+          ) : (
+            <SandboxResumeNoticeView view={sandbox} purpose="open this file" />
+          )}
         </div>
       ) : (
         <TextFile
@@ -206,6 +211,7 @@ export function FilesPageViewer({
           searchFocusNonce={searchFocusNonce}
           onSearchOpenChange={setSearchOpen}
           onSaveStatusChange={setSaveStatus}
+          onOpenComment={onOpenComment}
         />
       )}
     </FilesPage>
@@ -286,6 +292,7 @@ function TextFile({
   searchFocusNonce,
   onSearchOpenChange,
   onSaveStatusChange,
+  onOpenComment,
 }: {
   conversationId: string;
   path: string;
@@ -299,8 +306,33 @@ function TextFile({
   searchFocusNonce: number;
   onSearchOpenChange: (open: boolean) => void;
   onSaveStatusChange: (status: SaveStatus) => void;
+  onOpenComment?: (commentId: string) => void;
 }) {
   const [dirty, setDirty] = useState(false);
+  const openComments = useOpenFileComments(conversationId, path, content);
+  // Comments anchor to the saved file, and opening one leaves the editor, so unsaved edits
+  // show no marks and a click opens nothing.
+  const comments = dirty ? NO_COMMENTS : openComments;
+  // Marks only: a click on one opens its thread; new comments start in the app's viewer.
+  const commentOptions = useMemo(
+    () => ({
+      comments,
+      activeSelection: null,
+      // A click on a mark reports the comment's range; the comment it marks is the one to open.
+      onSetActiveSelection: (selection: ActiveSelection | null) => {
+        const clicked =
+          selection &&
+          comments.find(
+            (comment) =>
+              comment.start_index === selection.start_index &&
+              comment.end_index === selection.end_index,
+          );
+        if (clicked) onOpenComment?.(clicked.id);
+      },
+      canComment: false,
+    }),
+    [comments, onOpenComment],
+  );
   const stickyScroll = useStickyScroll();
   const leave = useUnsavedChangesQuestion();
   useEffect(() => {
@@ -324,9 +356,26 @@ function TextFile({
         onSearchHandled={() => onSearchOpenChange(false)}
         onDirtyChange={setDirty}
         onSaveStatusChange={onSaveStatusChange}
+        commentOptions={commentOptions}
       />
       {leave.dialog}
     </>
+  );
+}
+
+const NO_COMMENTS: readonly Comment[] = [];
+
+/** The file's open comments, anchored in `content` as the Diffs review anchors them. */
+function useOpenFileComments(conversationId: string, path: string, content: string) {
+  const commentsQuery = useComments(conversationId, path);
+  const fileComments = useMemo(
+    () => (commentsQuery.data ?? []).filter(isFileComment),
+    [commentsQuery.data],
+  );
+  const remapFormatted = useMarkdownCommentRemap(fileComments);
+  return useMemo(
+    () => classifyAndRemapComments(fileComments, content, remapFormatted).open,
+    [fileComments, content, remapFormatted],
   );
 }
 

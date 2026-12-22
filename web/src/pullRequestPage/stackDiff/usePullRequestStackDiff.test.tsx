@@ -13,7 +13,11 @@ import { descriptionDigest, StackCompareChangedError } from "@/lib/pullRequestSt
 import type { StackMember } from "@/lib/pullRequestStacks/stackMembers";
 import type { StackNode, StackParse } from "@/lib/pullRequestStacks/stackModel";
 import { refreshPullRequest } from "@/pullRequestPage/refreshPullRequest";
-import { pullRequestStackView } from "@/pullRequestPage/usePullRequestStack";
+import {
+  PULL_REQUEST_STACKS_FALLBACK,
+  PULL_REQUEST_STACKS_FLAG,
+  pullRequestStackView,
+} from "@/pullRequestPage/usePullRequestStack";
 import { stackDiffIntentMemory } from "./stackDiffIntent";
 import { CHILD_HEAD, comparison, NATIVE_BASE, PARENT_HEAD } from "./stackDiffFixtures";
 import {
@@ -276,6 +280,17 @@ describe("usePullRequestStackDiff", () => {
     expect(shell.calls).toEqual([]);
     shell.flags.set(PULL_REQUEST_STACK_INCREMENTAL_DIFF_FLAG, true);
     expect(renderStackDiff().result.current?.intent).toBe("this-pr");
+  });
+
+  it("keeps Automatic on all changes where no shell answers the stacks flag, though stacks show", async () => {
+    // The policy shares the stacks flag's name but not its fallback: a browser shows stacks only.
+    expect(STACK_DIFF_AUTOMATIC_POLICY_FLAG).toBe(PULL_REQUEST_STACKS_FLAG);
+    expect(PULL_REQUEST_STACKS_FALLBACK).toBe(true);
+    shell.flags.delete(STACK_DIFF_AUTOMATIC_POLICY_FLAG);
+    const { result } = renderStackDiff();
+    expect(result.current?.effective).toEqual({ kind: "all", fallback: null });
+    await settle();
+    expect(shell.calls).toEqual([]);
   });
 
   it("moves Automatic with the live policy, and keeps a manual choice", async () => {

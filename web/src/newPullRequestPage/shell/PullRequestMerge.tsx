@@ -4,6 +4,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ExternalLinkIcon, GitMergeIcon } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -36,6 +37,8 @@ import { PullRequestWriteError } from "@/lib/pullRequestWriteAnswers";
 import type { MergeQueueState } from "@/lib/hostMergeQueue";
 import { useMergeQueue, useMergeQueueChanges } from "@/newPullRequestPage/hooks/useMergeQueue";
 import { currentWorkspaceAuthGeneration } from "@/lib/workspaceDraftOwner";
+import { useUnconfirmedMergeRevision } from "@/lib/pullRequestStateHolds";
+import { readFreshPullRequest } from "@/pullRequestPage/freshPullRequestRead";
 import { LifecycleNoticeView } from "@/pullRequestPage/LifecycleNoticeView";
 import {
   MERGE_ON_GITHUB,
@@ -321,6 +324,8 @@ function DirectMergeDialog({
   // E.g. after a failed switch, until the info refetch says which account is saved.
   const accountUnknown = accountBound && !mergeAccount;
   const busy = merge.isPending || setPref.isPending;
+  // GitHub may have merged an earlier send: nothing merges until a read says where it stands.
+  const mergeUnconfirmed = useUnconfirmedMergeRevision(prUrl) !== null;
   const [chosen, setChosen] = useState<PullRequestMergeMethod | null>(null);
   const methods = options.data?.methods ?? [];
   const method = chosen && methods.includes(chosen) ? chosen : (options.data?.default ?? null);
@@ -334,7 +339,7 @@ function DirectMergeDialog({
   const submitting = useRef<number | null>(null);
   const confirm = () => {
     // Held only for the workspace user who clicked: a switch retires the request and this.
-    if (!method || unavailable || busy || accountUnknown) return;
+    if (!method || unavailable || busy || accountUnknown || mergeUnconfirmed) return;
     if (submitting.current === currentWorkspaceAuthGeneration()) return;
     submitting.current = currentWorkspaceAuthGeneration();
     merge.mutate(
@@ -393,13 +398,14 @@ function DirectMergeDialog({
             {merge.error?.message}
           </p>
         )}
+        <UnconfirmedMergeCheck conversationId={conversationId} prUrl={prUrl} />
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={onClose}>
             Cancel
           </Button>
           <Button
             className={MERGE_BUTTON_CLASS}
-            disabled={!method || unavailable || busy || accountUnknown}
+            disabled={!method || unavailable || busy || accountUnknown || mergeUnconfirmed}
             onClick={confirm}
           >
             {merging && <Spinner aria-hidden />}
@@ -411,6 +417,46 @@ function DirectMergeDialog({
   );
 }
 
+/** Check again for a merge whose answer was lost: a fresh read settles its hold. */
+function UnconfirmedMergeCheck({
+  conversationId,
+  prUrl,
+}: {
+  conversationId: string;
+  prUrl: string;
+}) {
+  const queryClient = useQueryClient();
+  const revision = useUnconfirmedMergeRevision(prUrl);
+  // A check speaks only for the hold it checked: a later hold, or another user's, starts fresh.
+  const [check, setCheck] = useState<{ revision: number; failed: boolean } | null>(null);
+  if (revision === null) return null;
+  const shown = check?.revision === revision ? check : null;
+  const checking = shown !== null && !shown.failed;
+  const checkAgain = async () => {
+    setCheck({ revision, failed: false });
+    const { result } = await readFreshPullRequest(queryClient, conversationId, prUrl);
+    setCheck((current) =>
+      current?.revision === revision && !current.failed
+        ? result === "failed"
+          ? { revision, failed: true }
+          : null
+        : current,
+    );
+  };
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-2 text-ui text-muted-foreground">
+      <p className="min-w-0 flex-1">
+        The app couldn’t tell whether GitHub merged this pull request.
+        {shown?.failed && " Couldn’t read the pull request just now."}
+      </p>
+      <Button size="sm" variant="outline" disabled={checking} onClick={() => void checkAgain()}>
+        {checking && <Spinner aria-hidden />}
+        Check again
+      </Button>
+    </div>
+  );
+}
+
 interface AutoMergeProps {
   conversationId: string;
   prUrl: string;
@@ -419,7 +465,7 @@ interface AutoMergeProps {
 
 /**
  * What turning auto-merge off came to, outside a PR page, where nothing else says it. Mounted
- * whatever the bar shows: a refresh can read auto-merge off while its Check Again still holds.
+ * whatever the bar shows: a refresh can read auto-merge off while its Check again still holds.
  */
 function AutoMergeDisableNotice({ conversationId, prUrl, pr }: AutoMergeProps) {
   const lifecycle = usePullRequestLifecycleActions({
@@ -573,7 +619,7 @@ function MergeQueueAddDialog({
             onClick={() => add.mutate(headSha, { onSuccess: onClose })}
           >
             {busy && <Spinner aria-hidden />}
-            {busy ? "Adding…" : "Add to Merge Queue"}
+            {busy ? "Adding…" : "Add to merge queue"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -581,7 +627,7 @@ function MergeQueueAddDialog({
   );
 }
 
-/** Where a queued PR stands, and Remove from Queue where the host serves it. */
+/** Where a queued PR stands, and Remove from queue where the host serves it. */
 function PullRequestMergeQueued({
   queue,
   remove,
@@ -608,7 +654,7 @@ function PullRequestMergeQueued({
           onClick={() => remove.mutate()}
         >
           {remove.isPending && <Spinner aria-hidden />}
-          {remove.isPending ? "Removing…" : "Remove from Queue"}
+          {remove.isPending ? "Removing…" : "Remove from queue"}
         </Button>
       )}
       {failure && (
@@ -680,6 +726,8 @@ export function PullRequestMerge({
         stackPending={stackPending}
       />
       <AutoMergeDisableNotice conversationId={conversationId} prUrl={prUrl} pr={pr} />
+      {/* The open dialog shows its own, above its Merge. */}
+      {!confirmingHead && <UnconfirmedMergeCheck conversationId={conversationId} prUrl={prUrl} />}
       {/* Kept open whatever the section shows meanwhile, until the user closes it. */}
       {confirmingHead && mergesHere && (
         <PullRequestMergeDialog
@@ -780,7 +828,7 @@ function PullRequestMergeSection({
   const label = add
     ? add.isPending
       ? "Adding…"
-      : "Add to Merge Queue"
+      : "Add to merge queue"
     : defaultMethod
       ? MERGE_BUTTON_LABELS[defaultMethod]
       : "Merge pull request";
