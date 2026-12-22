@@ -4318,6 +4318,7 @@ describe("side-chat Factory question tray", () => {
     renderHook(() => useSharedSessionDraft(childId));
     renderLead({ grid: true });
     expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(useThis()).toBeVisible();
     expect(input()).toHaveValue("");
     expect(suggestionNote()).toBeNull();
     expect(getSessionDraft(childId)).toBeUndefined();
