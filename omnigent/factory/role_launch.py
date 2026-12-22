@@ -236,11 +236,15 @@ def role_permission_launch_labels(
     if matching:
         return {}
     # Provenance detects changes only; its harness, default and mode never grant permissions.
-    args = (
-        stored_args
-        if raw_record is None or not applicable
-        else role_permission_args(harness, configured_mode)
-    )
+    args = stored_args
+    if raw_record is not None and applicable:
+        configured_args = role_permission_args(harness, configured_mode)
+        configured_name = next(
+            key
+            for key, flags in PERMISSION_LAUNCH_ARGS[harness].items()
+            if flags == configured_args
+        )
+        args = role_observed_permission_args(harness, labels, stored_args, configured_name)
     mode = next(key for key, flags in PERMISSION_LAUNCH_ARGS[harness].items() if flags == args)
     updates = role_permission_config_labels(
         harness, configured_mode, role_permission_args(harness, None)

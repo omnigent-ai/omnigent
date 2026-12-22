@@ -3231,36 +3231,43 @@ class SqlAlchemyConversationStore(ConversationStore):
         terminal_launch_args: list[str] | None = None,
         expected_terminal_launch_args: list[str] | None = None,
     ) -> bool:
-        """Write labels only if their current values still match the snapshot."""
+        """Compare launch args in metadata before conditionally writing labels."""
         if not updates and terminal_launch_args is None:
             return True
         stamp = now_epoch()
+
+        if terminal_launch_args is not None:
+            expected_args = (
+                json.dumps(expected_terminal_launch_args)
+                if expected_terminal_launch_args is not None
+                else None
+            )
+
+            def write_metadata(session: Session) -> bool:
+                result = session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                        SqlConversationMetadata.terminal_launch_args == expected_args,
+                    )
+                    .values(terminal_launch_args=json.dumps(terminal_launch_args))
+                    .execution_options(synchronize_session=False)
+                )
+                return cast("CursorResult[Any]", result).rowcount > 0
+
+            # Commit arguments first; labels never authorize a launch. A later
+            # label conflict leaves the validated arguments available for retry.
+            if not run_write_transaction(
+                self._session_immediate, "reconcile_role_launch_args", write_metadata
+            ):
+                return False
 
         def write(session: Session) -> bool:
             self._lock_conversation(session, conversation_id)
             current = _fetch_labels(session, conversation_id, keys=tuple(expected))
             if any(current.get(key) != value for key, value in expected.items()):
                 return False
-            if terminal_launch_args is not None:
-                metadata = session.scalars(
-                    select(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                    )
-                    .with_for_update()
-                ).first()
-                if (
-                    metadata is None
-                    or (
-                        json.loads(metadata.terminal_launch_args)
-                        if metadata.terminal_launch_args is not None
-                        else None
-                    )
-                    != expected_terminal_launch_args
-                ):
-                    return False
-                metadata.terminal_launch_args = json.dumps(terminal_launch_args)
             _upsert_labels(session, conversation_id, updates, stamp)
             return True
 

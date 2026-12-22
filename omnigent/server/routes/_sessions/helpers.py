@@ -3511,7 +3511,7 @@ async def _persist_external_permission_mode_change(
     approval-skipping launch mode, which only an authenticated owner action
     grants. A failed revision compare-and-set raises a conflict so the forwarder
     retries, and the launch-args write re-reads the row first.
-    Identity roles also persist observed approval-asking modes for their next launch.
+    Identity roles persist only observed narrowing of their stored approval-asking mode.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.

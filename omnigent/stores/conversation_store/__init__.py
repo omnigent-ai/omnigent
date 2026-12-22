@@ -2089,8 +2089,9 @@ class ConversationStore(ABC):
         """Atomically upsert labels only while selected current values match.
 
         A ``None`` expected value means the label must be absent. Returns
-        ``False`` without writing when any expected value changed. When launch
-        args are supplied, compare and replace those in the same transaction.
+        ``False`` when any expected value changed. When launch args are supplied,
+        compare and commit those in the metadata database first. A later label
+        conflict or failure can leave the args committed without updated labels.
         """
         ...
 

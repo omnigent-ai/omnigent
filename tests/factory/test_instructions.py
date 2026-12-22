@@ -430,13 +430,17 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
     [
         ("claude-native", "default", "auto", "plan"),
         ("codex-native", "approve-for-me", "ask-for-approval", "read-only"),
-        ("claude-native", "read-only", "plan", "default"),
+        ("claude-native", "read-only", "default", "plan"),
         ("codex-native", "plan", "ask-for-approval", "read-only"),
     ],
 )
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("configuration_source", ["role", "project"])
-async def test_role_init_preserves_live_mode_until_its_owner_changes_configuration(
+@pytest.mark.parametrize(
+    "split_database",
+    [pytest.param(False, id="shared-store"), pytest.param(True, id="split-store")],
+)
+async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
     db_uri: str,
     runtime: FactoryRuntime,
     tmp_path: Path,
@@ -446,6 +450,8 @@ async def test_role_init_preserves_live_mode_until_its_owner_changes_configurati
     changed: str,
     legacy: bool,
     configuration_source: str,
+    split_database: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.errors import OmnigentError
     from omnigent.runner.native.orchestration import _factory_launch_args
@@ -470,7 +476,11 @@ async def test_role_init_preserves_live_mode_until_its_owner_changes_configurati
         if configuration_source == "role"
         else {},
     )
-    store = SqlAlchemyConversationStore(db_uri)
+    # Match the split store fixture: metadata and conversations have separate engines.
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None
+    )
+    monkeypatch.setattr(runtime, "_sessions", store)
     mode_label = ROLE_PERMISSION_MODE_LABELS[harness]
     labels = {PROJECT_IDENTITY_LABEL_KEY: role.id, mode_label: running}
     if not legacy:
@@ -560,6 +570,10 @@ async def test_role_init_preserves_live_mode_until_its_owner_changes_configurati
             )
 
         # An older replica's args-only picker also invalidates a stale init.
+        # The preceding label conflict may already have committed the narrowing.
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, running)
+        )
         stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, changed)

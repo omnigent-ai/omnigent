@@ -245,6 +245,66 @@ def test_replace_label_if_can_require_the_label_to_be_absent(
         conversation_store.replace_label_if(source.id, "other", expected=None, value=None)
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("failure", ["metadata-commit", "label-commit", "label-conflict"])
+def test_role_init_launch_args_commit_before_labels(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+
+    store = request.getfixturevalue(store_fixture)
+    original_args = role_permission_args("claude-native", "auto")
+    narrowed_args = role_permission_args("claude-native", "plan")
+    source = store.create_conversation(labels={"mode": "old"}, terminal_launch_args=original_args)
+    if failure == "label-conflict":
+        store.set_labels(source.id, {"mode": "newer"})
+    else:
+        maker_name = (
+            "_session_immediate" if failure == "metadata-commit" else "_conv_session_immediate"
+        )
+        original = getattr(store, maker_name)
+
+        @contextmanager
+        def fail_commit(operation: str) -> Iterator[Session]:
+            with original(operation) as session:
+                yield session
+                raise RuntimeError("commit failed")
+
+        monkeypatch.setattr(
+            store,
+            maker_name,
+            MagicMock(
+                side_effect=fail_commit,
+                engine=original.engine,
+                query_name_prefix=original.query_name_prefix,
+            ),
+        )
+
+    def initialize() -> bool:
+        return store.set_labels_if_match(
+            source.id,
+            {"mode": "old"},
+            {"mode": "init"},
+            terminal_launch_args=narrowed_args,
+            expected_terminal_launch_args=original_args,
+        )
+
+    if failure == "label-conflict":
+        assert not initialize()
+    else:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            initialize()
+    saved = store.get_conversation(source.id)
+    assert saved is not None
+    assert saved.terminal_launch_args == (
+        original_args if failure == "metadata-commit" else narrowed_args
+    )
+    assert saved.labels["mode"] == ("newer" if failure == "label-conflict" else "old")
+
+
 def test_swap_label_returns_the_value_it_replaced(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -238,9 +238,9 @@ def test_clearing_role_mode_ignores_untrusted_recorded_default(
     updates = role_permission_launch_labels(session, None)
     from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABELS
 
-    # The old default field is client-forgeable on older replicas.
+    # The old default field cannot grant permissions or widen a stored choice.
     assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == (
-        "default" if harness == "claude-native" else "approve-for-me"
+        "default" if harness == "claude-native" else "read-only"
     )
     assert (
         role_session_permission_args(
@@ -382,6 +382,8 @@ async def test_codex_reports_persist_explicit_role_permissions(
     [
         ("claude-native", "plan", "plan", "auto"),
         ("codex-native", "read-only", "read-only", "approve-for-me"),
+        ("claude-native", "plan", "auto", "auto"),
+        ("codex-native", "read-only", "approve-for-me", "approve-for-me"),
     ],
 )
 @pytest.mark.parametrize(
@@ -393,6 +395,9 @@ async def test_codex_reports_persist_explicit_role_permissions(
         "[]",
         '{"harness": []}',
         '{"harness": "foreign", "configured_mode": "auto", "default_mode": "bypass"}',
+        '{"harness": "claude-native", "configured_mode": "acceptEdits", "default_mode": "auto"}',
+        '{"harness": "codex-native", "configured_mode": "ask-for-approval", '
+        '"default_mode": "approve-for-me"}',
     ],
 )
 def test_forged_permission_provenance_never_widens_or_breaks_init(
@@ -416,7 +421,7 @@ def test_forged_permission_provenance_never_widens_or_breaks_init(
         },
     )
     updates = role_permission_launch_labels(session, configured)
-    assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == configured
+    assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == stored
     assert role_session_permission_args(harness, session.labels, args) == args
 
 
