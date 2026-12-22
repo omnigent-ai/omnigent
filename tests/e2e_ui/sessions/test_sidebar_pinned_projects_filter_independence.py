@@ -28,11 +28,6 @@ from tests.e2e_ui.sessions._sidebar_helpers import choose_session_filter
 # LEVEL_EDIT in omnigent/server/auth.py.
 _LEVEL_EDIT = 2
 
-# Reserved label key storing project membership (see ``list_projects`` /
-# ``web/src/lib/sessionListCache.ts``). Filing via the label exercises the
-# dual-read the sidebar's Projects group relies on.
-_PROJECT_LABEL_KEY = "omni_project"
-
 _FILTER = '[data-testid="session-filter"]'
 
 
@@ -63,6 +58,20 @@ def _patch(server: MultiUserServer, session_id: str, actor_email: str, body: dic
         timeout=10.0,
     )
     resp.raise_for_status()
+
+
+def _project(server: MultiUserServer, name: str, owner_email: str) -> str:
+    """Create an owner-private project for this scenario's sessions."""
+    return (
+        httpx.post(
+            f"{server.base_url}/v1/projects",
+            json={"name": name},
+            headers={"X-Forwarded-Email": owner_email},
+            timeout=10.0,
+        )
+        .raise_for_status()
+        .json()["id"]
+    )
 
 
 def _grant(server: MultiUserServer, session_id: str, user_id: str, level: int) -> None:
@@ -184,12 +193,11 @@ def test_project_folders_follow_archived_filter(
     # folder surfaces for the owner). Pin nothing here — pin-precedence would
     # float it out of the folder.
     filed = _create_session(server, owner_email=viewer_email, title=f"e2e-proj-filed-{uniq}")
-    _patch(server, filed, viewer_email, {"labels": {_PROJECT_LABEL_KEY: project}})
+    project_id = _project(server, project, viewer_email)
+    _patch(server, filed, viewer_email, {"project_id": project_id})
 
     archived = _create_session(server, owner_email=viewer_email, title=f"e2e-proj-archived-{uniq}")
-    _patch(
-        server, archived, viewer_email, {"labels": {_PROJECT_LABEL_KEY: project}, "archived": True}
-    )
+    _patch(server, archived, viewer_email, {"project_id": project_id, "archived": True})
     unfiled = _create_session(server, owner_email=viewer_email, title=f"e2e-unfiled-{uniq}")
     _patch(server, unfiled, viewer_email, {"archived": True})
 
@@ -238,12 +246,12 @@ def test_shared_session_stays_in_shared_section_on_project_name_collision(
     browser: Browser,
     multi_user_server: MultiUserServer,
 ) -> None:
-    """A shared session with a colliding project label isn't pulled into a folder.
+    """A shared session with a colliding project name isn't pulled into a folder.
 
     Filing is owner-only (unlike pins), so project-folder membership is
     ownership-gated. The viewer owns a session filed under a project, and a
     DIFFERENT owner's session — shared with the viewer — carries the same
-    project-name label. That collision must not pull the foreign session into
+    project name. That collision must not pull the foreign session into
     the viewer's folder (which would also drop it from "Shared with me").
     """
     server = multi_user_server
@@ -253,11 +261,13 @@ def test_shared_session_stays_in_shared_section_on_project_name_collision(
 
     # The viewer's own session filed under the project (surfaces the folder).
     owned = _create_session(server, owner_email=viewer_email, title=f"e2e-collide-owned-{uniq}")
-    _patch(server, owned, viewer_email, {"labels": {_PROJECT_LABEL_KEY: project}})
+    project_id = _project(server, project, viewer_email)
+    _patch(server, owned, viewer_email, {"project_id": project_id})
     # An admin-owned session SHARED with the viewer, carrying the SAME project
-    # label — the name collision the ownership guard must reject.
+    # name — the name collision the ownership guard must reject.
     shared = _create_session(server, owner_email=ADMIN_EMAIL, title=f"e2e-collide-shared-{uniq}")
-    _patch(server, shared, ADMIN_EMAIL, {"labels": {_PROJECT_LABEL_KEY: project}})
+    shared_project_id = _project(server, project, ADMIN_EMAIL)
+    _patch(server, shared, ADMIN_EMAIL, {"project_id": shared_project_id})
     _grant(server, shared, viewer_email, _LEVEL_EDIT)
 
     with user_page(browser, headers={"X-Forwarded-Email": viewer_email}) as page:

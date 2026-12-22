@@ -28,7 +28,6 @@ _RETIRED_FEATURES = frozenset(
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
-        "sidebar_windowed_rows",
     }
 )
 
@@ -69,19 +68,24 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
+    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
+    SIDE_CHAT_ANCHORS = "side_chat_anchors"
     PROJECT_KANBAN = "project_kanban"
     VEGA_LITE_CHARTS = "vega_lite_charts"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
     WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
     PROACTIVE_AGENT = "proactive_agent"
+    MAIN_SESSION = "main_session"
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
+    ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
+    OWNER_ONLY_EXECUTABLE_CONFIG_WRITES = "owner_only_executable_config_writes"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -94,6 +98,7 @@ class Feature(StrEnum):
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
+    PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
@@ -116,6 +121,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    BOUNDED_STORE_READS = "bounded_store_reads"
 
 
 class FeatureIntent(StrEnum):
@@ -141,6 +147,18 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.ISOLATE_HOST_TOOL_PROCESSES,
+        description=(
+            "Start stdio MCP servers and uv-launched local Python tools for sandboxed agents "
+            "outside the agent-writable workspace, in a runner-private directory with no "
+            "workspace project or config discovery; a server may declare a cwd outside the "
+            "workspace; the runner must enable it"
+        ),
+        owner="runner",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",
@@ -409,6 +427,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.OWNER_ONLY_EXECUTABLE_CONFIG_WRITES,
+        description=(
+            "Require OWNER to write, edit or delete harness configuration (.claude, .mcp.json, "
+            ".codex, .git, ...) inside a session workspace through the file API; collaborators "
+            "keep EDIT for every other path"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.USAGE_PAGE,
         description="Web Usage page with cost timeline and breakdowns",
         owner="web",
@@ -489,6 +518,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.SIDEBAR_WINDOWED_ROWS,
+        description="Mount only the sidebar session rows near the viewport",
+        owner="web",
+        # On by default; remove the flag and its off path in 0.29.0.
+        review_by_release="0.29.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
         description="Default the sidebar owner filter to All when no choice is saved",
         owner="web",
@@ -512,6 +549,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Session cost sidebar beside chat, toggled from a header cost chip",
         owner="web",
         review_by_release="0.25.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDE_CHAT_ANCHORS,
+        description="Side chat from here on responses and a link under each to its side chats",
+        owner="web",
+        review_by_release="0.29.0",
     ),
     FeatureDefinition(
         feature=Feature.PROJECT_KANBAN,
@@ -558,6 +601,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # Clients probe proactive_agent_available in GET /v1/info; the settings
         # decide whether it is enabled. It needs user_inbox to post.
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MAIN_SESSION,
+        description="A Main session per user, pinned in the sidebar and created from a setup page",
+        owner="server",
+        review_by_release="0.30.0",
+        # GET /v1/info reports the deployment's gate under this name.
+        frontend_visible=True,
     ),
     FeatureDefinition(
         feature=Feature.USER_INBOX,
@@ -628,6 +679,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.26.0",
     ),
+    # Sessions created while chrome_browser is on are stamped, and only they can use Mac
+    # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
+    # can be turned off and on again; sessions from before it was on use the embedded browser.
+    # The tracked stamp is a .v2 label key, so stamps forged under the first key, which older
+    # servers let clients write, don't count; only the mixed-fleet rollout window remains.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
@@ -668,6 +724,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.29.0",
         follows=Feature.PULL_REQUESTS_V2,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_METADATA_SDK,
+        description=(
+            "Keep pull request list fields in one catalog per browser, revalidated with "
+            "GitHub's ETags through hosts that support it"
+        ),
+        owner="web",
+        review_by_release="0.36.0",
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
@@ -825,6 +890,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_STORE_READS,
+        description=(
+            "Use bounded, index-ordered SQL statements for conversation-store reads so each "
+            "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -885,6 +961,9 @@ HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
 
 
+CHROME_BROWSER_PROFILE_SETUP_GATE = "chrome_browser_profile_setup"
+
+
 # The flags this process serves with, read live, so what it sends runners can carry
 # its current answers; unset outside a server.
 _serving_feature_flags: Callable[[], FeatureFlags] | None = None
@@ -913,6 +992,24 @@ def host_chrome_agent_tools_stamp() -> bool | None:
         )
     except Exception:  # a live provider fails closed
         _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def chrome_browser_stamp() -> bool | None:
+    """
+    Whether ``chrome_browser`` is on right now, stamped beside the host-Chrome answer.
+
+    A runner marks desktop browser actions for the owner's Mac Chrome only while it is,
+    so a connected runner hears a live flip at its next message, with no polling.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.CHROME_BROWSER)
+    except Exception:  # off is the safe side: it only withholds a stamp
+        _logger.warning("Couldn't read chrome_browser; stamping off", exc_info=True)
         return False
 
 
@@ -990,6 +1087,16 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def bounded_store_reads_enabled() -> bool:
+    """
+    Whether conversation-store reads use the bounded, index-ordered query paths.
+
+    Read at the point of use so flipping the flag takes effect live; off keeps the
+    existing SQL statements unchanged.
+    """
+    return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
@@ -1095,6 +1202,51 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
     return FeatureFlags(
         resolve_effective_features(FEATURE_DEFINITIONS, intents), MappingProxyType(intents)
     )
+
+
+def host_tool_isolation_enabled() -> bool:
+    """Whether the isolate_host_tool_processes feature is enabled for this process.
+
+    Defined here, not in ``omnigent.tools.local``: the runner entry point imports it at module
+    load, and importing the tools package pulls in the client SDK.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed. Isolation must not turn off
+        silently.
+    """
+    return resolve_feature_flags().enabled(Feature.ISOLATE_HOST_TOOL_PROCESSES)
+
+
+def host_tools_isolated_for_spec(spec: object) -> bool:
+    """Whether host-side tool processes for the agent *spec* start outside its workspace.
+
+    Only an agent its root runs explicitly sandboxed needs it: an ``os_env`` whose sandbox type
+    is one that confines the agent's writes (``linux_bwrap``, ``darwin_seatbelt``). A root agent
+    without ``os_env`` has no OS tools, and ``sandbox: none`` or ``windows_jobobject`` runs
+    unconfined, so those keep the workspace. A sub-agent follows its root, whose ``os_env``
+    AgentSpec stamps onto every nested sub-agent.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed.
+    """
+    if not host_tool_isolation_enabled():
+        return False
+    if getattr(spec, "host_tools_sub_agent", False):
+        os_env = getattr(spec, "host_tools_root_os_env", None)
+    else:
+        os_env = getattr(spec, "os_env", None)
+    return _os_env_confines_writes(os_env)
+
+
+def _os_env_confines_writes(os_env: object | None) -> bool:
+    if os_env is None:
+        return False
+    # Imported here: the sandbox module is large and only needed with the feature on.
+    from omnigent.inner.sandbox import (  # noqa: FlagLocalImports
+        _SPAWN_WRAP_BACKENDS,
+        _default_sandbox_for_platform,
+    )
+
+    sandbox = getattr(os_env, "sandbox", None) or _default_sandbox_for_platform()
+    return getattr(sandbox, "type", None) in _SPAWN_WRAP_BACKENDS
 
 
 def resolve_effective_features(

@@ -28,6 +28,7 @@ import {
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import * as sessionsApi from "@/lib/sessionsApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
+import { SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY } from "@/lib/sidebarHiddenNavItems";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { CREATED_BY_SESSION_LABEL_KEY } from "./CreatedBySession";
 // Integration tests for the Sidebar's session list. The search box no
@@ -58,6 +59,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-rou
 import { ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
+import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as PullRequestsModule from "@/hooks/usePullRequests";
 import {
   markConversationRead,
@@ -164,10 +166,13 @@ vi.mock("@/hooks/useHosts", () => ({
 
 // Mutation hooks are only invoked on row actions; stub them. useConversations
 // is the data source under test, so it's a controllable mock.
-vi.mock("@/hooks/useConversations", async () => {
+vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
+  const { useAutomationsEnabled } = await importOriginal<typeof ConversationsModule>();
   return {
     ...conversationHooksMock(),
+    // The real gate, which the Automations row and its Edit sidebar entry depend on.
+    useAutomationsEnabled,
     PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     usePinnedConversations: () => {
       const idSet = new Set(pinnedIdsRef.current);
@@ -608,13 +613,17 @@ describe("Sidebar session list", () => {
     onTestFinished(() => {
       vi.stubGlobal("fetch", originalFetch);
     });
-    const enabledInfo = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const enabledInfo = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     const sidebar = renderSidebar(true, "/", undefined, enabledInfo);
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
-    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    // The Lead stays visible while its children remain in Team.
+    await waitFor(() => expect(screen.getByText(lead.id)).toBeVisible());
     expect(screen.queryByText(child(lead).id)).toBeNull();
     expect(screen.getByText(child(ordinary).id)).toBeVisible();
     const newRole = conv("new_review_session", "codex-native-ui", {
@@ -839,7 +848,11 @@ describe("Sidebar session list", () => {
       child("complete", "complete-child"),
       conv("complete-head", "agent", { project_id: "complete" }),
     ];
-    const info = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+    };
     mockConversations(rows);
     const sidebar = renderSidebar(true, "/", undefined, info);
     act(() => {
@@ -864,8 +877,8 @@ describe("Sidebar session list", () => {
     remounted.refresh();
     expect(screen.getByText("later")).toBeVisible();
     expect(reads.sort()).toEqual([
-      "/v1/projects/refused/identities?limit=100",
-      "/v1/projects/team/identities?limit=100",
+      "/v1/projects/refused/identities?limit=100&include_sessions=true",
+      "/v1/projects/team/identities?limit=100&include_sessions=true",
     ]);
   });
 
@@ -2303,6 +2316,257 @@ describe("Sidebar session list", () => {
     await waitFor(() => {
       expect(screen.getAllByTestId("session-tooltip-location")[0]).toHaveTextContent(expected);
     });
+  });
+});
+
+describe("Sidebar Edit sidebar", () => {
+  const WORKFLOWS_INFO: ServerInfo = { ...AUTOMATIONS_INFO, features: { workflows: true } };
+  const primaryNav = () => screen.getByTestId("sidebar-primary-nav");
+
+  function openEditSidebarFrom(row: HTMLElement) {
+    fireEvent.contextMenu(row);
+    fireEvent.click(
+      within(screen.getByTestId("sidebar-nav-item-menu")).getByRole("menuitem", {
+        name: "Edit sidebar…",
+      }),
+    );
+    return screen.getByRole("dialog", { name: "Edit sidebar" });
+  }
+
+  function openMoreMenu() {
+    fireEvent.pointerDown(screen.getByTestId("sidebar-more-nav"), {
+      button: 0,
+      ctrlKey: false,
+      pointerType: "mouse",
+    });
+    return screen.getByTestId("sidebar-more-nav-menu");
+  }
+
+  it("hides a row from the dialog, lists it under More, and navigates from there", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, WORKFLOWS_INFO);
+    // With nothing hidden, every row shows and there's no More row.
+    for (const id of ["new-chat-button", "scheduled-tasks-nav", "workflows-nav", "inbox-button"])
+      expect(within(primaryNav()).getByTestId(id)).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+
+    const dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
+    // The dialog lists only the rows this viewer has, each shown.
+    expect(
+      within(dialog)
+        .getAllByRole("switch")
+        .map((toggle) => [toggle.getAttribute("aria-label"), toggle.getAttribute("aria-checked")]),
+    ).toEqual([
+      ["New session", "true"],
+      ["Automations", "true"],
+      ["Workflows", "true"],
+      ["Inbox", "true"],
+    ]);
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(within(dialog).getByRole("switch", { name: "Inbox" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    expect(screen.queryByTestId("inbox-button")).toBeNull();
+    const menu = openMoreMenu();
+    const inbox = within(menu).getByRole("menuitem", { name: "Inbox" });
+    expect(inbox).toHaveAttribute("href", "/inbox");
+    expect(within(menu).getByRole("menuitem", { name: "Edit sidebar…" })).toBeInTheDocument();
+    expect(screen.getByTestId("new-chat-button")).toHaveClass("bg-[var(--sidebar-active)]");
+    fireEvent.click(inbox);
+    // Leaving "/" for the Inbox takes New session's highlight away.
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+  });
+
+  it("keeps the hidden rows across a remount, ignoring stored IDs it can't show", () => {
+    // An unknown ID, Workflows (off for this server), and a non-string that coerces to "inbox".
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["no-such-row", "workflows", ["inbox"]]),
+    );
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const first = renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    const dialog = openEditSidebarFrom(screen.getByTestId("new-chat-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Automations" }));
+    first.unmount();
+
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+    expect(screen.queryByTestId("scheduled-tasks-nav")).toBeNull();
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    const menu = openMoreMenu();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Automations", "Edit sidebar…"]);
+    expect(within(menu).getByRole("menuitem", { name: "Automations" })).toHaveAttribute(
+      "href",
+      "/tasks",
+    );
+  });
+
+  it.each([
+    ["Shift+F10", { key: "F10", shiftKey: true }],
+    ["the Menu key", { key: "ContextMenu" }],
+  ])("opens a row's context menu from %s", (_name, keys) => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.keyDown(screen.getByTestId("inbox-button"), keys);
+    expect(
+      within(screen.getByTestId("sidebar-nav-item-menu")).getByRole("menuitem", {
+        name: "Edit sidebar…",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps Copy link and Open in new tab above Edit sidebar… on a link row", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    onTestFinished(() => {
+      Reflect.deleteProperty(navigator, "clipboard");
+      open.mockRestore();
+    });
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.contextMenu(screen.getByTestId("inbox-button"));
+    const menu = screen.getByTestId("sidebar-nav-item-menu");
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Copy link", "Open in new tab", "Edit sidebar…"]);
+    expect(within(menu).getByRole("separator")).toBeInTheDocument();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy link" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/inbox`));
+
+    fireEvent.contextMenu(screen.getByTestId("inbox-button"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in new tab" }));
+    expect(open).toHaveBeenCalledWith(
+      `${window.location.origin}/inbox`,
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("returns focus to the row the dialog came from, or to More once that row is hidden", async () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, AUTOMATIONS_INFO);
+
+    let dialog = openEditSidebarFrom(screen.getByTestId("scheduled-tasks-nav"));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("scheduled-tasks-nav")).toHaveFocus());
+
+    // Hiding the source row and showing it again re-creates it; focus still finds the row.
+    dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(screen.queryByTestId("inbox-button")).toBeNull();
+    expect(screen.getByTestId("sidebar-more-nav")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("inbox-button")).toHaveFocus());
+
+    dialog = openEditSidebarFrom(screen.getByTestId("inbox-button"));
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+    await waitFor(() => expect(more).toHaveFocus());
+  });
+
+  it("lists a hidden extension row under More with its route", () => {
+    localStorage.setItem(
+      SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY,
+      JSON.stringify(["extension:acme.review.primary-nav"]),
+    );
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, undefined, [TEST_EXTENSION]);
+
+    expect(screen.queryByTestId("extension-nav-acme.review.primary-nav")).toBeNull();
+    expect(
+      within(openMoreMenu()).getByRole("menuitem", { name: "Extension Inbox" }),
+    ).toHaveAttribute("href", "/extensions/acme.review/inbox");
+  });
+
+  it("runs New session's own click from More: back to My sessions, and the drawer closes", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["new-session"]));
+    mockConversations([
+      conv("conv_mine", "Claude Code"),
+      conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+    ]);
+    const onClose = vi.fn();
+    renderSidebar(true, "/inbox", undefined, undefined, [], onClose);
+    showSharedTab();
+    expect(screen.queryByText("conv_mine")).toBeNull();
+
+    fireEvent.click(within(openMoreMenu()).getByRole("menuitem", { name: "New session" }));
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("conv_shared")).toBeNull();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("gives More its own Edit sidebar… menu, from right-click and the keyboard", async () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+
+    fireEvent.contextMenu(more);
+    const menu = screen.getByTestId("sidebar-nav-item-menu");
+    // More isn't a link, so the menu has no Copy link or Open in new tab.
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Edit sidebar…"]);
+    fireEvent.keyDown(menu, { key: "Escape" });
+
+    fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit sidebar…" }));
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Edit sidebar" }), { key: "Escape" });
+    await waitFor(() => expect(more).toHaveFocus());
+  });
+
+  it("drops More once its last hidden row is shown again, and focuses a surviving row", async () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    fireEvent.click(within(openMoreMenu()).getByRole("menuitem", { name: "Edit sidebar…" }));
+    const dialog = screen.getByRole("dialog", { name: "Edit sidebar" });
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Inbox" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+    expect(screen.queryByTestId("sidebar-more-nav")).toBeNull();
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("new-chat-button")).toHaveFocus());
+  });
+
+  it("carries a hidden Inbox's badge into More, with a dot on the More row", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations([conv("conv_awaiting", "Claude Code", { pending_elicitations_count: 1 })]);
+    renderSidebar();
+
+    const more = screen.getByRole("button", { name: "More sidebar items, new activity" });
+    expect(within(more).getByTestId("sidebar-more-nav-dot")).toBeInTheDocument();
+    const inbox = within(openMoreMenu()).getByRole("menuitem", { name: /^Inbox/ });
+    expect(within(inbox).getByLabelText("1 inbox item waiting")).toHaveTextContent("1");
+  });
+
+  it("leaves the More row without a dot while no hidden row has a badge", () => {
+    localStorage.setItem(SIDEBAR_HIDDEN_NAV_ITEMS_STORAGE_KEY, JSON.stringify(["inbox"]));
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar();
+
+    const more = screen.getByRole("button", { name: "More sidebar items" });
+    expect(within(more).queryByTestId("sidebar-more-nav-dot")).toBeNull();
   });
 });
 

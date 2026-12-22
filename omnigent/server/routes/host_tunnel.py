@@ -108,8 +108,10 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
+from omnigent.runner.transports.ws_tunnel.registry import tenant_scope_workspace_id
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import (
+    CHROME_BROWSER_PROFILE_SETUP_GATE,
     DeploymentGate,
     HarnessInstallGate,
     deployment_gate_enabled,
@@ -387,8 +389,10 @@ def create_host_tunnel_router(
     :param chrome_profile_setup: The Chrome browser profile setup sent once on
         connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
         sends nothing, so hosts fall back to their own environment.
-    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
-        resolved in each connection's request scope after its hello.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate.
+        A callable runs in a worker thread in each connection's request scope after
+        the capability checks and before registration. See
+        :func:`omnigent.server.app.create_app` for the callable contract.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -657,6 +661,25 @@ def create_host_tunnel_router(
                 bind_account_authority(tunnel_owner, persisted_host.account_generation)
 
             stage = "registry"
+            send_profile_setup = (
+                chrome_profile_setup is not None
+                and CAP_CHROME_PROFILE_SETUP in frame.capabilities
+                # A setting with only copy_sign_in_domains is invalid to an older host,
+                # which would then drop its own setting for it.
+                and (
+                    chrome_profile_setup.guides_sign_in
+                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                )
+                and (
+                    await asyncio.to_thread(
+                        deployment_gate_enabled,
+                        chrome_browser_profile_setup_enabled,
+                        CHROME_BROWSER_PROFILE_SETUP_GATE,
+                    )
+                    if callable(chrome_browser_profile_setup_enabled)
+                    else bool(chrome_browser_profile_setup_enabled)
+                )
+            )
             conn = host_registry.register(
                 host_id,
                 ws,
@@ -670,19 +693,7 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
-            if (
-                chrome_profile_setup is not None
-                and CAP_CHROME_PROFILE_SETUP in frame.capabilities
-                # A setting with only copy_sign_in_domains is invalid to an older host,
-                # which would then drop its own setting for it.
-                and (
-                    chrome_profile_setup.guides_sign_in
-                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
-                )
-                and deployment_gate_enabled(
-                    chrome_browser_profile_setup_enabled, "chrome_browser_profile_setup"
-                )
-            ):
+            if chrome_profile_setup is not None and send_profile_setup:
                 # Queued ahead of any launch, so every runner the host spawns gets it.
                 # A host that predates `*_match` reads every pattern as a regex.
                 sent_setup = (
@@ -1349,7 +1360,11 @@ async def _receive_loop(
             # here is why" to the client still waiting for the runner to connect.
             if runner_exit_reports is not None:
                 runner_exit_reports.record(
-                    frame.runner_id, frame.error, conn.owner, had_connected=frame.had_connected
+                    frame.runner_id,
+                    frame.error,
+                    conn.owner,
+                    had_connected=frame.had_connected,
+                    workspace_id=tenant_scope_workspace_id(conn.workspace_id),
                 )
             if on_runner_exited is None:
                 log_runner_exited(host_id, frame.runner_id, frame.error)
