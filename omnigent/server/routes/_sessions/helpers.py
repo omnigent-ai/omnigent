@@ -12252,6 +12252,9 @@ def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None
         labels[muted_label_key(user_id)] = value
 
 
+_LAST_TASK_ERROR_LABEL_PREFIX = "omnigent.last_task_error_"
+
+
 def _reject_server_reserved_label_seed(
     labels: dict[str, str] | None,
     *,
@@ -12302,6 +12305,23 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
         )
+    from omnigent.server.scheduled.failure_streak import FAILURE_STREAK_LABEL_PREFIX
+
+    # An automation pauses on these, so only the server may record a session's failures.
+    failure_keys = [
+        key
+        for key in labels
+        # Case-folded: a case-insensitive key collation treats another spelling as the same key.
+        if key.lower().startswith((FAILURE_STREAK_LABEL_PREFIX, _LAST_TASK_ERROR_LABEL_PREFIX))
+    ]
+    if failure_keys:
+        if not at_creation:
+            raise OmnigentError(
+                "Session failure labels are server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # A continuation may carry its predecessor's failure, which isn't this session's.
+        for key in failure_keys:
+            del labels[key]
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:
