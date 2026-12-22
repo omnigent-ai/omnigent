@@ -2831,7 +2831,7 @@ function resolveServerPath(serverUrl, routePath) {
 
 /** ``url``'s in-app route on ``serverUrl`` (see resolveServerPath), or null. */
 function serverRoutePath(serverUrl, url) {
-  // A bare workspace root's pages live under its UI mount.
+  // Try the UI mount first: a bare root's prefix would also match mounted URLs.
   for (const base of [databricksWorkspaceUiUrl(serverUrl), serverUrl]) {
     const prefix = base?.replace(/\/+$/, "");
     if (prefix && `${url}/`.startsWith(`${prefix}/`)) {

@@ -5970,16 +5970,27 @@ describe("Databricks reconnect overlay (src/main.js)", () => {
     });
   }
 
-  it("does not retry credential failures, then Connect reopens the page", async (t) => {
-    let expired = true;
-    const h = browserHarness(t, [25], {
-      ensureSession: async (_ses, sessionOrigin) => {
-        if (!expired) return sessionOrigin;
-        throw Object.assign(new Error("expired with no refresh token"), {
-          errorCode: "NO_REFRESH_TOKEN",
-        });
+  // The stored sign-in can't renew silently; Connect signs in again in the browser.
+  function expiredSignIn() {
+    const network = createWorkspaceNetwork(origin, {
+      oauth: {
+        getValidStoredToken: async () => {
+          throw Object.assign(new Error("expired with no refresh token"), {
+            errorCode: "NO_REFRESH_TOKEN",
+          });
+        },
+        runInteractiveLogin: async () => {
+          network.browserSignIns++;
+          return { tokens: { access_token: "token" }, issuerOrigin: origin };
+        },
       },
     });
+    return network;
+  }
+
+  it("does not retry credential failures, then Connect reopens the page", async (t) => {
+    const network = expiredSignIn();
+    const h = browserHarness(t, [25], { network });
     h.api.registerIpc();
     await assert.rejects(h.api.loadServerUrl(h.win, workspace, undefined, { loadUrl: page }));
     await wait(50);
@@ -5988,30 +5999,25 @@ describe("Databricks reconnect overlay (src/main.js)", () => {
       error: "Session expired. Connect to sign in again.",
       url: workspace,
     });
-    expired = false;
     await h.ipc.get("omnigent:set-server-url")(setupEvent(h), setupParams(h).url);
     assert.deepEqual(h.calls.loadURL, [[page]]);
+    assert.equal(network.browserSignIns, 1);
   });
 
   it("opens another managed mount on the host at its root after a credential failure", async (t) => {
     const otherMount = `${origin}/apps/other`;
-    let expired = true;
+    const network = expiredSignIn();
     const h = browserHarness(t, [25], {
       managedServers: [workspace, otherMount],
       normalizeServer: urlHelpers.normalizeUrl,
-      ensureSession: async (_ses, sessionOrigin) => {
-        if (!expired) return sessionOrigin;
-        throw Object.assign(new Error("expired with no refresh token"), {
-          errorCode: "NO_REFRESH_TOKEN",
-        });
-      },
+      network,
     });
     h.api.registerIpc();
     await assert.rejects(h.api.loadServerUrl(h.win, workspace, undefined, { loadUrl: page }));
     await wait(50);
-    expired = false;
     await h.ipc.get("omnigent:set-server-url")(setupEvent(h), otherMount);
     assert.deepEqual(h.calls.loadURL, [[otherMount]]);
+    assert.equal(network.browserSignIns, 1);
   });
 
   it("goes straight to setup for other windows and non-network errors", async (t) => {
@@ -6371,16 +6377,28 @@ describe("VPN drop and reconnect against faked workspace responses (src/main.js)
         },
       });
       let probes = 0;
+      const originalFetch = globalThis.fetch;
+      // Mount discovery's probe: the account host answers as Databricks once its mount is found.
+      globalThis.fetch = async (url, options) =>
+        options?.method === "HEAD"
+          ? {
+              headers: new Headers(
+                new URL(url).origin === accountOrigin && mountFound(++probes)
+                  ? { server: "databricks" }
+                  : {},
+              ),
+            }
+          : originalFetch(url, options);
+      t.after(() => {
+        globalThis.fetch = originalFetch;
+      });
       const h = loadNavigationHarness({
         serverUrl: workspace,
         databricksMode: "browser",
         network,
         deepLinks: require("../src/deepLink"),
         normalizeServer: urlHelpers.normalizeUrl,
-        expandWorkspace: async (url) =>
-          mountFound(++probes) && new URL(url).origin === accountOrigin
-            ? `${accountOrigin}/omnigent${new URL(url).search}`
-            : url,
+        expandWorkspace: urlHelpers.expandDatabricksWorkspaceUrl,
       });
       t.after(h.cleanup);
       h.api.registerIpc();
