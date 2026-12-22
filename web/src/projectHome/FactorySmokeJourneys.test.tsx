@@ -1567,9 +1567,13 @@ it("reads activity, loads earlier history and follows an output link", async () 
   ).toEqual(["0", "1", "2", "3", "4", "5"]);
 });
 
-it.each([null, 1])(
-  "folds edits after intervening notes and preserves the unread marker (%s)",
-  async (firstUnreadPosition) => {
+it.each([
+  { firstUnreadPosition: null, earlierNotes: "opened" },
+  { firstUnreadPosition: 1, earlierNotes: "closed" },
+  { firstUnreadPosition: null, earlierNotes: "untouched" },
+])(
+  "folds edits after intervening notes and preserves the unread marker ($firstUnreadPosition, $earlierNotes)",
+  async ({ firstUnreadPosition, earlierNotes }) => {
     const server = serve();
     server.eventPageSize = 3;
     const edit = (position: number): TicketEvent => ({
@@ -1599,6 +1603,7 @@ it.each([null, 1])(
       <>
         <Link to="?event=3">See second edit</Link>
         <Link to="?event=9">See newest edit</Link>
+        <Link to="?event=100">See distant activity</Link>
         <FactoryTicketActivity
           projectId={PROJECT_ID}
           ticketId={TICKET_ID}
@@ -1665,9 +1670,12 @@ it.each([null, 1])(
     expect(growingRun).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Check the result")).toBeNull();
     expect(screen.queryByText("Awaiting review")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Hide 2 agent notes" }));
-    const notesOpen = firstUnreadPosition === null;
-    if (notesOpen) fireEvent.click(growingRun);
+    if (earlierNotes !== "untouched") {
+      const earlierRun = screen.getByRole("button", { name: "Hide 2 agent notes" });
+      fireEvent.click(earlierRun);
+      if (earlierNotes === "opened") fireEvent.click(earlierRun);
+    }
+    const notesOpen = earlierNotes === "opened";
     server.events.push(comment(8, "Ready for the next check"), edit(9));
     server.ticket.last_position = 9;
     await act(() =>
@@ -1694,6 +1702,19 @@ it.each([null, 1])(
     await waitFor(() => expect(extendedFold).toHaveAttribute("aria-current", "true"));
     expect(document.querySelectorAll('[aria-current="true"]')).toHaveLength(1);
     expect(document.querySelectorAll('[data-ticket-event-position="9"]')).toHaveLength(1);
+    server.events.push(comment(100, "Distant activity"));
+    server.ticket.last_position = 100;
+    fireEvent.click(screen.getByRole("link", { name: "See distant activity" }));
+    await screen.findByText("Distant activity");
+    expect(screen.queryByRole("button", { name: /^(Hide )?\d+ agent notes?$/ })).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "See second edit" }));
+    expect(
+      await screen.findByRole("button", {
+        name: notesOpen ? "Hide 4 agent notes" : "4 agent notes",
+      }),
+    ).toHaveAttribute("aria-expanded", String(notesOpen));
+    if (notesOpen) expect(screen.getByText("Review the diagnosis")).toBeVisible();
+    else expect(screen.queryByText("Review the diagnosis")).toBeNull();
   },
 );
 

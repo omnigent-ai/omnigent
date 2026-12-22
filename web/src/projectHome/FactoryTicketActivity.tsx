@@ -185,7 +185,7 @@ export function FactoryTicketActivity({
   // Save each group's state for its members so new arrivals inherit it.
   const [openFolds, setOpenFolds] = useState<ReadonlyMap<string, boolean>>(new Map());
   const nextOpenFolds = useMemo(() => {
-    const next = new Map<string, boolean>();
+    const next = new Map(openFolds);
     for (const group of grouped) {
       if (!Array.isArray(group)) continue;
       let hasSaved = false;
@@ -197,8 +197,9 @@ export function FactoryTicketActivity({
           open ||= saved;
         }
       }
-      if (!hasSaved) open = isAgentNote(group[0]);
-      for (const entry of group) next.set(entry.id, open);
+      if (hasSaved) {
+        for (const entry of group) next.set(entry.id, open);
+      }
     }
     return next;
   }, [grouped, openFolds]);
