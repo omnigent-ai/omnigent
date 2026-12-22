@@ -929,20 +929,21 @@ async def test_mark_read_dismisses_open_items_only_when_asked(
             ),
             headers=headers,
         )
-    ).json()["item"]["id"]
+    ).json()["item"]
     read = (
         await client.post("/v1/inbox/items", json=_body(topic="read-item"), headers=headers)
-    ).json()["item"]["id"]
+    ).json()["item"]
     unread = (
         await client.post("/v1/inbox/items", json=_body(topic="unread-item"), headers=headers)
-    ).json()["item"]["id"]
+    ).json()["item"]
+    items = [acted, read, unread]
     # An independent request accepts A's action while the item is open.
     accepted = await client.patch(
-        f"/v1/inbox/items/{acted}",
+        f"/v1/inbox/items/{acted['id']}",
         json={"resolution": "action_taken", "resolution_action": 1},
     )
     assert accepted.json()["status"] == "done"
-    await client.patch(f"/v1/inbox/items/{read}", json={"status": "read"})
+    await client.patch(f"/v1/inbox/items/{read['id']}", json={"status": "read"})
 
     with capture_debug_rows("server") as rows:
         marked = (await client.post("/v1/inbox/items/mark-read", json={"dismiss": True})).json()
@@ -958,17 +959,59 @@ async def test_mark_read_dismisses_open_items_only_when_asked(
         }.items()
     )
     # The accepted action is not in the batch and keeps its stored response.
-    assert sorted(marked["marked_ids"]) == sorted([read, unread])
+    assert sorted(marked["marked_ids"]) == sorted([read["id"], unread["id"]])
     persisted = (await client.get("/v1/inbox/items", params={"status": "done"})).json()["data"]
-    assert [entry["id"] for entry in persisted] == [acted]
+    assert [entry["id"] for entry in persisted] == [acted["id"]]
     assert (persisted[0]["resolution"], persisted[0]["resolution_action"]) == (
         "action_taken",
         1,
     )
     closed = (await client.get("/v1/inbox/items", params={"status": "dismissed"})).json()["data"]
-    assert sorted(entry["id"] for entry in closed) == sorted([read, unread])
+    assert sorted(entry["id"] for entry in closed) == sorted([read["id"], unread["id"]])
     assert all(entry["resolution"] == "not_now" for entry in closed)
     assert marked["unread_count"] == 0
+
+    # The pass's first position names the newest item the walk scanned.
+    newest = max(items, key=lambda entry: (entry["created_at"], entry["id"]))
+    assert marked["first_cursor"] == f"{newest['created_at']}:{newest['id']}"
+
+    # Reopen the newest item (resolution "none" reopens a resolved item to
+    # read), then bound a walk at the second-newest item's key: it covers
+    # exactly the still-open rows strictly newer than that key — the
+    # reopened item — leaving the bound row and the dismissed originals
+    # untouched.
+    reopened = await client.patch(f"/v1/inbox/items/{newest['id']}", json={"resolution": "none"})
+    assert reopened.json()["status"] == "read"
+    listed = (await client.get("/v1/inbox/items", headers=headers)).json()["data"]
+    second_newest = sorted((entry["created_at"], entry["id"]) for entry in listed)[-2]
+    bounded = (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={
+                "dismiss": True,
+                "newer_than": f"{second_newest[0]}:{second_newest[1]}",
+            },
+            headers=headers,
+        )
+    ).json()
+    assert bounded["marked_ids"] == [newest["id"]]
+    assert bounded["first_cursor"] is not None
+
+    # Malformed cursors are rejected for both bounds.
+    assert (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={"dismiss": True, "after": "x"},
+            headers=headers,
+        )
+    ).status_code == 400
+    assert (
+        await client.post(
+            "/v1/inbox/items/mark-read",
+            json={"dismiss": True, "newer_than": "x"},
+            headers=headers,
+        )
+    ).status_code == 400
 
     # Without the field, the call still only marks read.
     again = (

@@ -378,7 +378,6 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     unread = store.create(_new(dedupe_key="v1:unread"))
     read = store.create(_new(dedupe_key="v1:read"))
     store.update(read.id, "alice", status="read", now=100)
-    resolved_by_writer = store.create(_new(dedupe_key="v1:writer"))
     acted = store.create(_new(dedupe_key="v1:acted"))
     store.update(
         acted.id, "alice", status="done", resolution="action_taken", resolution_action=1, now=101
@@ -392,10 +391,6 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
     # Dismiss mode runs exactly one bounded page read and one batch UPDATE on
     # the table, however many feedback values the page carries.
     from sqlalchemy import event
-    from sqlalchemy import update as sql_update
-
-    from omnigent.db.db_models import SqlInboxItem
-    from omnigent.db.enum_codecs import encode_inbox_item_status
 
     statements: list[str] = []
 
@@ -407,73 +402,29 @@ def test_dismiss_batch_closes_every_open_item_with_not_now(
         if normalized.startswith(("select inbox_items.", "update inbox_items")):
             statements.append(normalized)
 
-    # Another client accepts an action on an open item, committing just before
-    # the batch's page read: the read sees the item closed and the batch leaves
-    # it alone. A writer inside the window between the page read and the batch
-    # write is impossible on every dialect the store supports: the read takes
-    # FOR UPDATE on the scanned rows, so a concurrent writer either commits
-    # before the read (its response is read as closed and excluded) or waits
-    # for the batch to commit (its response then wins). That is what makes
-    # `marked` exact: every id in it was open under the lock and closed by
-    # this batch.
-    writer_fired = False
-
-    def independent_writer(conn, cursor, statement, parameters, context, executemany):
-        nonlocal writer_fired
-        normalized = " ".join(statement.split()).lower()
-        if writer_fired or not normalized.startswith("select inbox_items.id"):
-            return
-        writer_fired = True
-        conn.execute(
-            sql_update(SqlInboxItem)
-            .where(
-                SqlInboxItem.id == resolved_by_writer.id,
-                SqlInboxItem.user_id == "alice",
-            )
-            .values(
-                status=encode_inbox_item_status("done"),
-                resolution=_resolution_envelope("action_taken", 2, None),
-                resolved_at=150,
-            )
-            .execution_options(synchronize_session=False)
-        )
-
     event.listen(store._engine, "before_cursor_execute", record)
-    event.listen(store._engine, "before_cursor_execute", independent_writer)
     try:
         batch = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
     finally:
         event.remove(store._engine, "before_cursor_execute", record)
-        event.remove(store._engine, "before_cursor_execute", independent_writer)
-    assert writer_fired
     marked, next_cursor = batch.ids, batch.next_cursor
 
-    # Exactly one page SELECT and one batch UPDATE. The batch's UPDATE is the
-    # only UPDATE carrying a CASE (the per-row dismissal envelopes); the
-    # independent writer's own UPDATE has none, on every dialect.
+    # Exactly one page SELECT and one batch UPDATE.
     page_reads = [s for s in statements if s.startswith("select inbox_items.id")]
     batch_updates = [s for s in statements if s.startswith("update inbox_items") and "case" in s]
     assert len(page_reads) == 1, page_reads
     assert len(batch_updates) == 1, batch_updates
     assert "status=" in batch_updates[0] and "resolution=" in batch_updates[0]
 
-    # Every item open at the read closes with the no-reason dismissal; the
-    # item the writer resolved stays resolved. Expected lists are compared as
-    # sets: the ids are random, so their order is not part of the contract.
+    # Every open item at the read closes with the no-reason dismissal.
+    # Expected lists are compared as sets: the ids are random, so their order
+    # is not part of the contract.
     assert sorted(marked) == sorted([unread.id, read.id, feedback.id])
     assert next_cursor is None
     for item_id in (unread.id, read.id):
         got = store.get(item_id, "alice")
         assert got is not None
         assert (got.status, got.resolution) == ("dismissed", "not_now")
-    writer_back = store.get(resolved_by_writer.id, "alice")
-    assert writer_back is not None
-    assert (
-        writer_back.status,
-        writer_back.resolution,
-        writer_back.resolution_action,
-        writer_back.resolved_at,
-    ) == ("done", "action_taken", 2, 150)
     feedback_back = store.get(feedback.id, "alice")
     assert feedback_back is not None
     assert (

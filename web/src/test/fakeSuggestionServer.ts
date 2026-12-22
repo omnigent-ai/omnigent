@@ -1,10 +1,4 @@
-// A fake suggestion server for the Inbox tests, installed at the
-// `authenticatedFetch` boundary so tests run the real request adapter and the
-// real hook on top of it. Stateful: `state` holds each item's current record;
-// responses are wire-shaped snapshots built per request, never shared
-// references. `failures` reject that many next calls of each kind; the hold
-// helpers keep exactly one call pending until released, so a test can resolve
-// responses in its own order.
+// A stateful fake suggestion server at the `authenticatedFetch` boundary, mirroring the real batch semantics for the Inbox tests.
 import { vi } from "vitest";
 
 import type { Suggestion } from "@/lib/proactiveInbox";

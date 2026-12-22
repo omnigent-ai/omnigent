@@ -523,6 +523,53 @@ it("keeps the All-tab dismiss cursor separate and finishes its pass across click
   expect(batches.every((request) => request.body?.dismiss === true)).toBe(true);
 });
 
+it("keeps a dismissal queued behind a held batch from subtracting again on a list that never loaded it", async () => {
+  // The batch targets agent b, which owns the item; the Done list holds
+  // neither item but carries the same unread total. A dismissal queued behind
+  // the held batch must not subtract any list's total twice, and the batch —
+  // not the queued PATCH — is what closes the target.
+  dismissAllAvailable = true;
+  useRealAdapter();
+  const target = { ...item, agentId: "b".repeat(32) };
+  const theirs: Suggestion = { ...item, id: "theirs", agentId: "another", createdAt: 0 };
+  const fake = fakeSuggestionServer([target, theirs], identityModule.authenticatedFetch);
+  const { result } = renderHook(
+    () => ({ all: useProactiveInbox(true), done: useProactiveInbox(true, ["done"]) }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.all.items).toEqual([target, theirs]));
+  await waitFor(() => expect(result.current.done.unreadCount).toBe(2));
+
+  fake.holdMarkReads();
+  let bulk: Promise<string> = Promise.resolve("");
+  act(() => {
+    bulk = result.current.all.markAllRead("b".repeat(32), true);
+  });
+  act(() => {
+    void result.current.all.update("sug", { resolution: "not_now" });
+  });
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+
+  // Hold the queued PATCH too, so the batch's own transition is observable.
+  fake.holdNextPatch();
+  fake.releaseHeldMarkReads();
+  await waitFor(() => expect(fake.heldPatchCount).toBe(1));
+  // The batch — not the still-held PATCH — closed the target.
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+
+  // The queued PATCH then replaces the reason without moving any total twice.
+  fake.releaseHeldPatches();
+  await expect(bulk).resolves.toBe("done");
+  expect(fake.state.get("sug")).toMatchObject({ status: "dismissed", resolution: "not_now" });
+  expect(fake.state.get("theirs")).toMatchObject({ status: "unread" });
+  await waitFor(() => expect(result.current.all.items).toEqual([theirs]));
+  expect(result.current.all.unreadCount).toBe(1);
+  expect(result.current.done.unreadCount).toBe(1);
+});
+
 it("keeps the item when the update and the recovery fetch both fail", async () => {
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toEqual([item]));
