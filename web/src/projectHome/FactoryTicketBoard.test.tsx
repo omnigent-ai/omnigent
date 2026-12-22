@@ -65,6 +65,7 @@ import {
   projectLeadLandingPath,
   projectTicketChatSearch,
   teamEditorReturnState,
+  withPreviousPanelSession,
 } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
@@ -5844,6 +5845,62 @@ describe("Factory team session panel", () => {
     expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
   });
 
+  it("doesn't offer Back to the chat the panel already shows", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, undefined, {
+      entries: [
+        {
+          pathname: "/projects/Payments",
+          search: "?session=lead-1",
+          state: withPreviousPanelSession(null, "lead-1"),
+        },
+      ],
+    });
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
+  });
+
+  it("offers Config's Back only while the chat's role is live on that session", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    renderHome(true, undefined, {
+      factoryAvailable: true,
+      entries: [
+        "/projects/Payments?session=lead-0",
+        {
+          pathname: "/projects/Payments",
+          search: "?tab=rules&rules_section=team",
+          state: teamEditorReturnState("lead-0"),
+        },
+      ],
+    });
+    const team = within(await screen.findByRole("navigation", { name: "Team" }));
+    await team.findByRole("button", { name: "Lead" });
+    // The Lead has moved on to a new session, so there's no chat left to name.
+    expect(screen.queryByRole("button", { name: /^Back to/ })).toBeNull();
+  });
+
+  it("leaves focus alone when Config's Back lands without a chat panel", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    renderHome(true, undefined, {
+      factoryAvailable: true,
+      entries: [
+        // The card was read away from the side panel, so Back lands on the board alone.
+        "/projects/Payments",
+        {
+          pathname: "/projects/Payments",
+          search: "?tab=rules&rules_section=team",
+          state: teamEditorReturnState("lead-1"),
+        },
+      ],
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Back to Lead" }));
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("tab="));
+    expect(screen.queryByRole("complementary", { name: /chat$/ })).toBeNull();
+    // A panel opened later the usual way doesn't take focus for that Back.
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).not.toHaveFocus();
+  });
+
   it("returns from the team editor to the chat whose team card opened it", async () => {
     serve({
       owned: true,
@@ -5856,11 +5913,12 @@ describe("Factory team session panel", () => {
     renderHome(true, undefined, {
       factoryAvailable: true,
       entries: [
+        "/projects/Payments",
         "/projects/Payments?session=lead-1",
         {
           pathname: "/projects/Payments",
           search: "?tab=rules&rules_section=team&team_member=designer",
-          state: teamEditorReturnState("Lead"),
+          state: teamEditorReturnState("lead-1"),
         },
       ],
     });
@@ -5874,7 +5932,17 @@ describe("Factory team session panel", () => {
     await waitFor(() =>
       expect(screen.getByTestId("location")).not.toHaveTextContent("team_member="),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Back to Lead" }));
+    // So does another Config section, and a click on the open one adds no entry.
+    const sections = within(screen.getByRole("navigation", { name: "Config sections" }));
+    fireEvent.click(sections.getByRole("link", { name: "Mandate" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).not.toHaveTextContent("rules_section="),
+    );
+    fireEvent.click(sections.getByRole("link", { name: "Mandate" }));
+    const back = await screen.findByRole("button", { name: "Back to Lead" });
+    // The label stays short; the accessible name and tooltip name the chat.
+    expect(back).toHaveTextContent(/^Back$/);
+    fireEvent.click(back);
     const panel = await screen.findByRole("complementary", { name: "Lead chat" });
     expect(screen.getByTestId("location")).toHaveTextContent(/\?session=lead-1$/);
     await waitFor(() => expect(panel).toHaveFocus());

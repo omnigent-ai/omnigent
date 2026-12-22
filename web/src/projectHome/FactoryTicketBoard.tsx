@@ -157,6 +157,7 @@ import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
+  liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
   withLegacyFilesTool,
@@ -288,6 +289,7 @@ function FactoryProjectHome({
   }, [eligibilityViewerId, viewerId, refetchSettings]);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const replaceSearchParams = useReplaceSearchParams();
   // @deprecated Old Summary links open the Board without their Summary-only parameters.
   // Remove this redirect in 0.29.0.
@@ -318,13 +320,7 @@ function FactoryProjectHome({
   const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
   // The team chat the panel moved here from, while the roster still has it.
   const previousPanelSessionId = usePreviousPanelSession(sessionPanelId);
-  const previousPanelIdentity =
-    identities.data?.data.find(
-      (identity) =>
-        !identity.retired &&
-        previousPanelSessionId !== null &&
-        identity.active_session_id === previousPanelSessionId,
-    ) ?? null;
+  const previousPanelIdentity = liveRoleForSession(identities.data?.data, previousPanelSessionId);
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const sessionPanelRef = useRef<HTMLElement>(null);
@@ -510,7 +506,6 @@ function FactoryProjectHome({
       previousSessionPanel.current === null &&
       (phone || teamOpenedSession.current === sessionPanelId || chatReturnTakesFocus.current);
     if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
-    if (sessionPanelId !== null) chatReturnTakesFocus.current = false;
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
       const returnTo = sessionPanelReturnTarget(previousSessionId, previousSessionWasLead.current);
@@ -561,6 +556,10 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
+  // Back's focus is for the entry it lands on, with or without a panel; runs after the above.
+  useLayoutEffect(() => {
+    chatReturnTakesFocus.current = false;
+  }, [location.key]);
   function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");

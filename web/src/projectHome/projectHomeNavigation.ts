@@ -1,3 +1,5 @@
+import type { ProjectIdentity } from "@/lib/factoryApi";
+
 /** Shared links carry identity because names can collide across owners. */
 export const PROJECT_ID_PARAM = "projectId";
 
@@ -53,6 +55,18 @@ function stateRecord(state: unknown): Record<string, unknown> {
   return typeof state === "object" && state !== null ? (state as Record<string, unknown>) : {};
 }
 
+/** The unretired role in *roster* whose live session is *sessionId*, which a Back can name. */
+export function liveRoleForSession(
+  roster: readonly ProjectIdentity[] | undefined,
+  sessionId: string | null,
+): ProjectIdentity | null {
+  if (sessionId === null) return null;
+  return (
+    roster?.find((identity) => !identity.retired && identity.active_session_id === sessionId) ??
+    null
+  );
+}
+
 const PREVIOUS_PANEL_SESSION_STATE = "previousPanelSession";
 
 /** The session the side panel showed before it moved to this history entry's, if any. */
@@ -70,23 +84,22 @@ const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";
 
 /** The chat whose team card opened the team editor, kept on the editor's history entry. */
 export interface TeamEditorReturn {
-  /** The chat's role, or `null` when the card couldn't name it. */
-  chatName: string | null;
-  /** History entries back to the chat: one, plus one per role picked in the editor since. */
+  /** The chat's session; Back names its role while that role's live session is this one. */
+  sessionId: string;
+  /** History entries back to the chat: one, plus one per Config entry pushed since. */
   steps: number;
 }
 
-/** Location state for a team editor entry *steps* back from the chat named *chatName*. */
-export function teamEditorReturnState(chatName: string | null, steps = 1) {
-  return { [TEAM_EDITOR_RETURN_STATE]: { chatName, steps } satisfies TeamEditorReturn };
+/** Location state for a Config entry *steps* back from the chat with *sessionId*. */
+export function teamEditorReturnState(sessionId: string, steps = 1) {
+  return { [TEAM_EDITOR_RETURN_STATE]: { sessionId, steps } satisfies TeamEditorReturn };
 }
 
-/** The chat a team card opened this team editor entry from, or `null` if none did. */
+/** The chat a team card opened this Config entry from, or `null` if none did. */
 export function teamEditorReturn(state: unknown): TeamEditorReturn | null {
-  const value = stateRecord(stateRecord(state)[TEAM_EDITOR_RETURN_STATE]);
-  const { chatName, steps } = value;
-  if (typeof steps !== "number" || !Number.isInteger(steps) || steps < 1) return null;
-  return { chatName: typeof chatName === "string" ? chatName : null, steps };
+  const { sessionId, steps } = stateRecord(stateRecord(state)[TEAM_EDITOR_RETURN_STATE]);
+  if (typeof sessionId !== "string" || typeof steps !== "number") return null;
+  return Number.isInteger(steps) && steps >= 1 ? { sessionId, steps } : null;
 }
 
 /** The project home's query parameter naming the ticket in its side panel. */

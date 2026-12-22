@@ -12,7 +12,6 @@ import { Link } from "@/lib/routing";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { apiRoleId } from "@/projectHome/factoryTicketLabels";
 import { agentTeamsSearch } from "@/projectHome/FactoryProjectRules";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import {
@@ -30,8 +29,8 @@ export interface FactoryTeamCardProject {
   projectId: string;
   projectName: string;
   canManage: boolean;
-  /** The role whose chat shows the card, which the team editor's Back returns to. */
-  chatIdentityId?: string | null;
+  /** The session of the chat that shows the card, which the team editor's Back returns to. */
+  chatSessionId?: string | null;
 }
 
 interface Row {
@@ -62,7 +61,7 @@ export function FactoryTeamCard({ fence, fallback }: { fence: TeamFence; fallbac
           projectId: project.projectId,
           projectName: project.projectName,
           canManage: teamAccess(project.owner, settings.permission_level).canManage,
-          chatIdentityId: project.identityId,
+          chatSessionId: project.sessionId,
         }
       : null;
   return <FactoryTeamCardView fence={fence} project={shown} fallback={fallback} />;
@@ -88,8 +87,6 @@ export function FactoryTeamCardView({
     enabled: ready !== null,
   });
   const byId = new Map(team.data?.data.map((identity) => [identity.id, identity]));
-  const chatName =
-    (ready?.chatIdentityId && byId.get(apiRoleId(ready.chatIdentityId))?.name) || null;
   const rows = fence.roles.flatMap(({ id, summary }): Row[] => {
     const identity = byId.get(id);
     return identity ? [{ identity, summary }] : [];
@@ -133,7 +130,6 @@ export function FactoryTeamCardView({
                   : null
               }
               project={ready}
-              chatName={chatName}
             />
           );
         })}
@@ -172,25 +168,26 @@ function TeamCardFrame({
   );
 }
 
+/** The note beside a row's name for a role with no live session. */
+function rowStatus(identity: ProjectIdentity): string | null {
+  if (identity.retired !== null) return "Retired";
+  if (identity.active_session_id === null) return "No session yet";
+  return null;
+}
+
 function TeamRow({
   identity,
   summary,
   harness,
   project,
-  chatName,
 }: {
   identity: ProjectIdentity;
   summary: string;
   harness: { name: string; harness: string } | null;
   project: FactoryTeamCardProject;
-  chatName: string | null;
 }) {
   const retired = identity.retired !== null;
-  const status = retired
-    ? "Retired"
-    : identity.active_session_id === null
-      ? "No session yet"
-      : null;
+  const status = rowStatus(identity);
   const editor = projectLink(project, (base) => agentTeamsSearch(base, identity.id).toString());
   // Viewers who can't manage the team get the editor's read-only view.
   const action = project.canManage ? "Edit" : "View";
@@ -221,7 +218,7 @@ function TeamRow({
           {/* The whole row opens the role in the team editor. */}
           <Link
             to={editor}
-            state={teamEditorReturnState(chatName)}
+            state={project.chatSessionId ? teamEditorReturnState(project.chatSessionId) : null}
             title={`${action} role`}
             aria-label={`${action} ${identity.name}`}
             className={cn(

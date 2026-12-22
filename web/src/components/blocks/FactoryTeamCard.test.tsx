@@ -165,7 +165,7 @@ describe("the team card", () => {
   });
 
   it("opens a row's role in the team editor, with Back to the chat that showed the card", () => {
-    show({ ...MANAGER, chatIdentityId: "orchestrator" });
+    show({ ...MANAGER, chatSessionId: "lead-1" });
     const rows = screen.getAllByTestId("factory-team-row");
     // Each row is one link to its role, a role with no session too, and no separate Edit.
     expect(rows.map((row) => within(row).getAllByRole("link").length)).toEqual([1, 1, 1]);
@@ -182,7 +182,7 @@ describe("the team card", () => {
         rules_section: "team",
         team_member: ENGINEER_ID,
       },
-      back: { chatName: "Otto", steps: 1 },
+      back: { sessionId: "lead-1", steps: 1 },
     });
   });
 
@@ -192,10 +192,10 @@ describe("the team card", () => {
     const engineer = screen.getByRole("link", { name: "View Frontend Engineer" });
     expect(engineer).toHaveAttribute("title", "View role");
     fireEvent.click(engineer);
-    // The card couldn't name its chat, so Back says only that it's one.
+    // Outside a role's chat, the editor has no chat to go back to.
     expect(opened()).toMatchObject({
       search: { tab: "rules", rules_section: "team", team_member: ENGINEER_ID },
-      back: { chatName: null, steps: 1 },
+      back: null,
     });
   });
 
@@ -360,7 +360,7 @@ describe("a factory-team block in a Lead's reply", () => {
     fireEvent.click(await screen.findByRole("link", { name: "Edit Frontend Engineer" }));
     expect(opened()).toMatchObject({
       search: { tab: "rules", rules_section: "team", team_member: ENGINEER_ID },
-      back: { chatName: "Otto", steps: 1 },
+      back: { sessionId: LEAD_SESSION, steps: 1 },
     });
   });
 

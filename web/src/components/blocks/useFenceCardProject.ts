@@ -33,8 +33,10 @@ export function useFenceCardProject() {
   const featureOn = useFactoryFeature();
   const sessionId = useScopedConversationId();
   const { session, isLoading: sessionLoading } = useSession(featureOn ? sessionId : null);
-  const identityId = (featureOn && session?.labels?.["omnigent.project_identity_id"]) || null;
-  const projectId = identityId ? (session?.projectId ?? null) : null;
+  const projectId =
+    featureOn && session?.labels?.["omnigent.project_identity_id"]
+      ? (session.projectId ?? null)
+      : null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId ?? ""),
     queryFn: () => readFactorySettings(projectId!),
@@ -56,8 +58,8 @@ export function useFenceCardProject() {
   });
   return {
     projectId,
-    /** The project role whose session is shown, or `null` outside one. */
-    identityId: projectId === null ? null : identityId,
+    /** The shown project role's session, or `null` outside one. */
+    sessionId: projectId === null ? null : sessionId,
     settings,
     projectName: ownName ?? (shared.isError ? null : (shared.data ?? null)),
     owner: ownName !== undefined,
