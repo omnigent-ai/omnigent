@@ -152,14 +152,43 @@ def role_relaunch_args(
 def role_session_permission_args(
     harness: str, labels: Mapping[str, Any], args: list[str] | None
 ) -> list[str] | None:
-    """Restore a role's read-back mode after validating its persisted launch flags."""
-    validated = role_relaunch_args(harness, labels, args)
-    if PROJECT_IDENTITY_LABEL_KEY not in labels or ROLE_PERMISSION_CONFIG_LABEL_KEY not in labels:
-        return validated
-    mode = labels.get(ROLE_PERMISSION_MODE_LABEL_KEY)
-    if mode is None or mode == "unknown":
-        return validated
-    return role_permission_args(harness, mode)
+    """Restore only the validated arguments shared by old and new replicas."""
+    return role_relaunch_args(harness, labels, args)
+
+
+def role_observed_permission_args(
+    harness: str, labels: Mapping[str, Any], args: list[str] | None, mode: str
+) -> list[str] | None:
+    """Persist observations only when they narrow the stored permission choice."""
+    stored = role_relaunch_args(harness, labels, args)
+    observed = role_permission_args(harness, mode)
+    ordered_modes = {
+        "claude-native": ("plan", "default", "acceptEdits", "auto"),
+        "codex-native": ("read-only", "ask-for-approval", "approve-for-me"),
+    }[harness]
+    stored_mode = next(
+        name for name in ordered_modes if PERMISSION_LAUNCH_ARGS[harness][name] == stored
+    )
+    return observed if ordered_modes.index(mode) < ordered_modes.index(stored_mode) else args
+
+
+def role_permission_harness(conversation: Conversation) -> str | None:
+    """Resolve the harness without trusting client-writable provenance labels."""
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    native = native_coding_agent_for_wrapper_label(conversation.labels.get("omnigent.wrapper"))
+    return (
+        conversation.harness_override
+        or (native.harness if native is not None else None)
+        or next(
+            (
+                candidate
+                for candidate in ROLE_PERMISSION_MODE_LABELS
+                if conversation.terminal_launch_args in PERMISSION_LAUNCH_ARGS[candidate].values()
+            ),
+            None,
+        )
+    )
 
 
 def role_permission_config_labels(
@@ -182,55 +211,45 @@ def role_permission_launch_labels(
     conversation: Conversation, configured_mode: str | None
 ) -> dict[str, str]:
     """Choose launch labels using settings already read for this role's init."""
-    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-
     labels = conversation.labels
     if PROJECT_IDENTITY_LABEL_KEY not in labels or conversation.parent_conversation_id is not None:
         return {}
-    native = native_coding_agent_for_wrapper_label(labels.get("omnigent.wrapper"))
-    raw_record = labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY)
-    record = json.loads(raw_record) if raw_record is not None else None
-    harness = conversation.harness_override or (native.harness if native is not None else None)
-    if harness is None and record is not None:
-        harness = record["harness"]
-    if harness is None:
-        harness = next(
-            (
-                candidate
-                for candidate in ROLE_PERMISSION_MODE_LABELS
-                if conversation.terminal_launch_args in PERMISSION_LAUNCH_ARGS[candidate].values()
-            ),
-            None,
-        )
+    harness = role_permission_harness(conversation)
     if harness not in ROLE_PERMISSION_MODE_LABELS:
         return {}
-    if configured_mode is not None:
-        role_create_permission_args(harness, configured_mode)
     stored_args = role_relaunch_args(harness, labels, conversation.terminal_launch_args)
-    stored_mode = next(
-        mode for mode, flags in PERMISSION_LAUNCH_ARGS[harness].items() if flags == stored_args
+    # Settings for another harness do not apply to this session.
+    applicable = configured_mode is None or configured_mode in PERMISSION_LAUNCH_ARGS[harness]
+    if applicable and configured_mode is not None:
+        role_create_permission_args(harness, configured_mode)
+    raw_record = labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY)
+    try:
+        record = json.loads(raw_record) if raw_record is not None else None
+    except (TypeError, ValueError, RecursionError):
+        record = None
+    matching = (
+        isinstance(record, dict)
+        and record.get("harness") == harness
+        and "configured_mode" in record
+        and record["configured_mode"] == configured_mode
     )
-    mode_label = ROLE_PERMISSION_MODE_LABELS[harness]
-    if record is None:
-        # Legacy sessions establish provenance without applying new defaults.
-        updates = role_permission_config_labels(
-            harness, configured_mode, factory_default_launch_args(harness)
-        )
-        updates[mode_label] = stored_mode
-    elif record["harness"] != harness or record["configured_mode"] == configured_mode:
+    if matching:
         return {}
-    else:
-        mode = configured_mode if configured_mode is not None else record["default_mode"]
-        args = role_permission_args(harness, mode)
-        mode = next(key for key, flags in PERMISSION_LAUNCH_ARGS[harness].items() if flags == args)
-        updates = role_permission_config_labels(
-            harness, configured_mode, role_permission_args(harness, record["default_mode"])
-        )
-        updates[mode_label] = mode
-    updates[ROLE_PERMISSION_MODE_LABEL_KEY] = updates[mode_label]
+    # Provenance detects changes only; its harness, default and mode never grant permissions.
+    args = (
+        stored_args
+        if raw_record is None or not applicable
+        else role_permission_args(harness, configured_mode)
+    )
+    mode = next(key for key, flags in PERMISSION_LAUNCH_ARGS[harness].items() if flags == args)
+    updates = role_permission_config_labels(
+        harness, configured_mode, role_permission_args(harness, None)
+    )
+    updates[ROLE_PERMISSION_MODE_LABELS[harness]] = mode
+    updates[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
     if harness == "claude-native":
-        # Keep the existing owner-memory rule consistent with the safe selected mode.
-        updates["omnigent.claude_native.launch_permission_mode"] = updates[mode_label]
+        # Launch memory follows the validated selection, never an observed escalation.
+        updates["omnigent.claude_native.launch_permission_mode"] = mode
     return updates
 
 

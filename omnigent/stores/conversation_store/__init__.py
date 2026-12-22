@@ -2082,11 +2082,15 @@ class ConversationStore(ABC):
         conversation_id: str,
         expected: dict[str, str | None],
         updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
     ) -> bool:
         """Atomically upsert labels only while selected current values match.
 
         A ``None`` expected value means the label must be absent. Returns
-        ``False`` without writing when any expected value changed.
+        ``False`` without writing when any expected value changed. When launch
+        args are supplied, compare and replace those in the same transaction.
         """
         ...
 

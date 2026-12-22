@@ -103,12 +103,28 @@ def test_custom_codex_profiles_are_not_assumed_safe() -> None:
 
 
 @pytest.mark.parametrize(
-    "harness,initial,changed",
-    [("claude-native", "default", "auto"), ("codex-native", "approve-for-me", "read-only")],
+    "harness,initial,changed,role_expected",
+    [
+        ("claude-native", "plan", "auto", "plan"),
+        ("claude-native", "default", "acceptEdits", "default"),
+        ("claude-native", "auto", "default", "default"),
+        ("claude-native", "plan", "default", "plan"),
+        ("claude-native", "auto", "plan", "plan"),
+        ("codex-native", "read-only", "approve-for-me", "read-only"),
+        ("codex-native", "approve-for-me", "ask-for-approval", "ask-for-approval"),
+        ("codex-native", "approve-for-me", "read-only", "read-only"),
+    ],
 )
 @pytest.mark.parametrize("identity_role", [True, False])
-async def test_live_role_permission_survives_reconnect(
-    db_uri: str, harness: str, initial: str, changed: str, identity_role: bool
+@pytest.mark.parametrize("initial_observation", [True, False])
+async def test_observed_role_permissions_persist_only_downgrades_across_reconnect(
+    db_uri: str,
+    harness: str,
+    initial: str,
+    changed: str,
+    role_expected: str,
+    identity_role: bool,
+    initial_observation: bool,
 ) -> None:
     from omnigent.server.routes._sessions.helpers import (
         _persist_external_codex_approval_mode_change,
@@ -135,7 +151,8 @@ async def test_live_role_permission_survives_reconnect(
         persist = _persist_external_permission_mode_change
         event = SessionEventInput(
             type="external_permission_mode_change",
-            data={"permission_mode": changed, "initial_observation": False},
+            # Approval cards and initial reports both reach this untrusted observation path.
+            data={"permission_mode": changed, "initial_observation": initial_observation},
         )
     else:
         persist = _persist_external_codex_approval_mode_change
@@ -145,7 +162,13 @@ async def test_live_role_permission_survives_reconnect(
     await persist(session.id, session, event, store)
     resumed = store.get_conversation(session.id)
     assert resumed is not None
-    expected = changed if identity_role else initial
+    expected = (
+        role_expected
+        if identity_role
+        else (
+            changed if harness == "claude-native" and changed in {"default", "plan"} else initial
+        )
+    )
     assert resumed.terminal_launch_args == role_permission_args(harness, expected)
     assert role_session_permission_args(harness, resumed.labels, resumed.terminal_launch_args) == (
         role_permission_args(harness, expected)
@@ -168,8 +191,10 @@ def test_role_readback_cannot_bypass_launch_refusals(harness: str, mode: str) ->
         **role_permission_config_labels(harness, None, role_permission_args(harness, None)),
         ROLE_PERMISSION_MODE_LABEL_KEY: mode,
     }
-    with pytest.raises(OmnigentError, match="skips approval"):
-        role_session_permission_args(harness, labels, role_permission_args(harness, None))
+    # Labels forged through an older replica never override validated launch args.
+    assert role_session_permission_args(
+        harness, labels, role_permission_args(harness, None)
+    ) == role_permission_args(harness, None)
     labels[ROLE_PERMISSION_MODE_LABEL_KEY] = "unknown"
     with pytest.raises(OmnigentError, match="launch args"):
         role_session_permission_args(harness, labels, ["--plugin-dir", "/tmp/plugin"])
@@ -190,7 +215,7 @@ def test_role_permission_provenance_is_server_owned(key: str) -> None:
     "harness,configured,agent_default",
     [("claude-native", "auto", "plan"), ("codex-native", "read-only", "ask-for-approval")],
 )
-def test_clearing_role_mode_restores_its_recorded_agent_default(
+def test_clearing_role_mode_ignores_untrusted_recorded_default(
     harness: str, configured: str, agent_default: str
 ) -> None:
     from omnigent.entities import Conversation
@@ -211,9 +236,18 @@ def test_clearing_role_mode_restores_its_recorded_agent_default(
         },
     )
     updates = role_permission_launch_labels(session, None)
-    assert role_session_permission_args(
-        harness, {**session.labels, **updates}, session.terminal_launch_args
-    ) == role_permission_args(harness, agent_default)
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABELS
+
+    # The old default field is client-forgeable on older replicas.
+    assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == (
+        "default" if harness == "claude-native" else "approve-for-me"
+    )
+    assert (
+        role_session_permission_args(
+            harness, {**session.labels, **updates}, session.terminal_launch_args
+        )
+        == session.terminal_launch_args
+    )
 
 
 @pytest.mark.asyncio
@@ -326,10 +360,13 @@ async def test_codex_reports_persist_explicit_role_permissions(
         SessionEventInput(type="external_codex_approval_mode_change", data=data),
         store,
     )
-    store.update_conversation.assert_called_once_with(
-        session.id,
-        terminal_launch_args=role_permission_args("codex-native", mode or "ask-for-approval"),
-    )
+    if mode == "approve-for-me":
+        store.update_conversation.assert_not_called()
+    else:
+        store.update_conversation.assert_called_once_with(
+            session.id,
+            terminal_launch_args=role_permission_args("codex-native", mode or "ask-for-approval"),
+        )
     if mode is None:
         store.set_labels.assert_not_called()
         publish.assert_not_called()
@@ -338,3 +375,80 @@ async def test_codex_reports_persist_explicit_role_permissions(
             session.id, {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: mode}
         )
         publish.assert_called_once_with(session.id, mode)
+
+
+@pytest.mark.parametrize(
+    "harness,stored,configured,forged",
+    [
+        ("claude-native", "plan", "plan", "auto"),
+        ("codex-native", "read-only", "read-only", "approve-for-me"),
+    ],
+)
+@pytest.mark.parametrize(
+    "record",
+    [
+        "invalid",
+        pytest.param("[" * 2000 + "0" + "]" * 2000, id="nested-json"),
+        "null",
+        "[]",
+        '{"harness": []}',
+        '{"harness": "foreign", "configured_mode": "auto", "default_mode": "bypass"}',
+    ],
+)
+def test_forged_permission_provenance_never_widens_or_breaks_init(
+    harness: str, stored: str, configured: str, forged: str, record: str
+) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABELS
+
+    args = role_permission_args(harness, stored)
+    session = Conversation(
+        id="role-session",
+        root_conversation_id="role-session",
+        created_at=1,
+        updated_at=1,
+        harness_override=harness,
+        terminal_launch_args=args,
+        labels={
+            **ROLE,
+            ROLE_PERMISSION_CONFIG_LABEL_KEY: record,
+            ROLE_PERMISSION_MODE_LABEL_KEY: forged,
+        },
+    )
+    updates = role_permission_launch_labels(session, configured)
+    assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == configured
+    assert role_session_permission_args(harness, session.labels, args) == args
+
+
+@pytest.mark.parametrize(
+    "harness,configured,stored",
+    [
+        ("claude-native", "read-only", "plan"),
+        ("codex-native", "plan", "ask-for-approval"),
+    ],
+)
+@pytest.mark.parametrize("stored_args", [True, False])
+def test_foreign_configured_mode_keeps_validated_args_or_safe_default(
+    harness: str, configured: str, stored: str, stored_args: bool
+) -> None:
+    from omnigent.entities import Conversation
+
+    args = role_permission_args(harness, stored) if stored_args else None
+    session = Conversation(
+        id="role-session",
+        root_conversation_id="role-session",
+        created_at=1,
+        updated_at=1,
+        harness_override=harness,
+        terminal_launch_args=args,
+        labels=ROLE,
+    )
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABELS
+
+    updates = role_permission_launch_labels(session, configured)
+    assert role_permission_args(harness, updates[ROLE_PERMISSION_MODE_LABELS[harness]]) == (
+        role_permission_args(harness, stored if stored_args else None)
+    )
+    assert role_session_permission_args(harness, session.labels, args) == (
+        role_permission_args(harness, stored if stored_args else None)
+    )

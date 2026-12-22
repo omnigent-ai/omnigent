@@ -3538,6 +3538,7 @@ async def _persist_external_permission_mode_change(
         )
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_MODE_LABEL_KEY,
+        role_observed_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
@@ -3582,8 +3583,7 @@ async def _persist_external_permission_mode_change(
                 )
             _publish_permission_mode(session_id, mode)
         return
-    # Ordinary observations persist only safe downgrades. Identity roles retain
-    # every validated approval-asking mode for their next launch.
+    # Observations may narrow a role; only the owner picker may persist escalation.
     merged_args = _merge_claude_permission_launch_args(
         conv.terminal_launch_args,
         mode,
@@ -3593,11 +3593,13 @@ async def _persist_external_permission_mode_change(
         PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
     )
     if identity_role:
-        merged_args = role_permission_args("claude-native", mode)
+        merged_args = role_observed_permission_args(
+            "claude-native", conv.labels, conv.terminal_launch_args, mode
+        )
     labels_to_set: dict[str, str] = {
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
     }
-    if identity_role:
+    if identity_role and merged_args != conv.terminal_launch_args:
         labels_to_set[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = mode
         labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
     if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
@@ -3662,6 +3664,7 @@ async def _persist_external_codex_approval_mode_change(
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
         role_codex_report_args,
+        role_observed_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
@@ -3704,6 +3707,15 @@ async def _persist_external_codex_approval_mode_change(
             terminal_launch_args = role_relaunch_args(
                 "codex-native", conv.labels, terminal_launch_args
             )
+            if PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None:
+                observed_mode = next(
+                    mode
+                    for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items()
+                    if canonical == terminal_launch_args
+                )
+                terminal_launch_args = role_observed_permission_args(
+                    "codex-native", conv.labels, conv.terminal_launch_args, observed_mode
+                )
         if conv.terminal_launch_args != terminal_launch_args:
             await asyncio.to_thread(
                 conversation_store.update_conversation,

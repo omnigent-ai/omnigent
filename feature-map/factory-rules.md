@@ -51,7 +51,10 @@ Only project owners can edit **Approvals**.
   100 with an explicit Load more agents control. Role-derived placements and agents
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
-  reject stale settings with Reload, and apply only at the next start. Unset agents
+  reject stale settings with Reload. Owner permission picker choices and observed
+  downgrades survive reconnects; observed escalations apply only to the live session.
+  A changed configured permission mode applies at the next initialization when it
+  belongs to the session's harness. Other settings apply at the next start. Unset agents
   inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or

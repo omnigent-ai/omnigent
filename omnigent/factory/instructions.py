@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import functools
 import html
-import json
 import logging
 import re
 import secrets
@@ -284,13 +283,27 @@ class FactoryInstructionsProvider:
                 ROLE_PERMISSION_CONFIG_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABELS,
+                role_permission_args,
+                role_permission_harness,
                 role_permission_launch_labels,
                 role_session_permission_args,
             )
 
             try:
                 mode = identity_launch_settings(project, identity).get("permission_mode")
+                harness = role_permission_harness(conversation)
                 updates = role_permission_launch_labels(conversation, mode)
+                args = None
+                if harness in ROLE_PERMISSION_MODE_LABELS:
+                    args = (
+                        role_permission_args(
+                            harness, updates[ROLE_PERMISSION_MODE_LABELS[harness]]
+                        )
+                        if updates
+                        else role_session_permission_args(
+                            harness, conversation.labels, conversation.terminal_launch_args
+                        )
+                    )
                 if updates:
                     revision_key = "omnigent.claude_native.permission_mode_revision"
                     if ROLE_PERMISSION_MODE_LABELS["claude-native"] in updates:
@@ -307,18 +320,19 @@ class FactoryInstructionsProvider:
                     }
                     store = self._runtime.conversation_store
                     if store is None or not store.set_labels_if_match(
-                        conversation.id, expected, updates
+                        conversation.id,
+                        expected,
+                        updates,
+                        terminal_launch_args=args,
+                        expected_terminal_launch_args=conversation.terminal_launch_args,
                     ):
                         raise OmnigentError(
                             "The role permission mode changed during initialization; retry",
                             code=ErrorCode.CONFLICT,
                         )
                     launch.permission_labels = updates
-                labels = {**conversation.labels, **updates}
-                if record := labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY):
-                    launch.permission_launch_args = role_session_permission_args(
-                        json.loads(record)["harness"], labels, conversation.terminal_launch_args
-                    )
+                if harness in ROLE_PERMISSION_MODE_LABELS:
+                    launch.permission_launch_args = args
                 launch.permission_error = None
             except Exception as exc:
                 # Instruction-provider failures are normally optional; permission refusals are not.

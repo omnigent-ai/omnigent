@@ -430,6 +430,8 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
     [
         ("claude-native", "default", "auto", "plan"),
         ("codex-native", "approve-for-me", "ask-for-approval", "read-only"),
+        ("claude-native", "read-only", "plan", "default"),
+        ("codex-native", "plan", "ask-for-approval", "read-only"),
     ],
 )
 @pytest.mark.parametrize("legacy", [False, True])
@@ -474,7 +476,7 @@ async def test_role_init_preserves_live_mode_until_its_owner_changes_configurati
     if not legacy:
         labels.update(
             role_permission_config_labels(
-                harness, configured, role_permission_args(harness, configured)
+                harness, configured, role_permission_args(harness, running)
             )
         )
     session = store.create_conversation(
@@ -557,6 +559,16 @@ async def test_role_init_preserves_live_mode_until_its_owner_changes_configurati
                 build_runner_session_init_payload(stale, server_version="1.0"), stale
             )
 
+        # An older replica's args-only picker also invalidates a stale init.
+        stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, changed)
+        )
+        with pytest.raises(OmnigentError, match="changed during initialization"):
+            await session_instructions.session_init_payload_with_window(
+                build_runner_session_init_payload(stale, server_version="1.0"), stale
+            )
+
         sent = await initialize()
         snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
         assert _factory_launch_args(snapshot, harness) == role_permission_args(harness, changed)
@@ -567,6 +579,20 @@ async def test_role_init_preserves_live_mode_until_its_owner_changes_configurati
             sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
         )
 
+        current = store.get_conversation(session.id)
+        assert current is not None
+        assert current.terminal_launch_args == role_permission_args(harness, changed)
+        # An old replica's owner picker writes args only; stale labels cannot override it.
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, running)
+        )
+        sent = await initialize()
+        assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
+            role_permission_args(harness, running)
+        )
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, changed)
+        )
         # An unreadable pane does not discard the last known mode selected at init.
         store.set_labels(session.id, {mode_label: "unknown"})
         sent = await initialize()
