@@ -290,9 +290,12 @@ async def test_a_reply_stamped_off_stops_the_mirror_at_the_next_image_without_a_
 @pytest.mark.parametrize("server", ["stamping", "older"])
 async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: Path) -> None:
     """
-    Covers image-only echoes under a cached off answer. A stamping server is sent their
-    labels and decides; a later native paste doesn't override its answer. A client that
-    has never had a stamped reply takes a native paste as on, and mirrors the image.
+    Covers image-only echoes under a cached off answer, after a marker an earlier run left.
+    A stamping server is sent their labels marked to skip while off; after a native paste it
+    keeps its answer and is sent them unmarked, which the server records and settles against
+    the queued message by image count (see test_session_resources'
+    test_an_echo_that_left_its_images_out_matches_by_their_count). A client that has never
+    had a stamped reply takes a native paste as on, and mirrors the image.
     """
     image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
     text = ClaudeTranscriptItem(
@@ -312,6 +315,8 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
 
     requests: list[tuple[str, str]] = []
     delivered: list[dict[str, Any]] = []
+    # A marker an earlier run left must not read as a paste for this client.
+    record_native_images_delivered(tmp_path)
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path))
@@ -346,9 +351,14 @@ async def test_an_image_alone_under_a_cached_off_answer(server: str, tmp_path: P
 
     assert ("GET", "/v1/info") not in requests
     if server == "stamping":
-        # The stamped off answer stands: labels again, no image request.
+        # The stamped off answer stands, so no image request; the paste shows a queued chat
+        # message is waiting, so its labels go unmarked for the server to settle by count.
         assert requests == [("POST", "/v1/sessions/parent/events")]
-        assert delivered[-1]["data"]["native_images_only"] is True
+        assert delivered[-1]["data"]["item_data"]["content"] == [
+            {"type": "input_text", "text": "[Image #1]"}
+        ]
+        assert delivered[-1]["data"]["native_image_count"] == 1
+        assert "native_images_only" not in delivered[-1]["data"]
     else:
         assert delivered[-1]["data"]["item_data"]["content"] == [
             {"type": "input_image", "file_id": "stored-image", "filename": "image.png"}

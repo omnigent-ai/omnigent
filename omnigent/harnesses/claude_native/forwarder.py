@@ -6959,6 +6959,10 @@ async def _reference_user_images(
             if bridge_dir is None or not _stamping_servers.get(client, False):
                 # A sub-agent's, or one for a server too old to skip it unrecorded.
                 return None
+            if pasted:
+                # A queued chat image was delivered natively, so its message is waiting: the
+                # labels go unmarked and the server settles it from its uploads by count.
+                return _with_mirrored_content(item, labelled)
             # The server, which knows the live flag, records it only if it is on, so an
             # answer gone stale after a turn-on still matches the queued chat message.
             return replace(_with_mirrored_content(item, labelled), native_images_only=True)
