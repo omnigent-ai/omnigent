@@ -116,8 +116,8 @@ def test_a_new_profile_gets_a_free_name_from_the_host(
         "case",
         "path-and-query",
         "no-scheme",
-        "credentials",
         "new",
+        "credentials",
         "malformed",
         "no-host",
         "spaces",
@@ -226,8 +226,12 @@ async def test_cancelling_the_wait_cancels_genies_sign_in(
             genie_setup.sign_in_until_cancelled(genie, "new", "https://new.example.com")
         )
         if when == "started":
-            while "account/databricks/login/start" not in fake.methods():
+            for _ in range(500):
+                if "account/databricks/login/start" in fake.methods():
+                    break
                 await asyncio.sleep(0.01)
+            else:
+                pytest.fail("Genie never received login/start")
         else:
             await asyncio.sleep(0)
         waiting.cancel()
