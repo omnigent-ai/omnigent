@@ -41,8 +41,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -338,6 +340,8 @@ import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
+  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
   type DefaultWorkspaceTab,
@@ -825,7 +829,12 @@ function WorkspacePanelDefaultControl() {
 /** Pinned pages and the first tab for sessions without a remembered selection. */
 function WorkspaceTabsControl() {
   const [value, setValue] = useState(() => readDefaultWorkspaceTab());
-  const [pinned, setPinned] = useState(() => readPinnedWorkspaceTabs());
+  // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
+  const layout = useTabsSidebar() ? "tabs" : "classic";
+  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
+    readPinnedWorkspaceTabs(layout).join(","),
+  );
+  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
   const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
   const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
   const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
@@ -841,7 +850,6 @@ function WorkspaceTabsControl() {
     const next = defaultWorkspaceTabs.filter((item) =>
       item === tab ? checked : pinned.includes(item),
     );
-    setPinned(next);
     writePinnedWorkspaceTabs(next);
   };
   return (
@@ -1350,7 +1358,7 @@ function AppearanceSection() {
     writeWorkspacePanelDefault(WORKSPACE_PANEL_DEFAULT);
 
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
-    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    resetPinnedWorkspaceTabs();
 
     writeHideUnconfiguredHarnesses(DEFAULT_HIDE_UNCONFIGURED_HARNESSES);
     writeFoldAssistantNarration(DEFAULT_FOLD_ASSISTANT_NARRATION);

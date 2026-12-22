@@ -1274,6 +1274,29 @@ describe("SettingsPage", () => {
     );
   });
 
+  it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
+    mocks.workspaceSidebarV2 = true;
+    renderPage("/settings/appearance");
+    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+    }
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin Files" }));
+    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
+  });
+
   it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {
     writeSessionWorkspaceState("file", {
       rightRailTab: "files",

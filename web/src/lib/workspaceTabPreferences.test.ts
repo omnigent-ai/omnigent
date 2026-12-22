@@ -8,6 +8,7 @@ import {
   readDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
   subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
@@ -41,8 +42,27 @@ describe("workspaceTabPreferences — read/write", () => {
     expect(readInitialWorkspaceTab()).toBeNull();
 
     writePinnedWorkspaceTabs(defaultWorkspaceTabs);
-    expect(localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY)).toBeNull();
     expect(readPinnedWorkspaceTabs()).toEqual(defaultWorkspaceTabs);
+  });
+
+  it("defaults the tabs sidebar to no pins and keeps an explicit all-pinned choice", () => {
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual([]);
+    expect(readInitialWorkspaceTab("tabs")).toBeNull();
+    expect(readPinnedWorkspaceTabs("classic")).toEqual(defaultWorkspaceTabs);
+    expect(readInitialWorkspaceTab("classic")).toBe("files");
+
+    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual(defaultWorkspaceTabs);
+    expect(readInitialWorkspaceTab("tabs")).toBe("files");
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeWorkspaceTabPreferences(listener);
+    resetPinnedWorkspaceTabs();
+    unsubscribe();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY)).toBeNull();
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual([]);
+    expect(readPinnedWorkspaceTabs("classic")).toEqual(defaultWorkspaceTabs);
   });
 
   it.each([
