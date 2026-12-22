@@ -1992,7 +1992,7 @@ def register_events_routes(
         if not scope_checked:
             await require_session_events(request, session_id, [body])
         if _unrecorded_image_echo(request.app, body):
-            # Off, a message of images alone is not recorded, as before hosts read them.
+            # Flag off: acknowledge an images-only echo without recording it.
             return {"queued": False}
         from omnigent.server.session_journal import require_current_workflow_run
 

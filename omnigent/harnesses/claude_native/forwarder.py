@@ -6821,6 +6821,9 @@ async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
 
 # Clients whose server stamps the flag, so it acknowledges an off-flag image-only echo unrecorded.
 _stamping_servers: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
+# Clients that have had any stamped reply; never cleared, so a later unstamped reply can't
+# re-enable taking a native paste as on.
+_ever_stamped: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
 
 
 def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response) -> None:
@@ -6828,6 +6831,7 @@ def _hear_server_image_flag(client: httpx.AsyncClient, response: httpx.Response)
     stamped = response.headers.get(CLAUDE_NATIVE_IMAGES_HEADER)
     if stamped in ("0", "1"):
         _stamping_servers[client] = True
+        _ever_stamped[client] = True
     else:
         # A reply from an older server, after a rollback or from an older replica, has no
         # image flag: off, and no image-only echo goes until a stamp comes back.
@@ -6932,8 +6936,9 @@ async def _reference_user_images(
     this mirroring sent them. A message of images alone goes as its labels marked
     ``native_images_only``, which a stamping server records only while its flag is on;
     without *bridge_dir* (a sub-agent's) or for a server that doesn't stamp, it is not
-    mirrored at all (``None``), as before those messages were read. A native-image
-    paste the bridge recorded since this client's last image message counts as on.
+    mirrored at all (``None``), as before those messages were read. Before this client's
+    first stamped reply, a native-image paste the bridge recorded since its last image
+    message counts as on.
     """
     content = _user_image_content(item)
     if content is None:
@@ -6941,7 +6946,10 @@ async def _reference_user_images(
     pasted = _native_paste_since_last_image(client, bridge_dir)
     labelled = _labelled_content(item, content)
     images_on = await _server_attaches_claude_images(client)
-    if not images_on and pasted:
+    # A paste proves the flag was on when the image was uploaded, not that it is on now, so
+    # only a client that has never had a stamped reply takes it as on; once a server stamps,
+    # its answer stands and the server settles a queued message from its own uploads.
+    if not images_on and pasted and not _ever_stamped.get(client, False):
         from omnigent.runner.journal_tools import record_server_features
 
         record_server_features(client, {Feature.CLAUDE_NATIVE_IMAGES.value: True})
