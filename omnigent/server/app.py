@@ -1340,18 +1340,15 @@ class _HttpMetricsMiddleware:
                 # E.g. a single-flight poll whose caller left returns unanswered.
                 await answer_client_closed()
         except asyncio.CancelledError:
-            # A cancellation after the response started keeps the status it
-            # captured and propagates. A pending cancel request on this task (a
-            # proxy sever or server teardown) books a 499 and propagates: the
-            # connection is gone. A bare CancelledError that escaped a handler
-            # (an inner task it awaited was cancelled) leaves the caller
-            # connected: answer it, without re-raising.
+            # A cancel after the response started keeps its status.
             if status_code is not None:
                 raise
+            # A cancel request on this task (proxy sever, server teardown): the client is gone.
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 book_client_closed()
                 raise
+            # A bare CancelledError from an inner task leaves the caller connected: answer it.
             await answer_client_closed()
         except Exception:
             # Only a failure before any response started counts the request
