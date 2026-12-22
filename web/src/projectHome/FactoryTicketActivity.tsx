@@ -91,7 +91,7 @@ function entryActor(
     if (role) {
       return {
         name: role.name,
-        avatar: <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />,
+        avatar: <FactoryAvatar name={role.name} roleId={apiRoleId(role.id)} />,
       };
     }
     return { name: "An agent", avatar: neutralAvatar };

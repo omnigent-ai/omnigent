@@ -1,8 +1,14 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import { userColor } from "@/lib/userBadge";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
+import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryAvatar } from "./FactoryAvatar";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  document.documentElement.classList.remove("dark");
+});
 
 // The shared Avatar's `sm` rules outrank size classes, so the avatar must never carry it.
 describe("FactoryAvatar", () => {
@@ -18,4 +24,67 @@ describe("FactoryAvatar", () => {
     expect([...avatar.classList].filter((name) => /^size-/.test(name))).toEqual([size]);
     expect(avatar).toHaveTextContent("LP");
   });
+});
+
+it.each(["light", "dark"])("keeps a role's color across surfaces and mounts in %s mode", (mode) => {
+  document.documentElement.classList.toggle("dark", mode === "dark");
+  const roleId = "role-engineer";
+  function Surfaces({ name }: { name: string }) {
+    const labels = [{ key: "assignee", value: name, identity_id: roleId }];
+    return (
+      <>
+        <FactoryAvatar name={name} roleId={roleId} />
+        <TicketLabelChips labels={labels} ask={null} viewerId={null} />
+        <TicketLabelChips labels={labels} ask={null} viewerId={null} compact />
+      </>
+    );
+  }
+  function backgrounds() {
+    return screen.getAllByTestId("factory-avatar").map((avatar) => {
+      const fallback = avatar.querySelector<HTMLElement>("[data-slot=avatar-fallback]")!;
+      expect(fallback).toHaveClass("text-foreground");
+      return fallback.style.backgroundColor;
+    });
+  }
+  const view = render(<Surfaces name="Engineer" />);
+  const colors = backgrounds();
+  expect(colors).toHaveLength(3);
+  expect(colors[0]).toMatch(
+    /^color-mix\(in oklab, var\(--(chart-[1235]|status-purple)\) 30%, var\(--background\)\)$/,
+  );
+  expect(new Set(colors).size).toBe(1);
+  view.rerender(<Surfaces name="Renamed engineer" />);
+  expect(backgrounds()).toEqual(colors);
+  view.unmount();
+  render(<Surfaces name="Engineer" />);
+  expect(backgrounds()).toEqual(colors);
+});
+
+it("keeps the Lead's existing color for both forms of its id", () => {
+  render(
+    <>
+      <FactoryAvatar name="Lead" roleId={LEAD_IDENTITY_ID} />
+      <FactoryAvatar name="Lead" roleId="00000000000000000000000000000001" />
+      <TicketLabelChips
+        labels={[
+          { key: "assignee", value: "Lead", identity_id: "00000000000000000000000000000001" },
+        ]}
+        ask={null}
+        viewerId={null}
+        compact
+      />
+    </>,
+  );
+  for (const avatar of screen.getAllByTestId("factory-avatar")) {
+    const fallback = avatar.querySelector<HTMLElement>("[data-slot=avatar-fallback]")!;
+    expect(fallback.style.backgroundColor).toBe(userColor(LEAD_IDENTITY_ID));
+    expect(fallback).toHaveClass("text-white");
+  }
+});
+
+it("preserves person colors", () => {
+  render(<FactoryAvatar name="Lee Park" colorKey="lee@example.test" />);
+  const fallback = screen.getByText("LP");
+  expect(fallback.style.backgroundColor).toBe(userColor("lee@example.test"));
+  expect(fallback).toHaveClass("text-white");
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { userColor, userColorTint, userInitials } from "./userBadge";
+import { roleColor, userColor, userColorTint, userInitials } from "./userBadge";
 
 describe("userInitials", () => {
   it("takes the first letters of the first two local-part segments", () => {
@@ -57,6 +57,21 @@ describe("userColor / userColorTint", () => {
     // the color-mix keeps message text readable over it.
     expect(userColorTint("alice@example.com")).toBe(
       `color-mix(in oklab, ${solid} 15%, transparent)`,
+    );
+  });
+});
+
+describe("roleColor", () => {
+  it("distributes role ids across theme colors without error or attention colors", () => {
+    const colors = new Set(Array.from({ length: 100 }, (_, index) => roleColor(`role-${index}`)));
+    expect(colors).toEqual(
+      new Set([
+        "var(--chart-1)",
+        "var(--chart-2)",
+        "var(--chart-3)",
+        "var(--chart-5)",
+        "var(--status-purple)",
+      ]),
     );
   });
 });

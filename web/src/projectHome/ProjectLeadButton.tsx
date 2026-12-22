@@ -197,7 +197,7 @@ export function ProjectLeadButton({
           {...{ [PROJECT_LEAD_TRIGGER_ATTRIBUTE]: "" }}
           onClick={() => void toggle()}
         >
-          <FactoryAvatar name={name} colorKey={lead.id} />
+          <FactoryAvatar name={name} roleId={lead.id} />
         </Button>
       </TooltipTrigger>
       <TooltipContent side="bottom">{label}</TooltipContent>

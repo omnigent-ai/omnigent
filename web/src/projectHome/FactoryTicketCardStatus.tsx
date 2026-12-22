@@ -520,7 +520,7 @@ export function TicketCardAgents({
               ) : (
                 <FactoryAvatar
                   name={agent.name}
-                  colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+                  roleId={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
                 />
               ),
             }))}

@@ -1,7 +1,9 @@
 import { forwardRef, type ComponentProps, type ElementRef } from "react";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { userColor, userInitials } from "@/lib/userBadge";
+import { roleColor, userColor, userInitials } from "@/lib/userBadge";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
+import { apiRoleId } from "./factoryTicketLabels";
 
 /**
  * A person's or role's initials: 20px unless a size class in `className` asks otherwise.
@@ -11,10 +13,15 @@ export const FactoryAvatar = forwardRef<
   ElementRef<typeof Avatar>,
   Omit<ComponentProps<typeof Avatar>, "children" | "size"> & {
     name: string;
-    /** What picks the color, so a renamed role keeps it; defaults to the name. */
+    /** A person’s stable identity for their color; defaults to the name. */
     colorKey?: string;
+    /** Stable role id; accepts the stored Lead id as well as its API alias. */
+    roleId?: string;
   }
->(function FactoryAvatar({ name, colorKey, className, ...props }, ref) {
+>(function FactoryAvatar({ name, colorKey, roleId, className, ...props }, ref) {
+  const identityId = roleId ? apiRoleId(roleId) : null;
+  const categorical = identityId !== null && identityId !== LEAD_IDENTITY_ID;
+  const color = categorical ? roleColor(identityId) : userColor(identityId ?? colorKey ?? name);
   return (
     // Not the shared `sm` size: its rules outrank a caller's size and initials classes.
     <Avatar
@@ -26,8 +33,15 @@ export const FactoryAvatar = forwardRef<
       className={cn("size-5 after:hidden", className)}
     >
       <AvatarFallback
-        className="text-[0.5625rem] font-semibold text-white"
-        style={{ backgroundColor: userColor(colorKey ?? name) }}
+        className={cn(
+          "text-[0.5625rem] font-semibold",
+          categorical ? "text-foreground" : "text-white",
+        )}
+        style={{
+          backgroundColor: categorical
+            ? `color-mix(in oklab, ${color} 30%, var(--background))`
+            : color,
+        }}
       >
         {userInitials(name)}
       </AvatarFallback>

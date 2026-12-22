@@ -8270,11 +8270,7 @@ function ConversationRowImpl({
           <>
             <span className="flex size-4 shrink-0 items-center justify-center">
               {factoryRole ? (
-                <FactoryAvatar
-                  name={factoryRole.name}
-                  colorKey={factoryRole.id}
-                  className="size-4"
-                />
+                <FactoryAvatar name={factoryRole.name} roleId={factoryRole.id} className="size-4" />
               ) : (
                 <SessionHarnessIcon
                   conversation={conversation}

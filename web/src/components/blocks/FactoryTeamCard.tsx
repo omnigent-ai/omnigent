@@ -200,7 +200,7 @@ function TeamRow({
       <span aria-hidden className="relative inline-flex shrink-0">
         <FactoryAvatar
           name={identity.name}
-          colorKey={identity.id}
+          roleId={identity.id}
           className={cn("size-8 [&_[data-slot=avatar-fallback]]:text-xs", retired && "opacity-50")}
         />
         {harness && (

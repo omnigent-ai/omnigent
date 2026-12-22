@@ -110,7 +110,7 @@ function LabelChip({
         {!label.removed && (
           <FactoryAvatar
             name={label.value}
-            colorKey={label.identity_id && apiRoleId(label.identity_id)}
+            roleId={label.identity_id && apiRoleId(label.identity_id)}
             className="-ml-1.5 size-4"
           />
         )}
@@ -249,7 +249,11 @@ function CompactLabel({
               label.key === APPROVED_LABEL ? APPROVED_TINT : "bg-muted/60 text-muted-foreground",
             )}
           >
-            <Icon aria-hidden className="size-3.5 shrink-0" />
+            {label.key === ASSIGNEE_LABEL && label.identity_id && !label.removed ? (
+              <FactoryAvatar name={label.value} roleId={label.identity_id} className="size-4" />
+            ) : (
+              <Icon aria-hidden className="size-3.5 shrink-0" />
+            )}
             <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
               {text}
             </span>
@@ -529,7 +533,7 @@ export function TicketAssigneePicker({
           <SelectValue placeholder={placeholder}>
             {chosen && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar name={chosen.name} colorKey={chosen.id} />
+                <FactoryAvatar name={chosen.name} roleId={chosen.id} />
                 <span className="truncate">{chosen.name}</span>
               </span>
             )}
@@ -540,7 +544,7 @@ export function TicketAssigneePicker({
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">
-                <FactoryAvatar name={role.name} colorKey={role.id} />
+                <FactoryAvatar name={role.name} roleId={role.id} />
                 {role.name}
               </span>
             </SelectItem>

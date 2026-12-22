@@ -231,7 +231,7 @@ export function FactoryProjectToolsRail({
             >
               {lead?.name ? (
                 <span aria-hidden className="relative inline-flex" data-testid="rail-lead-avatar">
-                  <FactoryAvatar name={lead.name} colorKey={lead.id} className="size-6" />
+                  <FactoryAvatar name={lead.name} roleId={lead.id} className="size-6" />
                   {leadSession?.harness && (
                     <span className="absolute -right-1 -bottom-1 grid size-3.5 place-items-center rounded-full border border-border/70 bg-background">
                       <ComposerAgentIcon

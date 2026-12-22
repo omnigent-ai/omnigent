@@ -356,7 +356,7 @@ export function FactoryTeamEditor({
             )}
             {lead && (
               <TeamNavItem active={pane === lead.id} onClick={() => select(lead.id)}>
-                <FactoryAvatar name={lead.name} colorKey={lead.id} />
+                <FactoryAvatar name={lead.name} roleId={lead.id} />
                 <span className="truncate">{lead.name}</span>
               </TeamNavItem>
             )}
@@ -366,7 +366,7 @@ export function FactoryTeamEditor({
                 active={pane === identity.id}
                 onClick={() => select(identity.id)}
               >
-                <FactoryAvatar name={identity.name} colorKey={identity.id} />
+                <FactoryAvatar name={identity.name} roleId={identity.id} />
                 <span className="truncate">{identity.name}</span>
               </TeamNavItem>
             ))}
@@ -519,7 +519,7 @@ function RetiredNavItem({
           className="min-w-0 flex-1"
           title={identity.retired?.reason}
         >
-          <FactoryAvatar name={identity.name} colorKey={identity.id} className="opacity-60" />
+          <FactoryAvatar name={identity.name} roleId={identity.id} className="opacity-60" />
           <span className="truncate text-muted-foreground">{identity.name}</span>
           <span className="sr-only"> (retired)</span>
         </TeamNavItem>
@@ -847,7 +847,7 @@ function TemplateChoices({
 /** A team member's avatar and name; roles other than the Lead rename it in place. */
 function MemberHeader({
   name,
-  colorKey,
+  roleId,
   caption,
   editable,
   readOnly = false,
@@ -856,7 +856,7 @@ function MemberHeader({
   children,
 }: {
   name: string;
-  colorKey?: string;
+  roleId?: string;
   caption: string;
   editable: boolean;
   readOnly?: boolean;
@@ -870,7 +870,7 @@ function MemberHeader({
       {name.trim() ? (
         <FactoryAvatar
           name={name}
-          colorKey={colorKey}
+          roleId={roleId}
           className="size-6 [&_[data-slot=avatar-fallback]]:text-xs"
         />
       ) : (
@@ -1113,7 +1113,7 @@ function IdentityPane({
     <>
       <MemberHeader
         name={!identity.is_lead && canEdit ? name : identity.name}
-        colorKey={identity.id}
+        roleId={identity.id}
         caption={identity.is_lead ? "Built-in coordinator · can’t be renamed" : "Team member"}
         editable={!identity.is_lead && canEdit}
         readOnly={busy}

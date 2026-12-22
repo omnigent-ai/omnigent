@@ -35,6 +35,15 @@ const USER_PALETTE = [
   "var(--brand-accent)",
 ] as const;
 
+// Role identity must not look like an error or a request for attention.
+const ROLE_PALETTE = [
+  "var(--chart-1)",
+  "var(--chart-2)",
+  "var(--chart-3)",
+  "var(--chart-5)",
+  "var(--status-purple)",
+] as const;
+
 /** FNV-1a hash of the identity, for stable palette-slot assignment. */
 function userHash(userId: string): number {
   let hash = 0x811c9dc5;
@@ -53,6 +62,11 @@ function userHash(userId: string): number {
  */
 export function userColor(userId: string): string {
   return USER_PALETTE[userHash(userId) % USER_PALETTE.length]!;
+}
+
+/** Stable role color from the existing categorical palette, excluding red and amber. */
+export function roleColor(roleId: string): string {
+  return ROLE_PALETTE[userHash(roleId) % ROLE_PALETTE.length]!;
 }
 
 /**
