@@ -297,7 +297,7 @@ the header menu), and each place is a separate entry point.
   an older server offers none (see [Factory rules](factory-rules.md#sub-features)).
   Human Managers can also use that section for owner-authorized placement and
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
-  is available from the phone's project tool picker → Team → Edit team or No session.
+  is available from the phone's project tool picker → Team → any role row.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.

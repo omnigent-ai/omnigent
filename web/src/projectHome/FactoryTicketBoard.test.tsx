@@ -5919,7 +5919,7 @@ describe("Factory team session panel", () => {
       const history = within(screen.getByTestId("history-controls"));
       let panel = await screen.findByRole("complementary", { name: "Designer chat" });
       // A chat opened from its URL has no Team origin.
-      expect(within(panel).queryByRole("button", { name: "Back to Team" })).toBeNull();
+      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
 
       fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
       panel = await screen.findByRole("complementary", { name: "Lead chat" });
@@ -5932,7 +5932,7 @@ describe("Factory team session panel", () => {
       panel = await screen.findByRole("complementary", { name: "Designer chat" });
       expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
       expect(panel).toHaveFocus();
-      expect(within(panel).queryByRole("button", { name: "Back to Team" })).toBeNull();
+      expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
 
       // Forward keeps the way back, and the browser's Back takes it too.
       fireEvent.click(history.getByRole("button", { name: "Forward once" }));
@@ -5955,7 +5955,7 @@ describe("Factory team session panel", () => {
       ],
     });
     const panel = await screen.findByRole("complementary", { name: "Lead chat" });
-    expect(within(panel).queryByRole("button", { name: "Back to Team" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: /^Back/ })).toBeNull();
   });
 
   it("offers Config's Back only while the chat's role is live on that session", async () => {
