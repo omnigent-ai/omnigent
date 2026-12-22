@@ -918,6 +918,54 @@ async def test_a_question_closed_without_an_answer_wakes_nobody(
     assert not pending_approvals.has_pending(SESSION)
 
 
+async def test_an_answer_accepted_as_its_task_moves_on_still_reaches_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(journal_tools, "_ANSWER_WAIT_IN_TURN_S", 0.2)
+    elicitation_id = workflow_elicitation_id(SESSION, "tool:toolu_crossed")
+    messages: list[dict[str, object]] = []
+    published: list[dict[str, object]] = []
+    late_question = _late_question_server(elicitation_id, messages)
+    status_received = asyncio.Event()
+    status_released = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/sessions/{SESSION}/journal":
+            status_received.set()
+            await status_released.wait()
+        return late_question(request)
+
+    async with _client(handler) as server:
+        try:
+            result = await _run(
+                server,
+                "sys_workflow_request_input",
+                {"step": "deploy", "questions": [_QUESTION]},
+                call_id="toolu_crossed",
+                publish_event=lambda _session, event: published.append(event),
+            )
+            assert result["still_open"] is True
+            status = {"step": "deploy", "status": "started", "text": "Deploying"}
+            written = asyncio.create_task(
+                _run(server, "sys_journal_write_status", status, publish_event=lambda *_: None)
+            )
+            await status_received.wait()
+            # The status write resumes before the wait this answer wakes.
+            status_released.set()
+            assert pending_approvals.resolve(
+                elicitation_id, True, {"Deploy to prod now?": "Deploy"}
+            )
+            assert "error" not in await written
+            await poll_until_async(lambda: messages, timeout_s=5)
+        finally:
+            await journal_tools.cancel_session_questions(SESSION)
+    assert [message["data"]["content"][0]["text"] for message in messages] == [_ANSWERED_NOTICE]
+    assert published[-1] == {
+        "type": "response.elicitation_resolved",
+        "elicitation_id": elicitation_id,
+    }
+
+
 @pytest.mark.parametrize(("step", "status"), [("verify", "done"), ("deploy", "needs_input")])
 async def test_a_status_that_leaves_the_task_waiting_keeps_its_question_open(
     monkeypatch: pytest.MonkeyPatch, step: str, status: str

@@ -137,6 +137,26 @@ async def test_server_reconnect_notifies_only_replayable_approvals() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["answered", "waiting", "reconnected"])
+async def test_cancel_unless_answered_keeps_only_a_verdict(state: str) -> None:
+    """A verdict already set survives; any other wait is cancelled and refuses later verdicts."""
+    fut = pending_approvals.register("elicit_withdrawn", retry_on_server_reconnect=True)
+    if state == "answered":
+        assert pending_approvals.resolve("elicit_withdrawn", True, {"choice": "Deploy"})
+    elif state == "reconnected":
+        pending_approvals.notify_server_reconnect()
+
+    assert pending_approvals.cancel_unless_answered("elicit_withdrawn") is (state != "answered")
+    assert pending_approvals.resolve("elicit_withdrawn", False) is False
+    if state == "answered":
+        assert fut.result() == pending_approvals.Verdict(
+            approved=True, content={"choice": "Deploy"}
+        )
+    elif state == "waiting":
+        assert fut.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_wait_for_user_approval_returns_true_on_accept() -> None:
     """The wait helper returns True when resolved with approved=True.
 

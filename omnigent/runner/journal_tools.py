@@ -555,14 +555,13 @@ async def cancel_session_questions(session_id: str) -> None:
 
 async def _withdraw_task_questions(session_id: str, step: str | None) -> None:
     """Withdraw a task's unanswered questions once a newer status says it no longer waits."""
-    await _withdraw(
-        [
-            key
-            for key, item in _answers_by_message.items()
-            # An answer already given still reaches the session as a message.
-            if item.session_id == session_id and item.step == step and not item.answer.done()
-        ]
-    )
+    unanswered = [
+        key
+        for key, item in _answers_by_message.items()
+        if item.session_id == session_id and item.step == step and not item.answer.done()
+    ]
+    # An answer already given, even one its wait hasn't picked up yet, still reaches the session.
+    await _withdraw([key for key in unanswered if pending_approvals.cancel_unless_answered(key)])
 
 
 class _InputRequestFailed(Exception):
