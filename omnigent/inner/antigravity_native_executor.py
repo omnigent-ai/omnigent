@@ -354,6 +354,7 @@ class AntigravityNativeExecutor(Executor):
         budget_s = _turn_wait_budget_s()
         last_read = began
         started = False
+        expected_input_at: datetime | None = None
         idle_reads = 0
         quiet_reads = 0
         while True:
@@ -363,7 +364,12 @@ class AntigravityNativeExecutor(Executor):
                 completed_turn = await asyncio.to_thread(read_completed_agy_turn, self._bridge_dir)
                 if completed_turn is not None:
                     completed_input_at = _parse_activity_timestamp(completed_turn[1])
-                    if completed_input_at is not None and completed_input_at >= typed_at:
+                    matches_expected_input = (
+                        completed_input_at == expected_input_at
+                        if expected_input_at is not None
+                        else completed_input_at is not None and completed_input_at >= typed_at
+                    )
+                    if matches_expected_input:
                         return None
                 if not await asyncio.to_thread(agy_terminal_alive, self._bridge_dir):
                     if started and idle_reads:
@@ -374,6 +380,12 @@ class AntigravityNativeExecutor(Executor):
                     return f"agy's turn status could not be read for {unreadable_s:.0f}s"
             else:
                 last_read = now
+                if (
+                    expected_input_at is None
+                    and status.user_input_at is not None
+                    and status.user_input_at >= typed_at
+                ):
+                    expected_input_at = status.user_input_at
                 if self._send_lock.locked():
                     idle_reads = 0
                 elif status.running:

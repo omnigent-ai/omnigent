@@ -26,6 +26,7 @@ import httpx
 import pytest
 
 import omnigent.inner.antigravity_native_executor as executor_mod
+from omnigent.harnesses.antigravity_native import reader as reader_mod
 from omnigent.harnesses.antigravity_native.bridge import (
     AgyMessageNotSentError,
     AntigravityNativeBridgeState,
@@ -686,6 +687,177 @@ def test_run_turn_uses_reader_completion_only_for_its_input(
     else:
         assert isinstance(events[0], ExecutorError)
         assert "terminal exited before" in events[0].message
+
+
+def test_reader_history_completion_does_not_finish_a_new_turn(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A historical reply cannot complete the new turn while status reads fail."""
+    _seed_state(tmp_path)
+    agy_status.entries = [
+        _summary("RUNNING", _FRESH_INPUT_AT),
+        httpx.ConnectError("connection refused"),
+    ]
+    initial_poll_started = threading.Event()
+    release_initial_poll = threading.Event()
+    second_poll_started = threading.Event()
+    release_new_reply = threading.Event()
+    stop_reader = threading.Event()
+    completion_marker_checked = threading.Event()
+    recorded_inputs: list[str] = []
+    read_markers: list[tuple[str, str] | None] = []
+
+    def _input_step(execution_id: str, created_at: str, text: str) -> dict[str, object]:
+        return {
+            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "createdAt": created_at,
+                "executionId": execution_id,
+                "sourceTrajectoryStepInfo": {"trajectoryId": _CONVERSATION_ID},
+            },
+            "userInput": {"userResponse": text},
+        }
+
+    def _reply_step(execution_id: str, step_index: int, text: str) -> dict[str, object]:
+        return {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {
+                "executionId": execution_id,
+                "sourceTrajectoryStepInfo": {
+                    "trajectoryId": _CONVERSATION_ID,
+                    "stepIndex": step_index,
+                },
+            },
+            "plannerResponse": {"modifiedResponse": text, "toolCalls": []},
+        }
+
+    historical_input = _input_step("old-input", _STALE_INPUT_AT, "old question")
+    historical_reply = _reply_step("old-input", 1, "old answer")
+    current_input = _input_step("new-input", _FRESH_INPUT_AT, "new question")
+    current_reply = _reply_step("new-input", 2, "new answer")
+    historical_snapshot = [historical_input, historical_reply, current_input]
+    completed_snapshot = [*historical_snapshot, current_reply]
+    poll_count = 0
+
+    def _get_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+        nonlocal poll_count
+        assert port == _PORT
+        assert cascade_id == _CONVERSATION_ID
+        current_poll = poll_count
+        poll_count += 1
+        if current_poll == 0:
+            initial_poll_started.set()
+            assert release_initial_poll.wait(timeout=10)
+            return historical_snapshot
+        if current_poll == 1:
+            second_poll_started.set()
+            assert release_new_reply.wait(timeout=10)
+        return completed_snapshot
+
+    monkeypatch.setattr(reader_mod, "get_trajectory_steps", _get_steps)
+
+    def _reader_summaries(port: int) -> dict[str, object]:
+        assert port == _PORT
+        return {
+            "trajectorySummaries": {
+                _CONVERSATION_ID: _summary("RUNNING", _FRESH_INPUT_AT),
+            }
+        }
+
+    monkeypatch.setattr(reader_mod, "get_all_cascade_trajectories", _reader_summaries)
+
+    async def _post_event(**_kwargs: object) -> httpx.Response:
+        return httpx.Response(200)
+
+    monkeypatch.setattr(reader_mod, "post_session_event_with_retry", _post_event)
+
+    def _before_status_read(index: int) -> None:
+        if index == 0:
+            assert second_poll_started.wait(timeout=10)
+
+    agy_status.before_read = _before_status_read
+    original_read_marker = executor_mod.read_completed_agy_turn
+
+    def _read_marker(bridge_dir: Path) -> tuple[str, str] | None:
+        marker = original_read_marker(bridge_dir)
+        read_markers.append(marker)
+        completion_marker_checked.set()
+        return marker
+
+    monkeypatch.setattr(executor_mod, "read_completed_agy_turn", _read_marker)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 0.01)
+
+    def _inject(bridge_dir: Path, *, content: str, **_kwargs: object) -> None:
+        _injected(injected).append({"bridge_dir": bridge_dir, "content": content})
+        release_initial_poll.set()
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+
+    def _record_completion(cascade_id: str, input_at: str) -> None:
+        record_completed_agy_turn(tmp_path, cascade_id=cascade_id, last_user_input_time=input_at)
+        recorded_inputs.append(input_at)
+        if input_at == _FRESH_INPUT_AT:
+            stop_reader.set()
+
+    async def _on_pending(_cascade_id: str, _port: int, _pending: object) -> None:
+        return None
+
+    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+        state = reader_mod._ReaderState(
+            seen=set(),
+            interacted=set(),
+            port=_PORT,
+            turn_completion_recorder=_record_completion,
+        )
+        reader_task = asyncio.create_task(
+            reader_mod._poll_loop(
+                port=_PORT,
+                cascade_id=_CONVERSATION_ID,
+                client=SimpleNamespace(),
+                session_id="conv_test",
+                on_pending_interaction=_on_pending,
+                state=state,
+                poll_interval_s=0.0,
+                stop=stop_reader.is_set,
+            )
+        )
+        executor_task: asyncio.Task[list[ExecutorEvent]] | None = None
+        try:
+            assert await asyncio.to_thread(initial_poll_started.wait, 10)
+            executor_task = asyncio.create_task(_run(_executor(tmp_path), "new question"))
+            assert await asyncio.to_thread(completion_marker_checked.wait, 10)
+            await asyncio.sleep(0.01)
+            stayed_open = not executor_task.done()
+            release_new_reply.set()
+            events = await asyncio.wait_for(executor_task, timeout=10)
+            await asyncio.wait_for(reader_task, timeout=10)
+            return events, stayed_open
+        finally:
+            release_initial_poll.set()
+            release_new_reply.set()
+            stop_reader.set()
+            if executor_task is not None and not executor_task.done():
+                executor_task.cancel()
+            if not reader_task.done():
+                reader_task.cancel()
+            await asyncio.gather(
+                *(task for task in (executor_task, reader_task) if task is not None),
+                return_exceptions=True,
+            )
+
+    events, stayed_open = asyncio.run(_drive())
+
+    assert len(_injected(injected)) == 1
+    assert stayed_open, "the historical reply completed the newly delivered turn"
+    assert read_markers[0] == (_CONVERSATION_ID, _STALE_INPUT_AT)
+    assert recorded_inputs == [_STALE_INPUT_AT, _FRESH_INPUT_AT]
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
 
 
 def test_run_turn_fails_when_agy_never_starts_the_turn(

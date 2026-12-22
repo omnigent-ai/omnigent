@@ -483,17 +483,12 @@ def _summary_activity(summary: dict[str, object]) -> datetime | None:
     ) or _parse_activity_timestamp(summary.get("lastModifiedTime"))
 
 
-def _cascade_last_user_input_time(port: int, cascade_id: str) -> str | None:
-    """Return the cascade summary's parseable user-input timestamp, if available."""
-    try:
-        body = get_all_cascade_trajectories(port)
-    except (httpx.HTTPError, ValueError):
+def _user_input_step_created_at(step: dict[str, object]) -> str | None:
+    """Return the originating USER_INPUT step's timestamp for completion correlation."""
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
         return None
-    summaries = body.get("trajectorySummaries") if isinstance(body, dict) else None
-    summary = summaries.get(cascade_id) if isinstance(summaries, dict) else None
-    if not isinstance(summary, dict):
-        return None
-    value = summary.get("lastUserInputTime")
+    value = metadata.get("createdAt")
     return value if isinstance(value, str) and _parse_activity_timestamp(value) else None
 
 
@@ -1315,9 +1310,7 @@ async def supervise_reader(
         )
         await _post_event(client, session_id, _status_event(_STATUS_IDLE))
         completion_cascade_id = state.active_turn_cascade_id or cascade_id
-        user_input_at = state.active_turn_input_at or await asyncio.to_thread(
-            _cascade_last_user_input_time, port, completion_cascade_id
-        )
+        user_input_at = state.active_turn_input_at
         if user_input_at is not None and state.turn_completion_recorder is not None:
             await asyncio.to_thread(
                 state.turn_completion_recorder, completion_cascade_id, user_input_at
@@ -1525,7 +1518,7 @@ class _ReaderState:
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
     :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
-    :param active_turn_input_at: Its ``lastUserInputTime`` for completion correlation.
+    :param active_turn_input_at: Its USER_INPUT step's ``createdAt`` for completion correlation.
     :param turn_completion_recorder: Callback that records a cleanly completed root turn.
     """
 
@@ -1766,9 +1759,7 @@ async def _process_committed_step(
         was_turn_active = state.turn_active
         if _is_user_turn_step(step) and not was_turn_active:
             state.active_turn_cascade_id = cascade_id
-            state.active_turn_input_at = await asyncio.to_thread(
-                _cascade_last_user_input_time, state.port, cascade_id
-            )
+            state.active_turn_input_at = _user_input_step_created_at(step)
         if _is_settled(step):
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done
@@ -1795,10 +1786,6 @@ async def _process_committed_step(
         if was_turn_active and not state.turn_active:
             completion_cascade_id = state.active_turn_cascade_id or cascade_id
             user_input_at = state.active_turn_input_at
-            if user_input_at is None and not _step_is_error_planner(step):
-                user_input_at = await asyncio.to_thread(
-                    _cascade_last_user_input_time, state.port, completion_cascade_id
-                )
             if (
                 user_input_at is not None
                 and not _step_is_error_planner(step)
