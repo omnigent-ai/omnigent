@@ -839,6 +839,77 @@ async def test_usage_updated_overrides_cumulative_totals() -> None:
     assert usage["context_tokens"] == 100  # latest step, not the totals
 
 
+@pytest.mark.parametrize("history_size", [0, 1, 1024])
+async def test_authoritative_usage_does_not_rescan_step_history(
+    history_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for index in range(history_size):
+        fwd._record_step_usage(
+            f"msg_{index}",
+            {
+                "cost": 0.01,
+                "tokens": {
+                    "input": 1000 + index,
+                    "output": 50,
+                    "cache": {"read": 20, "write": 3},
+                },
+            },
+            None,
+        )
+    token_reads = 0
+    original_int_or_zero = fwd_mod._int_or_zero
+
+    def count_token_read(value: object) -> int:
+        nonlocal token_reads
+        token_reads += 1
+        return original_int_or_zero(value)
+
+    monkeypatch.setattr(fwd_mod, "_int_or_zero", count_token_read)
+    await fwd.handle_event(
+        _event(
+            "session.usage.updated",
+            cost=0.05,
+            tokens={"input": 900, "output": 40, "cache": {"read": 30}},
+        )
+    )
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert usage == {
+        "cumulative_cost_usd": 0.05,
+        "cumulative_input_tokens": 900,
+        "cumulative_output_tokens": 40,
+        "cumulative_cache_read_input_tokens": 30,
+        **({"context_tokens": 1023 + history_size - 1} if history_size else {}),
+    }
+    # Only authoritative totals and the latest step contribute to this report.
+    assert token_reads == (6 if history_size else 3)
+
+
+async def test_usage_keeps_latest_inserted_step_when_an_older_step_changes() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for message_id, input_tokens in [("msg_first", 10), ("msg_last", 20), ("msg_first", 30)]:
+        fwd._record_step_usage(
+            message_id,
+            {"cost": 0.01, "tokens": {"input": input_tokens, "output": 1}},
+            None,
+        )
+    await fwd._post_session_usage()
+    fallback = _datas(server.posts, "external_session_usage")[-1]
+    assert fallback["cumulative_input_tokens"] == 50
+    assert fallback["cumulative_cost_usd"] == 0.02
+    assert fallback["context_tokens"] == 20
+
+    await fwd.handle_event(
+        _event("session.usage.updated", cost=0.05, tokens={"input": 900, "output": 40})
+    )
+    authoritative = _datas(server.posts, "external_session_usage")[-1]
+    assert authoritative["cumulative_input_tokens"] == 900
+    assert authoritative["cumulative_cost_usd"] == 0.05
+    assert authoritative["context_tokens"] == 20
+
+
 @pytest.mark.parametrize(
     "first_delivery",
     ["accepted", "transport-error", "401", "503", "302", "timeout", "retry-timeout"],
@@ -1047,18 +1118,95 @@ async def test_shutdown_interrupt_posts_interrupted_then_idle() -> None:
     assert _status_edges(server.posts)[-1]["status"] == "idle"
 
 
-async def test_interrupt_persists_partial_streamed_text() -> None:
+@pytest.mark.parametrize("reason", ["user", "shutdown"])
+@pytest.mark.parametrize("session_id", [_SESSION, "ses_child"])
+async def test_interrupt_persists_partial_streamed_text(
+    reason: str, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Streamed text without ``text.ended`` is kept and retires its preview."""
+    concatenated_chars = 0
+
+    class CopyCountingText(str):
+        def __add__(self, other: str) -> CopyCountingText:
+            nonlocal concatenated_chars
+            concatenated_chars += len(self) + len(other)
+            return CopyCountingText(str.__add__(self, other))
+
+        def __radd__(self, other: str) -> CopyCountingText:
+            return CopyCountingText(other) + self
+
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    if session_id != _SESSION:
+        await fwd.handle_event(_child_created(session_id))
+    await fwd.handle_event(_step_started("msg_1", sessionID=session_id))
+    chunks = [CopyCountingText(f"fragment-{index}:\u03bb\U0001f642\n") for index in range(512)]
+    for chunk in chunks:
+        await fwd.handle_event(
+            _event(
+                "session.text.delta",
+                sessionID=session_id,
+                assistantMessageID="msg_1",
+                ordinal=0,
+                delta=chunk,
+            )
+        )
+    text = "".join(chunks)
+    # Count prefix-copy work instead of relying on a machine-dependent timing budget.
+    assert concatenated_chars <= len(text)
+    assert [data["delta"] for data in _datas(server.posts, "external_output_text_delta")] == chunks
+
+    buffers = list(fwd._turns[session_id].streamed_text.values())
+    closed_at_post: list[bool] = []
+    original_post = server.post
+
+    async def observe_post(url: str, *, json: dict[str, Any]) -> httpx.Response:
+        if json.get("type") == "external_conversation_item":
+            closed_at_post.append(all(buffer.closed for buffer in buffers))
+            await asyncio.sleep(0)
+        return await original_post(url, json=json)
+
+    monkeypatch.setattr(server, "post", observe_post)
+    interrupted = _event("session.execution.interrupted", sessionID=session_id, reason=reason)
+    await fwd.handle_event(interrupted)
+    await fwd.handle_event(interrupted)
+    items = _items(server.posts)
+    assert len(items) == 1
+    item = items[0]
+    assert item["item_data"]["content"][0]["text"] == text
+    assert item["message_id"] == "opencode:msg_1:text:0"
+    target = "conv_1" if session_id == _SESSION else server.child_conversation_id
+    assert all(
+        url == f"/v1/sessions/{target}/events"
+        for url, body in server.posts
+        if body["type"] == "external_conversation_item"
+    )
+    assert not fwd._turns[session_id].streamed_text
+    assert closed_at_post == [True]
+
+
+async def test_interrupt_keeps_partial_text_separate_from_completed_text() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
     await fwd.handle_event(_step_started("msg_1"))
+    for ordinal, delta in [(1, "unfinished "), (0, "draft"), (1, "\u03bb\U0001f642\r\n")]:
+        await fwd.handle_event(
+            _event("session.text.delta", assistantMessageID="msg_1", ordinal=ordinal, delta=delta)
+        )
     await fwd.handle_event(
-        _event("session.text.delta", assistantMessageID="msg_1", ordinal=0, delta="Half an")
+        _event("session.text.ended", assistantMessageID="msg_1", ordinal=0, text="authoritative")
     )
     await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
-    item = _items(server.posts)[-1]
-    assert item["item_data"]["content"][0]["text"] == "Half an"
-    assert item["message_id"] == "opencode:msg_1:text:0"
+    items = _items(server.posts)
+    assert [item["item_data"]["content"][0]["text"] for item in items] == [
+        "authoritative",
+        "unfinished \u03bb\U0001f642\r\n",
+    ]
+    assert [item["message_id"] for item in items] == [
+        "opencode:msg_1:text:0",
+        "opencode:msg_1:text:1",
+    ]
+    assert not fwd._turns[_SESSION].streamed_text
 
 
 # --- retry ------------------------------------------------------------------

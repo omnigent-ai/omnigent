@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from typing import Any
 
 import pytest
 
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID
+from omnigent.db.envelope import (
+    FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
+    set_envelope_cipher,
+)
+from omnigent.factory.background import set_background_scope
 from omnigent.factory.beta import cost, hooks
 from omnigent.factory.beta.cost import spend, total_key
 from omnigent.factory.beta.store import (
@@ -15,7 +25,9 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from tests._helpers.statements import recorded_statements
+from tests.db.test_envelope import _XorCipher
 from tests.factory.conftest import FakeClock
+from tests.factory.test_notifications import _Board
 
 
 @pytest.fixture(autouse=True)
@@ -92,3 +104,76 @@ def test_days_of_different_lengths_keep_their_order(
         result = spend(store, project, days=2, now=10_000 * 86_400 + 1)
     assert result["by_day"] == [{"day": 9_999, "micros": 2}, {"day": 10_000, "micros": 3}]
     assert result["total_micros"] == 5 and len(_selects(statements)) == 2
+
+
+_principal: ContextVar[int | None] = ContextVar("test_cost_principal", default=None)
+
+
+@contextmanager
+def _principal_scope(workspace_id: int) -> Iterator[None]:
+    """The background principal a deployment's provider enters for a workspace."""
+    token = _principal.set(workspace_id)
+    try:
+        yield
+    finally:
+        _principal.reset(token)
+
+
+class _PrincipalCipher(_XorCipher):
+    """A key service that refuses to seal a payload without a background principal."""
+
+    def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+        if _principal.get() is None:
+            raise EnvelopeCipherUnavailableError("no principal")
+        return super().encrypt(plaintext)
+
+
+def test_a_flush_writes_its_totals_under_the_background_scope(db_uri: str) -> None:
+    """The flush thread has no request, so it enters the background scope like other workers."""
+    board = _Board(db_uri)
+    runtime = board.factory
+    project = board.project()
+    session = board.conversations.get_conversation(board.session(project))
+    assert session is not None
+    runtime.start_beta_hooks()
+    set_envelope_cipher(_PrincipalCipher("factory"), domain=FACTORY_ENVELOPE_DOMAIN)
+    set_background_scope(_principal_scope)
+    try:
+        runtime.cost_delta(session, None, 0.25)
+        assert runtime._stores["cost_buffer"].flush() == 1
+        with _principal_scope(DEFAULT_WORKSPACE_ID):
+            assert cost.spend(runtime.beta, project.id)["total_micros"] == 250_000
+    finally:
+        set_background_scope(None)
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        runtime.close()
+
+
+def test_a_scope_that_cannot_open_drops_only_its_own_totals(db_uri: str) -> None:
+    """A provider outage counts that chunk as dropped; the flush goes on to the next project."""
+    board = _Board(db_uri)
+    runtime = board.factory
+    projects = [board.project(), board.project()]
+    sessions = [board.conversations.get_conversation(board.session(p)) for p in projects]
+    entries: list[int] = []
+
+    def provider(workspace_id: int) -> AbstractContextManager[None]:
+        entries.append(workspace_id)
+        if len(entries) == 1:
+            raise EnvelopeCipherUnavailableError("key service unavailable")
+        return nullcontext()
+
+    runtime.start_beta_hooks()
+    set_background_scope(provider)
+    try:
+        for session in sessions:
+            assert session is not None
+            runtime.cost_delta(session, None, 0.25)
+        buffer = runtime._stores["cost_buffer"]
+        assert buffer.flush() == 1
+        assert buffer.dropped == 1 and len(entries) == 2
+        written = [cost.spend(runtime.beta, p.id)["total_micros"] for p in projects]
+        assert sorted(written) == [0, 250_000]
+    finally:
+        set_background_scope(None)
+        runtime.close()

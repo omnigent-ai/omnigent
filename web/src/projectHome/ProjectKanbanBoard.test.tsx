@@ -1,0 +1,85 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { Conversation } from "@/hooks/useConversations";
+import type * as LastAssistantText from "@/lib/lastAssistantText";
+import { writeProjectKanbanNestedCards } from "@/lib/projectKanbanPreferences";
+import { ProjectKanbanBoard } from "./ProjectKanbanBoard";
+
+vi.mock("@/lib/lastAssistantText", async (importOriginal) => ({
+  ...(await importOriginal<typeof LastAssistantText>()),
+  fetchPreviousAssistantMessage: vi.fn(async () => null),
+}));
+
+afterEach(() => {
+  cleanup();
+  writeProjectKanbanNestedCards(false);
+});
+
+const family = { id: "family", representative_id: "head", pinned: false };
+const session = (id: string, title: string, status: Conversation["status"]) =>
+  ({
+    id,
+    title,
+    status,
+    created_at: 1,
+    updated_at: 1,
+    project_id: "project",
+    family,
+  }) as Conversation;
+
+/** The board with its project and sessions already in the query cache, so nothing is fetched. */
+function renderBoard() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+  });
+  queryClient.setQueryData(["projects"], [{ id: "project", name: "Review PRs" }]);
+  queryClient.setQueryData(["project-sessions", "Review PRs", "updated_at", false], {
+    pages: [
+      {
+        data: [
+          session("head", "Review open PRs", "idle"),
+          session("failed", "Review PR 101", "failed"),
+          session("running", "Review PR 102", "running"),
+        ],
+        has_more: false,
+      },
+    ],
+    pageParams: [undefined],
+  });
+  queryClient.setQueryData(["hosts", { includeSandbox: true }], []);
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <TooltipProvider>
+          <ProjectKanbanBoard projectName="Review PRs" />
+        </TooltipProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+// Each card's title, the first line of its body.
+const titlesIn = (column: string) =>
+  within(screen.getByTestId(`kanban-column-${column}`))
+    .queryAllByTestId("kanban-card")
+    .map((card) => card.querySelector("span.font-medium")?.textContent);
+
+describe("ProjectKanbanBoard", () => {
+  it("regroups a mounted board when the nested-cards switch changes", () => {
+    renderBoard();
+    expect(titlesIn("Needs attention")).toEqual(["Review open PRs"]);
+    expect(titlesIn("Working")).toEqual([]);
+
+    act(() => writeProjectKanbanNestedCards(true));
+    expect(titlesIn("Needs attention")).toEqual(["Review PR 101"]);
+    expect(titlesIn("Working")).toEqual(["Review PR 102"]);
+    expect(titlesIn("Done")).toEqual(["Review open PRs"]);
+
+    act(() => writeProjectKanbanNestedCards(false));
+    expect(titlesIn("Needs attention")).toEqual(["Review open PRs"]);
+    expect(titlesIn("Done")).toEqual([]);
+  });
+});

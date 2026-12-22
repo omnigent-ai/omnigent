@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
@@ -234,6 +235,7 @@ def test_capture_paths_sorts_listed_paths_by_what_is_on_disk(tmp_path: Path) -> 
         b"pipe",
     ]
     assert paths.skipped == 0
+    assert paths.nested_repositories == ("vendor",)
 
 
 def test_capture_paths_leaves_out_an_unreadable_file(tmp_path: Path) -> None:
@@ -806,21 +808,26 @@ async def test_more_refused_paths_than_the_cap_fail_the_capture() -> None:
     assert store.calls == snapshot_capture.MAX_REFUSED_PATHS + 1
 
 
-async def test_a_capture_on_a_slow_filesystem_never_stalls_the_event_loop(
+async def test_capture_path_scans_and_store_object_accounting_run_off_the_event_loop(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each listed path and each store file is read; on a slow disk other requests still run."""
+    """Path scans and store object accounting stay off the event-loop thread."""
     root = _repository(tmp_path / "repo")
     for index in range(4):
         _write(root, f"new{index}.txt", "new\n")
     real_lstat_beneath = snapshot_capture.lstat_beneath
     real_object_bytes = snapshot_store.object_bytes
+    loop_thread = threading.get_ident()
+    lstat_threads: list[int] = []
+    object_bytes_threads: list[int] = []
 
     def slow_lstat_beneath(directory: Path, path: str) -> os.stat_result | None:
+        lstat_threads.append(threading.get_ident())
         time.sleep(0.1)
         return real_lstat_beneath(directory, path)
 
     def slow_object_bytes(path: Path) -> int:
+        object_bytes_threads.append(threading.get_ident())
         time.sleep(0.3)
         return real_object_bytes(path)
 
@@ -829,27 +836,17 @@ async def test_a_capture_on_a_slow_filesystem_never_stalls_the_event_loop(
     checkout = await GitRepository.discover(root, Deadline(10))
     assert checkout is not None
     snapshots = WorkingCopySnapshots(stores)
-    longest_stall = 0.0
-
-    async def tick() -> None:
-        nonlocal longest_stall
-        loop = asyncio.get_running_loop()
-        while True:
-            before = loop.time()
-            await asyncio.sleep(0.01)
-            longest_stall = max(longest_stall, loop.time() - before)
-
-    ticker = asyncio.ensure_future(tick())
-    try:
-        await _settled(snapshots, checkout, root)
-        snapshots.mark_stale(checkout)  # a second capture checks the kept store's objects
-        await _settled(snapshots, checkout, root)
-    finally:
-        ticker.cancel()
+    await _settled(snapshots, checkout, root)
+    snapshots.mark_stale(checkout)  # a second capture checks the kept store's objects
+    await _settled(snapshots, checkout, root)
 
     published = snapshots.published(checkout)
     assert published is not None and published.commit is not None
-    assert longest_stall < 0.25
+    # Thread identity is unaffected by scheduling delays or garbage collection pauses.
+    assert lstat_threads
+    assert object_bytes_threads
+    assert loop_thread not in lstat_threads
+    assert loop_thread not in object_bytes_threads
 
 
 async def test_a_sha256_checkout_is_captured_in_a_store_of_the_same_format(
