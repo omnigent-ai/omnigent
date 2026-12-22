@@ -1930,6 +1930,7 @@ def register_events_routes(
                 in (
                     _EXTERNAL_CONVERSATION_ITEM_TYPE,
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
+                    _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
                 ),
                 label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
                 acting_user_id=acting_user_id,

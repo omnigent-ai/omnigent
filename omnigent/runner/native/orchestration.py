@@ -10006,6 +10006,8 @@ class _ClaudeSessionLaunchMetadata:
     reasoning_effort: str | None = None
     model_override: str | None = None
     terminal_launch_args: list[str] | None = None
+    #: The owner's remembered approval-skipping or auto-accept choice, which gates relaunch.
+    owner_permission_mode: str | None = None
     external_session_id: str | None = None
     fork_source_external_id: str | None = None
     fork_carry_history: bool = False
@@ -10062,6 +10064,7 @@ def _claude_launch_metadata_from_envelope(
         reasoning_effort=snapshot.reasoning_effort,
         model_override=snapshot.model_override,
         terminal_launch_args=_factory_launch_args(snapshot.model_dump(), "claude-native"),
+        owner_permission_mode=snapshot.labels.get("omnigent.claude_native.launch_permission_mode"),
         external_session_id=snapshot.external_session_id,
         fork_source_external_id=(
             fork_source if isinstance(fork_source, str) and fork_source else None
@@ -10131,6 +10134,7 @@ async def _load_legacy_claude_launch_metadata(
             if isinstance(launch_args, list) and all(isinstance(arg, str) for arg in launch_args)
             else None
         ),
+        owner_permission_mode=labels.get("omnigent.claude_native.launch_permission_mode"),
         external_session_id=(
             external_session_id
             if isinstance(external_session_id, str) and external_session_id
@@ -10488,7 +10492,30 @@ async def _auto_create_claude_terminal(
     timings.mark("launch_metadata")
     session_effort = launch_metadata.reasoning_effort
     session_model_override = launch_metadata.model_override
-    session_launch_args = launch_metadata.terminal_launch_args
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        _safe_stored_permission_args,
+        claude_launch_permission_mode,
+    )
+
+    session_launch_args = _safe_stored_permission_args(
+        launch_metadata.terminal_launch_args, launch_metadata.owner_permission_mode
+    )
+    stored_mode = claude_launch_permission_mode(launch_metadata.terminal_launch_args)
+    effective_mode = claude_launch_permission_mode(session_launch_args)
+    if effective_mode != stored_mode:
+        # The stored mode lacks the owner's remembered choice, so it launches at the safe mode.
+        _logger.info(
+            "Claude launch permission mode downgraded: session=%s stored=%s effective=%s",
+            session_id,
+            stored_mode,
+            effective_mode,
+            extra=debug_event(
+                "claude_launch_permission_mode_downgraded",
+                session_id=session_id,
+                stored_permission_mode=stored_mode,
+                effective_permission_mode=effective_mode,
+            ),
+        )
     session_external_id = launch_metadata.external_session_id
     fork_source_external_id = launch_metadata.fork_source_external_id
     fork_carry_history = launch_metadata.fork_carry_history

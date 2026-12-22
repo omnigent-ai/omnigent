@@ -39,6 +39,7 @@ from omnigent.factory.session_overlay import (
     identity_launch_label_updates,
     identity_session_launch_window,
 )
+from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CLAUDE_NATIVE_CODING_AGENT,
@@ -5122,7 +5123,18 @@ async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # A person's launch-args edit records the mode it chose as the launch memory.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                labels = dict(saved.labels)
+                remembered = labels.pop(launch_key, None)
+                expected = {**before.labels, **edit.get("labels", {})}
+                expected.pop(launch_key, None)
+                assert labels == expected
+                # An empty memory records an owner edit that picked no mode.
+                assert (remembered or None) in (
+                    None,
+                    claude_launch_permission_mode(saved.terminal_launch_args),
+                )
     if refused:
         # Launch args are bounded before any check scans them.
         oversized = ["--dangerously-skip-permissions"] * 257
@@ -5791,6 +5803,20 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         assert fork.status_code == 201, fork.text
         saved = conversations.get_conversation(fork.json()["id"])
         assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        # An unreadable pane's ``unknown`` keeps the role's validated launch args.
+        role_id = started.json()["id"]
+        conversations.set_labels(role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "unknown"})
+        fork = await client.post(f"{role}/fork", json={}, headers=HEADERS)
+        assert fork.status_code == 201, fork.text
+        saved = conversations.get_conversation(fork.json()["id"])
+        assert saved is not None and saved.terminal_launch_args == ["--permission-mode", "auto"]
+        previous_mode = before.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        if previous_mode is None:
+            conversations.delete_label(role_id, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        else:
+            conversations.set_labels(
+                role_id, {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: previous_mode}
+            )
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
     assert session is not None
     assert session.terminal_launch_args == (["--permission-mode", "auto"] if native else None)
@@ -5953,7 +5979,13 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
                 assert saved.terminal_launch_args == edit.get(
                     "terminal_launch_args", before.terminal_launch_args
                 )
-                assert saved.labels == {**before.labels, **edit.get("labels", {})}
+                # An owner's launch-args edit also records the remembered launch mode.
+                launch_key = "omnigent.claude_native.launch_permission_mode"
+                assert {k: v for k, v in saved.labels.items() if k != launch_key} == {
+                    k: v
+                    for k, v in {**before.labels, **edit.get("labels", {})}.items()
+                    if k != launch_key
+                }
         archived = await client.patch(url, json={"archived": True}, headers=HEADERS)
         assert archived.status_code == 200, archived.text
     assert not [s for s in statements if "project_identit" in s or "project_ticket" in s]

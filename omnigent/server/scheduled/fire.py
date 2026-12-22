@@ -129,7 +129,11 @@ from omnigent.server.routes._session_create_validation import (
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_OWNER_PERMISSION_MODES,
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
@@ -362,6 +366,9 @@ class FireDeps:
     agent_cache: Any | None = None
     runner_router: Any | None = None
     tunnel_registry: Any | None = None
+    # The server's bulk runner liveness (what ``/health`` reports), keyed by session id.
+    # ``None`` treats every runner-bound session as live.
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None
     file_store: Any | None = None
     artifact_store: Any | None = None
     # Managed-sandbox execution target. Both are needed to provision a fresh
@@ -1603,7 +1610,11 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
     ):
         return False
     problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+        task,
+        conv,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+        liveness_lookup=deps.liveness_lookup,
     )
     return problem is None
 
@@ -1641,6 +1652,7 @@ async def _continue_session(
         host_store=deps.host_store,
         permission_store=deps.permission_store,
         agents_by_id=agents_by_id,
+        liveness_lookup=deps.liveness_lookup,
     )
     if problem is not None:
         reason, error_code = problem
@@ -2010,6 +2022,38 @@ async def _inherited_permission_problem(
     return None if problem is None else (problem, UNATTENDED_PERMISSION_ERROR_CODE)
 
 
+def _relaunch_approval_skipping_mode(conv: Conversation) -> str | None:
+    """The approval-skipping mode a stopped Claude Code session relaunches in, or ``None``.
+
+    The runner relaunches from the saved args and owner memory, so the mode is what those
+    resolve to, not the unreadable pane label.
+    """
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        claude_effective_permission_mode,
+    )
+
+    mode = claude_effective_permission_mode(
+        conv.terminal_launch_args, conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    )
+    return mode if mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+
+
+def _runner_is_live(
+    conv: Conversation, liveness_lookup: Callable[[list[str]], dict[str, Any]] | None
+) -> bool:
+    """Whether *conv*'s runner is up, judged as ``/health`` judges it.
+
+    ``runner_id`` outlives a stop or crash until the next launch replaces it, so the
+    binding alone does not mean a runner is reading the pane.
+    """
+    if getattr(conv, "runner_id", None) is None:
+        return False
+    if liveness_lookup is None:
+        return True
+    entry = liveness_lookup([conv.id]).get(conv.id)
+    return entry is None or entry.runner_online
+
+
 async def continued_session_problem(
     task: ScheduledTask,
     conv: Conversation | None,
@@ -2017,6 +2061,7 @@ async def continued_session_problem(
     host_store: Any | None,
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
 ) -> tuple[str, str] | None:
     """Why ``conv`` cannot take *task*'s prompts, with an error code, or ``None`` if it can.
 
@@ -2031,6 +2076,7 @@ async def continued_session_problem(
         host_store=host_store,
         permission_store=permission_store,
         agents_by_id=agents_by_id,
+        liveness_lookup=liveness_lookup,
     )
 
 
@@ -2041,6 +2087,7 @@ def check_continued_session(
     host_store: Any | None,
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
 ) -> tuple[str, str] | None:
     """Check a stored continuation from a worker, shared by firing and manager health."""
     if conv is None:
@@ -2057,11 +2104,17 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = (
-        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-        if _asks_for_approval(task)
-        else None
-    )
+    unknown_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == "unknown"
+    if unknown_mode and _asks_for_approval(task) and _runner_is_live(conv, liveness_lookup):
+        # Only a live runner's unreadable pane leaves its mode unknown.
+        return "the session's permission mode is unknown", UNATTENDED_PERMISSION_ERROR_CODE
+    session_mode: str | None = None
+    if _asks_for_approval(task):
+        if unknown_mode:
+            # A stopped session relaunches from its args and owner memory, never from the pane.
+            session_mode = _relaunch_approval_skipping_mode(conv)
+        else:
+            session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
     if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
@@ -2935,6 +2988,13 @@ async def _create_session_resources(
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
+    task_mode = task.permission_mode
+    if (
+        task_mode is not None
+        and task_mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES
+        and launch_args == ["--permission-mode", task_mode]
+    ):
+        labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = task_mode
     worktree = None
     if task.base_branch is not None:
         if task.execution_target != "connected_host" or not task.host_id or not workspace:

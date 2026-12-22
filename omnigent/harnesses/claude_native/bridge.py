@@ -510,6 +510,15 @@ _PERMISSION_MODE_FOOTERS: dict[str, str] = {
     "bypassPermissions": "bypass permissions on",
     "dontAsk": "don't ask on",
 }
+_PERMISSION_MODE_BY_FOOTER = {footer: mode for mode, footer in _PERMISSION_MODE_FOOTERS.items()}
+# A whole footer row: small margin, optional mode glyph, the footer text, then
+# only the suffixes the footer renders (cycle hint, ``·`` tail, or a right-hand
+# column after two or more spaces). Rows quoting a footer inside other text fail.
+_PERMISSION_MODE_ROW_RE = re.compile(
+    r"^ {0,3}(?:(?:⏵⏵|⏵|⏸) ?)?(?P<footer>"
+    + "|".join(re.escape(footer) for footer in _PERMISSION_MODE_FOOTERS.values())
+    + r")(?: \(shift\+tab to cycle\))?(?: · .*)?(?: {2,}\S.*)?[ \t]*$"
+)
 # Modes shift+tab can reach from any session. ``dontAsk`` is never in the
 # cycle and ``bypassPermissions`` only joins it when launched into, so
 # neither is a switch target.
@@ -3876,6 +3885,64 @@ def claude_launch_permission_mode(args: Sequence[str] | None) -> str | None:
     return candidate if candidate in _CLAUDE_LAUNCH_PERMISSION_MODES else None
 
 
+def _safe_stored_permission_args(
+    args: Sequence[str] | None, owner_mode: str | None
+) -> list[str] | None:
+    """Relaunch an approval-skipping stored mode only with the owner's remembered choice.
+
+    Args with no mode flag pass through, so Claude Code's own ``defaultMode``
+    still applies. With no launch memory at all (a session created before it
+    existed, or a fork that carries none), an approval-asking ``auto`` or
+    ``acceptEdits`` is kept, as a validated create may request either; a mode
+    that skips approval always needs matching memory. A revoked memory (``""``)
+    or a different remembered mode relaunches at ``default``.
+    """
+    original = list(args or ())
+    end = original.index("--") if "--" in original else len(original)
+    options = tuple(original[:end])
+    mode = (
+        "bypassPermissions"
+        if _args_request_bypass_permissions(options)
+        else _arg_value(options, "--permission-mode")
+    )
+    if mode is None:
+        return None if args is None else original
+    if mode in {"default", "plan"}:
+        return original
+    if mode in {"auto", "acceptEdits", "dontAsk", "bypassPermissions"} and mode == owner_mode:
+        return original
+    if mode in {"auto", "acceptEdits"} and owner_mode is None:
+        return original
+    stripped: list[str] = []
+    i = 0
+    while i < len(options):
+        arg = options[i]
+        if arg == "--permission-mode":
+            i += 1
+            if i < len(options) and options[i] and not options[i].startswith("--"):
+                i += 1
+            continue
+        if arg == "--dangerously-skip-permissions" or arg.startswith("--permission-mode="):
+            i += 1
+            continue
+        stripped.append(arg)
+        i += 1
+    return [*stripped, "--permission-mode", "default", *original[end:]]
+
+
+def claude_effective_permission_mode(
+    args: Sequence[str] | None, owner_mode: str | None
+) -> str | None:
+    """Return the mode a relaunch of ``args`` runs in, after the owner-memory rule.
+
+    :param args: Saved Claude CLI args, e.g. ``["--permission-mode", "auto"]``.
+    :param owner_mode: The owner's remembered launch mode label: ``None`` when absent,
+        ``""`` when revoked.
+    :returns: The mode, or ``None`` when absent or unknown.
+    """
+    return claude_launch_permission_mode(_safe_stored_permission_args(args, owner_mode))
+
+
 def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
     """Merge framework-approved tools into Claude's ``--allowedTools`` flag.
 
@@ -6703,14 +6770,26 @@ def _permission_mode_from_pane(pane: str) -> str | None:
         pane is mid-repaint, or the mode is one with no footer).
     """
     lines = [line for line in pane.splitlines() if line.strip()]
-    # Below the last box rule is the footer region. With no rule the input box
-    # isn't mounted; fall back to the tail so a footer still reads during boot.
-    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
-    region = lines[last_rule + 1 :] if last_rule is not None else lines[-_PROMPT_SCAN_TAIL_LINES:]
-    for line in reversed(region):
-        for mode, footer in _PERMISSION_MODE_FOOTERS.items():
-            if footer in line:
-                return mode
+    rules = _composer_frame_rule_indices(lines)
+    # The live input box is drawn from column 0; an indented frame is model text.
+    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
+        return None
+    if len(rules) >= 2:
+        opening, closing = rules[-2], rules[-1]
+        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
+            return None
+    elif len(rules) == 1:
+        if _scrolled_draft_rows(lines, rules) is None:
+            return None
+        closing = rules[0]
+    else:
+        return None
+    for line in lines[closing + 1 :]:
+        if _is_box_rule(line):
+            break
+        match = _PERMISSION_MODE_ROW_RE.match(line)
+        if match is not None:
+            return _PERMISSION_MODE_BY_FOOTER[match.group("footer")]
     return None
 
 
@@ -6834,11 +6913,14 @@ class PaneSignals:
     :param btw_overlay: A settled ``/btw`` side-chat overlay, or ``None``
         when none is shown / it is still generating.
     :param api_retry: The API request retry Claude Code shows, or ``None``.
+    :param decision_dialog: Whether a decision dialog has replaced the input
+        box, hiding the mode footer while the mode itself is unchanged.
     """
 
     permission_mode: str | None = None
     btw_overlay: BtwOverlay | None = None
     api_retry: ApiRetry | None = None
+    decision_dialog: bool = False
 
 
 def _btw_overlay_parts(pane: str) -> tuple[list[str], str] | None:
@@ -7006,9 +7088,8 @@ def _read_settled_permission_mode(
         if mode is not None and mode != previous:
             return mode
         if time.monotonic() >= deadline:
-            # Timed out: report the last mode seen so a pane that legitimately
-            # stayed put is distinguished from one with no footer at all.
-            return mode
+            # Without a confirmed repaint the current mode is unknown.
+            return None
         time.sleep(_MODE_FOOTER_POLL_INTERVAL_S)
 
 
@@ -7068,9 +7149,13 @@ def set_permission_mode(
         # No ``-l``: tmux must interpret ``BTab`` as the shift+tab key.
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
         settled = _read_settled_permission_mode(socket_path, tmux_target, previous=current)
-        if settled is not None:
-            current = settled
-            seen.append(current)
+        if settled is None:
+            raise RuntimeError(
+                "Claude Code's permission-mode footer could not be read after cycling; "
+                "the current mode is unknown."
+            )
+        current = settled
+        seen.append(current)
     if current == mode:
         return current
     raise RuntimeError(
@@ -11185,10 +11270,12 @@ def read_pane_signals(bridge_dir: Path) -> PaneSignals:
     if not isinstance(socket_path, str) or not isinstance(tmux_target, str):
         return PaneSignals()
     pane = _capture_pane(socket_path, tmux_target)
+    permission_mode = _permission_mode_from_pane(pane)
     return PaneSignals(
-        permission_mode=_permission_mode_from_pane(pane),
+        permission_mode=permission_mode,
         btw_overlay=_btw_overlay_from_pane(pane),
         api_retry=_api_retry_from_pane(pane),
+        decision_dialog=permission_mode is None and _user_prompt_visible(pane),
     )
 
 

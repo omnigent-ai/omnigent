@@ -169,6 +169,7 @@ from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
 from omnigent.server.routes.chrome_browser_desktop import create_chrome_browser_desktop_router
@@ -248,7 +249,6 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     SessionActivity,
     SessionConnectivity,
-    runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.inbox_item_store import InboxItemStore
@@ -3537,6 +3537,7 @@ def create_app(
                 agent_cache=agent_cache,
                 runner_router=runner_router,
                 tunnel_registry=tunnel_registry,
+                liveness_lookup=_bulk_session_liveness,
                 file_store=file_store,
                 artifact_store=artifact_store,
                 # Managed-sandbox execution target: provision a fresh sandbox per
@@ -5084,15 +5085,9 @@ def create_app(
 
         def _runner_up(conn: SessionConnectivity) -> bool:
             """A bound runner whose tunnel is registered here or fresh on the row."""
-            if conn.runner_id is None:
-                return False
-            if tunnel_registry.get(conn.runner_id) is not None:
-                return True
-            # Another replica may hold the tunnel: it stamps
-            # ``runner_last_seen`` on connect + a periodic sweep, and
-            # clears it on graceful disconnect; an ungraceful death goes
-            # stale and self-corrects after the TTL.
-            return runner_seen_is_fresh(conn.runner_last_seen, now=liveness_now)
+            return runner_tunnel_is_up(
+                conn.runner_id, conn.runner_last_seen, tunnel_registry, now=liveness_now
+            )
 
         # Resolve host liveness for every bound host in one query, so
         # ``host_online`` can be reported even when the runner tunnel is

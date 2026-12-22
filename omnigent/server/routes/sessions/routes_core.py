@@ -137,7 +137,11 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
-from omnigent.server.permissions import check_session_access, project_session_levels
+from omnigent.server.permissions import (
+    check_session_access,
+    project_session_levels,
+    session_owner_id,
+)
 from omnigent.server.proactive_agent import (
     finish_provisioning as finish_proactive_provisioning,
 )
@@ -183,7 +187,9 @@ from omnigent.server.routes._mac_chrome_input import (
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODES,
     _CLAUDE_NATIVE_UI_LABEL_KEY,
     _CLAUDE_NATIVE_UI_LABEL_VALUE,
@@ -210,6 +216,8 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _apply_liveness_to_items,
     _authorize_bundled_parent_and_inherit_runner,
+    _claude_launch_memory_labels_for_mode,
+    _claude_native_owner_mode_from_args,
     _codex_plan_mode_enabled,
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
@@ -241,6 +249,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_terminal_pending,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
+    _remembered_claude_continuation_mode,
     _remove_session_worktree_best_effort,
     _require_codex_approval_mode_forward,
     _require_collaboration_mode_forward,
@@ -5414,6 +5423,14 @@ def register_core_routes(
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
 
+        # An explicit launch-args write is the owner's own mode choice. Refresh the
+        # remembered launch-only mode from the new args: set when they pin one,
+        # cleared when they pin none. Omitted launch args leave it untouched.
+        # Pane observations never write this label.
+        launch_memory_mode: str | None = None
+        if terminal_launch_args is not None:
+            launch_memory_mode = _claude_native_owner_mode_from_args(terminal_launch_args) or ""
+
         conv = pre_write_conv
         if conv is None:
             raise _session_not_found()
@@ -5902,6 +5919,13 @@ def register_core_routes(
                 body.nest_source_id,
                 user_id=user_id,
             )
+        # Revoke first; an incomplete metadata write cannot grant a launch mode.
+        if launch_memory_mode is not None:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""},
+            )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -5929,6 +5953,15 @@ def register_core_routes(
         if update_result is None:
             raise _session_not_found()
         updated = update_result.conversation
+        if launch_memory_mode:
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: launch_memory_mode},
+            )
+            updated.labels.update(
+                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: launch_memory_mode}
+            )
         if body.title is not None and updated.title != title_before:
             session_triggers.notify("session.renamed", session_id, conversation=updated)
         effort_changed = update_result.reasoning_effort_changed
@@ -6151,6 +6184,9 @@ def register_core_routes(
                 _mode_result,
             )
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
+            labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
+                16
+            )
             # The launcher restores the mode from terminal_launch_args, not the
             # label above, so pin the confirmed mode there too — otherwise a
             # relaunch reopens in the launch mode, which is Claude's default
@@ -6162,12 +6198,32 @@ def register_core_routes(
                 updated.terminal_launch_args,
                 _confirmed_permission_mode,
             )
-            if updated.terminal_launch_args != _merged_permission_args:
+            # Keep the grant clear until the confirmed args are durable.
+            _memory_change = _claude_launch_memory_labels_for_mode(
+                updated, _confirmed_permission_mode
+            )
+            if (
+                updated.terminal_launch_args != _merged_permission_args
+                or _memory_change is not None
+            ):
                 await asyncio.to_thread(
-                    conversation_store.update_conversation,
+                    conversation_store.set_labels,
                     session_id,
-                    terminal_launch_args=_merged_permission_args,
+                    {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: ""},
                 )
+                if updated.terminal_launch_args != _merged_permission_args:
+                    await asyncio.to_thread(
+                        conversation_store.update_conversation_with_changes,
+                        session_id,
+                        terminal_launch_args=_merged_permission_args,
+                    )
+                _owner_mode = _claude_native_owner_mode_from_args(_merged_permission_args)
+                if _owner_mode is not None:
+                    await asyncio.to_thread(
+                        conversation_store.set_labels,
+                        session_id,
+                        {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: _owner_mode},
+                    )
         if requested_codex_approval_mode is not None and live_forward:
             _approval_result = await _forward_session_change_to_runner(
                 session_id,
@@ -6715,13 +6771,17 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
 
-        # Permission mode lives BOTH in launch args (``--permission-mode``) and
-        # as a copied label — and the label wins when both are present. So when
-        # the dialog picks explicit launch args, drop the source's mode-derived
-        # labels from the fork; otherwise the copied label would shadow the
-        # freshly chosen mode. Only on an explicit pick: an untouched picker
-        # sends no launch args and the label carries over as before.
-        dropped_label_keys_set: set[str] = set()
+        launch_args_owner_selected = launch_args_set
+        # Permission mode lives BOTH in launch args (``--permission-mode``) and as a
+        # copied label, and the label wins when both are present. An explicit pick
+        # drops the copied mode labels so they cannot shadow the choice. Without a
+        # pick, the display label carries over; the launch-only memory carries into
+        # a continuation only while the retained args still match it.
+        dropped_label_keys_set: set[str] = (
+            {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY}
+            if _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY in source.labels
+            else set()
+        )
         from omnigent.stores.conversation_store import (
             FACTORY_STARTED_BY_LABEL_KEY,
             FACTORY_STOPPED_BY_LABEL_KEY,
@@ -6735,6 +6795,7 @@ def register_core_routes(
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+                _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
                 _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
             }
         # The claude-native permission-mode label is Claude-specific; on an
@@ -6745,6 +6806,7 @@ def register_core_routes(
             from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 
             dropped_label_keys_set.add(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+            dropped_label_keys_set.add(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
             dropped_label_keys_set.update(
                 key for key in source.labels if key.startswith(MCP_SELECTION_PREFIX)
             )
@@ -6833,7 +6895,8 @@ def register_core_routes(
                     harness or "", source.labels, source.terminal_launch_args
                 )
                 mode = source.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-                if harness == "claude-native" and mode is not None:
+                # An unreadable pane (``unknown``) keeps the validated stored args.
+                if harness == "claude-native" and mode not in (None, "unknown"):
                     override_launch_args = role_permission_args(harness, mode)
             launch_args_set = True
             extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
@@ -6841,6 +6904,27 @@ def register_core_routes(
                 extra_labels[PROJECT_IDENTITY_LABEL_KEY] = continuation_identity_id
                 extra_labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] = "1"
 
+        if launch_args_owner_selected:
+            fork_launch_mode = _claude_native_owner_mode_from_args(override_launch_args)
+        elif continue_source or (
+            # The owner's own fork keeps the owner's remembered choice, as a continuation does.
+            not switching_agent
+            and (
+                permission_store is None
+                or await asyncio.to_thread(
+                    session_owner_id, conversation_store, permission_store, source
+                )
+                == user_id
+            )
+        ):
+            fork_launch_mode = _remembered_claude_continuation_mode(
+                source.labels,
+                override_launch_args if launch_args_set else source.terminal_launch_args,
+            )
+        else:
+            fork_launch_mode = None
+        if fork_launch_mode is not None:
+            extra_labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = fork_launch_mode
         # Written after the drop rules, so the continuation keeps its cap whatever they drop.
         if continuation_cap is not None:
             extra_labels[_TURN_LEVEL_CAP_LABEL] = str(continuation_cap)
