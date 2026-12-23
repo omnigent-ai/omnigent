@@ -14,20 +14,19 @@ from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
-from alembic import command, op
+from alembic import op
 from alembic.config import Config
 from alembic.runtime.migration import HeadMaintainer
 from alembic.script import ScriptDirectory
 from sqlalchemy.exc import OperationalError
 
-from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.utils import (
-    _build_alembic_config,
     _get_head_db_revision,
     _initialize_or_verify_schema,
     clear_engine_cache,
     get_or_create_engine,
 )
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _COMMON = "c41f7a92d5b6"
 _SAVED_INPUTS = "4ba762d9ce13"
@@ -46,16 +45,6 @@ _GRANTS = [
     (0, "editor@example.com", 2),
     (17, "reader@example.com", 1),
 ]
-
-
-def _migrate(engine: sa.Engine, revision: str, *, downgrade: bool = False) -> None:
-    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.connect() as connection:
-        if engine.dialect.name == "cockroachdb":
-            _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
-        config.attributes["connection"] = connection
-        (command.downgrade if downgrade else command.upgrade)(config, revision)
-        connection.commit()
 
 
 def _versions(engine: sa.Engine) -> set[str]:
@@ -112,7 +101,7 @@ def engine(db_uri: str) -> Iterator[sa.Engine]:
     try:
         yield engine
     finally:
-        _migrate(engine, "head")
+        _migrate_on_one_connection(engine, "head")
 
 
 def test_the_level_index_builds_on_the_merge() -> None:
@@ -155,13 +144,13 @@ def test_a_fresh_database_reaches_one_head(fresh_database: tuple[str, sa.Engine]
 @pytest.mark.parametrize("deployed", [_COMMON, _SAVED_INPUTS, _COMMENT_LEVEL])
 def test_each_deployed_revision_upgrades_to_one_head(engine: sa.Engine, deployed: str) -> None:
     """Databases at the shared parent, main's revision or the comment-level branch."""
-    _migrate(engine, _COMMON, downgrade=True)
+    _migrate_on_one_connection(engine, _COMMON, downgrade=True)
     if deployed != _COMMON:
-        _migrate(engine, deployed)
+        _migrate_on_one_connection(engine, deployed)
     assert _versions(engine) == {deployed}
     _insert(engine, _GRANTS)
 
-    _migrate(engine, "head")
+    _migrate_on_one_connection(engine, "head")
 
     _assert_head_schema(engine)
     assert set(_GRANTS) <= _grants(engine)
@@ -172,20 +161,20 @@ def test_downgrade_through_the_merge_keeps_both_parents(engine: sa.Engine, paren
     grants = [*_GRANTS, (0, "commenter@example.com", 5)]
     _insert(engine, grants)
 
-    _migrate(engine, _MERGE, downgrade=True)
+    _migrate_on_one_connection(engine, _MERGE, downgrade=True)
     assert _versions(engine) == {_MERGE}
     assert _INDEX not in _indexes(engine, _TABLE)
     assert _grants(engine) == set(grants)
 
     # Leaving the merge restores both parent markers and undoes neither schema.
-    _migrate(engine, parent, downgrade=True)
+    _migrate_on_one_connection(engine, parent, downgrade=True)
     assert _versions(engine) == {_SAVED_INPUTS, _COMMENT_LEVEL}
     assert _INDEX not in _indexes(engine, _TABLE)
     assert _CONVERSATION_INDEX in _indexes(engine, _TABLE)
     assert _SAVED_INPUT_INDEX in _indexes(engine, "conversation_items")
     assert _grants(engine) == set(grants)
 
-    _migrate(engine, "head")
+    _migrate_on_one_connection(engine, "head")
     assert _versions(engine) == {_get_head_db_revision(engine.url.render_as_string(False))}
     assert _indexes(engine, _TABLE)[_INDEX] == _COLUMNS
     assert _grants(engine) == set(grants)
@@ -198,8 +187,8 @@ def test_retry_after_version_stamp_failure(
     """A retry skips committed DDL and repeats any change that rolled back."""
     upgrading = direction == "upgrade"
     start, target = (_MERGE, _REVISION) if upgrading else (_REVISION, _MERGE)
-    _migrate(engine, _MERGE, downgrade=True)
-    _migrate(engine, start)
+    _migrate_on_one_connection(engine, _MERGE, downgrade=True)
+    _migrate_on_one_connection(engine, start)
 
     def fail_stamp(*args: object, **kwargs: object) -> None:
         raise OperationalError("UPDATE alembic_version", {}, RuntimeError("connection lost"))
@@ -207,7 +196,7 @@ def test_retry_after_version_stamp_failure(
     with monkeypatch.context() as patch:
         patch.setattr(HeadMaintainer, "update_to_step", fail_stamp)
         with pytest.raises(OperationalError):
-            _migrate(engine, target, downgrade=not upgrading)
+            _migrate_on_one_connection(engine, target, downgrade=not upgrading)
     assert _versions(engine) == {start}
     # PostgreSQL's ordinary downgrade drop rolls back with the failed stamp.
     drop_rolled_back = engine.dialect.name == "postgresql" and not upgrading
@@ -222,7 +211,7 @@ def test_retry_after_version_stamp_failure(
         )
         patch.setattr(op, "create_index", create)
         patch.setattr(op, "drop_index", drop)
-        _migrate(engine, target, downgrade=not upgrading)
+        _migrate_on_one_connection(engine, target, downgrade=not upgrading)
         create.assert_not_called()
         if drop_rolled_back:
             drop.assert_called_once_with(

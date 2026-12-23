@@ -636,8 +636,8 @@ class SqlSessionPermission(OmnigentBase):
     :param level: Numeric permission level: ``1`` = read,
         ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
         Each level subsumes the ones ranked below it; ``5`` ranks between
-        read and edit, so compare through
-        :func:`omnigent.server.auth.level_satisfies`, never ``>=``.
+        read and edit, so compare levels by rank, never by their stored
+        integers.
     """
 
     __tablename__ = "session_permissions"
