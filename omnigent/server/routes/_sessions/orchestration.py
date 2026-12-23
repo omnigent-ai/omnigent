@@ -19,7 +19,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -168,6 +168,7 @@ from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, session_pull_requests, shutdown_state
 from omnigent.server._elicitation_registry import (
+    _discard_pre_resolved_harness_elicitation,
     _harness_elicitation_owners,
     _harness_elicitation_registry,
     _harness_parked_elicitations,
@@ -196,6 +197,7 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
     validate_cross_user_agent,
 )
+from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
@@ -613,7 +615,9 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
         ``"9f86d081..."``.
     """
     canonical = json.dumps(
-        params.model_dump(mode="json"),
+        params.model_dump(
+            mode="json", exclude={"assigned_parent", "parent_deadline", "parent_pass_up_reason"}
+        ),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -631,6 +635,7 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
     effects: _HarnessElicitationEffects | None = None,
+    question_source: str | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -713,6 +718,7 @@ async def _publish_and_wait_for_harness_elicitation(
     # MCP verdict when a real web verdict settles the wait, so the
     # finally's resolved fan-out carries it (None = severed / terminal).
     settled_action: str | None = None
+    registration_task: asyncio.Task[None] | None = None
     try:
         tombstone = _consume_pre_resolved_harness_elicitation(
             session_id, elicitation_id, request_fingerprint
@@ -729,11 +735,24 @@ async def _publish_and_wait_for_harness_elicitation(
         session_stream.publish(session_id, event_payload)
         published_request = True
         if conversation_store is not None:
-            await asyncio.to_thread(
+            family: dict[str, Conversation] = {}
+            ancestor_ids = await asyncio.to_thread(
                 _publish_elicitation_request_to_ancestors,
                 conversation_store,
                 session_id,
                 event_payload,
+                conversations=family,
+            )
+            from omnigent.server.child_questions import schedule_child_question
+
+            registration_task = schedule_child_question(
+                session_id,
+                event_payload,
+                question_source,
+                conversation_store,
+                get_server_runner_router(),
+                ancestor_ids=ancestor_ids,
+                family=family,
             )
         # A retry joined to this prompt keeps the wait open after this
         # request's own client leaves (see _join_parked_harness_elicitation).
@@ -764,6 +783,10 @@ async def _publish_and_wait_for_harness_elicitation(
         settled = parked.resolved_elsewhere.is_set()
         return None
     finally:
+        if registration_task is not None:
+            from omnigent.server.child_questions import cancel_child_question_tasks
+
+            await cancel_child_question_tasks((registration_task,))
         # Pop only our own entries — a hook retry may have re-parked
         # this id with a new future while this wait was unwinding.
         if _harness_elicitation_registry.get(elicitation_id) is future:
@@ -3283,9 +3306,15 @@ async def _resolve_native_delivery(
     elicitation_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore | None,
+    *,
+    pending_event: dict[str, Any] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
-    entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    entry = (
+        (session_id, pending_event)
+        if pending_event is not None
+        else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    )
     if entry is None:
         return False
     event = entry[1]
@@ -3339,7 +3368,17 @@ async def _resolve_native_delivery(
             "native_delivery": {**delivery, "state": "sending", "action": result.action},
         },
     }
-    session_stream.publish(session_id, waiting)
+    if pending_event is None:
+        session_stream.publish(session_id, waiting)
+    else:
+        from omnigent.server.child_questions import question_publication_condition
+
+        await to_thread_joined(
+            session_stream.publish,
+            session_id,
+            waiting,
+            pending_condition=question_publication_condition(session_id, elicitation_id),
+        )
     if conversation_store is not None:
         await asyncio.to_thread(
             _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
@@ -3354,7 +3393,12 @@ async def _resolve_elicitation(
     conversation_store: ConversationStore | None = None,
     *,
     resolved_by: str | None = None,
-) -> None:
+    question_claim: str | None = None,
+    question_ancestor_ids: tuple[str, ...] | None = None,
+    conversation: Conversation | None = None,
+    runner_forwarded: bool = False,
+    agents_by_id: Mapping[str, Agent] | None = None,
+) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
 
@@ -3409,161 +3453,305 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
-    content = data.get("content")
-    if (
-        isinstance(elicitation_id, str)
-        and isinstance(content, dict)
-        and content.get("remember") is True
-    ):
-        pending_entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-        request_params = pending_entry[1].get("params") if pending_entry is not None else None
-        if not isinstance(request_params, dict):
-            if "request_fingerprint" in content:
-                raise OmnigentError(
-                    "This command approval is no longer pending.", code=ErrorCode.INVALID_INPUT
-                )
-        elif request_params.get("phase") == "codex_command_approval":
-            displayed_fingerprint = content.get("request_fingerprint")
-            current_fingerprint = request_params.get("approval_request_fingerprint")
-            parked = _harness_parked_elicitations.get(elicitation_id)
-            try:
-                pending_fingerprint = _harness_elicitation_request_fingerprint(
-                    ElicitationRequestParams.model_validate(request_params)
-                )
-            except ValidationError as err:
-                raise OmnigentError(
-                    "Invalid command approval request.", code=ErrorCode.INVALID_INPUT
-                ) from err
-            if (
-                not isinstance(current_fingerprint, str)
-                or displayed_fingerprint != current_fingerprint
-                or (
-                    parked is not None
-                    and (
-                        _harness_elicitation_owners.get(elicitation_id) != session_id
-                        or parked.request_fingerprint != pending_fingerprint
+    from omnigent.server.child_questions import (
+        cancel_child_question_registrations,
+        cancel_child_question_tasks,
+        claim_question_resolution,
+        pending_child_question,
+        question_publication_condition,
+        release_question_claim,
+    )
+
+    question_event = pending_child_question(session_id, elicitation_id)
+    publication_condition = question_publication_condition(session_id, elicitation_id)
+    resolution_claim = claim_question_resolution(
+        session_id, elicitation_id, question_claim, data, commit=False
+    )
+    if resolution_claim is False:
+        if question_claim is not None:
+            await release_question_claim(session_id, elicitation_id, question_claim)
+            raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
+        return None
+    registration_tasks: tuple[asyncio.Task[None], ...] = ()
+    verdict_delivered_to_hook = False
+    question_resolution_complete = False
+    written_tombstone: _PreResolvedHarnessElicitation | None = None
+    try:
+        if isinstance(elicitation_id, str):
+            registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
+        content = data.get("content")
+        if (
+            isinstance(elicitation_id, str)
+            and isinstance(content, dict)
+            and content.get("remember") is True
+        ):
+            pending_entry = (
+                (session_id, question_event)
+                if question_event is not None
+                else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            )
+            request_params = pending_entry[1].get("params") if pending_entry is not None else None
+            if not isinstance(request_params, dict):
+                if "request_fingerprint" in content:
+                    raise OmnigentError(
+                        "This command approval is no longer pending.", code=ErrorCode.INVALID_INPUT
                     )
-                )
-            ):
-                raise OmnigentError(
-                    "This command approval changed. Refresh it before remembering a rule.",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-    if isinstance(elicitation_id, str) and await _resolve_native_delivery(
-        session_id, elicitation_id, data, conversation_store
-    ):
-        return
-    # Claude's hook IDs are unique per prompt. A late duplicate must not
-    # replace the verdict a severed poll will recover on its next retry.
-    if isinstance(elicitation_id, str) and _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id):
-        _prune_pre_resolved_harness_elicitations()
-        previous = _harness_pre_resolved_elicitations.get(elicitation_id)
-        if previous is not None:
-            if previous.session_id == session_id and previous.expired_on_runner_crash:
-                raise OmnigentError(
-                    "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
-                )
-            return
-    harness_future = _harness_elicitation_registry.get(elicitation_id)
-    if harness_future is not None and not harness_future.done():
-        # Only the session that owns this elicitation
-        # may resolve its server-side Future. A mismatch skips
-        # resolution (the runner forward still fires below).
-        if _harness_elicitation_owners.get(elicitation_id) == session_id:
+            elif request_params.get("phase") == "codex_command_approval":
+                displayed_fingerprint = content.get("request_fingerprint")
+                current_fingerprint = request_params.get("approval_request_fingerprint")
+                parked = _harness_parked_elicitations.get(elicitation_id)
+                try:
+                    pending_fingerprint = _harness_elicitation_request_fingerprint(
+                        ElicitationRequestParams.model_validate(request_params)
+                    )
+                except ValidationError as err:
+                    raise OmnigentError(
+                        "Invalid command approval request.", code=ErrorCode.INVALID_INPUT
+                    ) from err
+                if (
+                    not isinstance(current_fingerprint, str)
+                    or displayed_fingerprint != current_fingerprint
+                    or (
+                        parked is not None
+                        and (
+                            _harness_elicitation_owners.get(elicitation_id) != session_id
+                            or parked.request_fingerprint != pending_fingerprint
+                        )
+                    )
+                ):
+                    raise OmnigentError(
+                        "This command approval changed. Refresh it before remembering a rule.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+        if isinstance(elicitation_id, str) and await _resolve_native_delivery(
+            session_id, elicitation_id, data, conversation_store, pending_event=question_event
+        ):
+            question_resolution_complete = True
+            return None
+        # Claude's hook IDs are unique per prompt. A late duplicate must not
+        # replace the verdict a severed poll will recover on its next retry.
+        if isinstance(elicitation_id, str) and _PER_PROMPT_ELICITATION_ID_RE.fullmatch(
+            elicitation_id
+        ):
+            _prune_pre_resolved_harness_elicitations()
+            previous = _harness_pre_resolved_elicitations.get(elicitation_id)
+            if previous is not None:
+                if previous.session_id == session_id and previous.expired_on_runner_crash:
+                    raise OmnigentError(
+                        "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
+                    )
+                question_resolution_complete = True
+                return None
+        harness_future = _harness_elicitation_registry.get(elicitation_id)
+        harness_parked = _harness_parked_elicitations.get(elicitation_id)
+        if harness_future is not None and not harness_future.done():
+            # Only the session that owns this elicitation
+            # may resolve its server-side Future. A mismatch skips
+            # resolution (the runner forward still fires below).
+            if _harness_elicitation_owners.get(elicitation_id) == session_id:
+                result_payload = {k: v for k, v in data.items() if k != "elicitation_id"}
+                try:
+                    verdict_result = ElicitationResult.model_validate(result_payload)
+                except ValidationError:
+                    _logger.warning(
+                        "Invalid approval payload for %r",
+                        elicitation_id,
+                        exc_info=True,
+                    )
+                else:
+                    harness_future.set_result(verdict_result)
+                    verdict_delivered_to_hook = True
+                    # The waiter may be a zombie: a proxy can sever the
+                    # long-poll client-side while holding the backend
+                    # connection open, so the verdict set above is written to
+                    # a connection nobody reads and disconnect detection never
+                    # fires. Tombstone the verdict too, so a re-park of the
+                    # same stable id adopts it instead of re-asking; a verdict
+                    # that WAS delivered leaves a tombstone that ages out
+                    # unconsumed (session-checked, TTL-pruned). The parked
+                    # waiter's request fingerprint rides along so a LATER,
+                    # different question reusing the id can't inherit it.
+                    _prune_pre_resolved_harness_elicitations()
+                    _harness_pre_resolved_elicitations[elicitation_id] = (
+                        _PreResolvedHarnessElicitation(
+                            session_id=session_id,
+                            created_at=time.time(),
+                            result=verdict_result,
+                            request_fingerprint=(
+                                harness_parked.request_fingerprint
+                                if harness_parked is not None
+                                else None
+                            ),
+                        )
+                    )
+                    _prune_pre_resolved_harness_elicitations()
+        elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
+            # Nothing parked (severed long-poll mid-retry, or a runner-side
+            # id that just ages out) — tombstone the verdict so a re-park
+            # returns it; consume is session-checked, so no cross-session use.
             result_payload = {k: v for k, v in data.items() if k != "elicitation_id"}
             try:
-                verdict_result = ElicitationResult.model_validate(result_payload)
+                pre_resolved = ElicitationResult.model_validate(result_payload)
             except ValidationError:
+                pre_resolved = None
+            if pre_resolved is not None:
+                # The pending index still holds the answered prompt (the
+                # resolved fan-out below drains it), so fingerprint the
+                # tombstone with the question's params: a later, different
+                # question that reuses this id must not inherit the verdict.
+                gap_fingerprint: str | None = None
+                pending_entry = (
+                    (session_id, question_event)
+                    if question_event is not None
+                    else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+                )
+                if pending_entry is not None:
+                    try:
+                        gap_fingerprint = _harness_elicitation_request_fingerprint(
+                            ElicitationRequestParams.model_validate(pending_entry[1].get("params"))
+                        )
+                    except ValidationError:
+                        gap_fingerprint = None
+                _prune_pre_resolved_harness_elicitations()
+                written_tombstone = _PreResolvedHarnessElicitation(
+                    session_id=session_id,
+                    created_at=time.time(),
+                    result=pre_resolved,
+                    request_fingerprint=gap_fingerprint,
+                    question_claim=question_claim,
+                )
+                _harness_pre_resolved_elicitations[elicitation_id] = written_tombstone
+                _prune_pre_resolved_harness_elicitations()
+        if question_claim is not None:
+            # A tombstone is not delivery: keep the human card until the runner confirms.
+            if not verdict_delivered_to_hook and not runner_forwarded:
+                runner_forwarded = await _forward_approval_to_runner(
+                    session_id,
+                    data,
+                    runner_router,
+                    resolved_by=resolved_by,
+                    conversation=conversation,
+                    agents_by_id=agents_by_id,
+                )
+                if not runner_forwarded:
+                    raise OmnigentError(
+                        "The runner did not receive the parent answer.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+            if (
+                claim_question_resolution(session_id, elicitation_id, question_claim, data)
+                is False
+            ):
                 _logger.warning(
-                    "Invalid approval payload for %r",
+                    "Parent answer delivered but claim changed for session=%r elicitation=%r",
+                    session_id,
                     elicitation_id,
-                    exc_info=True,
+                )
+                if pending_child_question(session_id, elicitation_id) is not None:
+                    return "stale"
+                return None
+            question_resolution_complete = True
+            if (
+                written_tombstone is not None
+                and written_tombstone.result is not None
+                and _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone
+            ):
+                _harness_pre_resolved_elicitations[elicitation_id] = replace(
+                    written_tombstone, question_claim=None
+                )
+                # A hook may have re-parked while its provisional verdict was held.
+                retry_future = _harness_elicitation_registry.get(elicitation_id)
+                retry_parked = _harness_parked_elicitations.get(elicitation_id)
+                if (
+                    retry_future is not None
+                    and not retry_future.done()
+                    and _harness_elicitation_owners.get(elicitation_id) == session_id
+                    and retry_parked is not None
+                    and written_tombstone.request_fingerprint is not None
+                    and retry_parked.request_fingerprint == written_tombstone.request_fingerprint
+                ):
+                    retry_future.set_result(written_tombstone.result)
+                    verdict_delivered_to_hook = True
+                    harness_parked = retry_parked
+        # Wake a currently-parked long-poll via resolved_elsewhere, not only its
+        # Future: setting the Future alone races the sever/re-park cycle and the
+        # ASK-gated call hangs. Set the event directly; the signal helper's
+        # parked-is-None branch would clobber the verdict-carrying tombstone.
+        if isinstance(elicitation_id, str) and elicitation_id:
+            if (
+                harness_parked is not None
+                and _harness_parked_elicitations.get(elicitation_id) is harness_parked
+                and _harness_elicitation_owners.get(elicitation_id) == session_id
+            ):
+                harness_parked.resolved_elsewhere.set()
+
+        # Fan-out for every other subscribed client (other tabs, REPL
+        # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
+        # finally / harness hook finally — those also publish for the id.
+        # The verdict rides along so the parent-side resolution notice
+        # states how the gate was answered instead of a bare "resolved".
+        if isinstance(elicitation_id, str) and elicitation_id:
+            if question_event is None:
+                _publish_elicitation_resolved(
+                    session_id, elicitation_id, action=data.get("action")
                 )
             else:
-                harness_future.set_result(verdict_result)
-                # The waiter may be a zombie: a proxy can sever the
-                # long-poll client-side while holding the backend
-                # connection open, so the verdict set above is written to
-                # a connection nobody reads and disconnect detection never
-                # fires. Tombstone the verdict too, so a re-park of the
-                # same stable id adopts it instead of re-asking; a verdict
-                # that WAS delivered leaves a tombstone that ages out
-                # unconsumed (session-checked, TTL-pruned). The parked
-                # waiter's request fingerprint rides along so a LATER,
-                # different question reusing the id can't inherit it.
-                _parked_for_fingerprint = _harness_parked_elicitations.get(elicitation_id)
-                _prune_pre_resolved_harness_elicitations()
-                _harness_pre_resolved_elicitations[elicitation_id] = (
-                    _PreResolvedHarnessElicitation(
-                        session_id=session_id,
-                        created_at=time.time(),
-                        result=verdict_result,
-                        request_fingerprint=(
-                            _parked_for_fingerprint.request_fingerprint
-                            if _parked_for_fingerprint is not None
-                            else None
-                        ),
-                    )
+                await to_thread_joined(
+                    _publish_elicitation_resolved,
+                    session_id,
+                    elicitation_id,
+                    action=data.get("action"),
+                    pending_condition=publication_condition,
                 )
-                _prune_pre_resolved_harness_elicitations()
-    elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
-        # Nothing parked (severed long-poll mid-retry, or a runner-side
-        # id that just ages out) — tombstone the verdict so a re-park
-        # returns it; consume is session-checked, so no cross-session use.
-        result_payload = {k: v for k, v in data.items() if k != "elicitation_id"}
-        try:
-            pre_resolved = ElicitationResult.model_validate(result_payload)
-        except ValidationError:
-            pre_resolved = None
-        if pre_resolved is not None:
-            # The pending index still holds the answered prompt (the
-            # resolved fan-out below drains it), so fingerprint the
-            # tombstone with the question's params: a later, different
-            # question that reuses this id must not inherit the verdict.
-            gap_fingerprint: str | None = None
-            pending_entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-            if pending_entry is not None:
-                try:
-                    gap_fingerprint = _harness_elicitation_request_fingerprint(
-                        ElicitationRequestParams.model_validate(pending_entry[1].get("params"))
-                    )
-                except ValidationError:
-                    gap_fingerprint = None
-            _prune_pre_resolved_harness_elicitations()
-            _harness_pre_resolved_elicitations[elicitation_id] = _PreResolvedHarnessElicitation(
-                session_id=session_id,
-                created_at=time.time(),
-                result=pre_resolved,
-                request_fingerprint=gap_fingerprint,
-            )
-            _prune_pre_resolved_harness_elicitations()
-    # Wake a currently-parked long-poll via resolved_elsewhere, not only its
-    # Future: setting the Future alone races the sever/re-park cycle and the
-    # ASK-gated call hangs. Set the event directly; the signal helper's
-    # parked-is-None branch would clobber the verdict-carrying tombstone.
-    if isinstance(elicitation_id, str) and elicitation_id:
-        _parked = _harness_parked_elicitations.get(elicitation_id)
-        if _parked is not None and _harness_elicitation_owners.get(elicitation_id) == session_id:
-            _parked.resolved_elsewhere.set()
+            if conversation_store is not None:
+                await asyncio.to_thread(
+                    _publish_elicitation_resolved_to_ancestors,
+                    conversation_store,
+                    session_id,
+                    elicitation_id,
+                    data.get("action"),
+                    ancestor_ids=question_ancestor_ids,
+                )
+        # Runner-side elicitations (policy approvals, scaffold dispatch)
+        # resolve when the canonical approval event reaches the runner.
+        if not runner_forwarded:
+            try:
+                await _forward_approval_to_runner(
+                    session_id,
+                    data,
+                    runner_router,
+                    resolved_by=resolved_by,
+                    conversation=conversation,
+                    agents_by_id=agents_by_id,
+                )
+            except Exception:
+                if question_claim is None or not verdict_delivered_to_hook:
+                    raise
+                _logger.warning(
+                    "Native question answered; secondary runner notification failed for %r",
+                    session_id,
+                    exc_info=True,
+                )
+    finally:
+        from omnigent.server.child_questions import finish_child_question
 
-    # Fan-out for every other subscribed client (other tabs, REPL
-    # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
-    # finally / harness hook finally — those also publish for the id.
-    # The verdict rides along so the parent-side resolution notice
-    # states how the gate was answered instead of a bare "resolved".
-    if isinstance(elicitation_id, str) and elicitation_id:
-        _publish_elicitation_resolved(session_id, elicitation_id, action=data.get("action"))
-        if conversation_store is not None:
-            await asyncio.to_thread(
-                _publish_elicitation_resolved_to_ancestors,
-                conversation_store,
-                session_id,
-                elicitation_id,
-                data.get("action"),
+        if (
+            question_claim is not None
+            and written_tombstone is not None
+            and (not runner_forwarded or not question_resolution_complete)
+        ):
+            _discard_pre_resolved_harness_elicitation(
+                session_id, elicitation_id, written_tombstone
             )
-    # Runner-side elicitations (policy approvals, scaffold dispatch)
-    # resolve when the canonical approval event reaches the runner.
-    await _forward_approval_to_runner(session_id, data, runner_router, resolved_by=resolved_by)
+        if isinstance(resolution_claim, str) and (
+            question_claim is None or question_resolution_complete
+        ):
+            finish_child_question(
+                session_id,
+                {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+                claim_complete=resolution_claim,
+            )
+        await cancel_child_question_tasks(registration_tasks)
 
 
 # tmux refuses a popup body of 16 KiB or more, so the native popup gets a capped
@@ -8968,6 +9156,7 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
+    event.update(child_questions_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -9852,7 +10041,11 @@ async def _forward_event_to_runner(
         return persisted
 
     # Run controls wait for routing and a fresh guard before entering replayable history.
-    persisted_items = await persist_input() if body.workflow_run_id is None else None
+    persisted_items = (
+        await persist_input()
+        if body.workflow_run_id is None and body.question_wake is None
+        else None
+    )
     await _seed_missing_title_from_user_message(
         conv,
         item,
@@ -9943,6 +10136,7 @@ async def _forward_event_to_runner(
         **browser_agent_tools_turn_flag(conv.labels),
         # So a runner hears host Chrome turned on without asking the server.
         **host_chrome_turn_flag(),
+        **child_questions_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
@@ -10285,6 +10479,10 @@ async def _forward_event_to_runner(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
@@ -10709,6 +10907,7 @@ async def _forward_codex_side_chat_turn(
         f"/v1/sessions/{url_component(parent_id)}/events",
         json={
             "type": "message",
+            **child_questions_turn_flag(),
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
@@ -10872,6 +11071,10 @@ async def _dispatch_session_event_to_runner_impl(
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+    if body.question_wake is not None:
+        from omnigent.server.child_questions import require_child_question_wake
+
+        require_child_question_wake(session_id, body.question_wake)
     if body.type == "message":
         disconnect_outcome.note_user_turn(conv.id)
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
@@ -11179,6 +11382,10 @@ async def _dispatch_session_event_to_runner_impl(
                 )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+            if body.question_wake is not None:
+                from omnigent.server.child_questions import require_child_question_wake
+
+                require_child_question_wake(session_id, body.question_wake)
             accepted_attempt = await _forward_native_terminal_message(
                 runner_client,
                 session_id,
@@ -12275,6 +12482,7 @@ async def _relay_runner_stream_once(
     _relay_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
     heartbeat_seen = False
     text_chunks: AsyncGenerator[str, None] | None = None
+    registration_tasks: set[asyncio.Task[None]] = set()
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges and input-only failures are handled below; an older runner
@@ -13083,17 +13291,38 @@ async def _relay_runner_stream_once(
                         # Only the server's ancestor mirrors may name a resolve target.
                         event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
-                        await asyncio.to_thread(
+                        family = {}
+                        ancestor_ids = await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
                             conversation_store,
                             session_id,
                             event,
+                            conversations=family,
                         )
+                        from omnigent.server.child_questions import schedule_child_question
+
+                        registration_task = schedule_child_question(
+                            session_id,
+                            event,
+                            "claude-sdk",
+                            conversation_store,
+                            get_server_runner_router(),
+                            ancestor_ids=ancestor_ids,
+                            family=family,
+                        )
+                        if registration_task is not None:
+                            registration_tasks.add(registration_task)
+                            registration_task.add_done_callback(registration_tasks.discard)
                         continue
                     if evt_type == "response.elicitation_resolved":
                         session_stream.publish(session_id, event)
                         elicitation_id = event.get("elicitation_id")
                         if isinstance(elicitation_id, str) and elicitation_id:
+                            from omnigent.server.child_questions import (
+                                stop_child_question_registrations,
+                            )
+
+                            await stop_child_question_registrations(session_id, elicitation_id)
                             await asyncio.to_thread(
                                 _publish_elicitation_resolved_to_ancestors,
                                 conversation_store,
@@ -13140,6 +13369,9 @@ async def _relay_runner_stream_once(
     except asyncio.CancelledError:
         raise
     finally:
+        from omnigent.server.child_questions import cancel_child_question_tasks
+
+        await cancel_child_question_tasks(registration_tasks)
         # A ``[DONE]`` return leaves the httpx text generator suspended; asyncio
         # would then finalize it from a background aclose task.
         if text_chunks is not None:
@@ -13901,15 +14133,20 @@ def configure_subagent_block_notifier(
         loop=loop,
     )
 
+    from omnigent.server.child_questions import child_question_observer
+
+    observe_question = child_question_observer()
+
     def _observe(conversation_id: str, event: dict[str, Any]) -> None:
+        observe_question(conversation_id, event)
         notifier.observe(conversation_id, event)
         session_triggers.observe_elicitation(conversation_id, event)
 
-    _pending_elicitations.set_elicitation_observer(_observe)
+    previous_observer = _pending_elicitations.set_elicitation_observer(_observe)
 
     def _uninstall() -> None:
         """Remove the observer and cancel any outstanding wake futures."""
-        _pending_elicitations.set_elicitation_observer(None)
+        _pending_elicitations.set_elicitation_observer(previous_observer)
         notifier.close()
 
     return _uninstall
