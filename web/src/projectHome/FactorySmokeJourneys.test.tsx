@@ -41,6 +41,7 @@ import {
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   decodeTriggerPrompt,
@@ -1324,7 +1325,7 @@ it.each([false, true])("board push measures five idle beta minutes (flag: %s)", 
   const idleReads = boardReads() - initial;
   expect(idleReads).toBe(flag ? 35 : 70);
   const detailsBefore = detailReads();
-  server.ticket.latest_update = "Arrived through board push";
+  server.ticket.title = "Arrived through board push";
   if (flag)
     act(() =>
       sockets[0].frame({
@@ -1611,7 +1612,7 @@ it("board push skips a hidden tab and reconciles once on return", async () => {
       visibility.mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    server.ticket.latest_update = "Changed while hidden";
+    server.ticket.title = "Changed while hidden";
     act(() =>
       sockets[0].frame({
         type: "board_ticket_changed",
@@ -1711,7 +1712,7 @@ it("board push reacts to already-streamed session changes without adding session
     const { server, boardReads, client } = await mountPushBoard(true, true, true);
     const before = boardReads();
     const beforeWatches = watches.mock.calls.length;
-    server.ticket.latest_update = "Session finished";
+    server.ticket.title = "Session finished";
     act(() => listener?.({ type: "changed", items: [{ id: "linked-session", status: "idle" }] }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2100);
@@ -2505,67 +2506,108 @@ it.each([
   },
 );
 
-it("reads activity, loads earlier history and follows an output link", async () => {
-  // Paging through rendered Markdown and outputs exercises the real activity/query composition.
-  const server = serve();
-  server.eventPageSize = 2;
-  const diagnosis = `Internal diagnosis\n\n${"Supporting details. ".repeat(60)}`;
-  server.events.push(
-    comment(1, "Earlier **diagnosis**"),
-    {
-      ...comment(2, "Ready for review"),
-      session_id: "unbound-worker",
-    },
-    {
-      ...comment(3, ""),
-      kind: "output",
-      payload: { type: "pull_request", url: PR },
-    },
-    {
-      ...comment(4, ""),
-      kind: "ask",
-      payload: { question: "Ready for review" },
-    },
-    {
-      ...comment(5, diagnosis),
-      session_id: "unbound-worker",
-      payload: { text: diagnosis, audience: "agents" },
-    },
-  );
-  server.ticket.last_position = 5;
-  await resolveIdentity();
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-      viewerId={OWNER}
-    />,
-  );
-  await screen.findByText("Ready for review");
-  expect(await screen.findByText("Internal diagnosis")).toBeVisible();
-  expect(screen.getByRole("button", { name: "Show more" })).toBeVisible();
-  expect(screen.queryByText("Initial report")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
-  await screen.findByRole("link", { name: /example\/repo #7/ });
-  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute("href", PR);
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
-  expect(await screen.findByText("Initial report")).toBeVisible();
-  expect(screen.getByText("diagnosis", { selector: '[data-streamdown="strong"]' })).toBeVisible();
-  await waitFor(() => expect(server.seen).toBe(5));
-  expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
-  expect(screen.getAllByText("Ready for review")).toHaveLength(2);
-  expect(screen.queryByText(/, for you/)).toBeNull();
-  expect(screen.getAllByTitle("An agent, on behalf of you")).toHaveLength(2);
-  expect(screen.getAllByRole("img", { name: "Agent" })).toHaveLength(2);
-  expect(screen.getByRole("button", { name: "Hide 1 agent note" })).toHaveAttribute(
-    "aria-expanded",
-    "true",
-  );
-  expect(
-    screen.getAllByTestId("factory-ticket-event").map((entry) => entry.dataset.ticketEventPosition),
-  ).toEqual(["0", "1", "2", "3", "4", "5"]);
-});
+it.each(["missing", "cached", "refused"])(
+  "reads activity, loads earlier history and follows an output link (%s harness)",
+  async (harnessState) => {
+    // Paging through rendered Markdown and outputs exercises the real activity/query composition.
+    const server = serve();
+    server.eventPageSize = 2;
+    const diagnosis = `Internal diagnosis\n\n${"Supporting details. ".repeat(60)}`;
+    server.events.push(
+      comment(1, "Earlier **diagnosis**"),
+      {
+        ...comment(2, "Ready for review"),
+        session_id: "unbound-worker",
+      },
+      {
+        ...comment(3, ""),
+        kind: "output",
+        system: true,
+        payload: { type: "pull_request", url: PR },
+      },
+      {
+        ...comment(4, ""),
+        kind: "ask",
+        payload: { question: "Ready for review" },
+      },
+      {
+        ...comment(5, diagnosis),
+        session_id: "unbound-worker",
+        payload: { text: diagnosis, audience: "agents" },
+      },
+    );
+    server.ticket.last_position = 5;
+    await resolveIdentity();
+    const { client } = mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+        viewerId={OWNER}
+      />,
+    );
+    await screen.findByText("Ready for review");
+    expect(await screen.findByText("Internal diagnosis")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Show more" })).toBeVisible();
+    expect(screen.queryByText("Initial report")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    await screen.findByRole("link", { name: /example\/repo #7/ });
+    expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute("href", PR);
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    expect(await screen.findByText("Initial report")).toBeVisible();
+    expect(screen.getByText("diagnosis", { selector: '[data-streamdown="strong"]' })).toBeVisible();
+    await waitFor(() => expect(server.seen).toBe(5));
+    expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
+    expect(screen.getAllByText("Ready for review")).toHaveLength(2);
+    expect(screen.queryByText(/, for you/)).toBeNull();
+    expect(screen.getAllByTitle("An agent, on behalf of you")).toHaveLength(2);
+    if (harnessState !== "missing") {
+      act(() => {
+        client.setQueryData(["conversation-backfill", "unbound-worker"], {
+          id: "unbound-worker",
+          harness: "codex-native",
+        });
+      });
+      if (harnessState === "refused") {
+        await act(async () => {
+          await client
+            .fetchQuery({
+              queryKey: ["conversation-backfill", "unbound-worker"],
+              queryFn: () => {
+                throw new ApiError("Forbidden", 403, null);
+              },
+              retry: false,
+            })
+            .catch(() => undefined);
+        });
+      }
+    }
+    const harnessResolved = harnessState === "cached";
+    expect(
+      screen.getAllByTitle(`${harnessResolved ? "Codex" : "An agent"}, on behalf of you`),
+    ).toHaveLength(2);
+    for (const position of [2, 5]) {
+      const row = document.querySelector(`[data-ticket-event-position="${position}"]`)!;
+      expect(row.querySelector('[data-harness-icon="codex"]') !== null).toBe(harnessResolved);
+      if (harnessResolved) {
+        expect(row).not.toHaveTextContent("An agent");
+        expect(row.querySelector('[data-harness-icon="codex"]')).toHaveClass("size-5");
+      } else expect(row.querySelector(".lucide-bot")).not.toBeNull();
+    }
+    expect(screen.getByText("System")).toBeVisible();
+    expect(server.requests.some((request) => request.includes("/v1/sessions/"))).toBe(false);
+    expect(screen.getAllByRole("img", { name: "Agent" })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Hide 1 agent note" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .map((entry) => entry.dataset.ticketEventPosition),
+    ).toEqual(["0", "1", "2", "3", "4", "5"]);
+  },
+);
 
 it("folds edits after intervening notes and preserves the unread marker", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -2609,6 +2651,12 @@ it("folds edits after intervening notes and preserves the unread marker", async 
       />
     </>,
   );
+  act(() => {
+    client.setQueryData(["session", "lead-session"], {
+      id: "lead-session",
+      harness: "codex-native",
+    });
+  });
   const loneRow = await waitFor(() => {
     const row = document.querySelector('[data-ticket-event-position="5"]');
     expect(row).not.toBeNull();
@@ -2622,6 +2670,7 @@ it("folds edits after intervening notes and preserves the unread marker", async 
   await waitFor(() => expect(summary).toHaveTextContent(/Lead.*edited the description 3 times/));
   expect(summary).not.toHaveTextContent("for you");
   const folded = summary.closest("li")!;
+  expect(folded.querySelector("[data-harness-icon]")).toBeNull();
   expect(within(folded).getByText("Lead")).toHaveAttribute("title", "Lead, on behalf of you");
   const actor = within(folded).getByText("Lead");
   expect(actor).toHaveTextContent("Lead, on behalf of you");

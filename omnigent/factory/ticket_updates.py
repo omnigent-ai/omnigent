@@ -6,6 +6,13 @@ replicas, using bounded primary-key reads without loading activity or ticket tex
 A deployment that pushes other replicas' writes as activity hints turns that rescan
 off. One sweep per process then rereads every open socket's watched tickets about
 once a minute, batched by project, as a safety net for a lost hint.
+
+A per-project socket may also opt in to ``settings_changed`` frames with ``changes`` on its
+watch message. They go only to the project's owner, for settings written on this server.
+
+A socket is either a ticket socket or a settings socket, never both. Settings admission needs a
+socket with no ticket watches. An admitted settings subscription ignores ticket interests until
+a settings-only watch with ``changes: []`` unsubscribes it.
 """
 
 from __future__ import annotations
@@ -36,7 +43,12 @@ from omnigent.factory.access import (
     project_access,
 )
 from omnigent.factory.board_scan import seconds_or_off
-from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint, factory_background_context
+from omnigent.factory.runtime import (
+    FactoryRuntime,
+    SettingsHint,
+    TicketActivityHint,
+    factory_background_context,
+)
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
@@ -55,6 +67,16 @@ SWEEP_INTERVAL_S = 60.0
 SWEEP_PROJECTS_PER_PASS = 100
 SWEEP_SOCKETS_PER_PASS = 1000
 SWEEP_USERS_PER_PASS = 500
+# The shortest gap between two project change frames of one kind on one socket.
+PROJECT_CHANGE_GAP_S = 1.0
+CHANGE_SETTINGS = "settings"
+CHANGE_KINDS = frozenset((CHANGE_SETTINGS,))
+# Sockets visited per callback when one settings hint is dispatched to its project's sockets.
+SETTINGS_DISPATCH_BATCH = 64
+CHANGE_FRAME_TYPES = {CHANGE_SETTINGS: "settings_changed"}
+# An application close: the project's settings subscription ended, and the client must not
+# reconnect for it. Operational failures close with 1011 and reconnect instead.
+SETTINGS_ENDED_CLOSE_CODE = 4020
 _logger = logging.getLogger(__name__)
 
 
@@ -63,6 +85,14 @@ class _Unknown:
 
 
 UNKNOWN_OWNER = _Unknown()
+
+
+class ProjectSubscriptionEnded(Exception):
+    """Close a socket with *code*. 4020 ends the subscription; 1011 allows reconnecting."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class OwnerUnresolvedError(Exception):
@@ -173,6 +203,10 @@ class SocketBoard:
         self._notify()
 
     @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
     def ready(self) -> bool:
         return self._wake.is_set()
 
@@ -216,13 +250,114 @@ class SocketBoard:
         self._wake.clear()
 
 
+class SettingsDispatch:
+    """Routes this process's settings hints to the admitted sockets of each project.
+
+    One listener is registered with the runtime at app setup. Its writer-thread call reads
+    only an immutable tuple of the event loops that have admitted sockets, and schedules
+    :meth:`_dispatch` on each. The socket map is mutated only on the loop that admits or
+    removes a socket, so admission and removal take no lock.
+
+    A hint walks its project's sockets in batches of ``SETTINGS_DISPATCH_BATCH``, one batch per
+    callback, rotating the front of the map so each socket is visited once per walk. A hint that
+    arrives during a walk is kept, and the walk restarts once with it when the walk finishes.
+    """
+
+    def __init__(self) -> None:
+        self._subscribers: dict[tuple[int, str], OrderedDict[SocketTickets, None]] = {}
+        self._loop_counts: dict[asyncio.AbstractEventLoop, int] = {}
+        self._loops: tuple[asyncio.AbstractEventLoop, ...] = ()
+        # (loop, project) -> visits still owed by the walk in progress.
+        self._walks: dict[tuple[asyncio.AbstractEventLoop, tuple[int, str]], int] = {}
+        # The latest hint that arrived while a walk was in progress.
+        self._again: dict[tuple[asyncio.AbstractEventLoop, tuple[int, str]], SettingsHint] = {}
+
+    def on_hint(self, hint: SettingsHint) -> None:
+        """Runs on the writer's thread; it touches no loop-owned state."""
+        for loop in self._loops:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._dispatch, hint)
+
+    def _dispatch(self, hint: SettingsHint) -> None:
+        """Runs on one event loop: starts a walk for the hint's project, or keeps the hint."""
+        here = asyncio.get_running_loop()
+        walk = (here, (hint.workspace_id, hint.project_id))
+        if walk in self._walks:
+            self._again[walk] = hint
+            return
+        members = self._subscribers.get(walk[1])
+        if not members:
+            return
+        self._walks[walk] = len(members)
+        self._step(walk, hint)
+
+    def _step(
+        self, walk: tuple[asyncio.AbstractEventLoop, tuple[int, str]], hint: SettingsHint
+    ) -> None:
+        """Runs on the walk's loop: visits one batch, then schedules the next."""
+        here, key = walk
+        members = self._subscribers.get(key)
+        owed = min(self._walks.get(walk, 0), len(members) if members else 0)
+        if members and owed > 0:
+            batch = min(SETTINGS_DISPATCH_BATCH, owed)
+            for socket in list(islice(members, batch)):
+                members.move_to_end(socket)
+                if socket._loop is here:
+                    socket.settings_written(hint)
+            owed -= batch
+            if owed > 0:
+                self._walks[walk] = owed
+                here.call_soon(self._step, walk, hint)
+                return
+        self._walks.pop(walk, None)
+        again = self._again.pop(walk, None)
+        if again is not None:
+            # Its first batch runs in a callback of its own, so no callback exceeds one batch.
+            here.call_soon(self._dispatch, again)
+
+    def add(self, socket: SocketTickets, key: tuple[int, str]) -> None:
+        """On the event loop that admitted *socket* only."""
+        self._subscribers.setdefault(key, OrderedDict())[socket] = None
+        loop = socket._loop
+        self._loop_counts[loop] = self._loop_counts.get(loop, 0) + 1
+        self._loops = tuple(self._loop_counts)
+
+    def remove(self, socket: SocketTickets, key: tuple[int, str]) -> None:
+        """On the event loop that admitted *socket* only."""
+        members = self._subscribers.get(key)
+        if members is not None:
+            members.pop(socket, None)
+            if not members:
+                del self._subscribers[key]
+        loop = socket._loop
+        count = self._loop_counts.get(loop, 0) - 1
+        if count > 0:
+            self._loop_counts[loop] = count
+        else:
+            self._loop_counts.pop(loop, None)
+        self._loops = tuple(self._loop_counts)
+
+
+def install_settings_dispatch(state: Any) -> None:
+    """Register this process's one settings listener with its runtime, at app setup."""
+    dispatch = SettingsDispatch()
+    state.factory_settings_dispatch = dispatch
+    state.factory.on_settings_changed(dispatch.on_hint)
+
+
 class SocketTickets:
     """One loop-owned, bounded ticket watch set; writer threads only set its wake."""
 
     def __init__(
-        self, runtime: FactoryRuntime, user_id: str | None, *, project_id: str | None = None
+        self,
+        runtime: FactoryRuntime,
+        user_id: str | None,
+        *,
+        project_id: str | None = None,
+        settings_dispatch: SettingsDispatch | None = None,
     ) -> None:
         self._runtime = runtime
+        self._settings_dispatch = settings_dispatch
         self._user_id = user_id
         self._project_id = project_id
         self._workspace = current_workspace_id()
@@ -248,6 +383,16 @@ class SocketTickets:
         self.sweep_mode = False
         # The watch generation whose unknown owners this socket last asked a read for.
         self._owner_read_generation = -1
+        # The (workspace, project) this socket is registered under, while it is a subscription.
+        self._settings_key: tuple[int, str] | None = None
+        # Opted-in project changes, and those pending or last sent per kind.
+        self._changes: frozenset[str] = frozenset()
+        # Each pending kind maps to the generation of its latest mark.
+        self._pending_changes: dict[str, int] = {}
+        self._last_change_sent: dict[str, float] = {}
+        # The one deferred wake for the next gap, and the time it is due.
+        self._gap_timer: asyncio.TimerHandle | None = None
+        self._gap_deadline: float | None = None
 
     def _hinted(self, hint: TicketActivityHint) -> None:
         if hint.workspace_id == self._workspace:
@@ -266,6 +411,89 @@ class SocketTickets:
         ):
             self._read_needed = True
             self._wake.set()
+
+    def settings_written(self, hint: SettingsHint) -> None:
+        """A settings write to this socket's project; on the event loop, from the dispatch."""
+        if not self._closed and self._project_id == hint.project_id:
+            if CHANGE_SETTINGS in self._changes:
+                self.mark_change(CHANGE_SETTINGS)
+
+    def mark_change(self, kind: str) -> None:
+        self._pending_changes[kind] = self._pending_changes.get(kind, 0) + 1
+        self._wake.set()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    def set_changes(self, kinds: Any) -> None:
+        """Replace this socket's opted-in project change kinds; only on a per-project socket."""
+        if not isinstance(kinds, list) or self._project_id is None:
+            self._changes = frozenset()
+        else:
+            self._changes = frozenset(kind for kind in kinds if kind in CHANGE_KINDS)
+        self._pending_changes = {
+            kind: generation
+            for kind, generation in self._pending_changes.items()
+            if kind in self._changes
+        }
+        self.sync_settings_registration()
+
+    def has_ticket_watches(self) -> bool:
+        return bool(self._watched)
+
+    def settings_subscribed(self) -> bool:
+        """Whether this socket is a live per-project settings subscription."""
+        return (
+            self._project_id is not None and CHANGE_SETTINGS in self._changes and not self._closed
+        )
+
+    def ready_project_changes(self, now: float) -> list[tuple[str, int]]:
+        """The pending kinds whose gap has passed, each with the generation it was marked at.
+
+        Nothing is recorded as sent here: :meth:`sent_project_change` does that once a frame is
+        out, so the gap runs from transmission. A kind still in its gap arms the socket's one
+        deferred wake.
+        """
+        ready: list[tuple[str, int]] = []
+        due: float | None = None
+        for kind, generation in sorted(self._pending_changes.items()):
+            last = self._last_change_sent.get(kind)
+            if last is None or now - last >= PROJECT_CHANGE_GAP_S:
+                ready.append((kind, generation))
+            else:
+                waiting = last + PROJECT_CHANGE_GAP_S
+                due = waiting if due is None else min(due, waiting)
+        if due is not None:
+            self._arm_gap_timer(due)
+        return ready
+
+    def sent_project_change(self, kind: str, generation: int, now: float) -> None:
+        """Record a frame's transmission. A mark made during its ownership check stays pending."""
+        if self._pending_changes.get(kind) == generation:
+            del self._pending_changes[kind]
+        self._last_change_sent[kind] = now
+
+    def _arm_gap_timer(self, due: float) -> None:
+        if self._gap_timer is not None and self._gap_deadline is not None:
+            if self._gap_deadline <= due:
+                return
+        self._cancel_gap_timer()
+        self._gap_deadline = due
+        self._gap_timer = self._loop.call_later(
+            max(0.0, due - time.monotonic()), self._gap_elapsed
+        )
+
+    def _gap_elapsed(self) -> None:
+        self._gap_timer = None
+        self._gap_deadline = None
+        self._wake.set()
+
+    def _cancel_gap_timer(self) -> None:
+        if self._gap_timer is not None:
+            self._gap_timer.cancel()
+        self._gap_timer = None
+        self._gap_deadline = None
 
     def offer(
         self,
@@ -520,6 +748,25 @@ class SocketTickets:
     def close(self) -> None:
         self._closed = True
         self._runtime.watch_ticket_activity(self._hinted, ())
+        self.unregister_settings()
+
+    def sync_settings_registration(self) -> None:
+        """Register under this project while this is a settings subscription. On the loop."""
+        project_id = self._project_id
+        key = (self._workspace, project_id) if project_id and self.settings_subscribed() else None
+        if key == self._settings_key:
+            return
+        self.unregister_settings()
+        if key is not None and self._settings_dispatch is not None:
+            self._settings_dispatch.add(self, key)
+            self._settings_key = key
+
+    def unregister_settings(self) -> None:
+        """Remove the settings registration and the deferred wake, if any. On the loop."""
+        self._cancel_gap_timer()
+        key, self._settings_key = self._settings_key, None
+        if key is not None and self._settings_dispatch is not None:
+            self._settings_dispatch.remove(self, key)
 
     def attach(self, sweep: TicketSweep | None) -> None:
         self._sweep = sweep
@@ -849,6 +1096,23 @@ async def _sweep_eligible(tickets: SocketTickets) -> bool:
     return False
 
 
+def _factory_on_for(runtime: FactoryRuntime, user_id: str | None) -> bool:
+    """Whether Factory is on for the deployment and for *user_id*. Runs no query."""
+    return runtime.may_be_enabled() and runtime.enabled_for(user_id)
+
+
+def _owner_check(runtime: FactoryRuntime, project_id: str, user_id: str | None) -> bool:
+    """Whether *user_id* owns *project_id* live. A denial or a missing project is ``False``.
+
+    Any other error propagates: an operational failure is not an authorization answer.
+    """
+    try:
+        project_access(runtime, project_id, user_id, owner_only=True)
+    except OmnigentError:
+        return False
+    return True
+
+
 def _sweep_for(state: Any) -> TicketSweep:
     sweep = getattr(state, "factory_updates_sweep", None)
     if sweep is None:
@@ -888,7 +1152,12 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             )
         set_current_user_id(user_id)
         await websocket.accept()
-        tickets = SocketTickets(runtime, user_id, project_id=project_id)
+        tickets = SocketTickets(
+            runtime,
+            user_id,
+            project_id=project_id,
+            settings_dispatch=getattr(websocket.app.state, "factory_settings_dispatch", None),
+        )
         board = SocketBoard(
             runtime,
             user_id,
@@ -928,9 +1197,20 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     continue
                 if not isinstance(message, dict) or message.get("type") != "watch":
                     continue
+                # A settings subscription ignores ticket interests, so its socket reads no tickets.
+                ignore_tickets = tickets.settings_subscribed() and (
+                    bool(message.get("tickets")) or message.get("board") is True
+                )
+                accepted = await admitted_changes(message) if "changes" in message else None
                 async with emit_lock:
+                    if accepted is not None:
+                        tickets.set_changes(accepted)
                     authorizations: dict[str, FactoryCaller | None] = {}
-                    board_active = await board.watch(message, authorizations)
+                    board_active = (
+                        False
+                        if tickets.settings_subscribed()
+                        else await board.watch(message, authorizations)
+                    )
                     if "board" in message:
                         await send(
                             {
@@ -941,11 +1221,62 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         )
                     # Acknowledge the watch before its ticket watermarks, as on the session socket.
                     await send({"type": "snapshot", "items": []})
-                    if tickets.watch(message):
+                    if not ignore_tickets and tickets.watch(message):
                         await emit(snapshot=True, authorizations=authorizations)
                 await rejoin()
 
         sweep = _sweep_for(websocket.app.state)
+
+        async def admitted_changes(message: dict[str, Any]) -> list[str] | None:
+            """The change kinds this watch sets, or ``None`` to leave the subscription as it is.
+
+            Settings are admitted for the project's owner, on a socket with no ticket watches.
+            An empty list unsubscribes. A watch with ticket interests, or a settings request
+            from a socket that is a ticket socket, is ignored and returns ``None``.
+            """
+            requested = message.get("changes")
+            ticket_interest = bool(message.get("tickets")) or message.get("board") is True
+            if ticket_interest or project_id is None or not isinstance(requested, list):
+                return None if ticket_interest else []
+            if CHANGE_SETTINGS not in requested:
+                return []
+            if tickets.has_ticket_watches() or board.active:
+                return None
+            # The viewer must be the owner, so the gate is read in memory before any project read.
+            if not _factory_on_for(runtime, user_id):
+                raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
+            try:
+                owner = await asyncio.to_thread(
+                    tickets.in_context, _owner_check, runtime, project_id, user_id
+                )
+            except Exception as error:
+                # Not an answer: close, so the client's reconnect asks again.
+                raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
+            if not owner:
+                raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
+            return [CHANGE_SETTINGS]
+
+        async def send_project_changes() -> None:
+            for kind, generation in tickets.ready_project_changes(time.monotonic()):
+                project_id_ = tickets.project_id
+                if project_id_ is None:
+                    continue
+                if not _factory_on_for(runtime, user_id):
+                    # A hint pending after Factory went off: end, with no project read.
+                    raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
+                try:
+                    owner = await asyncio.to_thread(
+                        tickets.in_context, _owner_check, runtime, project_id_, user_id
+                    )
+                except Exception as error:
+                    # 1011 reconnects, and the reconnect re-reads settings when it opens, so the
+                    # missed change is picked up.
+                    raise ProjectSubscriptionEnded(status.WS_1011_INTERNAL_ERROR) from error
+                if not owner:
+                    # The viewer no longer owns the project: the subscription ends for good.
+                    raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
+                await send({"type": CHANGE_FRAME_TYPES[kind], "project_id": project_id_})
+                tickets.sent_project_change(kind, generation, time.monotonic())
 
         async def rejoin() -> None:
             # A read may have just observed an owner: with the rescan off, join now rather
@@ -1007,6 +1338,9 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                         await emit()
                         last_scan = time.monotonic()
                     if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL_S:
+                        # Factory off for a settings subscription ends it; the check reads no data.
+                        if tickets.settings_subscribed() and not _factory_on_for(runtime, user_id):
+                            raise ProjectSubscriptionEnded(SETTINGS_ENDED_CLOSE_CODE)
                         await send({"type": "heartbeat"})
 
         async def wakes() -> None:
@@ -1027,6 +1361,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                                     "active": False,
                                 }
                             )
+                    await send_project_changes()
                 await rejoin()
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
@@ -1038,7 +1373,15 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             await asyncio.gather(*pending, return_exceptions=True)
             for task in done:
                 error = task.exception()
-                if isinstance(error, OwnerUnresolvedError):
+                if isinstance(error, ProjectSubscriptionEnded):
+                    close_code = error.code
+                    if error.code == status.WS_1011_INTERNAL_ERROR:
+                        # The client reconnects with backoff; log the failed read behind it.
+                        _logger.warning(
+                            "Factory settings subscription read failed; closing for a reconnect",
+                            exc_info=error.__cause__ or error,
+                        )
+                elif isinstance(error, OwnerUnresolvedError):
                     # The client reconnects with backoff and resends its watch.
                     close_code = status.WS_1011_INTERNAL_ERROR
                     _logger.warning(

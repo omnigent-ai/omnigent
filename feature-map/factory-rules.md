@@ -53,7 +53,11 @@ Only project owners can edit **Approvals**.
   100 with an explicit Load more agents control. Role-derived placements and agents
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
-  reject stale settings with Reload, and apply only at the next start. Unset agents
+  reject stale settings with Reload. Owner permission picker choices and observed
+  downgrades survive reconnects; observed escalations apply only to the live session.
+  A changed configured permission mode applies at the next initialization when it
+  belongs to the session's harness and narrows its stored mode. Use the session's
+  permission picker to widen its mode. Other settings apply at the next start. Unset agents
   inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
@@ -155,42 +159,51 @@ events), for the project's owner: the Space must be the owner's, published and n
 and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
 `home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
-Space; it never deletes it. An open board without a Home space re-reads the project's settings
-on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
-30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
-The default-off `factory_board_push` flag lets a visible board subscribe to
-coalesced project ticket changes, including changes outside its loaded pages.
-The server checks project access before subscribing and before each coalesced batch; revoked
-subscriptions stop even if an access hint is lost. Each batch performs one bounded access
-check off the event loop (with SQL sharing, three reads for a shared viewer, two for the owner).
-The existing
-30-second heartbeat checks live flags off the event loop without SQL and stops disabled
-subscriptions. Hints carry stages from the completed write without reading tickets.
-The client debounces changes for one second and finishes each batch before starting another.
-For up to five distinct IDs, it refreshes the stage summary and every loaded page of affected
-source/destination lanes, rebuilding cursors sequentially to keep page boundaries coherent.
-Each ordinary lane page reads tickets and read-state; a single-page comment typically costs
-three HTTP requests and a single-page stage move five. Small hints leave
-search and grouped views unchanged until another reconciliation.
-More than five IDs in a frame or accumulated batch, overflow, project-wide or stage-unknown
-hints, including deletion hints with a null stage, cause one full active-board refresh.
-That reads all loaded pages, including active
-search and grouped queries; its cost grows with loaded pages and groups, with no fixed
-request ceiling. It performs no per-ticket GETs. Cross-replica delivery depends on the
-existing ticket-activity forwarding configuration (`factory_ticket_activity_forward` and
-its peer routing); this flag does not enable or configure forwarding.
-An acknowledged board watch changes beta safety polling from 30 to 60 seconds, halving
-idle board reads. The safety poll excludes search but includes other active board queries,
-including grouped views. A connected socket alone is insufficient: missing/denied watches,
-old replicas, socket drops and subscription resets retain or restore 30 seconds. The local
-status clock and 60-second unknown-state protection remain in place.
-Hidden browser tabs or hidden board views stop their board subscription and process no
-board frames or session-driven board refreshes; the beta safety poll also pauses.
-Requests already sent may finish. Becoming visible triggers one full catch-up refresh;
-reconnection triggers one full refresh after a new positive board acknowledgement.
-Those full refreshes include active search and grouped queries. Busy push traffic can
-therefore cost more than the 30-second poll, even though idle polling is halved.
-With the flag off, a board-only tab opens no Factory socket and adds no push reads. Tests:
+Space; it never deletes it. An open board without a Home space re-reads the project's settings on
+its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
+seconds without a reload. An owner's displayed board also keeps a settings connection to its
+project's updates route (`changes: ["settings"]`, on a watch that carries no tickets) while the
+board is visible, when the server advertises `factory_project_settings_changes`. The server admits
+that opt-in only for the project's live owner: Factory must be on for the viewer in memory before
+any project read. A socket is either a ticket socket or a settings socket. Settings are admitted
+only on a socket with no ticket watches; an admitted settings subscription ignores ticket
+interests until a settings-only watch with `changes: []` unsubscribes it. Ownership is always
+enforced. One process-level settings listener, registered at app setup, dispatches each committed
+settings write (settings, stage edits, identity retirement) on the event loop to that project's
+admitted sockets only, in bounded batches per callback. The connection sends `settings_changed` to
+them, and the board re-reads on it and again when the connection reopens. Cleanup disables the
+project, so its subscriptions end with 4020 instead of receiving a frame. Writes made on another
+server are not pushed. The 30 s clock picks them up only while no Home space is linked; otherwise
+they show on the board's next settings read, such as a reopen or reload. A refused or ended
+subscription closes with the application code 4020, and the web settings socket stays stopped on
+it until its watchers or project change. Factory turned off for the deployment or the owner ends a
+subscription at its heartbeat, or when a pending hint is dispatched, with the same code. A failed
+ownership check closes with 1011, and the reconnect re-reads settings when it reopens. The
+subscription itself runs no periodic settings poll. Other viewers never opt in. A shared project
+gets no Home space guidance from the Lead.
+
+With default-off `factory_board_push` on, a visible board subscribes to coalesced ticket
+changes, including tickets outside loaded pages. Access is checked off-loop at subscription
+and before every outgoing batch (three bounded SQL reads per shared viewer, two per owner);
+lost revocation hints cannot bypass it. The existing 30-second heartbeat checks live flags
+without SQL and stops disabled subscriptions. Hints carry stages without ticket reads.
+The client debounces for one second and finishes each batch before the next. Up to five
+IDs refresh the summary and every loaded page of affected source/destination lanes, rebuilding
+cursors sequentially; small hints leave search and groups until another reconciliation.
+Each ordinary lane page reads tickets and read-state: single-page comments/moves typically
+cost three/five HTTP requests. Larger, overflow, project-wide, unknown-stage and null-stage
+deletion batches refresh all active board queries, including search/groups and every loaded
+page. There are no per-ticket GETs or fixed request ceiling. Cross-replica delivery requires
+existing `factory_ticket_activity_forward` configuration and peer routing.
+An acknowledged watch changes beta safety polling from 30 to 60 seconds; it includes groups
+and excludes search. Missing/denied acknowledgements, old replicas, drops and resets retain
+or restore 30 seconds. The local clock and 60-second unknown-state protection remain.
+Hidden tabs/boards release their board subscription, ignore frames and session-driven board
+refreshes, and pause safety polling; sent requests may finish. Visibility return causes one
+full catch-up; reconnect causes one after a new positive acknowledgement, including active
+search/groups. Busy push can cost more than polling despite halving idle reads. With the
+flag off, a board-only tab opens no Factory ticket socket and adds no board-push reads;
+the owner's separate settings connection remains independent. Tests:
 `web/src/projectHome/FactorySmokeJourneys.test.tsx` and
 `tests/server/routes/test_factory_ticket_updates_ws.py`.
 

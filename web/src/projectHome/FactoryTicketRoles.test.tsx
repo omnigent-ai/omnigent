@@ -72,6 +72,7 @@ afterEach(() => {
 
 async function renderRoleRows(
   responseReason?: "question" | "approval" | "terminal" | "terminal-question",
+  harness: string | null = null,
 ) {
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
   const title = "Helper session with a very long title describing its implementation work";
@@ -111,6 +112,7 @@ async function renderRoleRows(
           ? {
               ...conversation("helper-session", {
                 title,
+                harness,
                 status: terminalWait ? "running" : "idle",
                 blocked_on: terminalWait ? TERMINAL_PROMPT_BLOCKED_ON : null,
               }),
@@ -853,47 +855,58 @@ it("exposes an unbound role's full name and description by tabbing to its row", 
   client.clear();
 });
 
-it("aligns name and status on the first narrow row without an action column", async () => {
-  const { client, unmount } = await renderRoleRows();
-  const list = screen.getByRole("list");
-  expect(list).toHaveClass(
-    "grid",
-    "grid-cols-[minmax(0,1fr)_auto]",
-    "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]",
-  );
-  const rows = within(list).getAllByRole("listitem");
-  expect(rows).toHaveLength(3);
-  const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
-  expect(statuses.map((cell) => cell.textContent)).toEqual(["Idle", "Idle", "No session"]);
-  for (const row of rows) {
-    expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
-    const card = within(row).getByTestId("factory-role-card");
-    expect(card).toHaveClass("grid-cols-subgrid");
-    const name = card.children[0];
-    expect(name).toHaveClass("col-start-1", "row-start-1", "min-w-0");
-    expect(card.children[1]).toHaveClass("row-start-2", "col-span-full", "truncate");
-    expect(card.children).toHaveLength(3);
-    expect(within(row).queryByTestId("factory-role-action")).not.toBeInTheDocument();
-  }
-  for (const status of statuses) {
-    expect(status.className).toBe(statuses[0].className);
-    expect(status).not.toHaveClass("text-brand-accent");
-    expect(status).toHaveClass(
-      "col-start-2",
-      "row-start-1",
-      "shrink-0",
-      "whitespace-nowrap",
-      "justify-end",
-      "text-right",
-      "@xl/roles:col-start-3",
+it.each([null, "codex-native"])(
+  "aligns name and status on the first narrow row without an action column (%s harness)",
+  async (harness) => {
+    const { client, unmount, helper, title } = await renderRoleRows(undefined, harness);
+    expect(helper).toHaveTextContent(title);
+    if (harness) {
+      expect(helper.querySelector('[data-harness-icon="codex"]')).toHaveClass("size-5");
+      expect(helper.querySelector(".lucide-bot")).toBeNull();
+    } else {
+      expect(helper.querySelector("[data-harness-icon]")).toBeNull();
+      expect(helper.querySelector(".lucide-bot")).not.toBeNull();
+    }
+    const list = screen.getByRole("list");
+    expect(list).toHaveClass(
+      "grid",
+      "grid-cols-[minmax(0,1fr)_auto]",
+      "@xl/roles:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]",
     );
-  }
-  expect(within(list).queryByText("Open chat")).not.toBeInTheDocument();
-  expect(within(list).queryByText("Respond")).not.toBeInTheDocument();
-  expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
-  unmount();
-  client.clear();
-});
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
+    expect(statuses.map((cell) => cell.textContent)).toEqual(["Idle", "Idle", "No session"]);
+    for (const row of rows) {
+      expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
+      const card = within(row).getByTestId("factory-role-card");
+      expect(card).toHaveClass("grid-cols-subgrid");
+      const name = card.children[0];
+      expect(name).toHaveClass("col-start-1", "row-start-1", "min-w-0");
+      expect(card.children[1]).toHaveClass("row-start-2", "col-span-full", "truncate");
+      expect(card.children).toHaveLength(3);
+      expect(within(row).queryByTestId("factory-role-action")).not.toBeInTheDocument();
+    }
+    for (const status of statuses) {
+      expect(status.className).toBe(statuses[0].className);
+      expect(status).not.toHaveClass("text-brand-accent");
+      expect(status).toHaveClass(
+        "col-start-2",
+        "row-start-1",
+        "shrink-0",
+        "whitespace-nowrap",
+        "justify-end",
+        "text-right",
+        "@xl/roles:col-start-3",
+      );
+    }
+    expect(within(list).queryByText("Open chat")).not.toBeInTheDocument();
+    expect(within(list).queryByText("Respond")).not.toBeInTheDocument();
+    expect(within(rows[2]).queryByRole("link")).not.toBeInTheDocument();
+    unmount();
+    client.clear();
+  },
+);
 
 it("opens a session by clicking its row", async () => {
   const user = userEvent.setup();

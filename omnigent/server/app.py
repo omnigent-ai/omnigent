@@ -376,6 +376,8 @@ class ServerInfoResponse(BaseModel):
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
+    # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
+    factory_project_settings_changes: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -5565,6 +5567,9 @@ def create_app(
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
                 "factory_project_updates": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
+                "factory_project_settings_changes": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
                 "sandbox_provider": sandbox_provider,

@@ -1314,7 +1314,7 @@ describe("the Factory Team", () => {
         workspace: "/old",
         use_worktree: null,
         base_branch: null,
-        agent_name: "The project's agent",
+        agent_name: status === 200 ? "claude-native-ui" : "custom_agent",
         agent_next_after: "page-one",
         identity_next_after: "role-page-one",
         expected,
@@ -1330,7 +1330,12 @@ describe("the Factory Team", () => {
               online: false,
             },
           ],
-          agent: [{ choice: { from: "project" }, label: "The project's agent" }],
+          agent: [
+            {
+              choice: { from: "project" },
+              label: "claude-native-ui (fork first) (switch second)",
+            },
+          ],
         },
       };
       const recorded = serve({
@@ -1442,6 +1447,21 @@ describe("the Factory Team", () => {
         fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
       }
       expect(await within(dialog).findByText(view.unavailable.host)).toBeInTheDocument();
+      const agentField = within(dialog)
+        .getByText(status === 200 ? "Claude Code" : "custom_agent", { selector: "dd span" })
+        .closest("dd")!;
+      expect(agentField.querySelector("[data-harness-icon='claude']") !== null).toBe(
+        status === 200,
+      );
+      expect(agentField).not.toHaveTextContent("claude-native-ui");
+      fireEvent.pointerDown(await enabledSelect(dialog, "Role agent"), {
+        button: 0,
+        pointerType: "mouse",
+      });
+      const builtinOption = await screen.findByRole("option", { name: "Claude Code" });
+      expect(builtinOption.querySelector("[data-harness-icon='claude']")).not.toBeNull();
+      expect(builtinOption).not.toHaveTextContent("fork");
+      fireEvent.keyDown(builtinOption, { key: "Escape" });
       const select = await within(dialog).findByRole("combobox", { name: "Role placement" });
       expect(
         within(select).getByRole("option", { name: /Project computer.*offline/ }),
@@ -1478,7 +1498,7 @@ describe("the Factory Team", () => {
         await waitFor(() => expect(start).toBeEnabled());
       }
       expect(within(dialog).getByText("/new")).toBeInTheDocument();
-      expect(within(dialog).queryByRole("option", { name: "Later agent" })).toBeNull();
+      expect(await optionsOf(dialog, "Role agent")).not.toContain("Later agent");
       fireEvent.click(within(dialog).getByRole("button", { name: "Load more agents" }));
       if (status === 403) {
         expect(
@@ -1490,21 +1510,21 @@ describe("the Factory Team", () => {
         ).toBeNull();
         return;
       }
-      expect(
-        await within(dialog).findByRole("option", { name: "Later agent" }),
-      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(within(dialog).queryByRole("button", { name: "Load more agents" })).toBeNull(),
+      );
+      expect(await optionsOf(dialog, "Role agent")).toContain("Later agent");
       expect(within(dialog).queryByRole("button", { name: "Load more agents" })).toBeNull();
       fireEvent.click(within(dialog).getByRole("button", { name: "Load more role choices" }));
       expect(
         await within(dialog).findByRole("option", { name: /Same as Engineer/ }),
       ).toBeInTheDocument();
-      expect(
-        within(dialog).getByRole("option", { name: "The Engineer's agent" }),
-      ).toBeInTheDocument();
+      expect(await optionsOf(dialog, "Role agent")).toContain("The Engineer's agent");
       expect(within(dialog).queryByRole("button", { name: "Load more role choices" })).toBeNull();
-      fireEvent.change(within(dialog).getByRole("combobox", { name: "Role agent" }), {
-        target: { value: "1" },
-      });
+      await pickOption(dialog, "Role agent", "Later agent");
+      expect(within(dialog).getByRole("combobox", { name: "Role agent" })).toHaveTextContent(
+        "Later agent",
+      );
       fireEvent.change(within(dialog).getByRole("combobox", { name: "Role placement" }), {
         target: { value: "1" },
       });
@@ -1515,7 +1535,9 @@ describe("the Factory Team", () => {
       const placement = within(dialog).getByRole("region", { name: "Role placement" });
       expect(within(placement).getByText("Source computer")).toBeInTheDocument();
       expect(within(placement).getByText("/source")).toBeInTheDocument();
-      expect(within(placement).getByText("Later agent", { selector: "dd" })).toBeInTheDocument();
+      expect(
+        within(placement).getByText("Later agent", { selector: "dd span" }),
+      ).toBeInTheDocument();
     },
   );
 
@@ -1600,6 +1622,9 @@ describe("the Factory Team", () => {
         fireEvent.change(within(dialog).getByRole("textbox", { name: "Charter" }), {
           target: { value: "New instructions" },
         });
+      } else if (field === "agent") {
+        await within(dialog).findByRole("combobox", { name: "Role agent" });
+        await pickOption(dialog, "Role agent", "Project agent");
       } else {
         fireEvent.change(
           await within(dialog).findByRole("combobox", {
@@ -1620,11 +1645,13 @@ describe("the Factory Team", () => {
         });
       });
       await within(dialog).findByText("/changed-remotely");
-      expect(
-        within(dialog).getByRole("combobox", {
-          name: field === "agent" ? "Role agent" : "Role placement",
-        }),
-      ).toHaveValue("0");
+      if (field === "agent") {
+        expect(within(dialog).getByRole("combobox", { name: "Role agent" })).toHaveTextContent(
+          "Project agent",
+        );
+      } else {
+        expect(within(dialog).getByRole("combobox", { name: "Role placement" })).toHaveValue("0");
+      }
       expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: /Agent & model/ }));
       expect(start).toBeDisabled();
@@ -1634,11 +1661,15 @@ describe("the Factory Team", () => {
       fireEvent.click(start);
       expect(writes(recorded)).toEqual([]);
       fireEvent.click(within(dialog).getByRole("button", { name: /Agent & model/ }));
-      expect(
-        await within(dialog).findByRole("combobox", {
-          name: field === "agent" ? "Role agent" : "Role placement",
-        }),
-      ).toHaveValue("0");
+      if (field === "agent") {
+        expect(
+          await within(dialog).findByRole("combobox", { name: "Role agent" }),
+        ).toHaveTextContent("Project agent");
+      } else {
+        expect(await within(dialog).findByRole("combobox", { name: "Role placement" })).toHaveValue(
+          "0",
+        );
+      }
       expect(start).toBeDisabled();
       fireEvent.click(within(dialog).getByRole("button", { name: "Save placement and agent" }));
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
@@ -2520,7 +2551,7 @@ function OwnershipProbe() {
 
 describe("Factory routing and opt-in", () => {
   /** Opens Config → Agent teams → Routing and returns its single Reviewer section. */
-  async function openReviewerSection(owner = true) {
+  async function openReviewerSection(stageName: string | null = "the review stage") {
     const editor = await openTeam();
     pick(editor, "Routing");
     const sections = within(editor).getAllByRole("group", { name: "Reviewer" });
@@ -2528,9 +2559,9 @@ describe("Factory routing and opt-in", () => {
     expect(within(editor).queryByRole("region", { name: "Reviewer setup" })).toBeNull();
     expect(
       within(sections[0]).getByText(
-        owner
-          ? "A reviewer is an agent that checks a ticket's change before it's approved. Without one, you review changes yourself."
-          : "A reviewer is an agent that checks a ticket's change before it's approved. Without one, the project owner reviews changes.",
+        stageName === null
+          ? "This project has no review stage, so the reviewer doesn't get tickets yet."
+          : `The reviewer gets each ticket when it moves to ${stageName}.`,
       ),
     ).toBeInTheDocument();
     return sections[0];
@@ -2553,8 +2584,8 @@ describe("Factory routing and opt-in", () => {
       const panel = await screen.findByRole("tabpanel", { name: "Team" });
       expect(
         await within(panel).findByRole("region", { name: "Needs attention" }),
-      ).toHaveTextContent("No reviewer: you review changes yourself.");
-      const section = await openReviewerSection();
+      ).toHaveTextContent("No reviewer — Set up a reviewer for tickets in the Open stage");
+      const section = await openReviewerSection("Open");
       expect(
         within(section).getByText("No reviewer: you review changes yourself."),
       ).toBeInTheDocument();
@@ -2582,7 +2613,7 @@ describe("Factory routing and opt-in", () => {
     },
   );
 
-  it.each([null, "open"])(
+  it.each([undefined, null, "open", "missing"])(
     "explains owner review with no approvals (review stage: %s)",
     async (reviewStage) => {
       serve({
@@ -2593,7 +2624,9 @@ describe("Factory routing and opt-in", () => {
         workRules: { format: 2, kinds: [], approvals: [] },
       });
       renderHome();
-      const section = await openReviewerSection();
+      const section = await openReviewerSection(
+        reviewStage === undefined ? "the review stage" : reviewStage === "open" ? "Open" : null,
+      );
       expect(
         within(section).getByText("No reviewer: you review changes yourself."),
       ).toBeInTheDocument();
@@ -2621,7 +2654,7 @@ describe("Factory routing and opt-in", () => {
       reviewStage: "open",
     });
     renderHome();
-    const section = await openReviewerSection(false);
+    const section = await openReviewerSection("Open");
     expect(
       within(section).getByText("No reviewer: the project owner reviews changes."),
     ).toBeInTheDocument();
