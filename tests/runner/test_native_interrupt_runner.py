@@ -1189,7 +1189,8 @@ async def test_timed_out_runner_cancel_fences_executor_delivery(
         response = await asyncio.wait_for(stopping, 2)
         assert response is not None and response.status_code == 503
         later = asyncio.create_task(executor._deliver("later", stop=threading.Event()))
-        await asyncio.sleep(0.1)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(later), timeout=0.1)
         assert not typed
         assert not later.done()
     finally:

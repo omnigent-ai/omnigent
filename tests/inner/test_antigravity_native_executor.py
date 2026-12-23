@@ -3774,7 +3774,8 @@ def test_timed_out_cancel_fences_later_delivery(
             assert await asyncio.to_thread(entered.wait, 5)
             assert not await asyncio.wait_for(stopping, 2)
             later = asyncio.create_task(next_executor._deliver("later", stop=threading.Event()))
-            await asyncio.sleep(0.1)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(later), timeout=0.1)
             assert typed == ["first"]
             assert not later.done()
         finally:

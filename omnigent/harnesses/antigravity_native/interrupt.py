@@ -106,7 +106,7 @@ def _stop_with_lock(
     not_before: datetime | None,
     port: int | None,
     wait_for_running: bool,
-    interrupted_at: str | None,
+    interrupted_at: str,
     should_cancel: Callable[[], bool] | None,
     idle_stop_confirmed: bool,
 ) -> str | None:
@@ -170,6 +170,7 @@ def _stop_with_lock(
                 current = read_bridge_state(bridge_dir)
                 if (
                     observed_input == expected_input_at
+                    and observed_input is not None
                     and observed_input < stop_time
                     and (not_before is None or expected_input_at >= not_before)
                     and _typed_root_cascade(summaries) == expected_cascade_id
