@@ -215,6 +215,7 @@ def _include_active_sessions(
     cached_agent_specs: dict[str, AgentSpec],
     sandbox_placements: dict[str, bool],
     host_store: HostStore | None,
+    loaded_hosts: dict[str, Host],
 ) -> None:
     """Attach readable, live sessions with bounded bulk session and host reads."""
     active_ids = [
@@ -244,7 +245,10 @@ def _include_active_sessions(
     host_ids = {
         session.host_id for session in eligible if session.id in readable and session.host_id
     }
-    hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
+    missing_host_ids = host_ids - loaded_hosts.keys()
+    hosts = dict(loaded_hosts)
+    if host_store is not None and missing_host_ids:
+        hosts.update(host_store.get_hosts(missing_host_ids))
     for row in rows:
         session = sessions.get(row["active_session_id"])
         row["active_session"] = (
@@ -298,6 +302,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         """The project's identities, oldest first, and the one that receives routed events."""
         cached_agent_specs: dict[str, AgentSpec] = {}
         sandbox_placements: dict[str, bool] = {}
+        loaded_hosts: dict[str, Host] = {}
         result = await run(
             request,
             caller,
@@ -307,6 +312,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             limit=limit,
             cached_agent_specs=cached_agent_specs if include_sessions else None,
             sandbox_placements=sandbox_placements if include_sessions else None,
+            loaded_hosts=loaded_hosts if include_sessions else None,
         )
         result["lead_session_controls"] = True
         conversations = factory_for(request, caller.project.user_id).conversation_store
@@ -359,6 +365,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 cached_agent_specs,
                 sandbox_placements,
                 getattr(request.app.state, "host_store", None),
+                loaded_hosts,
             )
         return result
 

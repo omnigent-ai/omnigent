@@ -4,7 +4,9 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { Conversation } from "@/hooks/useConversations";
 import type { ProjectIdentity } from "@/lib/factoryApi";
+import { wireListRow } from "@/test/sessionListWire";
 import { FactoryTeamOverview } from "./FactoryTeamOverview";
 
 afterEach(() => {
@@ -158,11 +160,31 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
       },
     },
   ];
+  const sessionRoles = roles.map((role) => ({
+    ...role,
+    active_session_id: role.active_session_id ? role.id : null,
+    active_session: role.active_session
+      ? { ...role.active_session, id: role.id }
+      : role.active_session,
+  }));
+  const liveRows = new Map<string, Conversation | null>([
+    ["builder", wireListRow("builder", { status: "running" })],
+    ["lead", wireListRow("lead", { pending_elicitations_count: 1 })],
+    ["unknown", wireListRow("unknown", { status: undefined })],
+    ["reviewer", wireListRow("reviewer", { status: "failed" })],
+    ["unreadable", null],
+    ["older", wireListRow("older", { status: undefined })],
+    ["starting", wireListRow("starting", { status: "running" })],
+    ["failed-sandbox", wireListRow("failed-sandbox", { status: "failed" })],
+    ["defaults", wireListRow("defaults")],
+    ["remote", wireListRow("remote")],
+    ["shared-sandbox", wireListRow("shared-sandbox", { status: "running" })],
+  ]);
   function OverviewHarness() {
     const [selected, setSelected] = useState("");
     return (
       <>
-        <FactoryTeamOverview identities={roles} onEditTeam={setSelected} />
+        <FactoryTeamOverview identities={sessionRoles} rows={liveRows} onEditTeam={setSelected} />
         <output aria-label="Selected role">{selected}</output>
       </>
     );
@@ -270,7 +292,11 @@ it.each([true, false])(
     }));
     render(
       <QueryClientProvider client={client}>
-        <FactoryTeamOverview identities={identities} onEditTeam={() => {}} />
+        <FactoryTeamOverview
+          identities={identities}
+          rows={new Map([["session", wireListRow("session")]])}
+          onEditTeam={() => {}}
+        />
       </QueryClientProvider>,
     );
     const remote = screen.getByRole("button", { name: "Remote role" });

@@ -1,7 +1,9 @@
 import { useId, useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import { useHosts, type Host } from "@/hooks/useHosts";
-import { getSessionState, type SessionState } from "@/hooks/useSessionState";
+import type { Conversation } from "@/hooks/useConversations";
+import { rowSessionState, type SessionState } from "@/hooks/useSessionState";
+import { useTicketSessionRow } from "./FactoryTicketRoles";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { sessionLocationLabel } from "@/shell/sessionRowMeta";
 import { teamMembers } from "./useFactorySessionRole";
@@ -18,25 +20,25 @@ export function teamSessionStatusLabel(
   return status === "idle" ? "Idle" : "Unknown";
 }
 
-function rosterStatus(session: NonNullable<ProjectIdentity["active_session"]>) {
-  const waiting = session.state === "waiting for approval";
-  const state = getSessionState(
-    {
-      status: session.state === "running" || waiting ? "running" : "idle",
-      pending_elicitations_count: waiting
-        ? Math.max(1, session.pending_elicitations_count)
-        : session.pending_elicitations_count,
-      blocked_on: session.blocked_on,
-    },
-    session.state === "error" || session.state === "disconnected" ? session.state : null,
-  );
-  return teamSessionStatusLabel(state, session.state);
-}
-
-function roleStatusLabel(identity: ProjectIdentity, hasSession: boolean) {
-  if (identity.retired) return "Retired";
-  if (!hasSession) return "No session";
-  return identity.active_session ? rosterStatus(identity.active_session) : "Unknown";
+/**
+ * A role session's status. A loaded session list's row is used when one holds it, with
+ * no request; otherwise the session's own row, read and kept current as ticket cards
+ * do. Empty until that read settles; "Unknown" when a read fails or finds no session.
+ */
+export function useTeamSessionStatus(
+  sessionId: string | null,
+  listed: Conversation | null | undefined,
+) {
+  const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
+  if (listed === null) return { status: "Unknown", row: undefined };
+  let row = listed;
+  if (row === undefined) {
+    if (denied || (query.isError && query.dataUpdatedAt === 0))
+      return { status: "Unknown", row: undefined };
+    row = query.data ?? undefined;
+    if (!row) return { status: "", row };
+  }
+  return { status: teamSessionStatusLabel(rowSessionState(row), row.status), row };
 }
 
 function sessionValue(value: string | null | undefined, usesDefault: boolean | undefined) {
@@ -50,7 +52,7 @@ function environmentLabel(
   hostsLoaded: boolean,
 ) {
   if (!session) return "Unknown";
-  if (session.sandbox_status) return `Sandbox (${session.sandbox_status})`;
+  if (!session.host_id && session.sandbox_status) return `Sandbox (${session.sandbox_status})`;
   if (session.host_id === undefined) return "Unknown";
   if (session.host_id && !hostsById.has(session.host_id)) {
     if (!hostsLoaded) return sessionLocationLabel(session, hostsById);
@@ -65,9 +67,11 @@ const GRID = "@min-[32rem]/overview:grid-cols-[minmax(0,1.2fr)_repeat(4,minmax(0
 
 export function FactoryTeamOverview({
   identities,
+  rows,
   onEditTeam,
 }: {
   identities: ProjectIdentity[];
+  rows: ReadonlyMap<string, Conversation | null | undefined>;
   onEditTeam: (memberId: string) => void;
 }) {
   const descriptionPrefix = useId();
@@ -94,54 +98,83 @@ export function FactoryTeamOverview({
         ))}
       </div>
       <ul aria-label="Team overview" className="flex flex-col gap-1">
-        {roles.map((identity) => {
-          const session = identity.active_session;
-          const hasSession = !identity.retired && identity.active_session_id !== null;
-          const values = [
-            identity.name,
-            hasSession ? sessionValue(session?.harness, session?.harness_uses_agent_default) : "—",
-            hasSession ? sessionValue(session?.model, session?.model_uses_agent_default) : "—",
-            hasSession ? environmentLabel(session, hostsById, hostsLoaded) : "—",
-            roleStatusLabel(identity, hasSession),
-          ];
-          const descriptionId = `${descriptionPrefix}-${identity.id}`;
-          return (
-            <li key={identity.id}>
-              <button
-                type="button"
-                aria-label={identity.name}
-                aria-describedby={descriptionId}
-                onClick={() => onEditTeam(identity.id)}
-                className={`grid w-full cursor-pointer gap-2 rounded-md border p-3 text-left text-sm hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @min-[32rem]/overview:gap-3 @min-[32rem]/overview:border-transparent ${GRID}`}
-              >
-                <span id={descriptionId} className="sr-only">
-                  {values
-                    .slice(1)
-                    .map((value, index) => `${COLUMNS[index + 1]}: ${value}`)
-                    .join(". ")}
-                </span>
-                {values.map((value, index) => (
-                  <span
-                    key={COLUMNS[index]}
-                    className="flex min-w-0 gap-3 @min-[32rem]/overview:block"
-                  >
-                    <span className="w-24 shrink-0 text-muted-foreground @min-[32rem]/overview:hidden">
-                      {COLUMNS[index]}
-                    </span>
-                    {index === 4 && value === "Failed" ? (
-                      <Badge variant="destructive" className="shrink-0">
-                        {value}
-                      </Badge>
-                    ) : (
-                      <span className="min-w-0 break-words">{value}</span>
-                    )}
-                  </span>
-                ))}
-              </button>
-            </li>
-          );
-        })}
+        {roles.map((identity) => (
+          <FactoryTeamOverviewRow
+            key={identity.id}
+            identity={identity}
+            listed={identity.active_session_id ? rows.get(identity.active_session_id) : undefined}
+            hostsById={hostsById}
+            hostsLoaded={hostsLoaded}
+            descriptionPrefix={descriptionPrefix}
+            onEditTeam={onEditTeam}
+          />
+        ))}
       </ul>
     </div>
+  );
+}
+
+function FactoryTeamOverviewRow({
+  identity,
+  listed,
+  hostsById,
+  hostsLoaded,
+  descriptionPrefix,
+  onEditTeam,
+}: {
+  identity: ProjectIdentity;
+  listed: Conversation | null | undefined;
+  hostsById: ReadonlyMap<string, Host>;
+  hostsLoaded: boolean;
+  descriptionPrefix: string;
+  onEditTeam: (memberId: string) => void;
+}) {
+  const { status, row } = useTeamSessionStatus(
+    identity.retired ? null : identity.active_session_id,
+    listed,
+  );
+  const summary = identity.active_session;
+  const session =
+    summary && row?.host_id !== undefined ? { ...summary, host_id: row.host_id } : summary;
+  const hasSession = !identity.retired && identity.active_session_id !== null;
+  const values = [
+    identity.name,
+    hasSession ? sessionValue(session?.harness, session?.harness_uses_agent_default) : "—",
+    hasSession ? sessionValue(session?.model, session?.model_uses_agent_default) : "—",
+    hasSession ? environmentLabel(session, hostsById, hostsLoaded) : "—",
+    identity.retired ? "Retired" : !hasSession ? "No session" : status || "Unknown",
+  ];
+  const descriptionId = `${descriptionPrefix}-${identity.id}`;
+  return (
+    <li>
+      <button
+        type="button"
+        aria-label={identity.name}
+        aria-describedby={descriptionId}
+        onClick={() => onEditTeam(identity.id)}
+        className={`grid w-full cursor-pointer gap-2 rounded-md border p-3 text-left text-sm hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @min-[32rem]/overview:gap-3 @min-[32rem]/overview:border-transparent ${GRID}`}
+      >
+        <span id={descriptionId} className="sr-only">
+          {values
+            .slice(1)
+            .map((value, index) => `${COLUMNS[index + 1]}: ${value}`)
+            .join(". ")}
+        </span>
+        {values.map((value, index) => (
+          <span key={COLUMNS[index]} className="flex min-w-0 gap-3 @min-[32rem]/overview:block">
+            <span className="w-24 shrink-0 text-muted-foreground @min-[32rem]/overview:hidden">
+              {COLUMNS[index]}
+            </span>
+            {index === 4 && value === "Failed" ? (
+              <Badge variant="destructive" className="shrink-0">
+                {value}
+              </Badge>
+            ) : (
+              <span className="min-w-0 break-words">{value}</span>
+            )}
+          </span>
+        ))}
+      </button>
+    </li>
   );
 }

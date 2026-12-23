@@ -19,7 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
-import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
+import { getSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
@@ -29,8 +29,7 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
-import { useTicketSessionRow } from "./FactoryTicketRoles";
-import { FactoryTeamOverview, teamSessionStatusLabel } from "./FactoryTeamOverview";
+import { FactoryTeamOverview, useTeamSessionStatus } from "./FactoryTeamOverview";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -207,26 +206,6 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
   return useTeamCache(featureOn && !refused.has(projectId) ? roles : undefined, needsResponse);
 }
 
-/**
- * A role session's status. A loaded session list's row is used when one holds it, with
- * no request; otherwise the session's own row, read and kept current as ticket cards
- * do. Empty until that read settles; "Unknown" when a read fails or finds no session.
- */
-function useTeamSessionStatus(
-  sessionId: string | null,
-  listed: Conversation | null | undefined,
-): string {
-  const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
-  if (listed === null) return "Unknown";
-  let row = listed;
-  if (row === undefined) {
-    if (denied || (query.isError && query.dataUpdatedAt === 0)) return "Unknown";
-    row = query.data ?? undefined;
-    if (!row) return "";
-  }
-  return teamSessionStatusLabel(rowSessionState(row), row.status);
-}
-
 export function FactoryTeamPanel({
   projectId,
   reviewerSetupNeeded,
@@ -324,7 +303,7 @@ export function FactoryTeamPanel({
         )}
         {identities.data !== undefined &&
           (view === "overview" ? (
-            <FactoryTeamOverview identities={all} onEditTeam={onEditTeam} />
+            <FactoryTeamOverview identities={all} rows={rows} onEditTeam={onEditTeam} />
           ) : (
             <ul aria-label="Team members" className="flex flex-col gap-1">
               {members.map((identity) => (
@@ -358,7 +337,7 @@ function TeamMemberRow({
   onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
-  const status = useTeamSessionStatus(sessionId, listed);
+  const { status } = useTeamSessionStatus(sessionId, listed);
   const statusId = useId();
   const name = (
     <>

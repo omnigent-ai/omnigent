@@ -522,7 +522,8 @@ async def test_shared_roster_reports_the_owner_session_environment(
         assert response.status_code == 200, response.text
         plain_hosts = [sql for sql in plain_sql if "FROM hosts" in sql]
         rich_hosts = [sql for sql in rich_sql if "FROM hosts" in sql]
-        assert len(rich_hosts) == len(plain_hosts) + 1
+        missing_host_read = sandbox or placement_changed
+        assert len(rich_hosts) == len(plain_hosts) + int(missing_host_read)
         assert any(re.search(r'hosts\.["`]?host_id["`]? IN \(', sql) for sql in rich_hosts)
         peer_row = next(row for row in response.json()["data"] if row["id"] == peer.id)
         assert peer_row["active_session"]["is_sandbox"] is sandbox

@@ -605,6 +605,7 @@ def list_identities(
     launch_request: Request | None = None,
     cached_agent_specs: dict[str, AgentSpec] | None = None,
     sandbox_placements: dict[str, bool] | None = None,
+    loaded_hosts: dict[str, Host] | None = None,
 ) -> dict[str, Any]:
     """One page of the project's identities, oldest first, and its router."""
     project = caller.project
@@ -656,6 +657,8 @@ def list_identities(
                 spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
                 if spec is not None:
                     cached_agent_specs[agent.id] = spec
+    if loaded_hosts is not None:
+        loaded_hosts.update(agents.hosts or {})
     return result
 
 
