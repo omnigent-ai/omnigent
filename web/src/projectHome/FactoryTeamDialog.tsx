@@ -754,13 +754,7 @@ function NewMemberForm({
   }
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
-      <MemberHeader
-        name={name}
-        caption="New team member"
-        editable
-        readOnly={create.isPending}
-        onNameChange={setName}
-      />
+      <MemberHeader name={name} editable readOnly={create.isPending} onNameChange={setName} />
       <TemplateChoices
         name={name}
         instructions={instructions}
@@ -769,13 +763,6 @@ function NewMemberForm({
           setName(template.name);
           setInstructions(template.instructions);
         }}
-      />
-      <InstructionsField
-        label="Instructions"
-        placeholder="e.g. You are the product manager. Own scope, priorities and acceptance criteria; write tickets, don’t write code."
-        value={instructions}
-        onChange={setInstructions}
-        readOnly={create.isPending}
       />
       <AgentAndModel custom={agentId !== null || Object.keys(submittedOverrides).length > 0}>
         <IdentitySessionSettings
@@ -790,6 +777,13 @@ function NewMemberForm({
           className="border-0 p-0"
         />
       </AgentAndModel>
+      <InstructionsField
+        label="Instructions"
+        placeholder="e.g. You are the product manager. Own scope, priorities and acceptance criteria; write tickets, don’t write code."
+        value={instructions}
+        onChange={setInstructions}
+        readOnly={create.isPending}
+      />
       <InlineError error={create.error} />
       <p className="text-sm text-muted-foreground">All team members follow the project mandate.</p>
       <div>
@@ -857,7 +851,7 @@ function MemberHeader({
 }: {
   name: string;
   colorKey?: string;
-  caption: string;
+  caption?: string;
   editable: boolean;
   readOnly?: boolean;
   /** The form the name saves with, when the header sits outside it. */
@@ -896,7 +890,7 @@ function MemberHeader({
         ) : (
           <h3 className="truncate text-base font-medium">{name}</h3>
         )}
-        <span className="text-xs text-muted-foreground">{caption}</span>
+        {caption && <span className="text-xs text-muted-foreground">{caption}</span>}
       </div>
       {children}
     </div>
@@ -980,7 +974,7 @@ function AgentAndModel({
       <CollapsibleContent
         className="px-3 pb-3"
         forceMount={keepMounted || undefined}
-        hidden={keepMounted ? !open : undefined}
+        {...(keepMounted ? { hidden: !open } : {})}
       >
         {children}
       </CollapsibleContent>
@@ -1034,6 +1028,7 @@ function IdentityPane({
   const { mutationKey, busy, canStartWrite } = useIdentityWriteState(projectId, identity.id);
   const canEdit = access.canManage;
   const formId = useId();
+  const [connectOpen, setConnectOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsOpened, setSettingsOpened] = useState(false);
   const [placementUnsaved, setPlacementUnsaved] = useState(false);
@@ -1129,18 +1124,65 @@ function IdentityPane({
           {identity.retired && <Badge variant="outline">Retired</Badge>}
         </div>
       </MemberHeader>
-      {identity.retired && (
-        <p className="text-sm text-muted-foreground">Retired: {identity.retired.reason}</p>
-      )}
-      <IdentitySessionAction
-        projectId={projectId}
-        identity={identity}
-        owner={access.owner}
-        manager={access.canManage}
-        leadSessionControls={leadSessionControls}
-        hasUnsavedChanges={Object.keys(edit).length > 0 || busy || placementUnsaved}
-      />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
+        <AgentAndModel
+          custom={customSettings}
+          open={settingsOpen}
+          keepMounted={settingsOpened}
+          onOpenChange={(open) => {
+            setSettingsOpen(open);
+            if (open) setSettingsOpened(true);
+          }}
+        >
+          {settingsOpened && access.canManage && !access.owner && (
+            <FactoryIdentityPlacement
+              projectId={projectId}
+              identityId={identity.id}
+              onSaved={refresh}
+              onUnsavedChange={setPlacementUnsaved}
+            />
+          )}
+          <IdentitySessionSettings
+            projectId={projectId}
+            overrides={overrides}
+            agentId={fromProjectDefault ? null : agentId}
+            agentChanged={agentId !== identityAgentId(identity)}
+            agentSelectionSupported={agentSelectionSupported}
+            ownerSet={identity.owner_set ? ownerSetKeys : undefined}
+            permission={
+              !access.owner ||
+              (overrides.harness === identity.session_overrides.harness &&
+                overrides.host_id === identity.session_overrides.host_id &&
+                overrides.model === identity.session_overrides.model &&
+                overrides.cost_control === identity.session_overrides.cost_control)
+                ? identity
+                : undefined
+            }
+            onAgentChange={(next) => {
+              setAgentId(next);
+              setSaved(null);
+            }}
+            onChange={(next) => {
+              setOverrides(next);
+              setSaved(null);
+            }}
+            owner={access.owner}
+            canEdit={canEdit && !busy}
+            className="border-0 p-0"
+          />
+        </AgentAndModel>
+        {identity.retired && (
+          <p className="text-sm text-muted-foreground">Retired: {identity.retired.reason}</p>
+        )}
+        <IdentitySessionAction
+          projectId={projectId}
+          identity={identity}
+          owner={access.owner}
+          manager={access.canManage}
+          leadSessionControls={leadSessionControls}
+          onConnectRequested={() => setConnectOpen(true)}
+          hasUnsavedChanges={Object.keys(edit).length > 0 || busy || placementUnsaved}
+        />
         <InstructionsField
           label={identity.is_lead ? "Charter" : "Instructions"}
           helper={
@@ -1165,52 +1207,6 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <AgentAndModel
-          custom={customSettings}
-          open={settingsOpen}
-          keepMounted={settingsOpened}
-          onOpenChange={(open) => {
-            setSettingsOpen(open);
-            if (open) setSettingsOpened(true);
-          }}
-        >
-          {settingsOpened && access.canManage && !access.owner && (
-            <FactoryIdentityPlacement
-              projectId={projectId}
-              identityId={identity.id}
-              onSaved={refresh}
-              onUnsavedChange={setPlacementUnsaved}
-            />
-          )}
-          <IdentitySessionSettings
-            projectId={projectId}
-            overrides={overrides}
-            agentId={fromProjectDefault ? null : agentId}
-            agentChanged={agentId !== identityAgentId(identity)}
-            agentSelectionSupported={agentSelectionSupported}
-            ownerSet={identity.owner_set}
-            permission={
-              !access.owner ||
-              (overrides.harness === identity.session_overrides.harness &&
-                overrides.host_id === identity.session_overrides.host_id &&
-                overrides.model === identity.session_overrides.model &&
-                overrides.cost_control === identity.session_overrides.cost_control)
-                ? identity
-                : undefined
-            }
-            onAgentChange={(next) => {
-              setAgentId(next);
-              setSaved(null);
-            }}
-            onChange={(next) => {
-              setOverrides(next);
-              setSaved(null);
-            }}
-            owner={access.owner}
-            canEdit={canEdit && !busy}
-            className="border-0 p-0"
-          />
-        </AgentAndModel>
         {identity.created_by_session_id && (
           <p className="text-sm text-muted-foreground">
             An agent created this role, so agents can edit it too.
@@ -1248,6 +1244,14 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
+      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Connect a host</DialogTitle>
+          </DialogHeader>
+          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
+        </DialogContent>
+      </Dialog>
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
@@ -1263,6 +1267,7 @@ function IdentitySessionAction({
   manager,
   leadSessionControls,
   hasUnsavedChanges,
+  onConnectRequested,
 }: {
   projectId: string;
   identity: ProjectIdentity;
@@ -1270,9 +1275,9 @@ function IdentitySessionAction({
   manager: boolean;
   leadSessionControls: boolean;
   hasUnsavedChanges: boolean;
+  onConnectRequested: () => void;
 }) {
   const navigate = useNavigate();
-  const [connectOpen, setConnectOpen] = useState(false);
   const { refresh } = useTeamCache(projectId);
   const start = useMutation({
     mutationFn: () => startIdentitySession(projectId, identity.id),
@@ -1317,25 +1322,29 @@ function IdentitySessionAction({
   }
   return (
     <div className="flex flex-col items-start gap-2">
-      <Button
-        size="sm"
-        loading={start.isPending}
-        disabled={hasUnsavedChanges || stop.isPending}
-        onClick={() => start.mutate()}
-      >
-        {live ? "Open session" : "Start session"}
-      </Button>
-      {live && identity.is_lead && leadSessionControls && (
+      <div className="flex flex-wrap items-center gap-2">
         <Button
+          type="button"
           size="sm"
-          variant="outline"
-          loading={stop.isPending}
-          disabled={start.isPending}
-          onClick={() => stop.mutate()}
+          loading={start.isPending}
+          disabled={hasUnsavedChanges || stop.isPending}
+          onClick={() => start.mutate()}
         >
-          Stop session
+          {live ? "Open session" : "Start session"}
         </Button>
-      )}
+        {live && identity.is_lead && leadSessionControls && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            loading={stop.isPending}
+            disabled={start.isPending}
+            onClick={() => stop.mutate()}
+          >
+            Stop session
+          </Button>
+        )}
+      </div>
       {identity.session_started_by && live && (
         <p className="text-sm text-muted-foreground">
           Started by {personName(identity.session_started_by)}
@@ -1352,20 +1361,12 @@ function IdentitySessionAction({
         </p>
       )}
       {needsHost && (
-        <Button variant="link" className="h-auto p-0" onClick={() => setConnectOpen(true)}>
+        <Button type="button" variant="link" className="h-auto p-0" onClick={onConnectRequested}>
           {`Connect a host to start the ${identity.name}`}
         </Button>
       )}
       <InlineError error={needsHost ? null : start.error} />
       <InlineError error={stop.error} />
-      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Connect a host</DialogTitle>
-          </DialogHeader>
-          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
