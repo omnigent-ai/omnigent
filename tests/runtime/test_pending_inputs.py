@@ -1308,19 +1308,38 @@ def test_interrupted_flag_survives_a_held_drain_that_is_restored() -> None:
     assert [entry.pending_id for entry in again.uncertain] == [cancelled]
 
 
-def test_interrupted_entry_still_answers_a_stable_id_retry() -> None:
-    """A client retry of a cancelled send is answered with its queued entry.
-
-    A second forward would run the prompt the person cancelled.
-    """
+@pytest.mark.parametrize("hold", [False, True])
+def test_interrupted_entry_still_answers_a_stable_id_retry(hold: bool) -> None:
+    """Recovery finds interrupted identities; reactivation preserves submission order."""
     stable_id = "cd" * 16
     cancelled = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
     pending_inputs.mark_interrupted("conv_a", [cancelled])
 
     assert pending_inputs.pending_id_for_stable_id("conv_a", stable_id) == cancelled
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+    if hold:
+        drained = pending_inputs.resolve_matching_text("conv_a", "cancelled", hold=True).matched
+        assert drained is not None
+        attempt = pending_inputs.delivery_attributes_for("conv_a", cancelled)[
+            "delivery_attempt_id"
+        ]
+        assert (
+            pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
+            == cancelled
+        )
+        assert (
+            pending_inputs.delivery_attributes_for("conv_a", cancelled)["delivery_attempt_id"]
+            == attempt
+        )
+        assert pending_inputs.pending_ids("conv_a") == [later]
+        pending_inputs.restore("conv_a", drained)
     assert pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id) == (
         cancelled
     )
+    assert pending_inputs.pending_ids("conv_a") == [later, cancelled]
+    match = pending_inputs.resolve_matching_text("conv_a", "later")
+    assert match.matched is not None and match.matched.pending_id == later
+    assert match.skipped == match.uncertain == []
     assert pending_inputs.pending_ids("conv_a") == [cancelled]
 
 

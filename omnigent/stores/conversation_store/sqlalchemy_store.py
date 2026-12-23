@@ -4864,7 +4864,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def settle_pending_inputs(
+        self, conversation_id: str, *, cancel: bool = False, preserve_failed: bool = False
+    ) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
         def write(session: Session) -> list[str]:
@@ -4889,7 +4891,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if cancel:
                 remaining = []
                 for row in rows:
-                    if row.status == encode_item_status("incomplete"):
+                    if row.status == encode_item_status("incomplete") or (
+                        preserve_failed and row.status == encode_item_status("failed")
+                    ):
                         remaining.append(row)
                     else:
                         session.delete(row)

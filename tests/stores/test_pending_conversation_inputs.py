@@ -361,12 +361,17 @@ def test_factory_fingerprint_streams_content_and_preserves_identity(monkeypatch)
     assert expected != delivery_fingerprint(item.model_copy(update={"data": changed}))
 
 
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("cancel,preserve_failed", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
-def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_uri, cancel):
+def test_settlement_reads_only_pending_control_columns(
+    db_uri, conversation_db_uri, cancel, preserve_failed
+):
     store = SqlAlchemyConversationStore(db_uri, conversation_db_uri)
     session = store.create_conversation()
-    submitted, queued = store.append(session.id, [_input(), _input()])
+    submitted, queued, failed = store.append(session.id, [_input(), _input(), _input()])
+    assert store.transition_pending_input(
+        session.id, failed.id, expected="in_progress", status="failed"
+    )
     history = store.append(
         session.id,
         [NewConversationItem(type="message", response_id="turn", data=queued.data)],
@@ -385,9 +390,14 @@ def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_u
         assert [item.status for item in store.list_pending_inputs(session.id)] == [
             "incomplete",
             "failed",
+            "failed",
         ]
     with recorded_statements(engines=[store._conv_engine]) as statements:
-        assert store.settle_pending_inputs(session.id, cancel=cancel) == [submitted.id]
+        assert store.settle_pending_inputs(
+            session.id,
+            cancel=cancel,
+            **({"preserve_failed": True} if preserve_failed else {}),
+        ) == [submitted.id]
     item_reads = [
         sql.replace('"', "").replace("`", "")
         for sql in statements
@@ -402,7 +412,9 @@ def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_u
         "status",
     }
     assert [item.id for item in store.list_pending_inputs(session.id)] == (
-        [submitted.id] if cancel else [submitted.id, queued.id]
+        [submitted.id, *([failed.id] if preserve_failed else [])]
+        if cancel
+        else [submitted.id, queued.id, failed.id]
     )
     assert store.list_items(session.id).data == [history]
     assert store.get_labels(session.id, (STARTUP_LABEL,)) == {

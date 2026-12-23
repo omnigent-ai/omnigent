@@ -2249,14 +2249,20 @@ class ManagedStartupInputs:
                 return
         key = (current_workspace_id(), session_id)
         interrupted = await to_thread_joined(
-            self.conversations.settle_pending_inputs, session_id, cancel=True
+            self.conversations.settle_pending_inputs,
+            session_id,
+            cancel=True,
+            **({"preserve_failed": True} if self._app is not None else {}),
         )
         task = self._deliveries.get(key)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         if interrupted and self._app is not None:
-            await self._close_stopped(session_id, submitted=interrupted)
+            try:
+                await self._close_stopped(session_id, submitted=interrupted)
+            except Exception:
+                _logger.exception("Unable to settle stopped inputs for session %s", session_id)
         else:
             for item_id in interrupted:
                 pending_inputs.mark_interrupted(

@@ -1225,9 +1225,12 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     startup_env: _Env,
     scheduled_run_context,
     caplog,
-    monkeypatch: pytest.MonkeyPatch,
     recover_during_settlement: bool,
 ) -> None:
+    from sqlalchemy import event
+
+    from omnigent.db.query_context import current_query_name
+
     caplog.set_level(logging.INFO)
     env = startup_env
     with scheduled_run_scope(scheduled_run_context):
@@ -1249,16 +1252,17 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     delivery = asyncio.create_task(startup._deliver(env.app, session_id, entry))
     await asyncio.wait_for(entered.wait(), timeout=5)
     settlement_entered, release_settlement = threading.Event(), threading.Event()
-    settle = env.conv_store.settle_pending_inputs
 
-    def held_settlement(session: str, *, cancel: bool = False) -> list[str]:
-        if cancel:
+    def held_settlement(_conn, _cursor, statement, *_args):
+        upper = statement.lstrip().upper()
+        if (current_query_name() or "").endswith(".settle_pending_inputs") and (
+            upper == "BEGIN IMMEDIATE" or ("FROM CONVERSATIONS" in upper and "FOR UPDATE" in upper)
+        ):
             settlement_entered.set()
             assert release_settlement.wait(10)
-        return settle(session, cancel=cancel)
 
     if recover_during_settlement:
-        monkeypatch.setattr(env.conv_store, "settle_pending_inputs", held_settlement)
+        event.listen(env.conv_store._conv_engine, "before_cursor_execute", held_settlement)
     request = asyncio.create_task(
         env.client.post(f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
     )
@@ -1273,7 +1277,11 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
             assert not stopped.is_set()
     finally:
         release_settlement.set()
-        response = await asyncio.wait_for(request, timeout=5)
+        try:
+            response = await asyncio.wait_for(request, timeout=5)
+        finally:
+            if recover_during_settlement:
+                event.remove(env.conv_store._conv_engine, "before_cursor_execute", held_settlement)
     assert response.status_code == 202, response.text
     assert stopped.is_set() and delivery.cancelled()
     assert env.conv_store.list_pending_inputs(session_id) == []
@@ -1300,6 +1308,8 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "settlement_rollback",  # A failed discard keeps its receipt and original deadline.
         "settlement_conflict",  # A resumed queue keeps its original receipt watch.
         "resend_after_stop",  # A new POST with the stopped stable id reaches the runner.
+        "repeated_stop",  # Later Stops preserve failures while discarding unsent inputs.
+        "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
         "repair_flag_off",  # The live flag leaves an older cancelled queue untouched.
@@ -1317,11 +1327,15 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     ],
 )
 async def test_stopped_startup_queue(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, scenario: str
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from types import SimpleNamespace
 
     from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
     from sqlalchemy.orm import Session
 
     from omnigent.db.query_context import current_query_name
@@ -1355,11 +1369,78 @@ async def test_stopped_startup_queue(
             SimpleNamespace(**{**vars(asyncio), "sleep": receipt_sleep}),
         )
     repairing = scenario.startswith("repair_") and scenario != "repair_flag_off"
-    if repairing or scenario.startswith("post_stop_pair_"):
+    if repairing or scenario.startswith("post_stop_pair_") or scenario == "cleanup_failure":
         env.app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario in ("repeated_stop", "cleanup_failure"):
+            await startup._deliver(env.app, session_id, entry)
+            faults: list[bool] = []
+
+            def fail_cleanup(_conn, _cursor, statement, parameters, *_args):
+                if (
+                    not faults
+                    and (current_query_name() or "").endswith(".transition_pending_input")
+                    and statement.lstrip().upper().startswith("UPDATE CONVERSATION_ITEMS")
+                ):
+                    faults.append(True)
+                    raise OperationalError(
+                        statement, parameters, RuntimeError("Cleanup write failed")
+                    )
+
+            if scenario == "cleanup_failure":
+                event.listen(env.conv_store._conv_engine, "before_cursor_execute", fail_cleanup)
+            try:
+                response = await env.client.post(
+                    f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+                )
+            finally:
+                if scenario == "cleanup_failure":
+                    event.remove(
+                        env.conv_store._conv_engine, "before_cursor_execute", fail_cleanup
+                    )
+            assert response.status_code == 202, response.text
+            assert any(turn.get("type") == "interrupt" for turn in forwarded)
+            if scenario == "cleanup_failure":
+                assert faults == [True]
+                assert "Unable to settle stopped inputs" in caplog.text
+                assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                assert env.conv_store.get_labels(session_id, (STARTUP_LABEL,)) == {
+                    STARTUP_LABEL: "cancelled"
+                }
+            followup = await startup.enqueue(
+                session_id,
+                _message_event("After the first Stop"),
+                user_id=None,
+                headers=Headers(),
+                first=False,
+            )
+            if scenario == "repeated_stop":
+                response = await env.client.post(
+                    f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+                )
+                assert response.status_code == 202, response.text
+                assert env.conv_store.get_item(session_id, followup.id) is None
+                await startup.cancel(session_id)
+            assert env.conv_store.get_item(session_id, entry.id).status == "failed"
+            assert (await startup.snapshot(session_id))[1][0]["pending_id"] == (
+                pending_inputs.make_pending_id(session_id, entry.id)
+            )
+            if scenario == "cleanup_failure":
+                assert env.conv_store.get_conversation(session_id).labels[STARTUP_LABEL] == "ready"
+                await startup._deliver(env.app, session_id, followup)
+                assert env.conv_store.get_item(session_id, followup.id).status == "incomplete"
+                assert sum("After the first Stop" in json.dumps(turn) for turn in forwarded) == 1
+            else:
+                assert (await startup.retry(session_id)).changed
+                await startup._deliver(
+                    env.app, session_id, env.conv_store.get_item(session_id, entry.id)
+                )
+                assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                await _forwarder_echo(env.client, session_id, _TEXT, "retried-after-two-stops")
+                assert env.conv_store.list_pending_inputs(session_id) == []
+            return
         if scenario.startswith("settlement_"):
             if scenario == "settlement_rollback":
                 await startup.cancel(session_id)
@@ -1418,8 +1499,8 @@ async def test_stopped_startup_queue(
                 event.listen(Session, timing, hold_commit)
             try:
                 if scenario == "settlement_rollback":
-                    with pytest.raises(RuntimeError, match="Settlement commit failed"):
-                        await startup.cancel(session_id)
+                    await startup.cancel(session_id)
+                    assert "Settlement commit failed" in caplog.text
                 elif scenario == "settlement_conflict":
                     await startup.cancel(session_id)
                 else:
@@ -1953,6 +2034,18 @@ async def test_stopped_startup_queue(
                     )
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 3
                 elif scenario == "resend_after_stop":
+                    intervening = await env.client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            **_INPUT,
+                            "data": {
+                                **_INPUT["data"],
+                                "stable_id": uuid4().hex,
+                                "content": [{"type": "input_text", "text": "Intervening message"}],
+                            },
+                        },
+                    )
+                    assert intervening.status_code == 202, intervening.text
                     resend = {
                         **_INPUT,
                         "data": {**_INPUT["data"], "stable_id": entry.id},
@@ -1962,7 +2055,14 @@ async def test_stopped_startup_queue(
                     )
                     assert response.status_code == 202, response.text
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
-                    [active] = pending_inputs.snapshot_for(session_id)
+                    active = next(
+                        item
+                        for item in pending_inputs.snapshot_for(session_id)
+                        if item["pending_id"] == response.json()["pending_id"]
+                    )
+                    assert {
+                        item["pending_id"] for item in pending_inputs.snapshot_for(session_id)
+                    } == {intervening.json()["pending_id"], active["pending_id"]}
                     assert active["pending_id"] == response.json()["pending_id"]
                     repeated = await env.client.post(
                         f"/v1/sessions/{session_id}/events", json=resend
@@ -1970,6 +2070,18 @@ async def test_stopped_startup_queue(
                     assert repeated.status_code == 202, repeated.text
                     assert repeated.json()["pending_id"] == active["pending_id"]
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                    await _forwarder_echo(
+                        env.client, session_id, "Intervening message", "intervening-echo"
+                    )
+                    assert [
+                        item["pending_id"] for item in pending_inputs.snapshot_for(session_id)
+                    ] == [active["pending_id"]]
+                    assert env.conv_store.get_item(session_id, entry.id).status == "failed"
+                    assert not any(
+                        isinstance(item.data, ErrorData)
+                        and item.data.code == "native_prompt_not_recorded"
+                        for item in env.conv_store.list_items(session_id).data
+                    )
                 await _forwarder_echo(env.client, session_id, _TEXT, "delayed-native-echo")
                 assert env.conv_store.list_pending_inputs(session_id) == []
                 assert await startup.snapshot(session_id) == ([], [])

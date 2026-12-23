@@ -488,7 +488,7 @@ def record(
         # and re-dispatching it would duplicate the turn.
         if stable_id is not None:
             for existing in _pending.get(conversation_id, {}).values():
-                if existing.stable_id == stable_id and not existing.interrupted:
+                if existing.stable_id == stable_id and (not existing.interrupted or existing.held):
                     return existing.pending_id
         pending_id = make_pending_id(conversation_id, stable_id)
         entry = _Entry(
@@ -501,6 +501,8 @@ def record(
             background_titles_enabled=background_titles_enabled,
         )
         entries = _pending.setdefault(conversation_id, {})
+        # A reactivated receipt follows inputs submitted while it was interrupted.
+        entries.pop(pending_id, None)
         entries[pending_id] = entry
         _evict_beyond_cap(entries, conversation_id)
     return pending_id
