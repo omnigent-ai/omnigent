@@ -217,6 +217,7 @@ export function IdentitySessionSettings({
     : configuredByOwner;
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
+  const routingEnabled = info !== "loading" && info.smart_routing_enabled;
   const modelFields = (
     <>
       <TextSetting
@@ -235,7 +236,6 @@ export function IdentitySessionSettings({
   );
   const routingFields = (harness: string | null | undefined) => {
     const canonical = canonicalNativeHarness(harness ?? "");
-    const routingEnabled = info !== "loading" && info.smart_routing_enabled;
     const costControl = text("cost_control") || (owner ? project.data?.cost_control : undefined);
     // Role sessions start at the top level; native spawn hooks need a routed launch.
     const subagentEligible =
@@ -283,8 +283,12 @@ export function IdentitySessionSettings({
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
       {!owner && (
         <p className="text-muted-foreground">
-          Project defaults are hidden. For supported native agents, Subagent routing is shown when
-          Cost control is on for this role. Saved routing settings can always be cleared.
+          Project defaults are hidden.{" "}
+          {routingEnabled &&
+            canonicalNativeHarness(permission?.effective_harness ?? "") !== "genie" && (
+              <>Subagent routing may require Cost control to be on for this role. </>
+            )}
+          Saved routing settings can always be cleared.
         </p>
       )}
       {!owner && ownerLines.length > 0 && (

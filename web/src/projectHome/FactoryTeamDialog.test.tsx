@@ -3378,7 +3378,7 @@ describe("the Team's layout", () => {
       } else {
         expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
         expect(dialog).toHaveTextContent(
-          "Project defaults are hidden. For supported native agents, Subagent routing is shown when Cost control is on for this role. Saved routing settings can always be cleared.",
+          "Project defaults are hidden. Subagent routing may require Cost control to be on for this role. Saved routing settings can always be cleared.",
         );
         await pickOption(dialog, "Cost control", "On");
         expect(
@@ -3413,6 +3413,29 @@ describe("the Team's layout", () => {
   );
 
   it.each([
+    { enabled: false, harness: "claude-native", shown: false },
+    { enabled: true, harness: "genie", shown: false },
+    { enabled: true, harness: "claude-sdk", shown: true },
+  ])(
+    "shows the Manager routing hint only when available: %j",
+    async ({ enabled, harness, shown }) => {
+      serve({
+        owned: false,
+        level: MANAGER,
+        identities: [{ ...DESIGNER, effective_harness: harness }],
+      });
+      renderHome(true, false, true, enabled);
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      expect(dialog).toHaveTextContent("Project defaults are hidden.");
+      expect(dialog).toHaveTextContent("Saved routing settings can always be cleared.");
+      const sentence = "Subagent routing may require Cost control to be on for this role.";
+      if (shown) expect(dialog).toHaveTextContent(sentence);
+      else expect(dialog).not.toHaveTextContent(sentence);
+    },
+  );
+
+  it.each([
     { enabled: true, subagentSaved: true },
     { enabled: false, subagentSaved: true },
     { enabled: true, subagentSaved: false },
@@ -3435,6 +3458,9 @@ describe("the Team's layout", () => {
       renderHome(true, false, true, enabled);
       const dialog = await openTeam();
       pick(dialog, "Designer");
+      const sentence = "Subagent routing may require Cost control to be on for this role.";
+      if (enabled) expect(dialog).toHaveTextContent(sentence);
+      else expect(dialog).not.toHaveTextContent(sentence);
       expect(within(dialog).getByRole("combobox", { name: "Cost control" })).toHaveTextContent(
         subagentSaved ? "On" : "Project default",
       );
