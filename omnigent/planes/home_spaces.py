@@ -7,9 +7,24 @@ from omnigent.factory.project_settings import (
     factory_settings,
     home_space_id_or_none,
 )
+from omnigent.stores.space_store import NotFound, SpaceStore
+
+# Written only by the server when a shared project's Lead creates its Home candidate.
+HOME_SPACE_BUILD_PATH = "factory/home-build.json"
 
 
 def home_space_configuration(project: Project, identity_id: str | None) -> tuple[str | None, bool]:
     """Return the stored Home id and Lead identity match; callers still authorize the role."""
     home_id = home_space_id_or_none(factory_settings(project.config).get(HOME_SPACE_SETTING))
     return home_id, identity_id == LEAD_IDENTITY_UUID
+
+
+def home_space_build_matches(
+    store: SpaceStore, space_id: str, project_id: str, source_session_id: str
+) -> bool:
+    """Match the server-written candidate to its project and creating Lead session."""
+    try:
+        marker = store.space_files(space_id).read_json(HOME_SPACE_BUILD_PATH)
+    except NotFound:
+        return False
+    return marker == {"project_id": project_id, "source_session_id": source_session_id}

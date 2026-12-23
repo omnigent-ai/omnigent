@@ -1,8 +1,8 @@
 """Linking a Space to a project's Home tab from the Lead's own session.
 
 ``home_space_id`` is an owner-only setting, so the person's route stays human-only. The
-Lead's tool may link, or replace with, one of the owner's published Spaces, including on
-shared projects. It never unlinks.
+Lead's tool may link one of the owner's published Spaces. Shared projects accept only the
+current Home or a candidate built by that project's current Lead session. It never unlinks.
 """
 
 from __future__ import annotations
@@ -13,11 +13,8 @@ from sqlalchemy.orm import Session
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller, not_found
-from omnigent.factory.project_settings import (
-    HOME_SPACE_SETTING,
-    factory_settings,
-    home_space_id_or_none,
-)
+from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
+from omnigent.planes.home_spaces import home_space_build_matches, home_space_configuration
 
 if TYPE_CHECKING:
     from omnigent.entities import Project
@@ -47,6 +44,7 @@ def link_home_space(
     :param registration: The owner's account registration, as Spaces record it.
     :raises OmnigentError: ``FORBIDDEN`` unless the person the session acts for is the
         project's owner, and Spaces and the Factory beta are on;
+        shared projects require the current Home or this Lead session's marked candidate;
         ``NOT_FOUND`` for a Space that isn't the owner's, is a template or isn't
         published.
     """
@@ -68,13 +66,6 @@ def link_home_space(
     space_missing = OmnigentError(
         "No published Space of the owner's with that id", code=ErrorCode.NOT_FOUND
     )
-    space = space_store.get(space_id)
-    if space is None or not owned_by(space, owner, registration):
-        raise space_missing
-    if space_share_mode(space_store, space) == "template" or not space_is_published(
-        space_store, space
-    ):
-        raise space_missing
     previous: str | None = None
 
     def authorize(locked: Project, session: Session) -> None:
@@ -84,7 +75,28 @@ def link_home_space(
         del session
         if locked.user_id != owner:
             raise not_found()
-        previous = home_space_id_or_none(factory_settings(locked.config).get(HOME_SPACE_SETTING))
+        previous, _ = home_space_configuration(locked, None)
+        try:
+            shared = factory.project_has_other_editors(locked)
+        except Exception as exc:
+            raise _refused(
+                "The project's sharing couldn't be checked, so its Home space is left"
+            ) from exc
+        if (
+            shared
+            and space_id != previous
+            and not home_space_build_matches(
+                space_store, space_id, locked.id, caller.source_session_id
+            )
+        ):
+            raise _refused("The Home space of a project others can edit is the owner's to choose")
+        space = space_store.get(space_id)
+        if space is None or not owned_by(space, owner, registration):
+            raise space_missing
+        if space_share_mode(space_store, space) == "template" or not space_is_published(
+            space_store, space
+        ):
+            raise space_missing
 
     updated = factory.settings.update(
         project.id,

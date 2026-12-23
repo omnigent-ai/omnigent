@@ -18,13 +18,13 @@ from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
+from omnigent.planes.home_spaces import HOME_SPACE_BUILD_PATH
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.space_tools import execute_space_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.spaces import HOME_SPACE_BUILD_PATH
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -425,6 +425,45 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
     assert _linked(client, project) == space["id"]
 
 
+@pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE])
+@pytest.mark.parametrize(
+    "choice", ["private", "current", "candidate", "other-project", "other-session"]
+)
+async def test_shared_home_link_accepts_only_current_home_or_the_leads_candidate(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    level: int,
+    choice: str,
+) -> None:
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
+    current = _space(store, "Current Home")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=ALICE, changes={"home_space_id": current}
+    )
+    share_project(db_uri, project, "teammate@example.test", level)
+    target = current if choice == "current" else _space(store, "Another published Space")
+    if choice in ("candidate", "other-project", "other-session"):
+        provenance = {"project_id": project, "source_session_id": _session_of(lead)[0]}
+        if choice == "other-project":
+            provenance["project_id"] = uuid.uuid4().hex
+        elif choice == "other-session":
+            provenance["source_session_id"] = uuid.uuid4().hex
+        files = store.space_files(target)
+        files.mkdirs("factory")
+        files.create_json(HOME_SPACE_BUILD_PATH, provenance)
+    failed, result = await _call(client, lead, "home_space_set", space_id=target)
+    if choice in ("current", "candidate"):
+        assert not failed, result
+        assert result["previous_home_space_id"] == current
+        assert _linked(client, project) == target
+    else:
+        assert failed, result
+        assert result == "The Home space of a project others can edit is the owner's to choose"
+        assert _linked(client, project) == current
+
+
 async def test_a_failed_home_provenance_write_discards_the_candidate(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -528,8 +567,8 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert reads(r"FROM conversation_labels") == 6
         # The gateway gate, the caller and the locked write: authorizing reads no more.
         assert reads(r"\bFROM projects\b") == 3
-        # Linking needs no project-share scan. Session grants still enforce privacy.
-        assert reads(r"\bFROM project_shares\b") == 0, statements
+        # One bounded project-share scan gates linking; session grants still enforce privacy.
+        assert reads(r"\bFROM project_shares\b") == 1, statements
         assert reads(r"\bFROM session_permissions\b") == 4, statements
         # One read of the owner's account serves registration and validity.
         assert reads(r"users\.created_at.*users\.deleted_at") == 1

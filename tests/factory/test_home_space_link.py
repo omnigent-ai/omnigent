@@ -8,7 +8,7 @@ import pytest
 import sqlalchemy as sa
 
 from omnigent.db.utils import get_or_create_engine
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.home_space import link_home_space
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
@@ -175,8 +175,12 @@ def test_a_project_others_can_edit_is_refused(
     project = runtime.project(project_id)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, "bob@example.test", LEVEL_EDIT, actor=OWNER)
-    with pytest.raises(OmnigentError, match="others can edit"):
+    with pytest.raises(OmnigentError, match="others can edit") as refused:
         _link(runtime, project_id, OWNER, spaces, published_space(spaces, owner=OWNER), None)
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    assert refused.value.message == (
+        "The Home space of a project others can edit is the owner's to choose"
+    )
     assert _linked(runtime, project_id) is None
 
 

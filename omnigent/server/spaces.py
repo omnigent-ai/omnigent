@@ -802,8 +802,6 @@ HOME_SESSION_LABEL_KEYS = (
 )
 # A session with more grants counts as shared, bounding each router grant check to one page.
 HOME_SESSION_GRANT_LIMIT = 1000
-# Written only by the server when a shared project's Lead creates its Home candidate.
-HOME_SPACE_BUILD_PATH = "factory/home-build.json"
 
 
 def _require_space_source(
@@ -865,7 +863,7 @@ def _require_space_source(
         and not source.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
     ):
         from omnigent.factory.access import agent_caller
-        from omnigent.planes.home_spaces import home_space_configuration
+        from omnigent.planes.home_spaces import home_space_build_matches, home_space_configuration
         from omnigent.server.factory_turn_cap import effective_level_cap, enabled
         from omnigent.spaces.service import space_is_published
 
@@ -886,15 +884,9 @@ def _require_space_source(
                 if app_id is not None:
                     space = space_store.get(app_id)
                     if space is not None and space.owner_id == user_id:
-                        try:
-                            marker = space_store.space_files(app_id).read_json(
-                                HOME_SPACE_BUILD_PATH
-                            )
-                        except NotFound:
-                            marker = None
-                        allowed = marker == provenance and not space_is_published(
-                            space_store, space
-                        )
+                        allowed = home_space_build_matches(
+                            space_store, app_id, project.id, source.id
+                        ) and not space_is_published(space_store, space)
             if request.path_params.get("session_id") not in (None, source.id):
                 allowed = False
             if not allowed:
@@ -2048,6 +2040,8 @@ def create_spaces_router(
         def initialize(space: Space) -> None:
             build = getattr(request.state, "home_space_build", None)
             if build is not None:
+                from omnigent.planes.home_spaces import HOME_SPACE_BUILD_PATH
+
                 files = space_store.space_files(space.id)
                 files.mkdirs("factory")
                 files.create_json(HOME_SPACE_BUILD_PATH, build)
