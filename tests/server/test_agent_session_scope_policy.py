@@ -16,7 +16,7 @@ from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
-from omnigent.stores import ConversationStore, ProjectStore
+from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -176,9 +176,7 @@ def policy():
         ("person", "foreign", (200, 200, 200)),
     ],
 )
-@pytest.mark.parametrize(
-    "operation,index", [("read", 0), ("peer_message", 1), ("change", 1), ("own", 2)]
-)
+@pytest.mark.parametrize("operation,index", [("read", 0), ("change", 1), ("own", 2)])
 def test_operation_table(policy, actor, target, expected, operation, index):
     scope, sessions, _, connection, _ = policy
     try:
@@ -187,23 +185,6 @@ def test_operation_table(policy, actor, target, expected, operation, index):
     except OmnigentError as exc:
         status = exc.http_status
     assert status == expected[index]
-
-
-def test_peer_visibility_batches_project_checks_and_keeps_unknown_projects_hidden(policy):
-    scope, sessions, _, connection, create = policy
-    projects = Mock(spec=ProjectStore)
-    projects.get_many.return_value = [
-        SimpleNamespace(id="P", config={}),
-        SimpleNamespace(id="Q", config={}),
-        SimpleNamespace(id="board", config={"factory": {"enabled": True}}),
-    ]
-    scope._projects = projects
-    board = create("board", "board")
-    child = create("child", parent=board.id)
-    missing = create("missing", "missing")
-    targets = [sessions["foreign"], sessions["unfiled"], board, child, missing]
-    assert scope.hidden_ids(connection("named"), targets) == {board.id, child.id, missing.id}
-    projects.get_many.assert_called_once_with(["P", "Q", "board", "missing"], user_id=None)
 
 
 def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypatch):

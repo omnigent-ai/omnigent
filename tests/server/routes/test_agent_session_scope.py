@@ -347,6 +347,21 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_its_sta
             await asyncio.gather(stream, return_exceptions=True)
 
 
+@pytest.mark.parametrize("factory", [False, True])
+async def test_child_listing_reuses_the_project_checks_from_authorization(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, factory: bool
+) -> None:
+    _set_factory(multi_user_app, factory)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    parent = alice["other_session"]
+    with recorded_statements(db_uri) as statements:
+        listed = await client.get(f"/v1/sessions/{parent}/child_sessions", headers=alice["agent"])
+    assert alice["other_child"] in _listed(listed)
+    project_reads = [statement for statement in statements if "FROM projects" in statement]
+    assert len(project_reads) == int(factory), project_reads
+
+
 async def test_stream_rechecks_an_unfiled_agents_project_after_filing(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:

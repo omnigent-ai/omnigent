@@ -228,12 +228,34 @@ class AgentSessionScope:
             for session_id, own_project in source.sessions
         )
 
+    def _ordinary_projects(
+        self, connection: HTTPConnection, project_ids: set[str], *, fresh: bool = False
+    ) -> set[str]:
+        """Read each project once per request, including absent or non-ordinary projects."""
+        if self._projects is None:
+            return set()
+        cache: dict[str, bool] = (
+            connection.scope.setdefault("agent_scope_ordinary_projects", {})
+            if connection.scope.get("type") == "http" and not fresh
+            else {}
+        )
+        missing = project_ids - cache.keys()
+        if missing:
+            projects = self._projects.get_many(sorted(missing), user_id=self._owner(connection))
+            cache.update(dict.fromkeys(missing, False))
+            cache.update(
+                (project.id, not factory_config_enabled(project.config)) for project in projects
+            )
+        return {project_id for project_id in project_ids if cache[project_id]}
+
     def _ordinary_peers(
         self,
         connection: HTTPConnection,
         source: AgentSource,
         targets: Sequence[Any],
         cache: dict[str, Any],
+        *,
+        fresh: bool = False,
     ) -> set[str]:
         """Allow peer reads and messages only when every filing is known to be ordinary."""
         if not targets or not source.sessions or source.unresolved or self._projects is None:
@@ -252,10 +274,7 @@ class AgentSessionScope:
 
         # Read the whole page together. Missing and other owners' projects stay scoped.
         ids = origins | {project for project in filings.values() if project is not None}
-        projects = self._projects.get_many(sorted(ids), user_id=self._owner(connection))
-        ordinary = {
-            project.id for project in projects if not factory_config_enabled(project.config)
-        }
+        ordinary = self._ordinary_projects(connection, ids, fresh=fresh)
         if not origins <= ordinary:
             return set()
         return {key for key, project in filings.items() if project is None or project in ordinary}
@@ -282,7 +301,7 @@ class AgentSessionScope:
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         peer = operation in {"read", "peer_message"} and target.id in self._ordinary_peers(
-            connection, source, [target], cache
+            connection, source, [target], cache, fresh=fresh_source
         )
         if not peer and self.hidden(target, source, cache):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
