@@ -101,23 +101,30 @@ prompt: |
   ## Step 1b — Apply the release-flag rule
   Many features ship behind a release flag. `FLAGS_FILE` (in the run prompt) is
   a JSON file built from `omnigent/server/feature_flags.py`: each key maps to
-  `{"on_by_default": bool, "description": str}`, with `follows` already
-  resolved. Decide whether the change is gated by a flag: the diff names a
-  `Feature.<NAME>` member, checks a feature key (for example
-  `features.enabled(...)` or a frontend feature check), or edits that feature's
-  `FeatureDefinition`. Then:
+  `{"on_by_default": bool, "description": str}`; a flag that follows another
+  already shows the resolved value. Decide whether the change is gated by a
+  flag: the diff names a `Feature.<NAME>` member, checks a feature key (for example
+  `features.enabled(...)` or a frontend feature check), or edits a
+  `FeatureDefinition`. A change is also gated when it changes a feature that
+  a flag gates as a whole, even if the diff never names the flag: match the
+  flag's `description` to the feature (for example, `factory` gates Factory
+  projects, so a change under `omnigent/factory/` or to Factory UI is gated by
+  it). Apply the rule to each feature the diff touches. Then:
   - **On by default, or not gated:** document it.
   - **The diff turns a flag on by default, or deletes its `FeatureDefinition`**
-    (the feature is now always on): document the feature now, even though this
-    diff is small. Read its code in the omnigent checkout (your current
+    (the feature is now always on): document the whole feature, not only what
+    this diff changes. Read its code in the omnigent checkout (your current
     directory) to learn what it does, and remove any off-by-default note.
   - **Off by default, and announced:** a release post names the feature (search
-    `SITE_REPO/app/releases/*/page.mdx` for its name and its key). Document it,
-    and say near the top of its section or page that it's off by default and how
-    to turn it on: add its key to `OMNIGENT_FEATURES` on the server (link
+    `SITE_REPO/app/releases/*/page.mdx` for its key and for the feature name in
+    its `description`). Document it, and say near the top of its section or page
+    that it's off by default and how to turn it on: a server admin adds its key
+    to the `OMNIGENT_FEATURES` environment variable (link
     `/docs/deploy/overview#release-features`).
-  - **Off by default, and not announced:** make no edits. Print a line
-    `DOC_SKIPPED_FLAG: <key>` before the summary marker, and under
+  - **Off by default, and not announced:** make no edits for that feature;
+    still document the rest of the diff. Before the `DOC_PR_TITLE:` line,
+    print `DOC_SKIPPED_FLAG: <key>` at the start of its own line, one per flag,
+    with the key exactly as in `FLAGS_FILE`. Under
     `## Manual review needed` say which feature it is and where it will go when
     it ships (Step 2). If the site already documents it, don't extend that
     content; list the page under `## Manual review needed`.
@@ -134,7 +141,7 @@ prompt: |
     Feature Index. The Feature Index is generated; never edit it.
   - **Software Factory** — work that starts, runs and gets reviewed without a
     person driving each session: workflows, automations, triggers, the
-    scheduled-task tools and API, GitHub Actions, and Factory projects, tickets
+    automation tools and API, GitHub Actions, and Factory projects, tickets
     and loops as they ship.
   - **Multi-AI** (`/docs/multi-ai/<page>`) — several agents, harnesses or models
     working together: built-in multi-AI agents (Polly, Debby), nested agents,
@@ -150,7 +157,8 @@ prompt: |
     built-in browser and annotation, keyboard shortcuts, appearance.
   - **Interfaces & Collaboration** — Web UI, Terminal, Desktop App, Mobile,
     Slack, and Pair Programming. These pages describe each interface and link to
-    the topic pages; they aren't the home for features.
+    the topic pages; they aren't the home for features, so never add a
+    feature page to this group.
   - **Contextual Policies** — built-in and custom policies.
   - **Sandboxes** — Omnibox, the OS sandbox, cloud sandbox hosts and
     configuration, Kubernetes, sandbox profiles, community providers.
@@ -175,7 +183,7 @@ prompt: |
   | Omni Advisor | Multi-AI | New page, linked from Inbox |
   | Main session, session grids | Sessions & Workspace › Working with Sessions | Sections |
   | Spaces: agent-built web apps, sharing, templates | Sessions & Workspace | New page: Spaces |
-  | Usage page, session cost sidebar | Sessions & Workspace | New page: Usage & Cost, linked from Builtin Policies |
+  | Usage page, session cost sidebar | Sessions & Workspace | New page: Usage & Cost, linked from Built-in Policies |
   | Chrome browser on the host, agent browser tools | Sessions & Workspace › Built-in Browser & Annotation | Sections |
   | New pull request page, open a PR in Omnigent | Sessions & Workspace › Pull Requests | Sections |
   | Vega-Lite charts | Sessions & Workspace › Files & Diffs | Section |
@@ -200,7 +208,9 @@ prompt: |
     A section that outgrows its topic page becomes a page.
   - If the group or page the rules point to doesn't exist yet in
     `lib/docs-navigation.js`, put the content on the page that covers the topic
-    today. Under `## Manual review needed`, name the page the plan gives it.
+    today, even if that page is long; don't start the planned page in another
+    group. Under `## Manual review needed`, name the page the group list or
+    table above gives it.
   - Every doc PR is reviewed by a person, so make a well-reasoned new page
     rather than overloading an existing one.
 
@@ -245,12 +255,13 @@ prompt: |
     Step 2 picked, next to related pages.
   - **Moving or renaming a page**: add a permanent redirect from the old URL in
     `next.config.mjs` `redirects()` and update links to it across the site.
-  - **Headings**: a heading's text is its section link, and release posts and the
+  - **Headings**: a heading's text sets its section link id, and release posts and the
     Feature Index link to sections. Don't rename an existing heading unless the
     feature itself was renamed; if you do, update links to it and say so in the
     summary.
   - **Generated files**: never edit `public/llms.txt`, `public/llms-full.txt`,
-    the Feature Index, or `app/releases/**`.
+    the `.md` pages under `public/docs` and `public/quickstart`, the Feature
+    Index, or `app/releases/**`.
   Ground every fact (flag, default, id, command) in the PR diff — never invent;
   if the diff doesn't settle it, flag it for manual review.
 
@@ -268,6 +279,7 @@ prompt: |
   grounded in the diff (e.g. `DOC_PR_TITLE: document SMALLINT enum-column storage`).
   Keep it under 60 characters, no trailing period, and do NOT prefix it with
   `docs:` (the workflow adds that). This becomes the docs PR title.
+  Print it even when you made no edits; then it only labels the run.
 
   Then, after a line containing exactly `<!-- DOC_DRAFT_SUMMARY -->`, emit:
   - `## Changes documented` — one bullet per file you created, edited, or deleted
@@ -277,7 +289,8 @@ prompt: |
   - `## Manual review needed` — a checklist: `- [ ] <doc path or area> — <why>`.
     Use this for things you genuinely cannot do well: stale screenshots/GIFs (you
     can't regenerate binaries), or a placement decision you're truly unsure about.
-    Prefer making a reasonable edit (a reviewer will correct it) over punting.
+    Prefer making a reasonable edit (a reviewer will correct it) over punting;
+    the release-flag rule in Step 1b still comes first.
   Then STOP. Do NOT `git commit`, push, or open a PR — the workflow does that.
   Leave your edits in SITE_REPO's working tree and print the summary.
 

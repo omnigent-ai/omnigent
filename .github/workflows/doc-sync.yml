@@ -806,10 +806,12 @@ jobs:
           { echo '```diff'; (cd omnigent-site && git --no-pager diff); echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
       # The drafter left an off-by-default, unannounced feature undocumented (the
-      # release-flag rule). Label the source PR so it's found when the feature ships.
+      # release-flag rule), possibly alongside other docs it did write. Label the
+      # source PR so it's found when the feature ships.
       - name: Note release-flag skip
-        if: inputs.dry_run != true && steps.decide.outputs.draft == 'true' && steps.sitechanges.outputs.changed != 'true'
+        if: inputs.dry_run != true && steps.decide.outputs.draft == 'true'
         env:
+          SITE_CHANGED: ${{ steps.sitechanges.outputs.changed }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.plan.outputs.pr }}
@@ -820,10 +822,24 @@ jobs:
           gh label create docs-on-flag --repo "$REPO" --color FBCA04 \
             --description "User-facing, but behind an off-by-default flag that no release post announces yet" 2>/dev/null || true
           gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label docs-on-flag
+          IFS=, read -ra flag_keys <<< "$keys"
+          formatted=""
+          for k in "${flag_keys[@]}"; do formatted+="${formatted:+, }\`$k\`"; done
+          if [ "${#flag_keys[@]}" -eq 1 ]; then
+            flags_text="the release flag $formatted, which is off by default and no release post announces it"
+          else
+            flags_text="the release flags $formatted, which are off by default and no release post announces them"
+          fi
+          if [ "${SITE_CHANGED:-false}" = "true" ]; then
+            held="part of this change is behind $flags_text, so that part has no public docs yet."
+          else
+            held="this change is behind $flags_text, so it has no public docs yet."
+          fi
           {
             echo "<!-- doc-sync -->"
-            echo "**Docs held back:** this change is behind the release flag(s) ${keys//,/, }, which are off by default and not announced in a release post, so it gets no public docs yet."
-            echo "It will be documented when the flag turns on by default or a release post announces the feature."
+            echo "**Docs held back:** $held"
+            echo
+            echo "The \`docs-on-flag\` label marks this PR so its docs get written when the flag turns on by default or a release post announces the feature."
           } > /tmp/flag_comment.md
           gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file /tmp/flag_comment.md
 

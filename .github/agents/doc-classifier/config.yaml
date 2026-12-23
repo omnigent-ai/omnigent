@@ -65,13 +65,13 @@ prompt: |
   decides whether it's documented yet (an off-by-default feature is documented
   only once a release post announces it), so don't choose no-doc-update just
   because a flag is off. The run prompt lists the flags that are off by default.
-  These are always **needs-doc-update**:
-  - a change to `omnigent/server/feature_flags.py` that turns a user-facing
-    feature on by default (`default_enabled=True`), or deletes its
-    `FeatureDefinition` so the feature is always on. Internal flags (storage,
-    polling, delivery mechanics) stay no-doc-update;
-  - a change that removes an off-by-default flag's gate from a user-facing
-    feature.
+  These are **needs-doc-update** when the feature is user-facing:
+  - a change to `omnigent/server/feature_flags.py` that turns the feature on by
+    default (`default_enabled=True`), or deletes its `FeatureDefinition` so the
+    feature is always on;
+  - a change that removes an off-by-default flag's gate from the feature.
+  Turning on or deleting an internal flag (storage, polling, delivery
+  mechanics) stays no-doc-update.
 
   ## How to judge
   Reason from the changed files and the diff. Most PRs are internal and should be
