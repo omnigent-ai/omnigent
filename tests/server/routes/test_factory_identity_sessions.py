@@ -1399,6 +1399,17 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             assert identities.get_identity(project_id, identity_id).active_session_id == session_id
             assert stops == []
             assert runner.outbound_queue.empty()
+            # A saved host with no runner bound is refused the same way.
+            store.clear_runner_id(session_id)
+            stopped = await first.post(
+                f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+            )
+            assert stopped.status_code == 400, stopped.text
+            assert stopped.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
+            assert store.get_item(session_id, queued.id) == queued
+            assert store.list_pending_inputs(session_id) == [queued]
+            assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+            assert stops == []
         return
     if state.startswith("deadline-"):
         # A delayed host reply must still end in adoption or safe disposal without another start.

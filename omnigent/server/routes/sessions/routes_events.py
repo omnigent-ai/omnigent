@@ -2877,7 +2877,8 @@ def register_events_routes(
             )
             if before_stop is not None:
                 await before_stop()
-            if require_confirmed_stop and await _owns_host_runner(conv, conversation_store):
+            if require_confirmed_stop:
+                # Refuse a misrouted role Stop before cancelling inputs, even with no runner bound.
                 await _raise_if_runner_on_another_replica(
                     conv, request.app.state, conversation_store
                 )
