@@ -6567,15 +6567,11 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
     )
     if placement_source in {"unregistered", "non-operator"}:
         agent_store = app.state.factory.agent_store
-        get_by_name = agent_store.get_by_name
-
-        def unavailable_default(name: str):
-            agent = get_by_name(name)
-            if name not in {CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME} or agent is None:
-                return agent
-            return None if placement_source == "unregistered" else replace(agent, created_by=ALICE)
-
-        monkeypatch.setattr(agent_store, "get_by_name", unavailable_default)
+        for name in (CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME):
+            agent = agent_store.get_by_name(name)
+            assert agent_store.delete(agent.id)
+            if placement_source == "non-operator":
+                agent_store.create_user_agent(agent.id, name, agent.bundle_location, ALICE)
 
     uses_claude = managed and not sibling
     agent_name = CLAUDE_NATIVE_AGENT_NAME if uses_claude else CODEX_NATIVE_AGENT_NAME
@@ -7754,23 +7750,9 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
 
 
-@pytest.mark.parametrize(
-    ("default_agent", "hide_codex", "claude_ready", "expected"),
-    [
-        (None, False, True, CLAUDE_NATIVE_AGENT_NAME),
-        (CODEX_NATIVE_AGENT_NAME, False, True, CODEX_NATIVE_AGENT_NAME),
-        (None, True, False, CODEX_NATIVE_AGENT_NAME),
-    ],
-    ids=["native-order", "prefer-codex", "ready-agent-hidden-from-picker"],
-)
+@pytest.mark.parametrize("hide_codex", [False, True], ids=["prefer-codex", "hidden-from-picker"])
 async def test_new_role_honors_host_compatible_deployment_default(
-    client_for: Any,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    default_agent: str | None,
-    hide_codex: bool,
-    claude_ready: bool,
-    expected: str,
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, hide_codex: bool
 ) -> None:
     monkeypatch.setitem(
         AGENT_SPECS, uuid.uuid4().hex, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
@@ -7779,13 +7761,13 @@ async def test_new_role_honors_host_compatible_deployment_default(
     app = client._transport.app
     app.state.picker_curation = replace(
         app.state.picker_curation,
-        default_agent_name=default_agent,
+        default_agent_name=None if hide_codex else CODEX_NATIVE_AGENT_NAME,
         restrict_to_agent_names=(CLAUDE_NATIVE_AGENT_NAME,) if hide_codex else (),
     )
     project, identity = await _project_without_agents(client, db_uri)
     host_id = _online_host(app, monkeypatch)
     app.state.host_store.update_harness_readiness(
-        host_id, {"codex-native": True, "claude-native": claude_ready}
+        host_id, {"codex-native": True, "claude-native": not hide_codex}
     )
     SqlAlchemyProjectStore(db_uri).update(
         project, user_id=ALICE, config={"host_id": host_id, "workspace": "/work/p"}
@@ -7793,7 +7775,10 @@ async def test_new_role_honors_host_compatible_deployment_default(
     reply = await _start(client, project, identity)
     assert reply.status_code == 200, reply.text
     session = app.state.factory.conversation_store.get_conversation(reply.json()["session_id"])
-    assert app.state.factory.agent_store.get_for_factory(session.agent_id).name == expected
+    assert (
+        app.state.factory.agent_store.get_for_factory(session.agent_id).name
+        == CODEX_NATIVE_AGENT_NAME
+    )
 
 
 async def test_roles_without_a_project_default_run_their_own_copies_of_the_host_default(

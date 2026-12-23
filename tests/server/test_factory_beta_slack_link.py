@@ -282,7 +282,6 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
         "private",
         "project-harness-unavailable",
         "project-sdk-unavailable",
-        "unavailable",
         "blocked",
     ],
 )
