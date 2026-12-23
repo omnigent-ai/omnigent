@@ -467,9 +467,7 @@ class AntigravityNativeExecutor(Executor):
                 preserve_session=True,
                 code="antigravity_native_draft_left" if stopped_with_draft else None,
                 title=(
-                    "Stopped before sending — open Terminal to clear or send"
-                    if stopped_with_draft
-                    else None
+                    "Draft unsent — open Terminal to clear or send" if stopped_with_draft else None
                 ),
                 # Nothing reached agy, so the server settles the message now.
                 undelivered=stopped_before_paste,

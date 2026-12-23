@@ -1835,7 +1835,7 @@ def test_interrupt_after_paste_leaves_draft_without_submitting(
         assert events[0].undelivered is False
         assert events[0].preserve_session is True
         assert events[0].code == "antigravity_native_draft_left"
-        assert events[0].title == "Stopped before sending — open Terminal to clear or send"
+        assert events[0].title == "Draft unsent — open Terminal to clear or send"
 
 
 def test_interrupt_after_paste_with_a_menu_leaves_the_draft(
