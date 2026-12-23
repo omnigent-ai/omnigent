@@ -275,9 +275,9 @@ prompt: |
     sections through the `docs` values in `lib/feature-index-seed.json` and
     `app/releases/<x.y.z>/features.json`. When you move or rename a page or a
     heading, update every `docs` value that pointed at the old address. A
-    renamed heading or moved section fails `bun run lint:links` until you do; a
-    moved page still passes through its redirect, so update those too. Change
-    nothing else in those files.
+    renamed heading or moved section fails `bun run lint:links` until you do.
+    A moved page's old address still passes the check through its redirect,
+    but update those `docs` values too. Change nothing else in those files.
   - **Headings**: a heading's text sets its section link id, and release posts and the
     Feature Index link to sections. Don't rename an existing heading unless the
     feature itself was renamed; if you do, map the old heading id to the section's
