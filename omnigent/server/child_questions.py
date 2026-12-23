@@ -881,7 +881,10 @@ async def answer_child_question(
 
             labels, agents_by_id = await asyncio.to_thread(runtime_selection_labels)
             if len(labels) > MAX_SESSION_MCP_SERVICES:
-                if _handoffs.get((child_id, elicitation_id)) is handoff:
+                if (
+                    _handoffs.get((child_id, elicitation_id)) is handoff
+                    and handoff.state == "active"
+                ):
                     handoff.state = "unavailable"
                     await _publish_assignment(child_id, elicitation_id, handoff)
                 return {"error": "delivery_failed"}

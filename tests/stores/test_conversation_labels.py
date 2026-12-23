@@ -688,6 +688,7 @@ def test_label_prefix_read_is_literal_and_bounded(
         {
             **{f"other_{index}": "unused" for index in range(600)},
             **{prefix + suffix: suffix for suffix in ("a", "b", "c", "d")},
+            **{prefix.upper() + str(index): "case alias" for index in range(3)},
             "slot!x\\.a": "wildcard",
         },
     )

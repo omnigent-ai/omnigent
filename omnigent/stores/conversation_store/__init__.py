@@ -2136,9 +2136,9 @@ class ConversationStore(ABC):
     def get_labels_with_prefix(
         self, conversation_id: str, prefix: str, *, limit: int
     ) -> dict[str, str]:
-        """Read at most *limit* ordinary labels with the literal, nonempty prefix.
+        """Read at most *limit* ordinary labels with the case-sensitive, literal prefix.
 
-        Read in key order without loading the conversation or unrelated labels.
+        The prefix must be nonempty. Filter before limiting, in key order.
         Callers that need to detect overflow must request their accepted count plus one.
         """
         raise NotImplementedError

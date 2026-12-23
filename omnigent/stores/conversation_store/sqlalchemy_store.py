@@ -6036,12 +6036,18 @@ class SqlAlchemyConversationStore(ConversationStore):
     def get_labels_with_prefix(
         self, conversation_id: str, prefix: str, *, limit: int
     ) -> dict[str, str]:
-        """Read a capped prefix within the conversation-label primary key."""
+        """Read case-sensitive prefix matches, applying the row limit after filtering."""
         if not prefix or limit < 1:
             raise ValueError("A nonempty label prefix and positive limit are required")
         labels = _CONVERSATION_LABELS.c
+        exact = (
+            _mysql_byte_exact
+            if self._conv_engine.dialect.name == "mysql"
+            else lambda expression: expression
+        )
         statement = _SELECT_LABELS.where(
             labels.key.startswith(prefix, autoescape=True),
+            exact(func.substr(labels.key, 1, len(prefix))) == exact(literal(prefix)),
             ~labels.key.startswith(RECOVERY_LABEL_PREFIX, autoescape=True),
         )
         statement = statement.order_by(labels.key).limit(limit)

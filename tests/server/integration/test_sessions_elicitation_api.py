@@ -370,7 +370,9 @@ async def test_question_wake_checks_live_server_admission(
         (False, True, "small_empty", None, False),
         (False, True, "large_empty", None, False),
         (False, True, "many_unrelated", None, False),
+        (False, True, "selection_at_limit", None, False),
         (False, True, "selection_overflow", None, False),
+        (False, True, "overflow_human_claim", None, False),
         (False, False, "registered", 503, False),
         (False, False, "registered", 200, False),
         (False, False, "registered", 200, True),
@@ -384,7 +386,9 @@ async def test_question_wake_checks_live_server_admission(
         "empty_selection_small_catalogue",
         "empty_selection_large_catalogue",
         "bounded_selection_with_unrelated_labels",
+        "selection_at_limit_delivers",
         "selection_overflow_human_fallback",
+        "selection_overflow_preserves_human_claim",
         "hook_retry_forward_failed",
         "hook_retry_forward_committed",
         "hook_replaced_during_forward",
@@ -415,6 +419,14 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     source = "codex-native" if replace_question else "claude-native"
     answer_key = "database" if replace_question else "Which database should the worker target?"
     empty_selection = catalog in ("small_empty", "large_empty")
+    overflow = catalog in ("selection_overflow", "overflow_human_claim")
+    extra_selections = (
+        MAX_SESSION_MCP_SERVICES
+        if overflow
+        else MAX_SESSION_MCP_SERVICES - 1
+        if catalog == "selection_at_limit"
+        else 0
+    )
     bundle = bundle_files(
         {
             "config.yaml": f"""spec_version: 1
@@ -478,7 +490,8 @@ tools:
                         for index in range(1001 if catalog == "large_empty" else 0)
                     ),
                 ]
-                if catalog in ("registered", "many_unrelated", "selection_overflow")
+                if catalog in ("registered", "many_unrelated", "selection_at_limit")
+                or overflow
                 or empty_selection
                 else []
             ),
@@ -509,9 +522,7 @@ tools:
                 },
                 **{
                     MCP_SELECTION_PREFIX + f"extra_service_{index}": "0"
-                    for index in range(
-                        MAX_SESSION_MCP_SERVICES if catalog == "selection_overflow" else 0
-                    )
+                    for index in range(extra_selections)
                 },
             }
             if not empty_selection
@@ -550,6 +561,51 @@ tools:
                 hook.cancel()
                 await asyncio.gather(hook, return_exceptions=True)
             with recorded_statements(db_uri, own_work_only=True) as statements:
+                if catalog == "overflow_human_claim":
+                    from threading import Event
+
+                    from sqlalchemy import event as sqlalchemy_event
+
+                    from omnigent.server.child_questions import claim_question_resolution
+
+                    entered, resume = Event(), Event()
+
+                    def hold_read(_conn, _cursor, statement, *_args):
+                        if "FROM conversation_labels" in statement and "LIKE" in statement:
+                            entered.set()
+                            assert resume.wait(10), "The test must release its selection read"
+
+                    engine = store._conv_engine
+                    sqlalchemy_event.listen(engine, "before_cursor_execute", hold_read)
+                    answering = asyncio.create_task(family.answer(content={answer_key: "sqlite"}))
+                    try:
+                        assert await asyncio.to_thread(entered.wait, 5)
+                        handoff = _handoffs[(family.child_id, event["elicitation_id"])]
+                        human_verdict = {
+                            "action": "accept",
+                            "content": {answer_key: "postgres"},
+                        }
+                        assert (
+                            claim_question_resolution(
+                                family.child_id, event["elicitation_id"], verdict=human_verdict
+                            )
+                            == handoff.generation
+                        )
+                        resume.set()
+                        result = await asyncio.wait_for(answering, 5)
+                        assert handoff.state == "human"
+                        assert (
+                            claim_question_resolution(
+                                family.child_id, event["elicitation_id"], verdict=human_verdict
+                            )
+                            is False
+                        )
+                    finally:
+                        resume.set()
+                        await asyncio.gather(answering, return_exceptions=True)
+                        sqlalchemy_event.remove(engine, "before_cursor_execute", hold_read)
+                    assert result == {"error": "delivery_failed"}
+                    return
                 if answer_gate is None:
                     result = await family.answer(content={answer_key: "sqlite"})
                 else:
@@ -634,7 +690,7 @@ tools:
                         is None
                     )
                 return
-            if not live_waiter or catalog == "selection_overflow":
+            if not live_waiter or overflow:
                 assert result == {"error": "delivery_failed"}
                 if live_waiter:
                     assert not hook.done()
