@@ -603,8 +603,10 @@ def home_space_section(home_space_id: str | None) -> str:
         "The project's Home tab shows a Space. Build one only while none is linked. On a "
         "project still being set up, wait until the owner agrees to a setup plan that "
         "includes it.\n"
-        "- Look for a Space you made earlier for this project with `sys_space_list` before "
-        "creating one.\n"
+        "- On an unshared project, look for a Space you made earlier for this project with "
+        "`sys_space_list` before creating one. On a shared project, listing is owner-private: "
+        "create a new Home candidate with `sys_space_create`, keep its id, then call "
+        "`sys_space_describe` on that candidate.\n"
         '- Name it "<project name> overview", so you can tell it from another project\'s. '
         "Build a page unique to this project and its mandate, not another view of tickets; "
         "the Board already shows them. For example, build a metric dashboard tracking the "

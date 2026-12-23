@@ -28,6 +28,7 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -36,7 +37,7 @@ from omnigent.stores.space_store import NotFound
 from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
 from tests._helpers.home_space import share_project
 from tests._helpers.space_seed import published_space
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
@@ -512,8 +513,48 @@ async def test_a_failed_home_provenance_write_discards_the_candidate(
     assert _linked(client, project) is None
 
 
+@pytest.mark.parametrize("grant_limit, expected_status", [(1000, 200), (100, 403)])
+async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    grant_limit: int,
+    expected_status: int,
+) -> None:
+    from omnigent.server import spaces as space_routes
+    from omnigent.server.auth import LEVEL_READ
+
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    home = _space(store)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=ALICE, changes={"home_space_id": home}
+    )
+    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
+    source, _ = _session_of(lead)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    # More than two ordinary 100-grant pages, including the source owner's grant.
+    for index in range(201):
+        reader = f"reader{index:03d}@example.test"
+        permissions.ensure_user(reader)
+        permissions.grant(reader, source, LEVEL_READ)
+    monkeypatch.setattr(space_routes, "HOME_SESSION_GRANT_LIMIT", grant_limit)
+    with recorded_statements(db_uri) as statements:
+        response = await client.get(f"/v1/spaces/{home}", headers=lead)
+    assert response.status_code == expected_status, response.text
+    grant_pages = [
+        sql
+        for sql in statements
+        if "FROM session_permissions" in sql and "ORDER BY session_permissions.user_id" in sql
+    ]
+    assert len(grant_pages) == 1, statements
+    assert "LIMIT" in grant_pages[0]
+    assert not [sql for sql in statements if is_write_statement(sql)]
+
+
 @pytest.mark.parametrize(
-    "restriction", ["ordinary", "stale", "capped", "direct-editor", "side-chat"]
+    "restriction",
+    ["ordinary", "stale", "capped", "direct-editor", "side-chat", "parent", "lapsed"],
 )
 async def test_shared_project_home_keeps_session_restrictions(
     client_for: Any,  # noqa: F811
@@ -537,16 +578,29 @@ async def test_shared_project_home_keeps_session_restrictions(
         permissions = SqlAlchemyPermissionStore(db_uri)
         permissions.ensure_user("editor@example.test")
         permissions.grant("editor@example.test", source, LEVEL_EDIT)
-    else:
+    elif restriction == "side-chat":
         factory.conversation_store.set_labels(
             source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex}
+        )
+    elif restriction == "parent":
+        lead = _agent_in(db_uri, project, parent_session_id=source)
+        child, _ = _session_of(lead)
+        factory.conversation_store.set_labels(
+            child, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+        )
+        assert factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, child)
+    else:
+        factory.conversation_store.set_labels(
+            source, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "abandoned"}
         )
     home = _space(store)
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=ALICE, changes={"home_space_id": home}
     )
-    response = await client.get(f"/v1/spaces/{home}", headers=lead)
+    with recorded_statements(db_uri) as statements:
+        response = await client.get(f"/v1/spaces/{home}", headers=lead)
     assert response.status_code == 403, response.text
+    assert not [sql for sql in statements if is_write_statement(sql)]
 
 
 async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_call_is_audited(

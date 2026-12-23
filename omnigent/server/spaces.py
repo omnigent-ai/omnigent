@@ -824,6 +824,7 @@ def _require_space_source(
         return None
     conversations_read = {}
     grants_read = {}
+    editors_read = {}
     try:
         require_private_bound_source(
             request,
@@ -833,6 +834,8 @@ def _require_space_source(
             owner_private=True,
             conversation_cache=conversations_read,
             grant_cache=grants_read,
+            grant_page_limit=HOME_SESSION_GRANT_LIMIT,
+            editor_cache=editors_read,
         )
         return None
     except OmnigentError as exc:
@@ -849,6 +852,8 @@ def _require_space_source(
         conversation_cache=conversations_read,
         grant_cache=grants_read,
     )
+    if any(editors_read.values()):
+        raise refusal
     checked_project_id = None
     build = None
     factory = getattr(request.app.state, "factory", None)
@@ -916,6 +921,8 @@ def _require_space_source(
         conversation_cache=conversations_read,
         grant_cache=grants_read,
         checked_project_id=checked_project_id,
+        grant_page_limit=HOME_SESSION_GRANT_LIMIT,
+        editor_cache=editors_read,
     )
     request.state.home_space_restricted = checked_project_id is not None
     return build

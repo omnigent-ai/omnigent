@@ -467,6 +467,10 @@ def test_the_lead_gets_the_offer_only_with_spaces_on() -> None:
     # What the Lead must do, checked apart from the helper that writes it.
     for rule in (
         "`sys_space_list` before creating one",
+        "On an unshared project",
+        "On a shared project, listing is owner-private",
+        "create a new Home candidate with `sys_space_create`",
+        "`sys_space_describe` on that candidate",
         "`tickets.read`",
         "don't copy ticket data",
         "link it yourself with `omnigent_factory__home_space_set`",

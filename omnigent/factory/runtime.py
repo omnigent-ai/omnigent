@@ -1374,6 +1374,23 @@ class FactoryRuntime:
         )
         return self.live_identity_session(project, router, read_only=True, conversation=known)
 
+    def read_live_identity_session(
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        conversation: Conversation | None = None,
+    ) -> Conversation | None:
+        """Read a live role binding without repairing labels or archiving stalled starts."""
+        if identity.active_session_id is None or self._sessions is None:
+            return None
+        session = conversation or self._sessions.get_conversation(
+            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
+        )
+        if session is None or session.id != identity.active_session_id:
+            return None
+        return session if _live_for(project.id, identity.id, session, now_epoch()) else None
+
     def live_identity_session(
         self,
         project: Project,
@@ -1388,6 +1405,8 @@ class FactoryRuntime:
         A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
         Otherwise, read only those labels; other labels need a separate read.
         """
+        if read_only:
+            return self.read_live_identity_session(project, identity, conversation=conversation)
         if identity.active_session_id is None or self._sessions is None:
             return None
         session = conversation or self._sessions.get_conversation(
@@ -1397,12 +1416,8 @@ class FactoryRuntime:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if _session_ended(project.id, identity.id, session):
-            if (
-                not read_only
-                and pending == "1"
-                and not self._sessions.replace_label_if(
-                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
-                )
+            if pending == "1" and not self._sessions.replace_label_if(
+                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
@@ -1410,8 +1425,6 @@ class FactoryRuntime:
                 )
             return None
         if _start_lapsed(session, now_epoch()):
-            if read_only:
-                return None
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
