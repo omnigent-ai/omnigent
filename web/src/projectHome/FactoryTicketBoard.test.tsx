@@ -77,7 +77,11 @@ import {
 } from "./projectHomeNavigation";
 import { useStartFactoryLead } from "./useFactoryLead";
 import { FactorySessionIdentity } from "./FactorySessionIdentity";
-import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
+import {
+  queueProjectSetup,
+  resetSetupRunsForTesting,
+  SETUP_SEND_WAIT_MS,
+} from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore, type ChatState } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
@@ -5381,13 +5385,22 @@ describe("Set up my project", () => {
         expect(within(panel).queryByText(STARTING)).toBeNull();
         return;
       }
-      // A retry could run the command twice, so the chat only stops waiting for it.
-      expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(31_000);
-      });
+      // A retry could run the command twice, so neither case offers one.
+      if (refused === false) {
+        await waitFor(() =>
+          expect(error).toHaveBeenCalledWith("Couldn’t confirm /setup-project reached the Lead.", {
+            description: "Unavailable",
+          }),
+        );
+      } else {
+        expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(SETUP_SEND_WAIT_MS + 1);
+        });
+        expect(error).not.toHaveBeenCalled();
+      }
       expect(within(panel).queryByText(STARTING)).toBeNull();
-      expect(error).not.toHaveBeenCalled();
+      act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
       expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
       // Nothing holds the chat the sender opened, so the stream budget can reclaim it.
       expect(conversationRegistry.evictLruEvictable()).toBe("lead-1");

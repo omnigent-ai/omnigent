@@ -38,7 +38,7 @@ export function projectNeedsSetup(
 }
 
 /** How long a click waits for the Lead's session and skills, and then for its chat to show it. */
-const SEND_WAIT_MS = 30_000;
+export const SETUP_SEND_WAIT_MS = 30_000;
 
 interface SetupRun {
   /** The Lead session the command is going to, while it hasn't gone yet. */
@@ -217,6 +217,7 @@ export function FactoryLeadGreeting({
           brief={run.brief}
           onSent={() => update(projectId, { sent: true, brief: "" })}
           onFailed={failed}
+          onUnconfirmed={showUnconfirmedError}
         />
       )}
     </section>
@@ -225,6 +226,13 @@ export function FactoryLeadGreeting({
 
 function showSetupError() {
   toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
+}
+
+/** A failed send that may still have run the command offers no retry, only the reason. */
+function showUnconfirmedError(reason: string) {
+  toast.error(`Couldn’t confirm /${SETUP_PROJECT_SKILL} reached the Lead.`, {
+    description: reason,
+  });
 }
 
 /**
@@ -291,7 +299,14 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
     update(projectId, { target: null, sentTo: null, sent: false, brief });
     showSetupError();
   }, [brief, projectId, update]);
-  // A command that may have run offers no retry, so a chat that never shows it just stops waiting.
+  // A command that may have run offers no retry, so its chat just stops waiting, keeping the brief.
+  const unconfirmed = useCallback(
+    (reason: string) => {
+      update(projectId, { sentTo: null });
+      showUnconfirmedError(reason);
+    },
+    [projectId, update],
+  );
   const shown = useConversationEntryValue(sentTo, showsOwnerMessage);
   useEffect(() => {
     if (sentTo === null) return;
@@ -299,11 +314,18 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
       update(projectId, { sentTo: null, brief: "" });
       return;
     }
-    const timer = window.setTimeout(() => update(projectId, { sentTo: null }), SEND_WAIT_MS);
+    const timer = window.setTimeout(() => update(projectId, { sentTo: null }), SETUP_SEND_WAIT_MS);
     return () => window.clearTimeout(timer);
   }, [projectId, sentTo, shown, update]);
   return target === null ? null : (
-    <SetupCommand key={target} sessionId={target} brief={brief} onSent={sent} onFailed={failed} />
+    <SetupCommand
+      key={target}
+      sessionId={target}
+      brief={brief}
+      onSent={sent}
+      onFailed={failed}
+      onUnconfirmed={unconfirmed}
+    />
   );
 }
 
@@ -319,11 +341,13 @@ function SetupCommand({
   brief,
   onSent,
   onFailed,
+  onUnconfirmed,
 }: {
   sessionId: string;
   brief: string;
   onSent: () => void;
   onFailed: () => void;
+  onUnconfirmed: (reason: string) => void;
 }) {
   const { session, error } = useSession(sessionId);
   // A native terminal reads slash commands itself, so it gets the text and no catalog.
@@ -360,7 +384,7 @@ function SetupCommand({
       if (dispatched.current) return;
       dispatched.current = true;
       onFailed();
-    }, SEND_WAIT_MS);
+    }, SETUP_SEND_WAIT_MS);
     return () => window.clearTimeout(timer);
   }, [onFailed]);
   // Unmounted before sending, the run keeps its target, so the next sender sends it instead.
@@ -392,20 +416,21 @@ function SetupCommand({
       const chat = useChatStore.getState();
       const options = { pinnedConversationId: sessionId };
       // Only a send the runner never got can be tried again; any other may have run the command.
-      const outcome = { refused: false };
+      const outcome: { error: { reason: string; refused: boolean } | null } = { error: null };
       const sending = offered
         ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, options)
         : // Not the composer's own message, so its retry state and restored draft stay as they are.
           chat.send(command, agent, undefined, {
             ...options,
             external: true,
-            onError: (_message, refused) => {
-              outcome.refused = refused === true;
+            onError: (reason, refused) => {
+              outcome.error = { reason, refused: refused === true };
             },
           });
       onSent();
       await sending.catch(() => undefined);
-      if (outcome.refused) onFailed();
+      if (outcome.error?.refused) onFailed();
+      else if (outcome.error) onUnconfirmed(outcome.error.reason);
     }
     void dispatch(agentId);
   }, [
@@ -414,6 +439,7 @@ function SetupCommand({
     offered,
     onFailed,
     onSent,
+    onUnconfirmed,
     sessionId,
     skillCommand,
     skillsStatus,
