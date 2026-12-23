@@ -32,6 +32,10 @@ CHROME_BROWSER_STATE_FILE_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_STATE_FILE"
 
 CHROME_BROWSER_DIR_NAME: Final[str] = "chrome-browser"
 STATE_FILE_NAME: Final[str] = "state.json"
+# Beside the state file, present while host-owned Chrome is turned off. A file of its own, as
+# runners rewrite the state file and older ones drop unknown fields. Like the state file it is
+# the profile's, so hosts sharing a data folder share it; see docs/chrome-browser.md.
+TURNED_OFF_FILE_NAME: Final[str] = "turned-off"
 
 # Values of ChromeBrowserSetup.state. Kept as plain strings so an older reader
 # accepts a state a newer host adds.
@@ -151,3 +155,25 @@ def update_state(path: Path, change: Callable[[ChromeBrowserState], None]) -> Ch
         change(state)
         write_state(path, state)
         return state
+
+
+def host_chrome_turned_off(state_file: Path | None) -> bool:
+    """Whether the host turned off the Chrome whose state file is *state_file*.
+
+    A runner checks this before each use of the host-owned Chrome, since the
+    address it was started with stays in its environment after Chrome stops.
+    """
+    return state_file is not None and (state_file.parent / TURNED_OFF_FILE_NAME).exists()
+
+
+def record_host_chrome_turned_off(state_file: Path, turned_off: bool) -> None:
+    """Record that the host turned its Chrome off, or is starting it again.
+
+    :raises OSError: The marker couldn't be written or removed.
+    """
+    marker = state_file.parent / TURNED_OFF_FILE_NAME
+    if turned_off:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)

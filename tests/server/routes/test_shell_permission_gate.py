@@ -528,6 +528,11 @@ async def test_filesystem_marks_reach_scope_for_the_owner_only(
         assert resp.status_code == 400, resp.text
         assert runner_client.gets == []
         return
+    if caller == "viewer@example.com" and "conv_child" in url:
+        # The child does not share its workspace with read-only collaborators.
+        assert resp.status_code == 403, resp.text
+        assert runner_client.gets == []
+        return
     assert resp.status_code == 200, resp.text
     assert len(runner_client.gets) == 1
     assert ("scope=reach" in runner_client.gets[0]) is (marked and scope is None)
@@ -1248,6 +1253,7 @@ async def test_workspace_direct_access_is_owner_only(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "ResolveRepositoryContext",
@@ -1257,7 +1263,7 @@ async def test_workspace_api_follows_the_file_read_gate(
     client: httpx.AsyncClient, session: str, passes: bool, method: str
 ) -> None:
     """A view-only collaborator reads the workspace API only where files are shared."""
-    streaming = method in ("ReadFile", "SearchText", "ReadBaseFile")
+    streaming = method in ("ReadFile", "SearchText", "ReadBaseFile", "ReadComparisonPatch")
     resp = await client.post(
         f"/v1/sessions/{session}/workspace"
         f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
@@ -1286,6 +1292,7 @@ async def test_workspace_api_follows_the_file_read_gate(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
     ],
@@ -1295,7 +1302,7 @@ async def test_workspace_api_gates_a_repository_folder_like_the_workspace(
 ) -> None:
     """Naming a folder inside the workspace needs the same file read gate, and no other."""
     body = b'{"repository": ".worktrees/feature"}'
-    streaming = method == "ReadBaseFile"
+    streaming = method in ("ReadBaseFile", "ReadComparisonPatch")
     resp = await client.post(
         f"/v1/sessions/{session}/workspace"
         f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",

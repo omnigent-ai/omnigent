@@ -29,7 +29,7 @@ export function ConversationBreadcrumb({
   conversationTitle,
   projectName,
   projectIcon,
-  showProjectName = false,
+  projectLinkTo,
   projectTag,
   titleSlot,
   titleLinkTo,
@@ -51,8 +51,8 @@ export function ConversationBreadcrumb({
    * `projectTag` is omitted); the interactive tag carries its own icon.
    */
   projectIcon?: string | null;
-  /** Include the current Factory name for its Lead, including read-only headers. */
-  showProjectName?: boolean;
+  /** Project home for an authorized Factory role session. */
+  projectLinkTo?: string;
   /**
    * Leading folder segment. When set (the desktop title shortcut), it replaces
    * the static folder icon with an interactive "Move to…" trigger and self-gates
@@ -116,23 +116,33 @@ export function ConversationBreadcrumb({
             <div
               className={cn(
                 "hidden md:flex min-w-0 items-center gap-1.5 text-ui",
-                !showProjectName && "shrink-0",
+                !projectLinkTo && "shrink-0",
               )}
             >
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span
-                    className={cn(
-                      "breadcrumb-folder flex min-w-0 items-center gap-1.5 text-muted-foreground hover:opacity-100",
-                      // A full-color emoji reads as washed-out when faded, so only
-                      // dim the monochrome folder fallback.
-                      projectIcon || showProjectName ? "opacity-100" : "opacity-40",
-                    )}
-                    aria-label={`Project: ${projectName}`}
-                  >
-                    <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
-                    {showProjectName && <span className="max-w-48 truncate">{projectName}</span>}
-                  </span>
+                  {projectLinkTo ? (
+                    <Link
+                      to={projectLinkTo}
+                      aria-label={`Project: ${projectName}`}
+                      className="breadcrumb-folder flex min-w-0 items-center gap-1.5 rounded-sm text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      <ProjectRowIcon icon={projectIcon} className="size-4 shrink-0 text-[16px]" />
+                      <span className="max-w-48 truncate">{projectName}</span>
+                    </Link>
+                  ) : (
+                    <span
+                      className={cn(
+                        "breadcrumb-folder flex items-center text-muted-foreground hover:opacity-100",
+                        projectIcon ? "opacity-100" : "opacity-40",
+                      )}
+                      aria-label={`Project: ${projectName}`}
+                    >
+                      <span className="flex size-6 shrink-0 items-center justify-center">
+                        <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                      </span>
+                    </span>
+                  )}
                 </TooltipTrigger>
                 <TooltipContent side="bottom" align="start">
                   <div>

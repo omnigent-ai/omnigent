@@ -48,6 +48,18 @@ def _published_location(workdir: Path) -> str | None:
         return None
 
 
+def _ignore_already_removed(function: object, path: str, error: BaseException) -> None:
+    """
+    ``shutil.rmtree`` error hook that skips entries already removed elsewhere.
+
+    :param function: The function that failed, e.g. ``os.unlink``.
+    :param path: The path it failed on.
+    :param error: The raised exception; anything but a missing entry is re-raised.
+    """
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 class AgentCache:
     """
     Two-tier cache for loaded agents.
@@ -138,6 +150,11 @@ class AgentCache:
             raise ValueError(f"unsafe agent id for cache path: {agent_id!r}")
         return path
 
+    def peek_spec(self, agent_id: str, bundle_location: str) -> AgentSpec | None:
+        """Return only current in-memory metadata, without disk access or repair."""
+        cached = self._specs.get(agent_id)
+        return cached[1] if cached is not None and cached[0] == bundle_location else None
+
     def load_spec(
         self, agent_id: str, bundle_location: str, *, expand_env: bool = False
     ) -> AgentSpec:
@@ -146,9 +163,9 @@ class AgentCache:
         Cache misses use the normal validated load path. Callers that need a
         working directory must use :meth:`load`, including its path checks.
         """
-        cached = self._specs.get(agent_id)
-        if cached is not None and cached[0] == bundle_location:
-            return cached[1]
+        spec = self.peek_spec(agent_id, bundle_location)
+        if spec is not None:
+            return spec
         return self.load(agent_id, bundle_location, expand_env=expand_env).spec
 
     def load(
@@ -346,7 +363,9 @@ class AgentCache:
         workdir = self._cache_path(agent_id)
         self._specs.pop(agent_id, None)
         if workdir.is_dir():
-            shutil.rmtree(workdir)
+            # Evictions run in worker threads, so another eviction of the same
+            # agent can remove entries first; only those are skipped.
+            shutil.rmtree(workdir, onexc=_ignore_already_removed)
 
     def _staging_root(self) -> Path:
         """Return the reserved staging namespace on the cache filesystem."""

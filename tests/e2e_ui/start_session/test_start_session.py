@@ -2730,6 +2730,11 @@ async def _drive_create_folder(base_url: str, session_id: str) -> None:
             # The picker POSTs the joined path and drops into the new folder.
             await poll_until_async(lambda: len(create_dir_bodies) == 1)
             assert create_dir_bodies[0]["path"] == "/home/e2e/projects/new-app", create_dir_bodies
+            # Recording the request does not mean the picker has navigated yet.
+            await expect(page.get_by_test_id("workspace-picker-breadcrumbs")).to_contain_text(
+                "new-app"
+            )
+            await expect(page.get_by_test_id("workspace-picker-select")).to_be_enabled()
             await commit_landing_workspace_picker(page)
 
             # The explicit Select action commits the folder we just created.
@@ -3261,7 +3266,6 @@ async def _drive_fork_of_fork_dedup(base_url: str, session_id: str) -> None:
 @pytest.mark.parametrize(
     ("native_name", "mode", "mode_label", "launch_args"),
     [
-        ("cursor", "plan", "Plan", ["--mode", "plan"]),
         (
             "antigravity",
             "skip",

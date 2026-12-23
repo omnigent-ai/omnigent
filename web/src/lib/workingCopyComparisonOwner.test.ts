@@ -60,6 +60,7 @@ interface PendingList {
   signal: AbortSignal;
   spec: RevisionSpec | null;
   nestedRepositories: NestedRepositoryHandling;
+  workspace: string;
   resolve: (listing: BranchPointListing) => void;
   reject: (error: unknown) => void;
 }
@@ -95,9 +96,9 @@ function harness({
   const owner = new WorkingCopyComparisonOwner({
     repository,
     forgetListings: (sessionId) => forgotten.push(sessionId),
-    fetchListing: (_sessionId, { refresh, signal, spec, nestedRepositories }) =>
+    fetchListing: (_sessionId, { refresh, signal, spec, nestedRepositories, workspace }) =>
       new Promise((resolve, reject) => {
-        lists.push({ refresh, signal, spec, nestedRepositories, resolve, reject });
+        lists.push({ refresh, signal, spec, nestedRepositories, workspace, resolve, reject });
       }),
     watchRoute: (_target, onRoute) => {
       const watch = { onRoute, stop: vi.fn(), ask: vi.fn() };
@@ -761,6 +762,9 @@ describe("a typed base and head", () => {
     expect([test.snapshot().custom, test.snapshot().established]).toEqual([null, null]);
     expect(test.owner.isCurrent(SESSION, 0, "cmp_v1")).toBe(false);
     expect(test.open(test.lists).at(-1)?.spec).toBeNull();
+    // Each listing names its workspace, which keeps apart what's read for the same commits.
+    expect(test.lists.at(0)?.workspace).toBe(JSON.stringify(["host_1", "/repo"]));
+    expect(test.open(test.lists).at(-1)?.workspace).toBe(JSON.stringify(["host_1", "/other"]));
 
     // Back in the first workspace, its typed comparison applies again, listed afresh.
     test.owner.update(SESSION, token, consumer("surface"));
