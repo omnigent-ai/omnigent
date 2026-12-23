@@ -6,13 +6,15 @@ event naming the people it's routed to. Routing follows what the ticket still ow
 - an outside contribution owed ``owner-ok`` waits on the owner;
 - a ``risk`` ticket owed ``risk-ok``, or another requester's feature owed
   ``product-ok``, waits on the owner and the project's Managers;
+- Technical review waits on the owner, including named people for context;
 - anything else is a question, for the people it ``@``-mentions, else the ticket's
   requester, else the owner.
 
 A person who raises an ask is asking someone else, so it's never routed to them and
 their own replies don't answer it. Otherwise the owner, a routed person, or for a
 sign-off ask any Manager, answers it with a comment, or by adding the last sign-off
-it waits on; either removes ``needs-human`` in the same write.
+it waits on; either removes ``needs-human`` in the same write. For Technical review,
+a named non-owner's comment leaves the ask open.
 """
 
 from __future__ import annotations
@@ -162,12 +164,11 @@ def route_ask(
     )
     others = [user for user in members if user != asker]
     named = mentioned_people(text or "", others, roles=roles)
-    # A question that names someone keeps going to them, even while Technical review is owed.
     lone_approval = pending == [APPROVED_LABEL]
     if OWNER_OK_LABEL in pending:
         reason, routed = OWNER_OK_LABEL, [owner]
-    elif lone_approval and not named:
-        reason, routed = APPROVED_LABEL, [owner]
+    elif lone_approval:
+        reason, routed = APPROVED_LABEL, [owner, *named]
     elif pending and not product_question and not lone_approval:
         reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL
         routed = [owner, *sorted(managers)]
@@ -189,6 +190,8 @@ def answers(caller: FactoryCaller, ask: Ask) -> bool:
         return False
     if ask.asker is not None and caller.user_id == ask.asker:
         return False
+    if ask.reason == APPROVED_LABEL:
+        return caller.is_owner
     if caller.is_owner or caller.user_id in ask.responders:
         return True
     sign_off = ask.reason in (RISK_OK_LABEL, PRODUCT_OK_LABEL)

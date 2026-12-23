@@ -691,6 +691,8 @@ def _with_ask(
     caller: FactoryCaller,
     ticket: Ticket,
     raised: TicketEvent | None = None,
+    *,
+    previous_stage_id: str | None = None,
 ) -> dict[str, Any]:
     """*ticket* with its open ask, why, who it's routed to and its question, and when it
     finished (see :func:`completed_at`).
@@ -706,6 +708,7 @@ def _with_ask(
             latest,
             requested_by=ticket.requested_by,
             stage_id=ticket.stage_id,
+            previous_stage_id=previous_stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
@@ -1277,7 +1280,15 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
-    return _with_ask(factory, current, ticket, asked)
+    previous_stage_id = next(
+        (
+            event.payload["previous_stage"]["id"]
+            for event in events
+            if event.kind == "updated" and "previous_stage" in event.payload
+        ),
+        None,
+    )
+    return _with_ask(factory, current, ticket, asked, previous_stage_id=previous_stage_id)
 
 
 def comment_on_ticket(

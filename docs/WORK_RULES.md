@@ -57,10 +57,11 @@ timing and approvers. Saves write only format 3.
 
 For one release, API approval documents and panel rows also return `key` equal
 to `id`, `enabled: true`, and `required: true`. These fields are response aliases
-and are not stored. Approval action requests accept either `id` or the old
-`key`, refusing both together. New approval creation still lets the server assign
-its ID. The approval-limit response also retains `confirmation_key` next to
-`confirmation_id`. These compatibility aliases are deprecated and will be
+and are not stored. Requests accept either `id` or the old `key`, or both when
+they match; only a mismatch is refused. During the compatibility window, approval
+rule requests may also carry `enabled: true` and `required: true`; false values
+are refused. New approval creation still lets the server assign its ID. The
+approval-limit response also retains `confirmation_key` next to `confirmation_id`. These compatibility aliases are deprecated and will be
 removed in 0.30.0.
 
 A format-2 editor write gets a reload conflict instead of replacing the saved
@@ -74,8 +75,9 @@ Settings and `project_get` still return an actionable `work_rules_error` and
 include `owner-ok` unless the ticket already has it. New sign-off asks route to
 the project owner, including legacy asks without a recorded routing event. The
 sign-off panel refuses with a conflict rather than displaying an empty list.
-Agents ask the project owner to approve before completing any ticket while the
-rules are unreadable. Ordinary replies retain their existing ask semantics.
+Unreadable rules send agents' sign-off asks to the project owner. This is ask
+routing, not a block on ticket completion. Ordinary replies retain their existing
+ask semantics; a named non-owner cannot clear a Technical review ask.
 
 Only the owner can repair approval configuration. Invalid writes leave the saved
 rules unchanged; unrelated settings remain editable. Unknown fields and versions

@@ -623,7 +623,12 @@ def test_configured_kind_policy_grid() -> None:
             {field: "product-ok", "name": "Product", "when": [{}]}
         )
         assert approval.id == "product-ok"
-    for identity in ({}, {"id": "product-ok", "key": "risk-ok"}):
+    for identity in (
+        {},
+        {"id": "product-ok", "key": "risk-ok"},
+        {"id": "product-ok", "enabled": False},
+        {"id": "product-ok", "required": False},
+    ):
         with pytest.raises(ValidationError):
             TicketSignOff.model_validate({**identity, "snapshot": "a" * 64})
     assert (
@@ -663,6 +668,22 @@ def test_configured_kind_policy_grid() -> None:
     moving["settings"] = {"work_rules": moving["settings"]}
     assert pending_sign_offs([], **moving) == []
     assert pending_sign_offs([], previous_stage_id="review", **moving) == ["approved"]
+    from omnigent.entities import Project
+    from omnigent.factory.asks import answers, route_ask
+
+    named = route_ask(
+        [{"key": "needs-human"}],
+        **moving,
+        previous_stage_id="review",
+        members={OWNER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+        asker=None,
+        question=f"@{EDITOR} please check the release",
+    )
+    assert named.reason == "approved" and named.responders == (OWNER, EDITOR)
+    project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
+    assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
+    assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+
     assert (
         pending_sign_offs(
             [{"key": "approved", "value": "a" * 40}], previous_stage_id="review", **moving

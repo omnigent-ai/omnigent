@@ -4,12 +4,14 @@ from copy import deepcopy
 
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.factory.signoffs import applies
 from omnigent.factory.work_rules import (
     WorkRules,
     check_work_rules_change,
     project_work_rules,
     software_template,
+    validate_work_rules,
 )
 
 
@@ -77,6 +79,21 @@ def test_saved_approval_conversion(has_review: bool, version: int) -> None:
     )
     assert old == original
     assert check_work_rules_change(settings, rules.document())["format"] == 3
+    compatible = {
+        "id": "product-ok",
+        "key": "product-ok",
+        "name": "Product",
+        "when": [{}],
+        "enabled": True,
+        "required": True,
+    }
+    canonical = validate_work_rules({"format": 3, "kinds": [], "approvals": [compatible]})
+    assert canonical.approvals[0].id == "product-ok"
+    for invalid in ({"enabled": False}, {"required": False}, {"key": "risk-ok"}):
+        with pytest.raises(OmnigentError):
+            validate_work_rules(
+                {"format": 3, "kinds": [], "approvals": [{**compatible, **invalid}]}
+            )
     view = rules.api_document()
     assert all(
         rule["key"] == rule["id"] and rule["enabled"] and rule["required"]
