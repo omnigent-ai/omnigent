@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { guardedTextPieces, isPathologicalText } from "./ChatMarkdown";
+import { guardedTextPieces, isPathologicalText, withReferenceDefinitions } from "./ChatMarkdown";
 
 // The renderer checks the text it is about to render, which has TeX delimiters rewritten to `$$`.
 const isPathological = (text: string) => isPathologicalText(normalizeExplicitMathDelimiters(text));
@@ -56,11 +56,8 @@ describe("guardedTextPieces", () => {
   const pieces = (text: string) => guardedTextPieces(normalizeExplicitMathDelimiters(text));
   const wideLine = "=".repeat(6_000);
 
-  it.each([
-    ["short prose", "Some **bold** prose."],
-    ["a message whose long URL only fills an href", `Alerts:\n\n1. [x](${longUrl})\n\nDone.`],
-  ])("renders %s as one document", (_label, text) => {
-    expect(pieces(text)).toBeNull();
+  it("renders a message whose long URL only fills an href as one document", () => {
+    expect(pieces(`Alerts:\n\n1. [x](${longUrl})\n\nDone.`)).toBeNull();
   });
 
   it("splits a long report into markdown pieces within the size limit", () => {
@@ -99,6 +96,28 @@ describe("guardedTextPieces", () => {
   });
 
   it.each([
+    ["a fence", "```html\n</div>\n```"],
+    ["inline code", "`</div>`"],
+  ])("still splits after an unclosed HTML tag whose closing tag is only in %s", (_label, code) => {
+    const result = pieces(`<div>\n\n${half}\n\n${half}\n\n${code}`)!;
+
+    expect(result.length).toBeGreaterThan(1);
+    expect(result.every((piece) => !piece.plain)).toBe(true);
+  });
+
+  // The cut misjudges these: an unclosed <pre> runs to the end, and a backtick
+  // fence with a backtick in its info string is not a fence.
+  it.each([
+    ["an unclosed <pre>", `<pre>\n\n[x](${longUrl})`],
+    ["an invalid fence opener", `\`\`\`x\`y\n\n\`\`\`\n\n[x](${longUrl})\n\n\`\`\``],
+  ])("renders no markdown piece the guard rejects after %s", (_label, opening) => {
+    const text = `${opening}\n\n${half}\n\n${half}`;
+    const markdown = (pieces(text) ?? [{ text, plain: false }]).filter((piece) => !piece.plain);
+
+    expect(markdown.map((piece) => isPathological(piece.text))).not.toContain(true);
+  });
+
+  it.each([
     ["inline code", "`$$` is a literal delimiter."],
     ["an escaped dollar", "\\$$ is a literal delimiter."],
     ["inline math", "Inline $$x$$ and an unclosed $$y."],
@@ -116,19 +135,80 @@ describe("guardedTextPieces", () => {
   });
 
   it("separates a long link from math it must not be parsed with", () => {
+    expect(pieces(`$$x$$\n\n[x](${longUrl})\n\n${half}\n\n${half}`)).toEqual([
+      { text: "$$x$$\n\n", plain: false },
+      { text: `[x](${longUrl})\n\n`, plain: false },
+      { text: `${half}\n\n`, plain: false },
+      { text: half, plain: false },
+    ]);
+  });
+
+  it("keeps the long runs of a message under the size limit plain once it fails as a whole", () => {
     expect(pieces(`$$x$$\n\n[x](${longUrl})`)).toEqual([
       { text: "$$x$$\n\n", plain: false },
-      { text: `[x](${longUrl})`, plain: false },
+      { text: `[x](${longUrl})`, plain: true },
     ]);
   });
 
   it("checks long runs only as far as one whole message would", () => {
     const longLinks = Array.from({ length: 7 }, () => `[x](${longUrl})`).join("\n\n");
-    expect(pieces(longLinks)!.map((piece) => piece.plain)).toEqual([false, true, true]);
+    expect(pieces(longLinks)!.map((piece) => piece.plain)).toEqual([
+      ...Array<boolean>(5).fill(false),
+      true,
+      true,
+    ]);
   });
 
   it("keeps a message over the display cap as one plain piece", () => {
-    const text = "word ".repeat(50_000);
+    const text = "Some short prose.\n\n".repeat(12_000);
     expect(pieces(text)).toEqual([{ text, plain: true }]);
+  });
+});
+
+describe("withReferenceDefinitions", () => {
+  const definition = "[docs]: https://example.com/docs";
+
+  it("gives every markdown piece the definitions and leaves plain pieces unchanged", () => {
+    expect(
+      withReferenceDefinitions([
+        { text: "See [docs].\n\n", plain: false },
+        { text: "=".repeat(6_000), plain: true },
+        { text: `Done.\n\n${definition}`, plain: false },
+      ]),
+    ).toEqual([
+      `See [docs].\n\n\n\n${definition}`,
+      "=".repeat(6_000),
+      `Done.\n\n${definition}\n\n${definition}`,
+    ]);
+  });
+
+  it("has room in every piece of a long report for its definitions", () => {
+    const report =
+      `### Finding\n\n${"The retry budget is spent before the queue drains. ".repeat(20)}\n\n`.repeat(
+        120,
+      );
+    // Longer than any block, so a piece packed to the limit has no room for them.
+    const definitions = Array.from(
+      { length: 40 },
+      (_, index) => `[ref${index}]: https://example.com/${index}`,
+    ).join("\n");
+    const texts = withReferenceDefinitions(guardedTextPieces(`${report}${definitions}`)!);
+
+    expect(texts.length).toBeGreaterThan(1);
+    expect(texts.every((text) => text.endsWith(`\n\n${definitions}`))).toBe(true);
+  });
+
+  it("ignores a definition in a code fence", () => {
+    const texts = ["See [docs].\n\n", `\`\`\`\n${definition}\n\`\`\``];
+    expect(withReferenceDefinitions(texts.map((text) => ({ text, plain: false })))).toEqual(texts);
+  });
+
+  it("keeps a last piece that ends inside an open fence unchanged", () => {
+    expect(
+      withReferenceDefinitions([
+        { text: `${definition}\n\n`, plain: false },
+        { text: "```text\nstill streaming", plain: false },
+      ]),
+    ).toEqual([`${definition}\n\n\n\n${definition}`, "```text\nstill streaming"]);
   });
 });

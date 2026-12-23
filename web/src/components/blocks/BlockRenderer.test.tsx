@@ -3045,6 +3045,31 @@ describe("BlockRenderer dispatch", () => {
       expect(container.querySelectorAll("table")).toHaveLength(2);
     });
 
+    it("resolves a reference link defined in a later piece once the reply settles", async () => {
+      const parse = vi.spyOn(linkDestinationParser, "parse");
+      try {
+        const queryClient = new QueryClient();
+        const prose = `${"The retry budget is spent before the queue drains. ".repeat(20)}\n\n`;
+        const text = `See [the runbook][runbook].\n\n${prose.repeat(60)}[runbook]: https://example.com/runbook\n`;
+        const view = (final: boolean) => (
+          <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "t1", text, final }]}
+              sessionStatus={final ? "idle" : "running"}
+            />
+          </TestProviders>
+        );
+        const { rerender } = render(view(false));
+        expect(parse).not.toHaveBeenCalled();
+
+        rerender(view(true));
+        const link = await screen.findByRole("link", { name: "the runbook" });
+        expect(link).toHaveAttribute("href", "https://example.com/runbook");
+      } finally {
+        parse.mockRestore();
+      }
+    });
+
     // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
     // `rawQueryUrl` is the same shape with the query's brackets and parens left unencoded.
     const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;
