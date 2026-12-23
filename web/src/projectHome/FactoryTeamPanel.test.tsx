@@ -9,7 +9,7 @@ import { act, cleanup, render, renderHook, screen, waitFor, within } from "@test
 import userEvent from "@testing-library/user-event";
 import { useState, type MouseEventHandler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -22,6 +22,8 @@ import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { useSidebarSharedTeamSessions } from "./useFactorySessionRole";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
+import { initChatStore, useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const LIST_KEY = ["project-sessions", "Payments", "updated_at", false];
@@ -84,15 +86,19 @@ let members: ProjectIdentity[];
 let unwatch: (() => void)[];
 let sessionReads: string[];
 let hostReads: string[];
-let detail: (id: string) => Response;
+let rosterReads: string[];
+let detail: (id: string, init?: RequestInit) => Response | Promise<Response>;
+let sessionStream: (() => Response) | undefined;
 
 beforeEach(async () => {
   vi.stubGlobal("WebSocket", TeamSocket);
   sessionReads = [];
   hostReads = [];
+  rosterReads = [];
+  sessionStream = undefined;
   unwatch = [];
   detail = () => new Response("{}", { status: 503 });
-  vi.stubGlobal("fetch", async (input: string | Request) => {
+  vi.stubGlobal("fetch", async (input: string | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
     if (url.pathname === "/v1/me") return Response.json({ user_id: "viewer@example.test" });
     if (url.pathname === "/v1/info") {
@@ -103,12 +109,14 @@ beforeEach(async () => {
       return Response.json({ hosts: [] });
     }
     if (url.pathname.endsWith("/identities")) {
+      rosterReads.push(url.pathname);
       return new Response(JSON.stringify({ data: members, next_cursor: null }));
     }
+    if (url.pathname.endsWith("/stream") && sessionStream) return sessionStream();
     const session = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
     if (session) {
       sessionReads.push(session[1]);
-      return detail(session[1]);
+      return detail(session[1], init);
     }
     return new Response(JSON.stringify({ object: "list", data: [], has_more: false }));
   });
@@ -122,6 +130,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  conversationRegistry.clear();
   for (const stop of unwatch) stop();
   sessionUpdatesSocket.stop();
   TeamSocket.instances = [];
@@ -918,6 +927,34 @@ it.each([true, false])(
   },
 );
 it("names the live harness in its icon and tooltip without another read", async () => {
+  initChatStore(client);
+  let streamController!: ReadableStreamDefaultController<Uint8Array>;
+  onTestFinished(() => {
+    conversationRegistry.clear();
+    streamController?.close();
+  });
+  sessionStream = () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  const patches: unknown[] = [];
+  let canonicalModel: string | null = "canonical-model";
+  detail = (id, init) => {
+    if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
+    return Response.json({
+      id,
+      status: "idle",
+      harness: "claude-native",
+      model_override: init?.method === "PATCH" ? canonicalModel : null,
+      llm_model: null,
+      items: [],
+    });
+  };
   setMembers([
     {
       ...REVIEWER,
@@ -929,17 +966,21 @@ it("names the live harness in its icon and tooltip without another read", async 
         pending_elicitations_count: 0,
         blocked_on: null,
         harness: "codex",
+        model: null,
+        model_uses_agent_default: true,
       },
     },
   ]);
   setSession({ status: "running", agent_name: "claude-native-ui", harness: "claude-native" });
   renderTeam(true);
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Claude Code. Environment: Unknown. Running",
+    "Harness: Claude Code · Agent default. Environment: Unknown. Running",
   );
   expect(reviewer()).not.toHaveTextContent("claude-native-ui");
   expect(reviewer().querySelector('[data-harness-icon="claude"]')).not.toBeNull();
-  const icon = within(reviewer()).getByRole("img", { name: "Harness: Claude Code" });
+  const icon = within(reviewer()).getByRole("img", {
+    name: "Harness: Claude Code · Agent default",
+  });
   await userEvent.hover(icon);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
   await userEvent.unhover(icon);
@@ -947,10 +988,62 @@ it("names the live harness in its icon and tooltip without another read", async 
     setSession({ status: "running", agent_name: "custom_agent", harness: "future-harness" }),
   );
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Future Harness. Environment: Unknown. Running",
+    "Harness: Future Harness · Agent default. Environment: Unknown. Running",
   );
   expect(reviewer()).not.toHaveTextContent("future-harness");
-  await userEvent.hover(within(reviewer()).getByRole("img", { name: "Harness: Future Harness" }));
+  const liveIcon = within(reviewer()).getByRole("img", {
+    name: "Harness: Future Harness · Agent default",
+  });
+  await userEvent.hover(liveIcon);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Future Harness");
   expect(sessionReads).toEqual([]);
+  await userEvent.unhover(liveIcon);
+  await act(async () => useChatStore.getState().switchTo("reviewer-1"));
+  const mountedRow = reviewer();
+  const rosterRequests = [...rosterReads];
+  const hostRequests = [...hostReads];
+  await act(async () => {
+    await useChatStore.getState().setModel("requested-model");
+  });
+  await waitFor(() =>
+    expect(mountedRow).toHaveAccessibleDescription(
+      "Harness: Future Harness · canonical-model. Environment: Unknown. Running",
+    ),
+  );
+  canonicalModel = null;
+  await act(async () => {
+    await useChatStore.getState().setModel(null);
+  });
+  await waitFor(() =>
+    expect(mountedRow).toHaveAccessibleDescription(
+      "Harness: Future Harness · Agent default. Environment: Unknown. Running",
+    ),
+  );
+  await act(async () => {
+    streamController.enqueue(
+      new TextEncoder().encode(
+        `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "reported-model" })}\n\n`,
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(mountedRow).toHaveAccessibleDescription(
+      "Harness: Future Harness · reported-model. Environment: Unknown. Running",
+    ),
+  );
+  canonicalModel = "later-model";
+  await act(async () => {
+    await useChatStore.getState().setModel("later-model");
+  });
+  expect(mountedRow).toHaveAccessibleDescription(
+    "Harness: Future Harness · reported-model. Environment: Unknown. Running",
+  );
+  expect(reviewer()).toBe(mountedRow);
+  expect(patches).toEqual([
+    { model_override: "requested-model" },
+    { model_override: "default" },
+    { model_override: "later-model" },
+  ]);
+  expect(rosterReads).toEqual(rosterRequests);
+  expect(hostReads).toEqual(hostRequests);
 });
