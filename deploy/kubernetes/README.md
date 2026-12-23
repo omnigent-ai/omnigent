@@ -178,27 +178,29 @@ sessions, and includes RBAC for the
 [kubernetes-sigs/agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)
 CRD when the gateway uses a Kubernetes compute driver.
 
-1. **Edit the server config** — in `overlays/openshell/server-config.yaml`, set
+1. **Build your own OpenShell compatible host image** based off the [Dockerfile](../docker/Dockerfile) target `host-openshell`. 
+   Copy your own sandbox policy `policy.yaml` in to the image at `/etc/openshell/policy.yaml` (see [Kubernetes driver](../openshell/README.md#kubernetes-driver) and [Network egress policy](../openshell/README.md#network-egress-policy)).
+   Install the agents (e.g Codex or Claude) you need into this image.
+
+2. **Edit the server config** — in `overlays/openshell/server-config.yaml`, set
    `sandbox.server_url` to the URL sandboxes dial back to, and
-   `sandbox.openshell.image` to a `host-openshell` image with your sandbox policy
-   baked in (see [Kubernetes driver](../openshell/README.md#kubernetes-driver) and
-   [Network egress policy](../openshell/README.md#network-egress-policy)):
+   `sandbox.openshell.image` to your own openshell compatible sandbox image.
+   If you have defined OpenShell credential providers, add them to the `providers` list:
 
    ```yaml
    sandbox:
      provider: openshell
-     server_url: https://omnigent.example.com
+     server_url: http://omnigent.omnigent.svc.cluster.local
      openshell:
-       image: registry.example.com/omnigent-host-openshell:latest
+       image: <your-own-openshell-compatible-sandbox-image>:latest
+       providers: []
    ```
 
-2. **Edit secrets** — in `overlays/openshell/secret-patch.yaml`, set the
-   database URL, cookie secret, and the LLM API keys your harness needs:
+3. **Edit secrets** — in `overlays/openshell/secret-patch.yaml`, set the database URL and cookie secret. While LLM API keys can be added here, it is safer to add them through [OpenShell credential providers](https://docs.nvidia.com/openshell/security/best-practices):
 
    ```bash
    DATABASE_URL: "postgresql+psycopg://omnigent:<password>@your-db-host:5432/omnigent"
    OMNIGENT_ACCOUNTS_COOKIE_SECRET: "$(openssl rand -hex 32)"
-   ANTHROPIC_API_KEY: "sk-ant-..."
    ```
 
 3. **Gateway config** — create the `openshell-gateway-config` Secret from the
