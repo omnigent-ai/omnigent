@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -917,3 +918,115 @@ async def test_factory_session_legacy_share_is_hidden_but_project_viewer_still_r
         # Stored grants survive, and become effective again when Factory is off.
         _set_opt_in(db_uri, project_id, enabled=False)
         assert await _level(client, session_id) == LEVEL_MANAGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_project_cleanup_routes_each_family_member_to_its_host(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from omnigent.server.routes import _host_launch
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions import common, orchestration
+    from omnigent.stores.host_store import HostStore
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    first, _ = _app(db_uri, tmp_path, LiveFlags())
+    second, _ = _app(db_uri, tmp_path, LiveFlags())
+    stores = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    hosts = HostStore(db_uri)
+    host_a, host_b = "a" * 32, "b" * 32
+    runner_a, runner_b = "c" * 32, "d" * 32
+    hosts.upsert_on_connect(host_a, "first", ALICE)
+    hosts.upsert_on_connect(host_b, "second", ALICE)
+    first.state.host_store = second.state.host_store = hosts
+    tunnel = SimpleNamespace(hello=SimpleNamespace(version="test"))
+    monkeypatch.setattr(
+        first.state.host_registry, "get", lambda host: tunnel if host == host_a else None
+    )
+    monkeypatch.setattr(
+        second.state.host_registry, "get", lambda host: tunnel if host == host_b else None
+    )
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+
+    def loaded(session_id: str):
+        session = stores.get_conversation(session_id)
+        assert session is not None
+        return session
+
+    try:
+        async with _client(first) as a, _client(second) as b:
+            root, project_id = await _seed(db_uri, a, opted_in=True, level=None)
+            sibling = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+            permissions.grant(ALICE if legacy else BOB, sibling.id, LEVEL_OWNER)
+            stores.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
+            stores.set_host_id(root, host_a, workspace="/tmp/demo-a")
+            stores.set_runner_id(root, runner_a)
+            stores.set_host_id(sibling.id, host_b, workspace="/tmp/demo-b")
+            stores.set_runner_id(sibling.id, runner_b)
+            common._session_status_cache[root] = "running"
+            common._session_status_cache[sibling.id] = "running"
+            stop = AsyncMock(return_value=True)
+            with (
+                patch.object(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0),
+                patch.object(orchestration, "_stop_session_via_runner", stop),
+                patch.object(
+                    sessions_facade, "_stop_session_host_runner", AsyncMock(return_value=True)
+                ),
+            ):
+                if legacy:
+                    response = await a.patch(
+                        f"/v1/sessions/{root}",
+                        headers=AS_ALICE,
+                        json={"archived": True, "project_id": "", "labels": {"omni_project": ""}},
+                    )
+                    assert response.status_code == 200, response.text
+                    assert loaded(root).project_id == project_id
+                    assert not loaded(sibling.id).archived
+                    earlier = stores.create_conversation(
+                        conversation_id="0" * 31 + "1", agent_id=AGENT_ID, project_id=project_id
+                    )
+                    stores.update_conversation(earlier.id, archived=True)
+                    refusal = await a.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+                    assert refusal.status_code == 409
+                    assert loaded(earlier.id).project_id == project_id
+                    response = await b.patch(
+                        f"/v1/sessions/{sibling.id}", headers=AS_ALICE, json={"archived": True}
+                    )
+                    assert response.status_code == 200, response.text
+                else:
+                    url = f"/v1/projects/{project_id}/sessions:cleanup"
+                    response = await a.post(url, headers=AS_ALICE)
+                    assert response.status_code == 200 and response.json() == {"remaining": True}
+                    response = await a.post(url, headers=AS_ALICE)
+                    assert response.status_code == 400, response.text
+                    assert response.json()["error"]["slice_key"] == host_b
+                    assert response.json()["error"]["replay_safe"] is True
+                    response = await b.post(
+                        url, headers={**AS_ALICE, "X-Databricks-Omnigent-Slice-Key": host_b}
+                    )
+                    assert response.status_code == 200 and response.json() == {
+                        "remaining": False
+                    }, response.text
+                await asyncio.gather(
+                    *list(orchestration._detached_stop_tasks), return_exceptions=True
+                )
+                response = await a.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+                assert response.status_code == 200, response.text
+                assert all(loaded(sid).archived for sid in (root, sibling.id))
+                assert all(loaded(sid).project_id is None for sid in (root, sibling.id))
+                assert {call.args[0] for call in stop.await_args_list} >= {root, sibling.id}
+    finally:
+        if "root" in locals():
+            common._session_status_cache.pop(root, None)
+        if "sibling" in locals():
+            common._session_status_cache.pop(sibling.id, None)
+        first.state.factory.close()
+        second.state.factory.close()

@@ -2337,6 +2337,7 @@ class ConversationStore(ABC):
         project_id: str | None,
         *,
         expected_project_id: str | None = None,
+        require_archived: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2347,6 +2348,7 @@ class ConversationStore(ABC):
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
         :param expected_project_id: Required source project for every updated member.
+        :param require_archived: Detach only if every member remains archived through commit.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """

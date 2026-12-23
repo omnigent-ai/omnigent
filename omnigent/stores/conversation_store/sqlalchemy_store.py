@@ -3850,6 +3850,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         project_id: str | None,
         *,
         expected_project_id: str | None = None,
+        require_archived: bool = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -3860,12 +3861,53 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
         :param expected_project_id: Required source project for every updated member.
+        :param require_archived: Detach only if every member remains archived through commit.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
 
+        if require_archived and (expected_project_id is None or project_id is not None):
+            raise ValueError(
+                "Archived cleanup requires the source project and an empty destination"
+            )
+
+        def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
+            # Clear until 0.29.0 because older servers still file sessions by this label.
+            labels_session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
+                )
+            )
+
+        def finish_archived_detach(
+            metadata: Session, conversations: Session, ids: list[str]
+        ) -> None:
+            states = list(
+                conversations.scalars(
+                    select(SqlConversation.archived)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(ids),
+                    )
+                    .order_by(SqlConversation.id)
+                    .with_for_update()
+                )
+            )
+            if len(states) != len(ids) or not all(states):
+                raise OmnigentError(
+                    "Project members must still be archived", code=ErrorCode.CONFLICT
+                )
+            clear_legacy_labels(conversations, ids)
+            if metadata is not conversations:
+                # Undo writes the conversation database. Keep its row locks through detachment.
+                metadata.commit()
+
         source = self.get_conversation(conversation_id)
-        if source is None and (project_id is not None or expected_project_id is None):
+        if source is None and (
+            require_archived or project_id is not None or expected_project_id is None
+        ):
             return False
         if source is None or source.family_id is None:
 
@@ -3889,6 +3931,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ):
                         return False
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                if require_archived:
+                    with self._profile_label_session(
+                        session, operation="unfile_archived_session"
+                    ) as conversations:
+                        finish_archived_detach(session, conversations, [conversation_id])
                 return True
 
             operation = "unfile_orphan_project_session" if source is None else "move_session"
@@ -3903,30 +3950,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
             return self._family_member_ids(session, family_id)
 
-        def clear_legacy_labels(labels_session: Session, ids: list[str]) -> None:
-            # Clear until 0.29.0 because older servers still file sessions by this label.
-            labels_session.execute(
-                delete(SqlConversationLabel).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(ids),
-                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
-                )
-            )
-
-        def write(session: Session) -> bool:
-            self._lock_session_family(session, family_id)
-            ids = family_members(session)
-            with self._profile_label_session(session) as labels_session:
-                if ids:
-                    self._require_family_representative(
-                        labels_session, ids, conversation_id, family_id
-                    )
-                    if self._conv_engine is self._engine:
-                        clear_legacy_labels(labels_session, ids)
-                else:
-                    if expected_project_id is not None:
-                        raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-                    ids = [conversation_id]
+        def update_members(session: Session, ids: list[str]) -> bool:
             statement = update(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id.in_(ids),
@@ -3942,8 +3966,30 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
             return count > 0
 
+        def write(session: Session) -> bool:
+            self._lock_session_family(session, family_id)
+            ids = family_members(session)
+            with self._profile_label_session(
+                session, operation="move_session_family"
+            ) as labels_session:
+                if ids:
+                    self._require_family_representative(
+                        labels_session, ids, conversation_id, family_id
+                    )
+                    if self._conv_engine is self._engine and not require_archived:
+                        clear_legacy_labels(labels_session, ids)
+                else:
+                    if expected_project_id is not None:
+                        raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                    ids = [conversation_id]
+                if require_archived:
+                    changed = update_members(session, ids)
+                    finish_archived_detach(session, labels_session, ids)
+                    return changed
+            return update_members(session, ids)
+
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
-        if changed and self._conv_engine is not self._engine:
+        if changed and self._conv_engine is not self._engine and not require_archived:
 
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)

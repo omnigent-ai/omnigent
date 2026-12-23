@@ -12,6 +12,8 @@
 
 import { authenticatedFetch } from "./identity";
 import { ApiError } from "./apiError";
+import { routingRefusal } from "./managerRouting";
+import { SLICE_KEY_HEADER } from "./routingKey";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -216,6 +218,8 @@ export async function cleanupProjectSessions(
   id: string,
   budget: ProjectSessionCleanupBudget = { requests: 0 },
 ): Promise<boolean> {
+  let sliceKey: string | undefined;
+  const routesTried = new Set<string>();
   while (budget.requests < CLEANUP_REQUESTS_PER_CLICK) {
     if (budget.requests > 0) {
       // oxlint-disable-next-line no-await-in-loop
@@ -230,10 +234,23 @@ export async function cleanupProjectSessions(
       `/v1/projects/${encodeURIComponent(id)}/sessions:cleanup`,
       {
         method: "POST",
+        headers: sliceKey === undefined ? undefined : { [SLICE_KEY_HEADER]: sliceKey },
+        retryRouting: false,
         retryRateLimited: true,
       },
     );
     if (!res.ok) {
+      // A host can move between batches. Replay only a refusal issued before any writes.
+      // oxlint-disable-next-line no-await-in-loop
+      const refusal = await routingRefusal(res, true);
+      if (refusal !== null) {
+        const nextKey = refusal.slice_key ?? "";
+        if (nextKey === sliceKey || routesTried.has(nextKey))
+          throw new Error("The session host changed. Retry deleting the project to continue.");
+        routesTried.add(nextKey);
+        sliceKey = nextKey;
+        continue;
+      }
       // oxlint-disable-next-line no-await-in-loop
       const error = await apiErrorFromResponse(res);
       if (
@@ -250,6 +267,7 @@ export async function cleanupProjectSessions(
     if (typeof progress.remaining !== "boolean")
       throw new Error("Invalid session cleanup response.");
     if (!progress.remaining) return true;
+    routesTried.clear();
   }
   throw new Error("Session cleanup is incomplete. Retry deleting the project to continue.");
 }

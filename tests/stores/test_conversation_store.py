@@ -12747,8 +12747,14 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
 
 
 @pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
-def test_cleanup_requires_expected_project_for_all_members(request, store_name, monkeypatch):
-    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+def test_cleanup_requires_expected_project_for_all_members(request, store_name):
+    from sqlalchemy import delete
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
     from omnigent.errors import OmnigentError
 
     store = request.getfixturevalue(store_name)
@@ -12763,11 +12769,6 @@ def test_cleanup_requires_expected_project_for_all_members(request, store_name, 
     store.add_new_sibling(source.id, sibling.id, user_id="alice")
     store.set_labels(source.id, {RETIRED_PROJECT_LABEL_KEY: "Old"})
     store.set_labels(sibling.id, {RETIRED_PROJECT_LABEL_KEY: "Old"})
-    # Missing history must not make cleanup detach one member of a family.
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "get_conversation", lambda _: None)
-        with pytest.raises(OmnigentError, match="family changed"):
-            store.set_conversation_project(source.id, None, expected_project_id=expected)
     # Simulate a member moving after cleanup selected the family.
     with Session(store._engine) as session:
         meta = session.get(SqlConversationMetadata, (current_workspace_id(), sibling.id))
@@ -12787,6 +12788,125 @@ def test_cleanup_requires_expected_project_for_all_members(request, store_name, 
         session.commit()
     assert store.set_conversation_project(source.id, None, expected_project_id=expected)
     assert all(member.project_id is None for member in store.get_session_family(source.id))
+
+    # Missing history leaves family metadata behind in the project.
+    assert store.set_conversation_project(source.id, expected)
+    with store._conv_engine.begin() as connection:
+        connection.execute(delete(SqlConversation).where(SqlConversation.id == sibling.id))
+    assert store.get_conversation(sibling.id) is None
+    with pytest.raises(OmnigentError, match="family changed"):
+        store.set_conversation_project(sibling.id, None, expected_project_id=expected)
+    assert set(store.list_project_conversation_ids_page(expected)) == {source.id, sibling.id}
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("shape", ["standalone", "family"])
+def test_project_cleanup_requires_all_expected_members_archived(request, store_name, shape):
+    from omnigent.errors import OmnigentError
+
+    store = request.getfixturevalue(store_name)
+    expected = "a" * 32
+    members = [store.create_conversation(project_id=expected)]
+    if shape == "family":
+        members.append(store.create_conversation(project_id=expected))
+        store.add_new_sibling(members[0].id, members[1].id, user_id="alice")
+    for member in members:
+        store.set_labels(
+            member.id,
+            {RETIRED_PROJECT_LABEL_KEY: "Old", "cleanup-test-label": member.id},
+        )
+
+    for member in members:
+        store.update_conversation(member.id, archived=True)
+    restored = members[-1]
+    store.update_conversation(restored.id, archived=False)
+    representative = restored if shape == "family" else members[0]
+    before = {member.id: store.get_conversation(member.id) for member in members}
+
+    # Undo restores one member; cleanup must leave the full project placement intact.
+    with pytest.raises(OmnigentError, match="archiv"):
+        store.set_conversation_project(
+            representative.id,
+            None,
+            expected_project_id=expected,
+            require_archived=True,
+        )
+    for member in members:
+        unchanged = store.get_conversation(member.id)
+        assert unchanged.project_id == expected
+        assert unchanged.labels == before[member.id].labels
+        assert unchanged.archived == before[member.id].archived
+
+    for member in members:
+        store.update_conversation(member.id, archived=True)
+    archived_representative = members[0]
+    assert store.set_conversation_project(
+        archived_representative.id,
+        None,
+        expected_project_id=expected,
+        require_archived=True,
+    )
+    for member in members:
+        detached = store.get_conversation(member.id)
+        assert detached.project_id is None
+        assert RETIRED_PROJECT_LABEL_KEY not in detached.labels
+        assert detached.labels["cleanup-test-label"] == member.id
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_project_cleanup_holds_archive_lock_until_metadata_commit(request, store_name):
+    from sqlalchemy import create_engine, update
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+
+    store = request.getfixturevalue(store_name)
+    session = store.create_conversation(project_id="a" * 32)
+    store.update_conversation(session.id, archived=True)
+    store.set_labels(
+        session.id,
+        {RETIRED_PROJECT_LABEL_KEY: "Old", "cleanup-test-label": "kept"},
+    )
+    probe_engine = create_engine(store._conv_engine.url, connect_args={"timeout": 0})
+    undo_attempt: list[OperationalError | None] = []
+
+    def attempt_undo_before_metadata_commit(_connection):
+        try:
+            with probe_engine.begin() as probe:
+                probe.execute(
+                    update(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == session.id,
+                    )
+                    .values(archived=False)
+                )
+        except OperationalError as error:
+            undo_attempt.append(error)
+        else:
+            undo_attempt.append(None)
+
+    event.listen(store._engine, "commit", attempt_undo_before_metadata_commit)
+    try:
+        assert store.set_conversation_project(
+            session.id,
+            None,
+            expected_project_id="a" * 32,
+            require_archived=True,
+        )
+    finally:
+        event.remove(store._engine, "commit", attempt_undo_before_metadata_commit)
+        probe_engine.dispose()
+
+    assert len(undo_attempt) == 1 and isinstance(undo_attempt[0], OperationalError), undo_attempt
+    assert "locked" in str(undo_attempt[0]).lower()
+    detached = store.get_conversation(session.id)
+    assert detached.project_id is None and detached.archived
+    assert RETIRED_PROJECT_LABEL_KEY not in detached.labels
+    assert detached.labels["cleanup-test-label"] == "kept"
+
+    # Undo remains valid after the cleanup transaction releases its archive lock.
+    restored = store.update_conversation(session.id, archived=False)
+    assert restored is not None and not restored.archived
 
 
 @pytest.mark.parametrize("split_database", [False, True])

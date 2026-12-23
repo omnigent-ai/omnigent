@@ -158,8 +158,10 @@ from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
 from omnigent.server.project_session_cleanup import (
-    archive_and_unfile_project_family,
+    archive_project_member,
+    preflight_project_family_archive,
     require_family_in_project,
+    unfile_archived_project_family,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -483,7 +485,13 @@ def _filter_project_session_grants(
                     )
                 )
                 is not None
-                and level < LEVEL_OWNER
+                and (
+                    level < LEVEL_OWNER
+                    or any(
+                        grant.user_id not in (user_id, RESERVED_USER_PUBLIC)
+                        for grant in perms_by_conv.get(conv.id, [])
+                    )
+                )
             )
         )
     ]
@@ -5678,9 +5686,18 @@ def register_core_routes(
                         if not members:
                             raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                         require_family_in_project(members, project.id)
-                        await archive_and_unfile_project_family(
-                            request, user_id, project, members, conversation_store
+                        local, remote = await preflight_project_family_archive(
+                            request, members, conversation_store
                         )
+                        if remote is not None:
+                            # The old client PATCHes each sibling on its host before sending DELETE.
+                            await archive_project_member(request, user_id, project, conv)
+                        else:
+                            for member in local:
+                                await archive_project_member(request, user_id, project, member)
+                            await unfile_archived_project_family(
+                                project, members, conversation_store
+                            )
                         return await updated_session_snapshot(
                             request, user_id, session_id, include_usage
                         )

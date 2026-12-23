@@ -1,4 +1,5 @@
 import { ApiError } from "./apiError";
+import { SLICE_KEY_HEADER } from "./routingKey";
 // Unit tests for `projectsApi.ts` — the `/v1/projects` first-class CRUD
 // client. Happy-path requests with a mocked `fetch`, plus error-path coverage
 // that surfaces the server's structured `{error: {message}}` shape.
@@ -197,6 +198,63 @@ describe("renameProject", () => {
 });
 
 describe("session cleanup", () => {
+  it.each(["completed", "routing-cycle", "uncertified"] as const)(
+    "resumes cleanup at the member's host (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      try {
+        const routes: (string | null)[] = [];
+        const archived = new Set<string>();
+        const routeTo = (sliceKey: string | null) =>
+          Response.json(
+            {
+              error: {
+                code: "wrong_replica",
+                message: "Host moved",
+                slice_key: sliceKey,
+                replay_safe: scenario !== "uncertified",
+              },
+            },
+            { status: 400 },
+          );
+        fetchMock.mockImplementation(async (url: string, init: RequestInit) => {
+          expect(url).toBe("/v1/projects/p_1/sessions:cleanup");
+          expect(init.method).toBe("POST");
+          const key = new Headers(init.headers).get(SLICE_KEY_HEADER);
+          routes.push(key);
+          if (key === null) return routeTo("host-a");
+          if (scenario === "routing-cycle") return routeTo(key === "host-a" ? null : "host-a");
+          if (!archived.has("first") && key === "host-a") {
+            archived.add("first");
+            return Response.json({ remaining: true });
+          }
+          // The second host is on the default replica.
+          if (key !== "") return routeTo(null);
+          archived.add("second");
+          return Response.json({ remaining: false });
+        });
+        const result = cleanupProjectSessions("p_1");
+        const checked =
+          scenario === "completed"
+            ? expect(result).resolves.toBe(true)
+            : expect(result).rejects.toThrow(
+                scenario === "routing-cycle" ? "Retry deleting" : "Host moved",
+              );
+        await vi.runAllTimersAsync();
+        await checked;
+        if (scenario === "completed") {
+          expect([...archived]).toEqual(["first", "second"]);
+          expect(routes).toEqual([null, "host-a", "host-a", ""]);
+        } else {
+          expect(archived.size).toBe(0);
+          expect(routes).toEqual(scenario === "routing-cycle" ? [null, "host-a", ""] : [null]);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it.each([false, true])("bounds POST batches and backs off (exhausted=%s)", async (exhausted) => {
     vi.useFakeTimers();
     vi.setSystemTime(0);

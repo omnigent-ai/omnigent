@@ -1394,8 +1394,10 @@ that deleting stops them, then asks again with Delete anyway.
 For a Factory project with tickets, it also asks before permanently removing tickets
 and their activity. Both confirmations precede any session changes. For an active
 Factory project, the project owner's confirmation archives and unfiles every
-member's sessions in bounded batches and stops their runners. Older clients can
-still archive and unfile families they own with the session PATCH. After sessions
+member's sessions in bounded batches and stops their runners. When a family
+runs on several hosts, cleanup continues on the corresponding servers before
+the family leaves the project. Older clients can still archive families they
+own one session at a time, then delete the project. After sessions
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
 the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
 closing after a partial failure keeps the changes already completed.

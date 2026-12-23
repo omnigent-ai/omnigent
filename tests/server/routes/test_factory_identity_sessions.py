@@ -19,6 +19,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -7640,6 +7641,63 @@ async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: A
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+async def test_list_and_watch_keep_factory_root_sharing_metadata_stable(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    active_project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    root_id = await _filed_session(client, active_project_id, agent_id=PROJECT_AGENT_ID)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, root_id, LEVEL_READ)
+
+    def watched_rows(session_ids: list[str]) -> dict[str, dict[str, Any]]:
+        with TestClient(client._transport.app).websocket_connect(
+            "/v1/sessions/updates", headers=HEADERS
+        ) as socket:
+            socket.send_json({"type": "watch", "session_ids": session_ids})
+            snapshot = socket.receive_json()
+        assert snapshot["type"] == "snapshot"
+        return {row["id"]: row for row in snapshot["items"]}
+
+    async def listed_rows(kind: str) -> dict[str, dict[str, Any]]:
+        response = await client.get(f"/v1/sessions?kind={kind}&limit=1000", headers=HEADERS)
+        assert response.status_code == 200, response.text
+        return {row["id"]: row for row in response.json()["data"]}
+
+    # An owned root with a historical direct grant is filtered even when it is
+    # the only row in the authorization batch.
+    assert (await listed_rows("default"))[root_id]["shared_with_others"] is False
+    assert watched_rows([root_id])[root_id]["shared_with_others"] is False
+
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=root_id,
+        project_id=active_project_id,
+        agent_id=IDENTITY_AGENT_ID,
+    )
+    permissions.grant(ALICE, child.id, LEVEL_OWNER)
+    all_rows = await listed_rows("any")
+    assert {root_id, child.id} <= all_rows.keys()
+    assert all_rows[root_id]["shared_with_others"] is False
+    assert watched_rows([root_id, child.id])[root_id]["shared_with_others"] is False
+
+    # Projects opted out of Factory keep their stored session grants.
+    inactive_project = await client.post(
+        "/v1/projects",
+        json={"name": "Opt out", "config": {"agent_id": PROJECT_AGENT_ID}},
+        headers=HEADERS,
+    )
+    assert inactive_project.status_code == 200, inactive_project.text
+    inactive_project_id = inactive_project.json()["id"]
+    inactive_root_id = await _filed_session(client, inactive_project_id, agent_id=PROJECT_AGENT_ID)
+    permissions.grant(BOB, inactive_root_id, LEVEL_READ)
+    assert (await listed_rows("default"))[inactive_root_id]["shared_with_others"] is True
+    assert watched_rows([inactive_root_id])[inactive_root_id]["shared_with_others"] is True
 
 
 # A role session stays in its Factory project on every move path, which the UI's row gate
