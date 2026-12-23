@@ -7438,19 +7438,35 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
     assert app.state.factory.agent_store.get_for_factory(native_copy) is not None
 
 
-@pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
-    "project_default", [False, True], ids=["native-default", "project-default"]
+    ("saved_agent", "project_default", "entry"),
+    [
+        (False, False, "role-start"),
+        (True, False, "role-start"),
+        (False, True, "role-start"),
+        (True, True, "role-start"),
+        (False, True, "session-create"),
+        (True, True, "session-create"),
+    ],
 )
 async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch, saved_agent: bool, project_default: bool
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    saved_agent: bool,
+    project_default: bool,
+    entry: str,
 ) -> None:
     """A deleted saved selection requires repair while existing project defaults still apply."""
     client = client_for("factory")
     app = client._transport.app
     config = {"host_type": "managed"}
     if project_default:
-        config["agent_id"] = PROJECT_AGENT_ID
+        config.update(
+            agent_id=NATIVE_PARENT_AGENT_ID,
+            harness="codex-native",
+            model="project-model",
+            effort="high",
+        )
     created = await client.post(
         "/v1/projects", json={"name": "Role choices", "config": config}, headers=HEADERS
     )
@@ -7486,7 +7502,14 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
     if saved_agent:
         assert app.state.agent_store.delete(agent_id)
     _online_host(app, monkeypatch)
-    started = await _start(client, pid, role.json()["id"])
+    if entry == "session-create":
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": pid, "project_identity_id": role.json()["id"]},
+        )
+    else:
+        started = await _start(client, pid, role.json()["id"])
     if saved_agent and not project_default:
         assert started.status_code == 400, started.text
         assert started.json()["error"] == {
@@ -7495,9 +7518,9 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         }
         assert app.state.factory.conversation_store.list_conversations().data == []
     else:
-        assert started.status_code == 200, started.text
+        assert started.status_code == (201 if entry == "session-create" else 200), started.text
         session = app.state.factory.conversation_store.get_conversation(
-            started.json()["session_id"]
+            started.json()["id" if entry == "session-create" else "session_id"]
         )
         assert session is not None
         stored = app.state.factory.identities.get_identity(pid, role.json()["id"])
@@ -7508,11 +7531,15 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         expected = (
             stored.agent_id
             if not saved_agent and project_default
-            else PROJECT_AGENT_ID
+            else NATIVE_PARENT_AGENT_ID
             if project_default
             else _native_copy_id(pid, role.json()["id"], CLAUDE_NATIVE_AGENT_NAME)
         )
         assert session.agent_id == expected
+        if project_default:
+            assert session.harness_override == "codex-native"
+            assert session.model_override == "project-model"
+            assert session.reasoning_effort == "high"
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts

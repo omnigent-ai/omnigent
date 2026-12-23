@@ -376,6 +376,8 @@ class _RoleAgents:
         spec = self.spec(agent, memory_only=memory_only)
         if has_own_agent is None:
             has_own_agent = agent_id is not None and role_copy is None
+        if agent_id is not None and agent.id != parse_id(agent_id):
+            has_own_agent = False
         settings = with_project_defaults(
             overrides,
             self.project.config,
@@ -424,9 +426,16 @@ class _RoleAgents:
         }
         unknown = view.copy()
         try:
-            settings = identity_launch_settings(self.project, identity)
             explicit, automatic = split_agent_reference(
                 self.project, identity.id, identity.agent_id
+            )
+            role_copy = (identity.id, automatic) if automatic else None
+            settings = identity_launch_settings(
+                self.project,
+                identity,
+                agent=self.resolve(
+                    explicit, self._launch_settings(identity.session_overrides), role_copy
+                ),
             )
             harness, spec = self.launch(
                 explicit,
@@ -435,7 +444,7 @@ class _RoleAgents:
                 # An automatic copy's harness is its bundle's, which a name cannot tell after an
                 # edit, so its spec is loaded when it is not in memory.
                 memory_only=automatic is None,
-                role_copy=(identity.id, automatic) if automatic else None,
+                role_copy=role_copy,
                 has_own_agent=identity.agent_id is not None
                 and not agent_is_role_copy(self.project, identity),
             )
@@ -583,7 +592,9 @@ def identity_launch_settings(
         identity.session_overrides,
         project.config,
         managed=managed,
-        has_own_agent=identity.agent_id is not None and not agent_is_role_copy(project, identity),
+        has_own_agent=identity.agent_id is not None
+        and not agent_is_role_copy(project, identity)
+        and (agent is None or agent.id == parse_id(identity.agent_id)),
         agent_harness=resolve_launch_harness(agent, None, spec) if agent is not None else None,
         project_agent_harness=project_agent_harness,
     )

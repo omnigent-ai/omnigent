@@ -165,7 +165,7 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
     assert {pm_agent, qa_agent, lead.agent_id} <= in_project
 
 
-@pytest.mark.parametrize("selection", ["own", "default", "default-copy"])
+@pytest.mark.parametrize("selection", ["own", "default", "default-copy", "deleted"])
 @pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
 @pytest.mark.parametrize(
     "saved_project_harness", [True, False, "auto"], ids=["saved-harness", "agent-harness", "auto"]
@@ -198,11 +198,12 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     projects = SqlAlchemyProjectStore(db_uri)
     initial = factory.project(project_id)
     assert initial is not None
+    project_agent_harness = "claude-native" if saved_project_harness is True else project_harness
     project_agent_id = _agent(
         agents,
         artifacts,
         "project-native-agent",
-        spec=_SPEC.replace(b"claude-native", project_harness.encode()),
+        spec=_SPEC.replace(b"claude-native", project_agent_harness.encode()),
     )
     projects.update(
         project_id,
@@ -217,7 +218,9 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
             project_id,
             actor_user_id=OWNER,
             name="Reviewer",
-            agent_id=_agent(agents, artifacts, "chosen-agent") if selection == "own" else None,
+            agent_id=_agent(agents, artifacts, "chosen-agent")
+            if selection in {"own", "deleted"}
+            else None,
         )
     assert identity is not None and "harness" not in identity.session_overrides
     identity = factory.identities.update_identity(
@@ -253,6 +256,9 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
         )
         assert project is not None
     factory.agent_cache.evict(project_agent_id)
+    if selection == "deleted":
+        assert identity.agent_id is not None
+        assert agents.delete(identity.agent_id)
     if identity.agent_id is not None:
         factory.agent_cache.evict(identity.agent_id)
     start = factory.identity_session_fields(project, identity.id, explicit=set())
@@ -291,6 +297,17 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     assert stored is not None and stored.session_overrides == role_overrides
     view = identities.identity_view(stored, {}, None, owner=True)
     assert view["session_overrides"] == role_overrides
+    if selection == "own" and saved_project_harness is True and not role_overrides:
+        own_harness, _ = identities._RoleAgents(factory, project, None).launch(
+            str(uuid.UUID(identity.agent_id)), {}, identity.name
+        )
+        assert own_harness == "claude-native"
+    if selection == "deleted" and saved_project_harness is True and not role_overrides:
+        permission = identities._RoleAgents(factory, project, None).permission_view(
+            stored, owner=True
+        )
+        assert permission["effective_harness"] == project_harness
+        assert permission["effective_permission_mode"] == project.config["permission_mode"]
 
 
 def test_project_harness_reads_use_cached_specs_or_native_agent_names(
