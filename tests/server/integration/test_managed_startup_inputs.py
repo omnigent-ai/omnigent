@@ -1320,6 +1320,7 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "stop_preserves_pending",  # Stop preserves a newer launch after input handoff.
         "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
+        "receipt_expiry_flag_off",  # A stopped submission expires as it does without delivery.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
         "repair_flag_off",  # The live flag leaves an older cancelled queue untouched.
         "repair_index_order",  # Repair uses the response index with bounded reads off.
@@ -1362,7 +1363,7 @@ async def test_stopped_startup_queue(
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
     if (
-        scenario in ("retry_after_stop", "stop_preserves_failed")
+        scenario in ("retry_after_stop", "stop_preserves_failed", "receipt_expiry_flag_off")
         or resend_settlement == "receipt_expiry"
     ):
         receipt_now = 0.0
@@ -1390,6 +1391,44 @@ async def test_stopped_startup_queue(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario == "receipt_expiry_flag_off":
+            env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            await startup._deliver(env.app, session_id, entry)
+            assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            await startup.cancel(session_id)
+            labels = env.conv_store.get_labels(
+                session_id, (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+            )
+            assert labels == {STARTUP_LABEL: "cancelled"}
+            stopped_snapshot = await startup.snapshot(session_id)
+            watch = startup._receipt_watches[(current_workspace_id(), session_id, entry.id)]
+            await poll_until_async(
+                lambda: any(
+                    deadline == 600 and not future.done() for deadline, future in receipt_waits
+                ),
+                timeout_s=5,
+            )
+            advance_receipts(599)
+            assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            advance_receipts(600)
+            await asyncio.wait_for(asyncio.shield(watch), timeout=5)
+            assert env.conv_store.get_item(session_id, entry.id) is None
+            assert env.conv_store.list_pending_inputs(session_id) == []
+            assert not [
+                item
+                for item in env.conv_store.list_items(session_id).data
+                if isinstance(item.data, ErrorData)
+            ]
+            assert (
+                env.conv_store.get_labels(
+                    session_id, (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+                )
+                == labels
+            )
+            assert stopped_snapshot == ([], [])
+            assert await startup.snapshot(session_id) == ([], [])
+            assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 1
+            return
         if scenario.startswith("stop_preserves_"):
             await startup._deliver(env.app, session_id, entry)
             env.conv_store.set_labels(session_id, {STARTUP_LABEL: "pending"})

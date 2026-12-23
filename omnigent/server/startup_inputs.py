@@ -1212,11 +1212,14 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return [], []
+        saved_message_delivery = self._app is not None and _feature_enabled(
+            self._app, Feature.SAVED_MESSAGE_DELIVERY
+        )
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if (
-                self._app is None
+                not saved_message_delivery
                 and conv.labels.get(STARTUP_LABEL) == "cancelled"
                 and item.status == "incomplete"
             ):
@@ -2191,18 +2194,25 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
-        cancelled_turn = self._app is None and conv.labels.get(STARTUP_LABEL) == "cancelled"
+        saved_message_delivery = self._app is not None and _feature_enabled(
+            self._app, Feature.SAVED_MESSAGE_DELIVERY
+        )
+        cancelled_turn = (
+            not saved_message_delivery and conv.labels.get(STARTUP_LABEL) == "cancelled"
+        )
+        transition_pending_input = self.conversations.transition_pending_input
+        if saved_message_delivery:
+            transition_pending_input = partial(
+                transition_pending_input, label_change=LabelChange(STARTUP_LABEL, _unless_stopped)
+            )
         # The echo replaces the row, so only an input still awaiting it changes here.
         try:
             if not await asyncio.to_thread(
-                self.conversations.transition_pending_input,
+                transition_pending_input,
                 session_id,
                 item_id,
                 expected="incomplete",
                 status=None if cancelled_turn else "failed",
-                label_change=LabelChange(STARTUP_LABEL, _unless_stopped)
-                if self._app is not None
-                else None,
             ):
                 return
         except _StartupStopped:
