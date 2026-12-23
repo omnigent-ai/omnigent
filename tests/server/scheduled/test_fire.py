@@ -350,6 +350,7 @@ class FakeStartupInputs:
         headers: Headers,
         first: bool = True,
         factory_level_cap: int | None = None,
+        user_authored: bool = False,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
@@ -1223,13 +1224,15 @@ async def test_a_task_saved_on_another_users_agent_moves_to_its_owners_copy(
     store = FakeScheduledTaskStore(rows={"task_1": task})
     deps = _deps(store, agent_store=agents, artifact_store=artifacts)
 
-    moved = await fire_mod._own_task_agent(deps, task)
+    moved, bound = await fire_mod._own_task_agent(deps, task)
 
     copy = agents.get(moved.agent_id)
     assert copy is not None and copy.id != agent_id
     assert (copy.name, copy.created_by) == ("orion", "bob@example.com")
     assert store.updates == [{"id": "task_1", "agent_id": copy.id}]
-    assert (await fire_mod._own_task_agent(deps, moved)).agent_id == copy.id
+    assert bound is not None and bound.id == copy.id
+    again, _ = await fire_mod._own_task_agent(deps, moved)
+    assert again.agent_id == copy.id
     assert len(store.updates) == 1, "the owner's own copy is never copied again"
 
 
@@ -1400,18 +1403,22 @@ def _claude_agent_deps(
         ("devin-native", "accept-edits", ["--permission-mode", "accept-edits"], False),
         ("devin-native", "smart", ["--permission-mode", "smart"], False),
         ("devin-native", "dangerous", ["--permission-mode", "dangerous"], False),
+        # No saved mode: the harness default, except that nobody watches an automation's
+        # runs, so a Genie one lets Genie's reviewer approve rather than run with full access.
+        ("claude-native", None, None, False),
+        ("genie", None, ["--genie-permission-mode", "approve-for-me"], False),
     ],
 )
 async def test_permission_mode_launch_options(
-    harness: str, mode: str, args: list[str] | None, bypass: bool
+    harness: str, mode: str | None, args: list[str] | None, bypass: bool
 ) -> None:
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
     agent = deps.agent_store.get(task.agent_id)
-    selected = await fire_mod.scheduled_agent_harness(agent, deps.agent_cache)
+    selected, executor = await fire_mod._scheduled_agent_executor(agent, deps.agent_cache)
     launch_args, labels = await fire_mod._permission_mode_launch_options(
-        deps, task, agent=agent, harness=selected
+        deps, task, agent=agent, harness=selected, executor=executor
     )
 
     assert launch_args == args
@@ -1531,23 +1538,68 @@ async def test_permission_mode_becomes_terminal_launch_args(
 
 
 @pytest.mark.asyncio
-async def test_unset_permission_mode_sends_no_launch_args() -> None:
-    """No permission_mode → no terminal_launch_args (agent default applies)."""
+@pytest.mark.parametrize(
+    ("kind", "mode", "expected"),
+    [
+        ("off", None, None),
+        ("task", None, "auto"),
+        ("task", "default", "default"),
+        ("manager", None, "auto"),
+        ("role-copy", None, "auto"),
+        ("role-plan", None, "default"),
+        ("source-plan", None, None),
+    ],
+)
+async def test_fresh_factory_run_permission_mode(
+    kind: str, mode: str | None, expected: str | None
+) -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    project_id = "1" * 32
+    task = _task(project_id=project_id, permission_mode=mode)
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
-
-    async def _launch(conv: Any, task: Any) -> None:
-        return None
-
-    on_fire = build_on_fire(
-        _claude_agent_deps(store, conv_store, harness="claude-native"),
-        launch_dispatch=_launch,
+    if kind == "manager":
+        task = _task(**manager_configuration(project_id, "2" * 32, "C0FORWARD"))
+    elif kind in ("role-copy", "role-plan", "source-plan"):
+        task = replace(task, source_session_id="conv_source")
+        conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+            id=conversation_id,
+            agent_id="ag_1",
+            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
+            terminal_launch_args=["--permission-mode", "plan"] if kind != "role-copy" else None,
+        )
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    deps = _claude_agent_deps(store, conv_store, harness="claude-native")
+    deps.project_store = FakeProjectStore({(project_id, RESERVED_USER_LOCAL)})
+    project = SimpleNamespace(
+        id=project_id, user_id=RESERVED_USER_LOCAL, config={"factory": {"enabled": True}}
     )
-    await on_fire(0, "task_1")
-    await _drain()
-
-    assert len(conv_store.created) == 1
-    assert conv_store.created[0]["terminal_launch_args"] is None
+    factory = SimpleNamespace(
+        may_be_enabled=lambda: True,
+        enabled_for=lambda owner: kind != "off",
+        project_active=Mock(return_value=True),
+        project=Mock(return_value=project),
+        slack_manager_preflight=lambda *args, **kwargs: None,
+        slack_manager_clear_checkpoint=None,
+        slack_manager_first_start=None,
+    )
+    deps.app_state = SimpleNamespace(factory=factory)
+    assert len(await _fire_once(deps)) == 1
+    assert factory.project_active.call_count == int(mode is None and kind != "off")
+    if kind == "manager":
+        factory.project.assert_called_once_with(project_id, refresh_gate=False)
+        factory.project_active.assert_called_once_with(project)
+        assert conv_store.created[0]["project_id"] is None
+    else:
+        factory.project.assert_not_called()
+        assert len(deps.project_store.lookups) == 1
+    args = (
+        conv_store.forked[0]["override_terminal_launch_args"]
+        if task.source_session_id is not None
+        else conv_store.created[0]["terminal_launch_args"]
+    )
+    assert args == (["--permission-mode", expected] if expected else None)
 
 
 @pytest.mark.asyncio
@@ -3456,7 +3508,7 @@ class _ExistingConversationStore(FakeConversationStore):
         super().__init__()
         self.existing = {conv.id: conv for conv in conversations}
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(self, conversation_id: str, **_: Any) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
     def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
@@ -7021,6 +7073,7 @@ async def test_sandbox_reuse_checks_ownership_before_waking(
 async def test_sandbox_start_checks_ownership_before_launching(
     monkeypatch: pytest.MonkeyPatch, host_case: str
 ) -> None:
+    from omnigent.factory import slack_manager_fire
     from omnigent.server.managed_hosts import ManagedLaunchTracker
     from omnigent.server.routes import sessions
 
@@ -7039,6 +7092,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
 
     run_launch = AsyncMock(side_effect=launch)
     fail_run = AsyncMock()
+    clear_marker = AsyncMock()
     monkeypatch.setattr(sessions, "_run_managed_launch", run_launch)
     monkeypatch.setattr(sessions, "_publish_sandbox_status", Mock())
     monkeypatch.setattr(
@@ -7047,7 +7101,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
         lambda _session_id, coro, **_kwargs: asyncio.create_task(coro),
     )
     monkeypatch.setattr(fire_mod, "_end_failed_first_start", fail_run)
-    monkeypatch.setattr(fire_mod, "clear_manager_initializing", AsyncMock())
+    monkeypatch.setattr(slack_manager_fire, "clear_manager_initializing", clear_marker)
     deps = _deps(
         FakeScheduledTaskStore(),
         host_store=FakeHostStore({host_id: host}),
@@ -7072,6 +7126,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
         run_launch.assert_not_awaited()
         assert fail_run.await_args.args[4] == "host_not_owned"
         assert tracker.get("conv_prev").settled.is_set()
+    clear_marker.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -7140,3 +7195,62 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     assert [run["error_code"] for run in store.runs] == ["host_not_found"]
     assert store.released == []
     wake.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"), [("genie", "full-access"), ("codex-native", None), (None, None)]
+)
+def test_a_harness_the_caller_resolved_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, harness: str | None, expected: str | None
+) -> None:
+    """An unflagged session's mode depends on its harness; a caller that has it skips the read."""
+    agent_store = Mock()
+    agent_store.get.side_effect = AssertionError("the session's agent was read again")
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", agent_store)
+    conv = _FakeConversation(id="conv-1", agent_id="ag_1", terminal_launch_args=None)
+
+    assert fire_mod.session_approval_skipping_mode(conv, harness=harness) == expected
+    agent_store.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "harness_override", "refused"),
+    [
+        # An unflagged Genie session runs with full access, so an asking automation is refused.
+        (None, "genie", True),
+        (["--genie-permission-mode", "full-access"], "genie", True),
+        # Genie's flag names Genie even when the session's harness can't be resolved.
+        (["--genie-permission-mode", "full-access"], None, True),
+        (
+            [
+                "--genie-permission-mode",
+                "full-access",
+                "--genie-permission-mode",
+                "approve-for-me",
+            ],
+            "genie",
+            False,
+        ),
+        (["--genie-permission-mode", "ask-for-approval"], "genie", False),
+    ],
+)
+def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
+    launch_args: list[str] | None, harness_override: str | None, refused: bool
+) -> None:
+    task = _task(permission_mode="ask-for-approval")
+    # Where the automation pins it, so only the mode can refuse it.
+    conv = _FakeConversation(
+        id="conv-genie",
+        agent_id="ag_1",
+        terminal_launch_args=launch_args,
+        harness_override=harness_override,
+        host_id=task.host_id,
+        workspace=task.workspace,
+    )
+
+    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
+
+    if refused:
+        assert problem is not None and problem[1] == "permission_mode_not_allowed"
+    else:
+        assert problem is None

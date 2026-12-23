@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   type SpaceComposerQuote,
+  type SpaceComposerQuoteDestination,
   queueSpaceComposerQuote,
   resetSpaceComposerQuotes,
   useSpaceComposerQuotes,
@@ -11,11 +12,13 @@ import {
 function Surface({
   sessionId,
   apply,
+  destination,
 }: {
   sessionId: string | null;
   apply: (quote: SpaceComposerQuote) => boolean;
+  destination?: SpaceComposerQuoteDestination;
 }) {
-  useSpaceComposerQuotes(sessionId, apply);
+  useSpaceComposerQuotes(sessionId, apply, destination);
   return null;
 }
 
@@ -25,6 +28,20 @@ afterEach(() => {
 });
 
 describe("space composer quotes", () => {
+  it("gives each quote only to the composer it was queued for", () => {
+    const page = vi.fn((_quote: SpaceComposerQuote) => true);
+    const panel = vi.fn((_quote: SpaceComposerQuote) => true);
+    act(() => queueSpaceComposerQuote("conv_1", "reply", "for the panel", "session_panel"));
+    // The session page opening first leaves the panel's quote queued.
+    const pageView = render(<Surface sessionId="conv_1" apply={page} />);
+    act(() => queueSpaceComposerQuote("conv_1", "reply", "for the page"));
+    expect(page.mock.calls.map(([quote]) => quote.text)).toEqual(["for the page"]);
+    pageView.unmount();
+
+    render(<Surface sessionId="conv_1" apply={panel} destination="session_panel" />);
+    expect(panel.mock.calls.map(([quote]) => quote.text)).toEqual(["for the panel"]);
+  });
+
   it("adds quotes for this session in order and leaves other sessions' quotes", () => {
     const apply = vi.fn((_quote: SpaceComposerQuote) => true);
     render(<Surface sessionId="conv_1" apply={apply} />);

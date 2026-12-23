@@ -25,6 +25,7 @@ from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_projects_crud import ALICE, BOB, _as_user
@@ -471,9 +472,9 @@ def _token_only(headers: dict[str, str]) -> dict[str, str]:
         ("named", {"Own"}),
         ("token_only", {"Own", "Other"}),
         ("unverified", set()),
-        ("person", {"Own", "Other", "Empty", "Legacy"}),
-        ("factory_off", {"Own", "Other", "Empty", "Legacy"}),
-        ("unfiled", {"Own", "Other", "Empty", "Legacy"}),
+        ("person", {"Own", "Other", "Empty"}),
+        ("factory_off", {"Own", "Other", "Empty"}),
+        ("unfiled", {"Own", "Other", "Empty"}),
     ],
 )
 async def test_session_project_summaries_follow_the_callers_scope(
@@ -509,15 +510,18 @@ async def test_session_project_summaries_follow_the_callers_scope(
 
     if caller in {"person", "factory_off"}:
         monkeypatch.setattr(AgentSessionScope, "source", unreachable)
-    elif caller in {"named", "token_only", "unverified"}:
-        monkeypatch.setattr(SqlAlchemyConversationStore, "list_projects", unreachable)
 
-    response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
+    with recorded_statements(db_uri) as statements:
+        response = await multi_user_client.get("/v1/sessions/projects", headers=headers)
+    project_reads = [statement for statement in statements if "FROM projects" in statement]
+    if caller in {"named", "token_only"}:
+        # A scoped caller reads its sessions' projects by id, not the owner's whole list.
+        assert project_reads and all(" IN " in statement for statement in project_reads)
+    elif caller == "unverified":
+        assert project_reads == []
     assert response.status_code == 200, response.text
     assert {project["name"] for project in response.json()} == expected
-    assert all(
-        project["id"] is not None for project in response.json() if project["name"] != "Legacy"
-    )
+    assert all(project["id"] is not None for project in response.json())
 
 
 async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_unfiled_sessions(

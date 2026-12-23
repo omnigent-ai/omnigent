@@ -53,6 +53,7 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joine
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
+    AgentSessionScope,
     agent_scope_enabled,
     require_automation_scope,
     require_session_scope,
@@ -98,6 +99,8 @@ from omnigent.server.routes.scheduled_task_permissions import (
 from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.harness_settings import (
+    owned_project_continuation,
+    owned_task_update_allowed,
     role_source_launch_options,
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
@@ -986,23 +989,23 @@ _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 def _refuse_agent_approval_skip(
     factory: Any,
-    conversation_store: ConversationStore,
     agent_source_id: str | None,
     permission_mode: str | None,
+    *,
+    agent_session_scope: AgentSessionScope,
 ) -> None:
     """Refuse a skip mode an agent in a Factory project sets on an automation."""
     if agent_source_id is None or permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
         return
     if factory is None or not factory.may_be_enabled():
         return
-    # Only the project is needed, so no labels are read.
-    source = conversation_store.get_conversation(agent_source_id, label_keys=())
-    project_id = source.project_id if source is not None else None
-    if project_id is None:
-        return
-    project = factory.project(project_id)
-    if project is None or not factory.project_active(project):
-        return
+    resolved, project_id = agent_session_scope.filed_project(agent_source_id)
+    if resolved:
+        if project_id is None:
+            return
+        project = factory.project(project_id)
+        if project is None or not factory.project_active(project):
+            return
     raise OmnigentError(
         "An agent can't set an automation to a mode that skips approval",
         code=ErrorCode.INVALID_INPUT,
@@ -1020,6 +1023,30 @@ def _inbox_cursor_task_id(task_id: str) -> str:
         return uuid.UUID(task_id).hex
     except ValueError:
         return task_id
+
+
+def _timestamp_cursor(value: str | None, detail: str) -> tuple[int, str] | None:
+    """Parse a ``timestamp:task_id`` cursor from a previous page.
+
+    :raises HTTPException: 422 with *detail* when the cursor is malformed.
+    """
+    if value is None:
+        return None
+    try:
+        timestamp, task_id = value.split(":", 1)
+        cursor = (int(timestamp), _inbox_cursor_task_id(task_id))
+        if not 0 <= cursor[0] <= 2**63 - 1:
+            raise ValueError("invalid timestamp")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=detail) from exc
+    return cursor
+
+
+# Page size of GET /scheduled-tasks when ``after`` is given without ``limit``, the
+# most one page may ask for, and the batch an unpaged request reads its tasks in.
+_TASK_LIST_DEFAULT_PAGE_SIZE = 50
+_TASK_LIST_MAX_PAGE_SIZE = 200
+_TASK_LIST_READ_BATCH_SIZE = 500
 
 
 class CloneScheduledTaskRequest(BaseModel):
@@ -1445,8 +1472,8 @@ def create_scheduled_tasks_router(
                 if session is None:
                     return
                 held_by = session.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
-            # The label goes on first and comes off last, and only while it is still this
-            # task's, so the task's next run retries a change that failed part way.
+            # The label goes on after the policies and comes off last, and only while it
+            # is still this task's, so the task's next run retries a change that failed.
             await keep_task_policies_on_session(
                 conversation_store, policy_store, task_id, policies, session_id, held_by=held_by
             )
@@ -1504,6 +1531,7 @@ def create_scheduled_tasks_router(
             conv,
             host_store=getattr(request.app.state, "host_store", None),
             permission_store=permission_store,
+            liveness_lookup=liveness_lookup,
         )
         if problem is None:
             assert conv is not None
@@ -1881,6 +1909,7 @@ def create_scheduled_tasks_router(
             conv,
             host_store=getattr(request.app.state, "host_store", None),
             permission_store=permission_store,
+            liveness_lookup=liveness_lookup,
         )
         if problem is not None and problem[1] == UNATTENDED_PERMISSION_ERROR_CODE:
             raise OmnigentError(
@@ -2024,6 +2053,13 @@ def create_scheduled_tasks_router(
         """Create a scheduled task and arm it on the live scheduler."""
         return await _create_task(request, body)
 
+    @router.post("/scheduled-tasks/guarded", include_in_schema=False)
+    async def guarded_task_create(
+        request: Request, body: CreateScheduledTaskRequest
+    ) -> dict[str, Any]:
+        """Require a verified runner origin and recheck an owned project continuation."""
+        return await _create_task(request, body, guarded=True)
+
     @router.post("/scheduled-tasks/{scheduled_task_id}/clone")
     async def clone_scheduled_task(
         request: Request,
@@ -2083,6 +2119,7 @@ def create_scheduled_tasks_router(
         body: CreateScheduledTaskRequest,
         *,
         cloned_from: ScheduledTask | None = None,
+        guarded: bool = False,
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
@@ -2094,6 +2131,7 @@ def create_scheduled_tasks_router(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            required=guarded,
         )
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
@@ -2138,9 +2176,9 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(
             _refuse_agent_approval_skip,
             getattr(request.app.state, "factory", None),
-            conversation_store,
             agent_source_id,
             permission_mode,
+            agent_session_scope=request.app.state.agent_session_scope,
         )
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
@@ -2242,6 +2280,25 @@ def create_scheduled_tasks_router(
                 await lock.acquire()
                 registration = lock
                 try:
+                    if guarded and (
+                        agent_source_id is None
+                        or body.session_mode != "continue"
+                        or permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+                        or not await asyncio.to_thread(
+                            owned_project_continuation,
+                            agent_source_id,
+                            body.session_id,
+                            owner=owner_id,
+                            project_id=project_id,
+                            agent_id=agent.id,
+                            conversations=conversation_store,
+                            permissions=permission_store,
+                        )
+                    ):
+                        raise OmnigentError(
+                            "The continued session changed. Retry for review.",
+                            code=ErrorCode.CONFLICT,
+                        )
                     if source is not None:
                         source_copy = await _copy_source_session(
                             source,
@@ -2385,17 +2442,25 @@ def create_scheduled_tasks_router(
             ) from exc
         return {"timezone": body.timezone}
 
-    @router.get("/scheduled-tasks", response_model=dict[str, list[dict[str, Any]]])
+    @router.get("/scheduled-tasks", response_model=dict[str, Any])
     async def list_scheduled_tasks(
         request: Request,
         kind: Literal["automation", "all"] = Query(default="automation"),
+        limit: int | None = Query(default=None, ge=1, le=_TASK_LIST_MAX_PAGE_SIZE),
+        after: str | None = Query(
+            default=None, max_length=256, description="Cursor: a previous page's next_cursor"
+        ),
     ) -> JSONResponse:
-        """List the caller's scheduled tasks.
+        """List the caller's scheduled tasks, oldest first.
 
         Lists automations unless *kind* is ``all``, so the reminders and timers agents
         set for their own sessions stay off the Automations page. The kind filter runs
         in the query, so listing automations never reads an agent's timers. There is no
         reminders-only view; a selective view needs an indexed, paginated query first.
+
+        With *limit* or *after*, returns one page (default 50) and its ``next_cursor``;
+        a page can be short, or empty while ``next_cursor`` is set. Without either it
+        returns every task, read in bounded batches, and ``next_cursor`` is ``null``.
 
         Lazy-on-read stale backstop: before returning, force-fail any of this
         owner's runs still ``running`` past the 6h max age (``incomplete``), so
@@ -2408,16 +2473,27 @@ def create_scheduled_tasks_router(
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        tasks = [
-            t
-            for t in await asyncio.to_thread(
-                store.list,
-                owner_user_id=owner_id,
-                exclude_agent_ids=PROACTIVE_AGENT_IDS,
+        cursor = _timestamp_cursor(after, "Invalid scheduled tasks cursor")
+        paged = limit is not None or after is not None
+        page_size = (
+            (limit or _TASK_LIST_DEFAULT_PAGE_SIZE) if paged else _TASK_LIST_READ_BATCH_SIZE
+        )
+        tasks: list[ScheduledTask] = []
+        while True:
+            page, cursor, _ = await asyncio.to_thread(
+                store.list_owner_page,
+                owner_id,
+                after=cursor,
+                limit=page_size,
                 kinds=None if kind == "all" else ("automation",),
             )
-            if owns_scheduled_task(t, owner_id)
-        ]
+            tasks.extend(
+                t
+                for t in page
+                if t.agent_id not in PROACTIVE_AGENT_IDS and owns_scheduled_task(t, owner_id)
+            )
+            if paged or cursor is None:
+                break
         task_ids = [t.id for t in tasks]
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
         # Force-fail stale orphans FIRST so the completion badge below reports a
@@ -2436,7 +2512,8 @@ def create_scheduled_tasks_router(
                         next_run_at=_next_run_at(t, request),
                     )
                     for t in tasks
-                ]
+                ],
+                "next_cursor": f"{cursor[0]}:{cursor[1]}" if cursor is not None else None,
             }
         )
 
@@ -2450,17 +2527,7 @@ def create_scheduled_tasks_router(
         """Latest sessionless failures; a session-linked failure shows on its session instead."""
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        cursor = None
-        if after is not None:
-            try:
-                timestamp, task_id = after.split(":", 1)
-                cursor = (int(timestamp), _inbox_cursor_task_id(task_id))
-                if not 0 <= cursor[0] <= 2**63 - 1:
-                    raise ValueError("invalid timestamp")
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422, detail="Invalid automation Inbox cursor"
-                ) from exc
+        cursor = _timestamp_cursor(after, "Invalid automation Inbox cursor")
         # One query per listed automation: keep it off the event loop.
         failures, next_cursor = await asyncio.to_thread(
             store.list_inbox_failures,
@@ -2837,16 +2904,21 @@ def create_scheduled_tasks_router(
         if pull_request_store is None or not served:
             return {**empty, "next_cursor": next_cursor}
         conversation_ids = list(dict.fromkeys(run.conversation_id or "" for run in served))
-        stored, initial_runs = await asyncio.gather(
-            asyncio.to_thread(pull_request_store.read_many, conversation_ids),
-            asyncio.to_thread(pull_request_store.initial_run_ids, conversation_ids),
+        stored = await asyncio.to_thread(pull_request_store.read_many, conversation_ids)
+        # Only user links and legacy PRs need the session's initial run. A recorded
+        # null run means the PR came from chat and belongs to no run.
+        need_initial_run = [
+            session_id
+            for session_id, prs in stored.items()
+            if any(not entry.run_recorded for entry in prs.entries)
+        ]
+        initial_runs = (
+            await asyncio.to_thread(pull_request_store.initial_run_ids, need_initial_run)
+            if need_initial_run
+            else {}
         )
         now = time.time()
-        refresh_pending = False
-        for conversation_id, prs in stored.items():
-            if server_prs.has_stale_state(prs, now=now):
-                server_prs.request_refresh(conversation_id)
-                refresh_pending = True
+        refreshing: set[str] = set()
         rows: list[dict[str, Any]] = []
         for run in served:
             conversation_id = run.conversation_id or ""
@@ -2856,6 +2928,12 @@ def create_scheduled_tasks_router(
             picked = server_prs.run_pull_requests(
                 run.id, prs, created_session=initial_runs.get(conversation_id) == run.id
             )
+            # A continued session can also hold stale PRs from chat or other pages.
+            if conversation_id not in refreshing and server_prs.has_stale_state(
+                replace(prs, entries=picked), now=now
+            ):
+                server_prs.request_refresh(conversation_id)
+                refreshing.add(conversation_id)
             if picked:
                 rows.append(
                     {
@@ -2863,7 +2941,7 @@ def create_scheduled_tasks_router(
                         "pull_requests": [server_prs.entry_payload(entry) for entry in picked],
                     }
                 )
-        return {"runs": rows, "refresh_pending": refresh_pending, "next_cursor": next_cursor}
+        return {"runs": rows, "refresh_pending": bool(refreshing), "next_cursor": next_cursor}
 
     @router.get(
         "/scheduled-tasks/{scheduled_task_id}/run-stats", response_model=ScheduledTaskRunStats
@@ -2996,6 +3074,24 @@ def create_scheduled_tasks_router(
         body: UpdateScheduledTaskRequest,
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
+        return await _update_task(request, scheduled_task_id, body, guarded=False)
+
+    @router.patch("/scheduled-tasks/{scheduled_task_id}/guarded", include_in_schema=False)
+    async def guarded_task_update(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+    ) -> dict[str, Any]:
+        """Runner-only PATCH with an extra condition for an edit without a human review."""
+        return await _update_task(request, scheduled_task_id, body, guarded=True)
+
+    async def _update_task(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateScheduledTaskRequest,
+        *,
+        guarded: bool,
+    ) -> dict[str, Any]:
         owner = _owner(request)
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
@@ -3005,6 +3101,7 @@ def create_scheduled_tasks_router(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            required=guarded,
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
@@ -3024,6 +3121,37 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
+
+        # Keep the original PATCH for the locked check. Derived fields can depend on
+        # the snapshot (for example, a fresh run clears the previous continuation).
+        requested = fields.copy() if guarded else {}
+        if guarded and "policies" in body.model_fields_set:
+            raise OmnigentError("Policy changes require review.", code=ErrorCode.FORBIDDEN)
+
+        def check_target(task: ScheduledTask) -> None:
+            if not guarded:
+                return
+            if (
+                agent_source_id is None
+                or not owns_scheduled_task(task, owner_id)
+                or task.permission_mode != existing.permission_mode
+                or task.session_id != existing.session_id
+                or task.session_mode != existing.session_mode
+                or task.agent_id != existing.agent_id
+                or task.project_id != existing.project_id
+                or not owned_task_update_allowed(
+                    task,
+                    requested,
+                    agent_source_id,
+                    conversations=conversation_store,
+                    permissions=permission_store,
+                )
+            ):
+                raise OmnigentError(
+                    "The task or its permission mode changed. Retry the edit for review.",
+                    code=ErrorCode.CONFLICT,
+                )
+
         if body.policies is not None:
             fields["policies"] = await _validated_policies(request, body.policies)
         _require_retry_support(request, fields.get("max_retries", 0))
@@ -3133,9 +3261,9 @@ def create_scheduled_tasks_router(
                 await asyncio.to_thread(
                     _refuse_agent_approval_skip,
                     getattr(request.app.state, "factory", None),
-                    conversation_store,
                     agent_source_id,
                     new_mode,
+                    agent_session_scope=request.app.state.agent_session_scope,
                 )
             fields["permission_mode"] = new_mode
         if "mcp_services" in fields or (
@@ -3294,8 +3422,12 @@ def create_scheduled_tasks_router(
                 if name in fields
             },
         )
+        if guarded:
+            await asyncio.to_thread(check_target, existing)
         picked = None
-        if fields.get("session_id") is not None:
+        if fields.get("session_id") is not None or (
+            guarded and continuing.continues_session and continuing.session_id != agent_source_id
+        ):
             picked = await _require_continuable(request, continuing)
             _require_mcp_services_fit_session(
                 request, picked, fields.get("mcp_services", existing.mcp_services)
@@ -3334,6 +3466,7 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
+            check_target(locked)
             if manager_guard is not None:
                 manager_guard(locked)
             if agent_scope_enabled(request):
@@ -3741,7 +3874,8 @@ def create_scheduled_tasks_router(
             ``note`` (required) is the prompt each firing sends visibly and which replaces
             the running loop in this session (``docs/AUTOMATIONS.md``). A loop
             must repeat, at most every ``LOOP_MAX_INTERVAL_SECONDS``; any other origin
-            is refused.
+            is refused. An optional ``created_by`` names the user whose turn set the timer;
+            a timer set by anyone other than the caller is not saved (``durable`` false).
         :returns: ``durable`` true, ``timer_id``, ``status`` ``"scheduled"``, the UTC
             ``fire_at`` of the first firing, ``interval_seconds`` for a repeating timer
             (else ``None``), the ``seconds``, ``repeat``, ``note`` and ``origin`` it was
@@ -3757,19 +3891,24 @@ def create_scheduled_tasks_router(
                 "session_timers feature",
                 code=ErrorCode.INVALID_INPUT,
             )
-        unknown = sorted(set(body) - {"seconds", "repeat", "note", "origin"})
+        unknown = sorted(set(body) - {"seconds", "repeat", "note", "origin", "created_by"})
         if unknown:
             raise OmnigentError(
                 f"unknown timer fields: {', '.join(unknown)}", code=ErrorCode.INVALID_INPUT
             )
         origin = body.get("origin")
+        created_by = body.get("created_by")
+        if created_by is not None and not isinstance(created_by, str):
+            raise OmnigentError("created_by must be a string", code=ErrorCode.INVALID_INPUT)
         if origin == "loop" and not request.app.state.feature_flags.enabled(Feature.SESSION_LOOPS):
             raise OmnigentError(
                 "Loop creation is disabled on this server", code=ErrorCode.INVALID_INPUT
             )
         if origin is not None and origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        validated = validate_timer_set_args({k: v for k, v in body.items() if k != "origin"})
+        validated = validate_timer_set_args(
+            {k: v for k, v in body.items() if k not in ("origin", "created_by")}
+        )
         if isinstance(validated, str):
             raise OmnigentError(validated, code=ErrorCode.INVALID_INPUT)
         seconds, repeat, note = validated
@@ -3800,7 +3939,7 @@ def create_scheduled_tasks_router(
                 "This session is archived, so it can't take timers",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if is_session_closed(conv.labels, conv.title):
+        if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
             raise OmnigentError(
                 "This session is closed to new messages, so it can't take timers",
                 code=ErrorCode.INVALID_INPUT,
@@ -3822,6 +3961,11 @@ def create_scheduled_tasks_router(
             # It runs on another session's runner, so its timers stay in that runner.
             return JSONResponse(
                 {"durable": False, "reason": "a sub-agent's or side chat's timers aren't saved"}
+            )
+        # A saved timer fires as its owner; another user's timer stays in the runner.
+        if created_by and user_id is not None and created_by != user_id:
+            return JSONResponse(
+                {"durable": False, "reason": "a timer set in a collaborator's turn isn't saved"}
             )
         agent_id = conv.agent_id
         interval = max(1, math.ceil(seconds))

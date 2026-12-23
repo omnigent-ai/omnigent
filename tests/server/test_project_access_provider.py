@@ -205,9 +205,11 @@ def _build_app(
     scheduled_task_store: Any = None,
     scheduled_task_dispatch: Any = None,
     without_project_store: bool = False,
+    ticket_activity_peer: Any = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        ticket_activity_peer=ticket_activity_peer,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -242,16 +244,34 @@ def _build_app(
         (lambda owner_id: 1 / 0, True),
     ],
 )
+@pytest.mark.parametrize(
+    ("actor", "message"),
+    [
+        (
+            "owner@example.com",
+            "Sharing isn't available for your projects yet. You aren't in the sharing pilot.",
+        ),
+        (
+            "manager@example.com",
+            "Sharing isn't available for this project yet. Its owner isn't in the sharing pilot.",
+        ),
+        (
+            None,
+            "Sharing isn't available for this project yet. Its owner isn't in the sharing pilot.",
+        ),
+    ],
+)
 def test_pilot_hook_refuses_unless_it_answers_true(
-    hook: Callable[..., Any] | None, refused: bool
+    hook: Callable[..., Any] | None, refused: bool, actor: str | None, message: str
 ) -> None:
     state = SimpleNamespace(factory_sharing_allowed=hook)
     if refused:
         with pytest.raises(OmnigentError) as caught:
-            require_factory_sharing_allowed(state, "owner@example.com")
+            require_factory_sharing_allowed(state, "owner@example.com", actor=actor)
         assert caught.value.code == ErrorCode.FORBIDDEN
+        assert caught.value.message == message
     else:
-        require_factory_sharing_allowed(state, "owner@example.com")
+        require_factory_sharing_allowed(state, "owner@example.com", actor=actor)
 
 
 def test_create_app_caps_the_project_shares_provider_or_an_injected_one(
