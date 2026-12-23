@@ -101,6 +101,19 @@ def test_saved_approval_conversion(review_stage_kind: str, version: int) -> None
     )
     assert old == original
     assert check_work_rules_change(settings, rules.document())["format"] == 3
+    view = rules.api_document()
+    assert all(
+        rule["key"] == rule["id"] and rule["enabled"] and rule["required"]
+        for rule in view["approvals"]
+    )
+    assert all(
+        not {"key", "enabled", "required"}.intersection(rule)
+        for rule in rules.document()["approvals"]
+    )
+
+
+def test_approval_api_alias_validation() -> None:
+    """Legacy aliases accept matching identities and active flags only."""
     compatible = {
         "id": "product-ok",
         "key": "product-ok",
@@ -116,15 +129,6 @@ def test_saved_approval_conversion(review_stage_kind: str, version: int) -> None
             validate_work_rules(
                 {"format": 3, "kinds": [], "approvals": [{**compatible, **invalid}]}
             )
-    view = rules.api_document()
-    assert all(
-        rule["key"] == rule["id"] and rule["enabled"] and rule["required"]
-        for rule in view["approvals"]
-    )
-    assert all(
-        not {"key", "enabled", "required"}.intersection(rule)
-        for rule in rules.document()["approvals"]
-    )
 
 
 @pytest.mark.parametrize("stage_id", ["removed", "done"])

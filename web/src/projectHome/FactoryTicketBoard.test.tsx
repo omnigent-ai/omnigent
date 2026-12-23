@@ -14145,6 +14145,9 @@ describe("Config contents", () => {
           );
           const panel = await screen.findByTestId("factory-ticket-panel");
           expect(await within(panel).findByText("Previous risk approval")).toBeVisible();
+          const optional = within(panel).getByText("Previous optional approval").parentElement;
+          expect(optional).toHaveTextContent("Informational");
+          expect(optional).not.toHaveTextContent(/Pending|Before starting|Before completing/);
           expect(within(panel).getByText("Before completing")).toBeVisible();
           fireEvent.click(
             within(panel).getByRole("button", { name: "Approve Previous risk approval" }),
@@ -14332,7 +14335,18 @@ describe("Config contents", () => {
               {
                 snapshot: (server.decisionCount ? "b" : "a").repeat(64),
                 last_position: ticket().last_position,
-                approvals: [row],
+                approvals: [
+                  row,
+                  {
+                    ...row,
+                    key: "a".repeat(32),
+                    name: "Previous optional approval",
+                    required: false,
+                    ask_at: "start",
+                    recorded: false,
+                    action: null,
+                  },
+                ],
                 pending: server.recorded ? [] : [row],
                 stored_commits: [],
               },

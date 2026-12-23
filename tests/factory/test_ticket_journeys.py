@@ -3475,7 +3475,9 @@ async def test_question_option_limits_reject_the_entire_write(
     assert await board.request("GET", path) == filed
 
 
-async def test_question_options_round_trip_and_require_a_new_question(board: Any) -> None:
+async def test_question_options_round_trip_and_require_a_new_question(
+    board: Any, db_uri: str
+) -> None:
     from omnigent.factory.work_rules import software_template, work_rules_fingerprint
 
     filed = await board.request("POST", title="Choose wording")
@@ -3536,6 +3538,28 @@ async def test_question_options_round_trip_and_require_a_new_question(board: Any
         changes={"work_rules": software_template().document()},
         expected_config='"' + work_rules_fingerprint({}) + '"',
     )
+    _share(db_uri, board.project, LEVEL_EDIT)
+    agent = _from_agent(db_uri, ALICE)
+    review = await board.request("POST", title="Choose review wording", stage_id="review")
+    review_path = "/" + review["id"]
+    panel = await board.request("GET", review_path + "/sign-offs")
+    assert {row["id"] for row in panel["pending"]} == {"approved"}
+    chosen = await board.request(
+        "PATCH",
+        review_path,
+        user=agent,
+        add_labels=[{"key": "needs-human", "value": "Choose review wording"}],
+        comment=f"@{BOB} which wording should we use?",
+        ask_options=["First", "Second"],
+    )
+    assert chosen["ask"]["reason"] == "question"
+    assert chosen["ask"]["responders"] == [BOB]
+    assert chosen["ask"]["options"] == ["First", "Second"]
+    assert (await board.request("GET", review_path, user=AS_BOB))["ask"] == chosen["ask"]
+    answered = await board.request("POST", review_path + "/comments", user=AS_BOB, text="First")
+    assert answered["ticket"]["ask"] is None
+    panel = await board.request("GET", review_path + "/sign-offs")
+    assert {row["id"] for row in panel["pending"]} == {"approved"}
     risk = await board.request("POST", title="Review rollout", labels=[{"key": "risk"}])
     refused = await board.request(
         "PATCH",

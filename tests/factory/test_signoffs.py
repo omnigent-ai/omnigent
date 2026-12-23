@@ -684,6 +684,17 @@ def test_configured_kind_policy_grid() -> None:
     project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
     assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
     assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+    choice = route_ask(
+        [{"key": "needs-human"}],
+        **moving,
+        previous_stage_id="review",
+        members={OWNER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+        asker=None,
+        question=f"@{EDITOR} which wording should we use?",
+        choice_question=True,
+    )
+    assert choice.reason == "question" and choice.responders == (EDITOR,)
+    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), choice)
     human = route_ask(
         [{"key": "needs-human"}],
         **(moving | {"stage_id": "review"}),

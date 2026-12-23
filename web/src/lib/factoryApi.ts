@@ -720,6 +720,7 @@ function normalizeTicketSignOffs(signOffs: TicketSignOffs): TicketSignOffs {
     ...signOffs,
     approvals: signOffs.approvals?.map((row) => ({
       ...normalizeApproval(row),
+      ...(row.required === false && { required: false }),
       stages: row.stages ?? [],
     })),
     pending: signOffs.pending.map((row) => ({
@@ -1203,6 +1204,8 @@ export interface TicketSignOffs {
   approvals?: {
     id: string;
     name: string;
+    /** Deprecated legacy Optional display; remove in 0.30.0. */
+    required?: boolean;
     stages: string[];
     ask_at?: "start" | "completion";
     applies: boolean;

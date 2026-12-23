@@ -1258,15 +1258,18 @@ async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: 
         "enabled": True,
         "required": True,
     }
-    for invalid in ({"enabled": False}, {"required": False}, {"key": "risk-ok"}):
-        refused = await client.patch(
-            url,
-            headers={**AS_ALICE, **headers},
-            json={
-                "work_rules": {"format": 3, "kinds": [], "approvals": [{**compatible, **invalid}]},
+    refused = await client.patch(
+        url,
+        headers={**AS_ALICE, **headers},
+        json={
+            "work_rules": {
+                "format": 3,
+                "kinds": [],
+                "approvals": [{**compatible, "key": "risk-ok"}],
             },
-        )
-        assert refused.status_code == 422, refused.text
+        },
+    )
+    assert refused.status_code == 422, refused.text
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         _share(db_uri, project_id, level)
         refused = await client.patch(

@@ -831,6 +831,7 @@ def _settle(
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
+    choice_question: bool = False,
     original_comment: str | None = None,
     original_labels: Sequence[Mapping[str, Any]] | None = None,
     filing: bool = False,
@@ -872,6 +873,7 @@ def _settle(
             question=routing_question
             if routing_question is not None
             else needs_human(routing_labels),
+            choice_question=choice_question,
             roles=reads.role_names,
             stage_id=stage_id,
             previous_stage_id=previous_stage_id,
@@ -1213,6 +1215,7 @@ def update_ticket(
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
+            choice_question=bool(options),
             original_comment=comment,
             original_labels=labels_after(ticket.labels, validated_labels, sorted(removed)),
         )

@@ -136,6 +136,7 @@ def route_ask(
     members: Mapping[str, int],
     asker: str | None,
     question: str | None,
+    choice_question: bool = False,
     roles: Iterable[str] = (),
     settings: Mapping[str, Any] | None = None,
 ) -> Ask:
@@ -143,6 +144,7 @@ def route_ask(
 
     :param asker: The person raising it, or ``None`` for an agent.
     :param question: What it asks: the comment that raises it, else the label's value.
+    :param choice_question: Whether the write supplies answer choices.
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
     pending = pending_sign_offs(
@@ -169,7 +171,7 @@ def route_ask(
     lone_approval = pending == [APPROVED_LABEL]
     if OWNER_OK_LABEL in pending:
         reason, routed = OWNER_OK_LABEL, [owner]
-    elif lone_approval and asker is None:
+    elif lone_approval and asker is None and not choice_question:
         reason, routed = APPROVED_LABEL, [owner, *named]
     elif pending and not product_question and not lone_approval:
         reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL

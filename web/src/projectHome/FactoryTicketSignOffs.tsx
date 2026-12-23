@@ -121,8 +121,10 @@ export function FactoryTicketSignOffs({
           return (
             <div key={row.id} className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0 break-words">
-                <strong>{row.name}</strong> ·{" "}
-                {commit ? "Commit recorded" : row.recorded ? "Approved" : "Pending"}
+                <strong>{row.name}</strong>
+                {(commit || row.recorded || row.required !== false) && (
+                  <> · {commit ? "Commit recorded" : row.recorded ? "Approved" : "Pending"}</>
+                )}
                 {row.approvers && (
                   <p className="text-xs text-muted-foreground">
                     Approvers · {describeApprovers(row.approvers)}
@@ -148,13 +150,15 @@ export function FactoryTicketSignOffs({
                 <p className="text-xs text-muted-foreground">
                   {!row.applies
                     ? "No longer applies"
-                    : row.ask_at === "start"
-                      ? row.stages.length
-                        ? "Before starting this stage"
-                        : "Before starting"
-                      : row.stages.length
-                        ? "Before leaving this stage"
-                        : "Before completing"}
+                    : row.required === false
+                      ? "Informational"
+                      : row.ask_at === "start"
+                        ? row.stages.length
+                          ? "Before starting this stage"
+                          : "Before starting"
+                        : row.stages.length
+                          ? "Before leaving this stage"
+                          : "Before completing"}
                   {commit ? (
                     <span className="break-all">
                       {" "}
