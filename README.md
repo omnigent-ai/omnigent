@@ -498,6 +498,9 @@ A session can also start itself: the **Automations** page runs an agent on a
 recurring schedule. See the [automations guide](https://github.com/omnigent-ai/omnigent/blob/main/docs/AUTOMATIONS.md)
 for the schedule format, the REST API, and the current limits.
 
+To have a team of agents work from a shared ticket board,
+[set up a Factory project](docs/FACTORY_SETUP.md).
+
 <details>
 <summary>Customize automatic session titles</summary>
 
