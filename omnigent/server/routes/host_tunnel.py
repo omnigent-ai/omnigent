@@ -21,9 +21,11 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import math
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections import deque
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
@@ -68,6 +70,8 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalDoneFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostImportLocalSessionChunkFrame,
     HostImportLocalSessionFrame,
     HostInstallHarnessResultFrame,
@@ -93,6 +97,7 @@ from omnigent.host.frames import (
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
+    decode_imported_local_session_json,
     encode_host_frame,
 )
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
@@ -103,8 +108,16 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
+from omnigent.runner.transports.ws_tunnel.registry import tenant_scope_workspace_id
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import HarnessInstallGate, harness_install_enabled
+from omnigent.server.feature_flags import (
+    CHROME_BROWSER_PROFILE_SETUP_GATE,
+    DeploymentGate,
+    HarnessInstallGate,
+    deployment_gate_enabled,
+    harness_install_enabled,
+    import_progress_enabled,
+)
 from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
@@ -112,8 +125,9 @@ from omnigent.server.host_registry import (
     deliver_workspace_reply,
     update_harness_accounts,
 )
+from omnigent.server.routes._host_launch import resolve_host_liveness_window_s
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostNameConflictError, HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -124,6 +138,74 @@ _logger = logging.getLogger(__name__)
 SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
+
+
+def host_ping_interval_s(app_state: object) -> float:
+    """The host tunnel's ping cadence, from the optional ``host_ping_interval_s`` hook.
+
+    A deployment may set ``app.state.host_ping_interval_s`` to a callable returning
+    seconds. It is read before every ping to every host, so it must be cheap and must
+    not block, and a change applies without a restart. A hook that raises, or returns
+    a value that is not positive or whose ``PING_MISS_THRESHOLD`` multiple is not
+    finite, logs a warning and uses ``PING_INTERVAL_S``.
+
+    Each ping also writes the host's durable heartbeat, so the cadence stays inside
+    two bounds:
+
+    - The hook can only slow pings. A value below ``PING_INTERVAL_S`` pings every
+      ``PING_INTERVAL_S``, so no setting pings, or writes, more often than the default.
+    - Pings are at most half the liveness window apart (:func:`host_liveness_window_s`,
+      read on each call), so a connected host's row is rewritten at least twice per
+      window. They are also at most ``HOST_LIVENESS_TTL_S`` minus ``PING_INTERVAL_S``
+      apart, because every other liveness check keeps that fixed window.
+
+    The floor applies last. A window shorter than twice ``PING_INTERVAL_S`` still pings
+    every ``PING_INTERVAL_S``, so it can't be kept within half the window; configure
+    at least twice the interval. The ping timeout allows the intervals of the last
+    ``PING_MISS_THRESHOLD`` pings (:class:`_PingSilenceWindow`).
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :returns: The interval in seconds, e.g. ``30.0``, or ``45.0`` for a 120 s hook
+        with the default 90 s window.
+    """
+    interval_fn = getattr(app_state, "host_ping_interval_s", None)
+    if interval_fn is None:
+        return PING_INTERVAL_S
+    try:
+        interval_s = float(interval_fn())
+    except Exception:  # A deployment hook must not stop the ping loop.
+        _logger.warning("host_ping_interval_s raised; using the default", exc_info=True)
+        return PING_INTERVAL_S
+    # Not a slow cadence but a broken hook: no number, or one too large to sum.
+    if not math.isfinite(interval_s * PING_MISS_THRESHOLD) or interval_s <= 0:
+        _logger.warning("host_ping_interval_s returned %r; using the default", interval_s)
+        return PING_INTERVAL_S
+    # The hook can only slow pings, so no setting sends more of them than the default.
+    if interval_s <= PING_INTERVAL_S:
+        return PING_INTERVAL_S
+    # Each ping writes the heartbeat: two per window keep the row fresh, and the
+    # fixed window bounds it for every liveness check that doesn't take the setting.
+    ceiling_s = min(host_liveness_window_s(app_state) / 2, HOST_LIVENESS_TTL_S - PING_INTERVAL_S)
+    return max(min(interval_s, ceiling_s), PING_INTERVAL_S)
+
+
+def host_liveness_window_s(app_state: object) -> int:
+    """The host-liveness window, from the optional ``host_liveness_ttl_s`` hook.
+
+    The same window the host list and the offline check apply
+    (``create_app(host_liveness_ttl_s=...)``), read live through the same
+    validation (:func:`~omnigent.server.routes._host_launch.resolve_host_liveness_window_s`):
+    a hook that raises, or returns a value that is not positive after ``int()`` or
+    is too large for a float, falls back to ``HOST_LIVENESS_TTL_S``, so a bad hook
+    can't stop the ping loop.
+
+    :param app_state: The app's ``state``, e.g. ``ws.app.state``.
+    :returns: The window in seconds, e.g. ``90``.
+    """
+    ttl_s = resolve_host_liveness_window_s(getattr(app_state, "host_liveness_ttl_s", None))
+    return HOST_LIVENESS_TTL_S if ttl_s is None else ttl_s
+
+
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
@@ -189,6 +271,7 @@ def create_host_tunnel_router(
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
     chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> APIRouter:
     """Build the router hosting the ``/hosts/{id}/tunnel`` WS endpoint.
 
@@ -239,6 +322,10 @@ def create_host_tunnel_router(
     :param chrome_profile_setup: The Chrome browser profile setup sent once on
         connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
         sends nothing, so hosts fall back to their own environment.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate.
+        A callable runs in a worker thread in each connection's request scope after
+        the capability checks and before registration. See
+        :func:`omnigent.server.app.create_app` for the callable contract.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -451,6 +538,9 @@ def create_host_tunnel_router(
 
             stage = "duplicate_host"
             # Server-provisioned sandboxes are replaced by the server itself.
+            # An idle host only sends frames in reply to pings, so the registered
+            # host is live for as long as its own ping loop allows; the current
+            # cadence covers one whose loop hasn't published a window yet.
             newer = (
                 None
                 if managed_token is not None
@@ -458,7 +548,7 @@ def create_host_tunnel_router(
                     host_id,
                     frame,
                     tunnel_owner,
-                    max_silence_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                    max_silence_s=host_ping_interval_s(ws.app.state) * PING_MISS_THRESHOLD,
                 )
             )
             if newer is not None:
@@ -504,6 +594,25 @@ def create_host_tunnel_router(
                 bind_account_authority(tunnel_owner, persisted_host.account_generation)
 
             stage = "registry"
+            send_profile_setup = (
+                chrome_profile_setup is not None
+                and CAP_CHROME_PROFILE_SETUP in frame.capabilities
+                # A setting with only copy_sign_in_domains is invalid to an older host,
+                # which would then drop its own setting for it.
+                and (
+                    chrome_profile_setup.guides_sign_in
+                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                )
+                and (
+                    await asyncio.to_thread(
+                        deployment_gate_enabled,
+                        chrome_browser_profile_setup_enabled,
+                        CHROME_BROWSER_PROFILE_SETUP_GATE,
+                    )
+                    if callable(chrome_browser_profile_setup_enabled)
+                    else bool(chrome_browser_profile_setup_enabled)
+                )
+            )
             conn = host_registry.register(
                 host_id,
                 ws,
@@ -517,16 +626,7 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
-            if (
-                chrome_profile_setup is not None
-                and CAP_CHROME_PROFILE_SETUP in frame.capabilities
-                # A setting with only copy_sign_in_domains is invalid to an older host,
-                # which would then drop its own setting for it.
-                and (
-                    chrome_profile_setup.guides_sign_in
-                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
-                )
-            ):
+            if chrome_profile_setup is not None and send_profile_setup:
                 # Queued ahead of any launch, so every runner the host spawns gets it.
                 # A host that predates `*_match` reads every pattern as a regex.
                 sent_setup = (
@@ -542,10 +642,14 @@ def create_host_tunnel_router(
                     )
                 )
             stage = "connected"
+            ping_interval_s = host_ping_interval_s(ws.app.state)
+            ping_window = _PingSilenceWindow(ping_interval_s)
+            conn.liveness_window_s = ping_window.window_s
+            conn.ping_gap_s = ping_window.gap_s
             conn.diagnostics.settings.update(
                 tunnel_side="server",
-                app_ping_interval_s=PING_INTERVAL_S,
-                app_silence_timeout_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                app_ping_interval_s=ping_interval_s,
+                app_silence_timeout_s=conn.liveness_window_s,
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             conn.diagnostics.frame_received()
@@ -598,7 +702,7 @@ def create_host_tunnel_router(
                     name=f"host-heartbeat:{host_id}",
                 )
                 ping_task = asyncio.create_task(
-                    _ping_loop(ws, conn, host_id, heartbeat_requested),
+                    _ping_loop(ws, conn, host_id, heartbeat_requested, ping_window),
                     name=f"host-ping:{host_id}",
                 )
                 receive_task = asyncio.create_task(
@@ -920,8 +1024,14 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
             raise
 
 
-def _import_session_queue_payload(total: int, session: HostImportedLocalSession) -> dict[str, Any]:
-    """Build the pending-import queue payload for one streamed session."""
+def _import_session_queue_payload(
+    total: int, session: HostImportedLocalSession, serialized_chars: int
+) -> dict[str, Any]:
+    """Build the pending-import queue payload for one streamed session.
+
+    ``serialized_chars`` is the length of the session as the host sent it. The import
+    loop sizes a save by it rather than encoding the items again.
+    """
     return {
         "total": total,
         "external_session_id": session.external_session_id,
@@ -930,7 +1040,88 @@ def _import_session_queue_payload(total: int, session: HostImportedLocalSession)
         "title": session.title,
         "source": session.source,
         "archived": session.archived,
+        "serialized_chars": serialized_chars,
     }
+
+
+class LazyImportSessionPayload(Mapping[str, Any]):
+    """A reassembled chunked session's queue payload, decoded on first read.
+
+    The host sends a batch faster than the server saves it, so the queue holds
+    every session read so far. Chunked ones are the large ones, and decoded they
+    take several times their JSON in memory, so they wait as text until the import
+    loop takes one to save it (:meth:`take`). One that fails to decode reads as the
+    ``{"total": ...}`` placeholder the import loop counts as one failed session, as an
+    eagerly decoded one did. ``total`` is read without decoding.
+    """
+
+    __slots__ = ("_decoded", "_host_id", "_serialized_chars", "_text", "_total")
+
+    def __init__(self, total: int, text: str, host_id: str) -> None:
+        self._total = total
+        self._text: str | None = text
+        # Kept after the text is released: a save is sized by it once the session is taken.
+        self._serialized_chars = len(text)
+        self._host_id = host_id
+        self._decoded: dict[str, Any] | None = None
+
+    def _payload(self) -> dict[str, Any]:
+        if self._decoded is None:
+            text, self._text = self._text, None
+            try:
+                session = decode_imported_local_session_json(text or "")
+            except ValueError as exc:
+                _logger.warning(
+                    "Host %s sent an unusable chunked import session: %s",
+                    self._host_id,
+                    exc,
+                )
+                self._decoded = {"total": self._total}
+            else:
+                self._decoded = _import_session_queue_payload(
+                    self._total, session, self._serialized_chars
+                )
+        return self._decoded
+
+    def take(self) -> dict[str, Any]:
+        """Decode and hand the payload over, keeping no reference to it.
+
+        Whatever still holds this object (a queue entry, a frame local) then pins
+        nothing while the save runs. Call once.
+        """
+        payload = self._payload()
+        self._decoded = {"total": self._total}
+        return payload
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "total":
+            return self._total
+        return self._payload()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload())
+
+    def __len__(self) -> int:
+        return len(self._payload())
+
+
+def _stop_import_progress_if_gated_off(
+    host_registry: HostRegistry, conn: HostConnection, request_id: str
+) -> None:
+    """Stop a host's progress frames for an import once ``import_progress`` is off.
+
+    Called as each progress frame arrives, so the stop does not wait for the import's
+    saves to free a slot. Only an import that asked for progress is checked, and the
+    stop is sent once.
+    """
+    if request_id not in conn.pending_import_progress or import_progress_enabled():
+        return
+    conn.pending_import_progress.discard(request_id)
+    with contextlib.suppress(ConnectionError):
+        host_registry.send_text(
+            conn,
+            encode_host_frame(HostImportLocalProgressStopFrame(request_id=request_id)),
+        )
 
 
 async def _recover_sessions(
@@ -1098,7 +1289,11 @@ async def _receive_loop(
             # here is why" to the client still waiting for the runner to connect.
             if runner_exit_reports is not None:
                 runner_exit_reports.record(
-                    frame.runner_id, frame.error, conn.owner, had_connected=frame.had_connected
+                    frame.runner_id,
+                    frame.error,
+                    conn.owner,
+                    had_connected=frame.had_connected,
+                    workspace_id=tenant_scope_workspace_id(conn.workspace_id),
                 )
             if on_runner_exited is None:
                 log_runner_exited(host_id, frame.runner_id, frame.error)
@@ -1456,7 +1651,11 @@ async def _receive_loop(
             queue = conn.pending_import_local.get(frame.request_id)
             if queue is not None:
                 queue.put_nowait(
-                    ("session", _import_session_queue_payload(frame.total, frame.session))
+                    (
+                        "session",
+                        # The frame's text, envelope included, is at least the session's own JSON.
+                        _import_session_queue_payload(frame.total, frame.session, len(raw)),
+                    )
                 )
             continue
         if isinstance(frame, HostImportLocalSessionChunkFrame):
@@ -1489,7 +1688,7 @@ async def _receive_loop(
                 if request_id != frame.request_id
             )
             try:
-                session = assembler.add(
+                session_json = assembler.add_text(
                     frame,
                     budget=IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS - buffered_elsewhere,
                 )
@@ -1504,9 +1703,22 @@ async def _receive_loop(
                 # (and the rest of the batch) alive.
                 queue.put_nowait(("session", {"total": frame.total}))
                 continue
-            if session is None:
+            if session_json is None:
                 continue
-            queue.put_nowait(("session", _import_session_queue_payload(frame.total, session)))
+            queue.put_nowait(
+                ("session", LazyImportSessionPayload(frame.total, session_json, host_id))
+            )
+            continue
+        if isinstance(frame, HostImportLocalProgressFrame):
+            queue = conn.pending_import_local.get(frame.request_id)
+            if queue is not None:
+                queue.put_nowait(
+                    (
+                        "progress",
+                        {"done": frame.done, "total": frame.total, "skipped": frame.skipped},
+                    )
+                )
+            _stop_import_progress_if_gated_off(host_registry, conn, frame.request_id)
             continue
         if isinstance(frame, HostImportLocalDoneFrame):
             queue = conn.pending_import_local.get(frame.request_id)
@@ -1524,6 +1736,8 @@ async def _receive_loop(
                             "error": frame.error,
                             "failed": frame.failed,
                             "failures": frame.failures,
+                            "skipped": frame.skipped,
+                            "import_code": frame.import_code,
                         },
                     )
                 )
@@ -1621,13 +1835,63 @@ async def _heartbeat_loop(
             last_failure_log_at = 0.0
 
 
+class _PingSilenceWindow:
+    """How long a host may stay silent: the intervals of its last few pings.
+
+    The host is dead once it has answered none of its last ``PING_MISS_THRESHOLD``
+    pings, so the window spans those pings' intervals, the current tick's sleep
+    included. After a cadence change, a pong paced by the old cadence still fits.
+    """
+
+    def __init__(self, ping_interval_s: float) -> None:
+        """Start from a steady cadence, since no ping has gone out yet.
+
+        :param ping_interval_s: The cadence when the host connects, e.g. ``30.0``.
+        """
+        self._intervals_s: deque[float] = deque(
+            [ping_interval_s] * PING_MISS_THRESHOLD, maxlen=PING_MISS_THRESHOLD
+        )
+
+    @property
+    def interval_s(self) -> float:
+        """The latest tick's cadence, or the connect cadence before one, e.g. ``30.0``."""
+        return self._intervals_s[-1]
+
+    @property
+    def gap_s(self) -> float:
+        """How long a healthy host goes without a frame, less one ping's round trip.
+
+        The longer of the latest tick's sleep and the one before it: until the
+        latest ping's answer arrives, the host's last frame answered the ping
+        before it. A cadence cut therefore applies once a ping at the new cadence
+        has gone out, e.g. ``30.0``.
+        """
+        return max(list(self._intervals_s)[-2:])
+
+    @property
+    def window_s(self) -> float:
+        """The silence allowed now in seconds, e.g. ``90.0``."""
+        # fsum keeps a steady cadence's window exactly PING_MISS_THRESHOLD intervals.
+        return math.fsum(self._intervals_s)
+
+    def next_tick(self, ping_interval_s: float) -> float:
+        """Add one ping tick's interval and return the window that tick allows.
+
+        :param ping_interval_s: The tick's sleep before its check, e.g. ``30.0``.
+        :returns: The silence the tick allows in seconds, e.g. ``90.0``.
+        """
+        self._intervals_s.append(ping_interval_s)
+        return self.window_s
+
+
 async def _ping_loop(
     ws: WebSocket,
     conn: HostConnection,
     host_id: str,
     heartbeat_requested: asyncio.Event,
+    window: _PingSilenceWindow,
 ) -> None:
-    """Send pings every PING_INTERVAL_S; declare dead after misses.
+    """Send pings every ping interval; declare dead after misses.
 
     Heartbeat persistence is signalled to a separate connection-owned worker,
     so a slow or failing store cannot delay application pings or tear down the
@@ -1638,11 +1902,21 @@ async def _ping_loop(
     :param conn: Host connection for timing checks.
     :param host_id: Host id for logging.
     :param heartbeat_requested: Event consumed by the heartbeat writer.
+    :param window: The connection's silence window, started when it connected.
     """
     while True:
-        await asyncio.sleep(PING_INTERVAL_S)
+        ping_interval_s = host_ping_interval_s(ws.app.state)
+        silence_timeout_s = window.next_tick(ping_interval_s)
+        conn.liveness_window_s = silence_timeout_s
+        conn.ping_gap_s = window.gap_s
+        # Timeout diagnostics report the cadence and window this tick actually uses.
+        conn.diagnostics.settings.update(
+            app_ping_interval_s=ping_interval_s,
+            app_silence_timeout_s=silence_timeout_s,
+        )
+        await asyncio.sleep(ping_interval_s)
         elapsed = time.monotonic() - conn.last_frame_monotonic
-        if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
+        if elapsed > silence_timeout_s:
             conn.close_requested_code = 4003
             conn.close_requested_reason = "ping timeout"
             # A sleeping or offline machine is expected; a stall of this

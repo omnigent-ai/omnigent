@@ -6,7 +6,7 @@ import { useMemo } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
 import { useCachedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
-import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
+import { usePullRequestNewPage } from "@/pullRequestPage/pullRequestPageRoute";
 import {
   type CommandAvailability,
   type PaletteCommand,
@@ -53,8 +53,7 @@ function LinkPullRequestPaletteCommand({ sessionId }: { sessionId: string }) {
     [access, hostReason],
   );
   // The same route check as the page itself, so the command follows the page that shows.
-  const route = usePullRequestPageRoute(sessionId);
-  const showsNewPage = route !== null && route !== "loading";
+  const showsNewPage = usePullRequestNewPage(sessionId) === true;
   const commands = useMemo<PaletteCommand[]>(
     () =>
       showsNewPage

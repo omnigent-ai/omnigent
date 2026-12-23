@@ -64,8 +64,8 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
-  floatingPanes: true,
   proactiveAgent: true,
+  memory: true,
   pullRequestsV2: true,
   githubReadBudget: true,
 };
@@ -84,8 +84,8 @@ const HIDDEN: SettingsAvailability = {
   integrationProviders: { github: false, databricks: false },
   projectKanban: false,
   sessionTitleInstructions: false,
-  floatingPanes: false,
   proactiveAgent: false,
+  memory: false,
   pullRequestsV2: false,
   githubReadBudget: false,
 };
@@ -282,16 +282,27 @@ describe("availability", () => {
     ]);
   });
 
+  it("offers managed memory in search only when available", () => {
+    const sections = [{ id: "managed-memory", label: "Managed memory" }] as const;
+    const offered = (availability: SettingsAvailability) =>
+      searchSettings(
+        "managed memory",
+        settingsSearchTargets(SETTINGS_ENTRIES, sections, availability),
+      ).map((result) => result.target.key);
+    expect(offered(SHOWN)).toContain("managed-memory");
+    expect(offered(HIDDEN)).not.toContain("managed-memory");
+  });
+
   // The rows the page renders only where the build or server offers them, each by its own
   // gate: turning off only that gate hides it, and turning on only that gate shows it.
   it.each([
     ["browser-agent-tools", "inAppBrowser"],
     ["open-in-desktop-app", "desktopAppHandoff"],
     ["project-kanban-board", "projectKanban"],
+    ["project-kanban-nested-cards", "projectKanban"],
     ["session-title-instructions", "sessionTitleInstructions"],
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
-    ["pane-corners", "floatingPanes"],
     ["pull-request-open-destination", "pullRequestsV2"],
     ["pull-request-refresh", "githubReadBudget"],
     ["default-browser", "chromeBrowser"],
