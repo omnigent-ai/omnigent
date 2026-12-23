@@ -1741,6 +1741,80 @@ def test_run_turn_fails_before_the_watchdog_when_reads_of_agy_are_slow(
     assert expected in events[0].message
 
 
+def test_abandoned_status_read_cannot_clear_the_next_turns_target(
+    tmp_path: Path,
+    injected: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out status worker cannot invalidate a newer turn's RPC target."""
+    del injected
+    _seed_state(tmp_path)
+    executor = _executor(tmp_path)
+    old_read_started = threading.Event()
+    release_old_read = threading.Event()
+    old_read_finished = threading.Event()
+    new_steps_started = threading.Event()
+    next_port = _PORT + 1
+    budget = [0.2]
+    monkeypatch.setattr(executor_mod, "_turn_wait_budget_s", lambda: budget[0])
+    monkeypatch.setattr(executor_mod, "_TURN_READ_GRACE_S", 0.1)
+    monkeypatch.setattr(
+        executor_mod,
+        "resolve_language_server_port",
+        lambda cascade_id: {_CONVERSATION_ID: _PORT, _NEXT_CASCADE_ID: next_port}[cascade_id],
+    )
+
+    def _summaries(port: int) -> dict[str, object]:
+        if port == _PORT:
+            old_read_started.set()
+            assert release_old_read.wait(timeout=10)
+            raise httpx.ConnectError("old connection failed")
+        assert port == next_port
+        return {"trajectorySummaries": {_NEXT_CASCADE_ID: _summary("IDLE")}}
+
+    monkeypatch.setattr(executor_mod, "get_all_cascade_trajectories", _summaries)
+    read_status = executor._read_agy_run_status
+
+    def _read_status() -> executor_mod._AgyRunStatus | None:
+        first = not old_read_started.is_set()
+        try:
+            return read_status()
+        finally:
+            if first:
+                old_read_finished.set()
+
+    monkeypatch.setattr(executor, "_read_agy_run_status", _read_status)
+
+    def _steps(port: int, cascade_id: str) -> list[dict[str, object]]:
+        assert (port, cascade_id) == (next_port, _NEXT_CASCADE_ID)
+        new_steps_started.set()
+        release_old_read.set()
+        assert old_read_finished.wait(timeout=10)
+        assert executor._status_target == (_NEXT_CASCADE_ID, next_port)
+        return [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE")]
+
+    monkeypatch.setattr(executor_mod, "get_trajectory_steps", _steps)
+
+    async def _drive() -> tuple[list[ExecutorEvent], list[ExecutorEvent]]:
+        try:
+            first = await _run(executor, "first turn")
+            assert old_read_started.is_set() and not old_read_finished.is_set()
+            _seed_state(tmp_path, conversation_id=_NEXT_CASCADE_ID)
+            budget[0] = 10.0
+            second = await _run(executor, "second turn")
+            assert new_steps_started.is_set()
+            assert await asyncio.to_thread(executor._read_agy_run_status) is not None
+            assert await asyncio.to_thread(executor._read_agy_steps, _NEXT_CASCADE_ID) is not None
+            return first, second
+        finally:
+            release_old_read.set()
+
+    first, second = asyncio.run(_drive())
+    assert len(first) == 1 and isinstance(first[0], ExecutorError)
+    assert first[0].preserve_session
+    assert len(second) == 1 and isinstance(second[0], TurnComplete)
+
+
 # ---------------------------------------------------------------------------
 # enqueue_session_message (mid-turn steering)
 # ---------------------------------------------------------------------------

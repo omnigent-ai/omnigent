@@ -62,6 +62,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -255,6 +256,7 @@ class AntigravityNativeExecutor(Executor):
         self._send_lock = asyncio.Lock()
         # Conversation id used to discover the agy connect-RPC port.
         self._status_target: tuple[str, int] | None = None
+        self._status_target_lock = threading.Lock()
         # How many deliveries began, and when the latest began typing, so a turn's
         # wait can tell that a steer followed the input it is waiting on.
         self._deliveries = 0
@@ -668,18 +670,25 @@ class AntigravityNativeExecutor(Executor):
         if state is None or is_placeholder_conversation_id(state.conversation_id):
             return None
         conversation_id = state.conversation_id
-        if self._status_target is None or self._status_target[0] != conversation_id:
+        with self._status_target_lock:
+            target = self._status_target
+        if target is None or target[0] != conversation_id:
             port = resolve_language_server_port(conversation_id)
             if port is None:
                 return None
-            self._status_target = (conversation_id, port)
+            discovered = (conversation_id, port)
+            with self._status_target_lock:
+                # Discovery can outlive its turn; don't replace a newer target.
+                if self._status_target is target:
+                    self._status_target = discovered
+            target = discovered
         try:
-            summaries = get_all_cascade_trajectories(self._status_target[1]).get(
-                "trajectorySummaries"
-            )
+            summaries = get_all_cascade_trajectories(target[1]).get("trajectorySummaries")
         except (httpx.HTTPError, ValueError):
-            # agy may have restarted on another port; rediscover it next read.
-            self._status_target = None
+            # agy may have restarted, but an old read must not clear a newer target.
+            with self._status_target_lock:
+                if self._status_target is target:
+                    self._status_target = None
             return None
         if not isinstance(summaries, dict):
             return None
@@ -700,10 +709,12 @@ class AntigravityNativeExecutor(Executor):
         :param cascade_id: The cascade to read, from its run status.
         :returns: The steps, or ``None`` when they cannot be read.
         """
-        if self._status_target is None:
+        with self._status_target_lock:
+            target = self._status_target
+        if target is None:
             return None
         try:
-            return get_trajectory_steps(self._status_target[1], cascade_id)
+            return get_trajectory_steps(target[1], cascade_id)
         except (httpx.HTTPError, ValueError):
             return None
 
