@@ -13090,6 +13090,12 @@ it("shows card status waits and session activity only with beta enabled", async 
   // Session activity is the corner mark, named in its accessible label and native card title.
   expect(activity("Running")).toHaveAttribute("data-activity", "running");
   expect(activity("Running")).toHaveAccessibleName(/^Builder · working, Last update /);
+  const runningHeader = card("Running")
+    .getByTestId("factory-card-activity")
+    .closest('[data-slot="ticket-card-header"]')!;
+  expect(runningHeader).toContainElement(activity("Running"));
+  expect(runningHeader.nextElementSibling).toHaveTextContent("Running");
+  expect(runningHeader.nextElementSibling).not.toContainElement(activity("Running"));
   expect(activity("Old update")).toHaveAttribute("data-activity", "stalled");
   expect(activity("Old update")).toHaveAccessibleName(
     /^Builder · possibly stalled, No recorded session update for \d+ min$/,
