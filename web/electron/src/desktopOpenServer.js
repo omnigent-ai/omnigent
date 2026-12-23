@@ -20,6 +20,8 @@ const MIN_OPEN_INTERVAL_MS = 1000;
 const CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 /** Marks an answer as this listener's, so the page can tell it from another program on the port. */
 const LISTENER_HEADER = "X-Omnigent-Desktop";
+/** The header's value when the app reaches the page's server under another host; says not which. */
+const OTHER_HOST = "other-host";
 
 /**
  * The deep link for a conversation on the server a page was loaded from.
@@ -80,13 +82,14 @@ function readBody(request) {
 
 /**
  * @param {string} body
- * @returns {unknown} The request's `conversationId`, or undefined.
+ * @returns {{ conversationId?: unknown, pageUrl?: unknown }} The request's fields.
  */
-function conversationIdFrom(body) {
+function requestFields(body) {
   try {
-    return JSON.parse(body)?.conversationId;
+    const { conversationId, pageUrl } = JSON.parse(body) ?? {};
+    return { conversationId, pageUrl };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -94,18 +97,22 @@ function conversationIdFrom(body) {
  * Start the listener on the first free port.
  *
  * @param {{
- *   isKnownOrigin: (origin: string) => boolean,
+ *   isKnownOrigin: (origin: string) => boolean | Promise<boolean>,
+ *   serverOriginFor?: (origin: string, pageUrl: unknown) => string | null | Promise<string | null>,
  *   openLink: (link: string) => boolean | Promise<boolean>,
  *   ports?: number[],
  *   now?: () => number,
- * }} options `isKnownOrigin` says whether the user has connected the app to
- *   that server; every other origin is refused. `openLink` receives the
- *   `omnigent://` link and says whether the app ended up showing it.
+ * }} options `isKnownOrigin` says whether the page belongs to a server the
+ *   user has connected the app to; every other origin is refused.
+ *   `serverOriginFor` names that server, which a host shared by several can
+ *   only do from the page's address; null when it names none. `openLink`
+ *   receives the `omnigent://` link and says whether the app ended up showing it.
  * @returns {Promise<{ port: number, close: () => Promise<void> } | null>} null
  *   when every port is taken.
  */
 async function startDesktopOpenServer({
   isKnownOrigin,
+  serverOriginFor = (origin) => origin,
   openLink,
   ports = DESKTOP_OPEN_PORTS,
   now = Date.now,
@@ -123,7 +130,11 @@ async function startDesktopOpenServer({
     if (request.headers.host !== `127.0.0.1:${port}`) return reply(403);
     const origin = request.headers.origin;
     // Refusals carry no CORS headers, so the asking page learns nothing from them.
-    if (typeof origin !== "string" || !isKnownOrigin(origin)) return reply(403);
+    if (typeof origin !== "string") return reply(403);
+    // Awaited only when the answer isn't at hand, so a connected server is answered as before.
+    let known = isKnownOrigin(origin);
+    if (typeof known !== "boolean") known = await known;
+    if (!known) return reply(403);
     // A server no deep link can name (a remote one over plain http) is never offered the app.
     if (conversationDeepLink(origin, "probe") === null) return reply(403);
     const cors = {
@@ -146,12 +157,19 @@ async function startDesktopOpenServer({
     if (request.method !== "POST") return reply(405, cors);
     const body = await readBody(request);
     if (body === null) return reply(413, cors);
-    const link = conversationDeepLink(origin, conversationIdFrom(body));
+    const { conversationId, pageUrl } = requestFields(body);
+    // The origin is the browser's word; the page's address only picks among servers behind it.
+    const serverOrigin = await serverOriginFor(origin, pageUrl);
+    if (serverOrigin === null) return reply(409, cors);
+    const link = conversationDeepLink(serverOrigin, conversationId);
     if (!link) return reply(400, cors);
     if (now() - lastOpenAt < MIN_OPEN_INTERVAL_MS) return reply(429, cors);
     lastOpenAt = now();
     // Accepted only once the app shows the conversation; otherwise the page keeps it.
-    return reply((await openLink(link)) ? 204 : 504, cors);
+    const shown = await openLink(link);
+    // The page's own `omnigent://` link names its host, which isn't the server the app opened.
+    const answer = serverOrigin === origin ? cors : { ...cors, [LISTENER_HEADER]: OTHER_HOST };
+    return reply(shown ? 204 : 504, answer);
   };
 
   for (const candidate of ports) {

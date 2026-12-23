@@ -235,6 +235,7 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
         "omnigent/db/utils.py",
         "tests/stores/test_host_store.py",
         "tests/db/test_utils.py",
+        "tests/factory/test_ticket_journeys.py",
         "tests/conftest.py",
         "deploy/cockroachdb/docker-compose.yml",
         ".github/workflows/ci.yml",
@@ -451,6 +452,9 @@ def test_each_test_path_belongs_to_one_pytest_group(scope_module):
     assert core["dist"] == integration["dist"]
     assert "workers" not in by_name["stores"] and "workers" not in by_name["stores-core"]
     assert by_name["stores-core"]["dist"] == by_name["stores"]["dist"]
+    for core_name, parent_name in (("server-rest-core", "server-rest"), ("misc-core", "misc")):
+        assert by_name[core_name].get("workers") == by_name[parent_name].get("workers")
+        assert by_name[core_name].get("dist") == by_name[parent_name].get("dist")
 
     selection = scope_module.select_scope(
         [{"filename": "omnigent/stores/host_store.py", "status": "modified"}]
@@ -461,6 +465,10 @@ def test_each_test_path_belongs_to_one_pytest_group(scope_module):
         "server-integration-core",
         "stores",
         "stores-core",
+        "server-rest",
+        "server-rest-core",
+        "misc",
+        "misc-core",
     } <= selected
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
@@ -835,6 +843,20 @@ def test_unknown_or_non_pr_input_keeps_full_coverage(tmp_path, merged_repo, faul
     )
     if fault in {"push", "schedule", "workflow_dispatch"}:
         assert scope["reason"] == "Push, scheduled and manual runs use full CI"
+
+
+def test_cockroachdb_lane_runs_schema_ddl_in_its_own_entry():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    entries = jobs["stores-cockroachdb"]["strategy"]["matrix"]["include"]
+    lanes = {
+        (entry["crdb_version"], entry.get("suffix", "")): entry.get("markexpr", "not databricks")
+        for entry in entries
+    }
+    assert lanes == {
+        ("23.2.28", ""): "not databricks",
+        ("25.2.10", ""): "not databricks and not crdb_schema_ddl",
+        ("25.2.10", "-ddl"): "not databricks and crdb_schema_ddl",
+    }
 
 
 def test_workflows_connect_selection_to_jobs():

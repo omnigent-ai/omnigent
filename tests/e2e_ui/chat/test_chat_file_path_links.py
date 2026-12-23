@@ -19,6 +19,9 @@ mentions three paths in backticks:
   - ``/nonexistent-omnigent-e2e/absent.txt`` — absolute, outside, and
     ABSENT → stays inert code (nothing openable must ever linkify).
 
+It also links ``./README.md`` from a markdown link, which must open the same
+root file rather than report an unopenable path.
+
 ``~`` expansion can only land inside the workspace when the root is itself
 under the runner's home. The default e2e workspace lives under ``$TMPDIR``
 (not home), so this test pins the agent's ``os_env.cwd`` to a fresh directory
@@ -51,6 +54,7 @@ from tests._helpers.session import bind_session_runner
 _ROOT_FILE = "README.md"
 _README_CONTENT = "# Readme\n\nWorkspace-root file for the e2e link test.\n"
 _AGENT_NAME = "filepath_links_demo"
+_DOT_SLASH_LINK_TEXT = "the readme"
 
 
 def _agent_bundle(cwd: str) -> bytes:
@@ -149,6 +153,7 @@ def linkify_session(
         message_text = (
             f"Files I referenced:\n\n- `{tilde_path}`\n- `{abs_path}`\n- `/etc/hosts`\n"
             "- `/nonexistent-omnigent-e2e/absent.txt`\n"
+            f"- [{_DOT_SLASH_LINK_TEXT}](./{_ROOT_FILE})\n"
         )
         event_resp = httpx.post(
             f"{live_server}/v1/sessions/{session_id}/events",
@@ -224,6 +229,13 @@ def test_chat_linkifies_workspace_paths_including_home_relative(
     hosts_link.click()
     page.wait_for_url(re.compile(r"[?&]file=%2Fetc%2Fhosts(?:&|$)"), timeout=15_000)
     expect(page.get_by_test_id("file-viewer").last).to_contain_text("localhost", timeout=15_000)
+
+    page.get_by_role("button", name=_DOT_SLASH_LINK_TEXT, exact=True).click()
+    page.wait_for_url(re.compile(r"[?&]file=README\.md(?:&|$)"), timeout=15_000)
+    expect(page.get_by_test_id("file-viewer").last).to_contain_text(
+        "Workspace-root file for the e2e link test.", timeout=15_000
+    )
+    expect(page.get_by_text("doesn't resolve to an openable file path")).to_have_count(0)
 
 
 def test_chat_link_opens_file_beyond_first_large_directory_page(

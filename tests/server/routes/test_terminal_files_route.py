@@ -179,51 +179,53 @@ async def test_another_sessions_terminal_is_the_runners_404(runner: list[httpx.R
 # --- Every header refusal answers before a body byte is read ---
 
 
+_HEADER_REFUSALS: list[tuple[str, dict[str, str | None], int, str | None]] = [
+    ("no content type", {"Content-Type": None}, 415, None),
+    ("text/plain", {"Content-Type": "text/plain"}, 415, None),
+    ("form", {"Content-Type": "application/x-www-form-urlencoded"}, 415, None),
+    ("multipart", {"Content-Type": "multipart/form-data; boundary=x"}, 415, None),
+    ("JSON", {"Content-Type": "application/json"}, 415, None),
+    ("untrusted origin", {"Origin": "https://evil.example"}, 403, None),
+    ("an empty name", {"X-Omnigent-Filename": ""}, 400, "invalid_name"),
+    ("a slash", {"X-Omnigent-Filename": "a%2Fb"}, 400, "invalid_name"),
+    ("NUL", {"X-Omnigent-Filename": "a%00b"}, 400, "invalid_name"),
+    ("invalid UTF-8", {"X-Omnigent-Filename": "a%FF"}, 400, "invalid_name"),
+    ("a bidi control", {"X-Omnigent-Filename": "a%E2%80%AEb.png"}, 400, "invalid_name"),
+    ("over-long", {"X-Omnigent-Filename": "a" * 300}, 400, "invalid_name"),
+    ("a refused type", {"X-Omnigent-Filename": "tool.exe"}, 415, "unsupported_type"),
+    ("agent headers", {"X-Omnigent-Orchestration-Source": "agent"}, 403, "agent_request"),
+    ("an unknown terminal id", {}, 404, "not_found"),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("label", "headers", "status", "code"),
-    [
-        ("no content type", {"Content-Type": None}, 415, None),
-        ("text/plain", {"Content-Type": "text/plain"}, 415, None),
-        ("form", {"Content-Type": "application/x-www-form-urlencoded"}, 415, None),
-        ("multipart", {"Content-Type": "multipart/form-data; boundary=x"}, 415, None),
-        ("JSON", {"Content-Type": "application/json"}, 415, None),
-        ("untrusted origin", {"Origin": "https://evil.example"}, 403, None),
-        ("an empty name", {"X-Omnigent-Filename": ""}, 400, "invalid_name"),
-        ("a slash", {"X-Omnigent-Filename": "a%2Fb"}, 400, "invalid_name"),
-        ("NUL", {"X-Omnigent-Filename": "a%00b"}, 400, "invalid_name"),
-        ("invalid UTF-8", {"X-Omnigent-Filename": "a%FF"}, 400, "invalid_name"),
-        ("a bidi control", {"X-Omnigent-Filename": "a%E2%80%AEb.png"}, 400, "invalid_name"),
-        ("over-long", {"X-Omnigent-Filename": "a" * 300}, 400, "invalid_name"),
-        ("a refused type", {"X-Omnigent-Filename": "tool.exe"}, 415, "unsupported_type"),
-        ("agent headers", {"X-Omnigent-Orchestration-Source": "agent"}, 403, "agent_request"),
-        ("an unknown terminal id", {}, 404, "not_found"),
-    ],
-)
 async def test_refuses_on_headers_with_the_body_unread(
-    runner: list[httpx.Request],
-    label: str,
-    headers: dict[str, str | None],
-    status: int,
-    code: str | None,
+    runner: list[httpx.Request], subtests: Any
 ) -> None:
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 
-    if "X-Omnigent-Orchestration-Source" in headers:
-        headers = {ORCHESTRATION_SOURCE_HEADER: headers.pop("X-Omnigent-Orchestration-Source")}
-    path = FILES if label != "an unknown terminal id" else FILES.replace(TERMINAL, "nope")
-    sent = {**_headers(), "Content-Length": "3", **headers}
-    resp = await _post(
-        _app(),
-        _never_read(),
-        headers={key: value for key, value in sent.items() if value is not None},
-        path=path,
-    )
+    app = _app()
+    for label, case_headers, status, code in _HEADER_REFUSALS:
+        with subtests.test(label=label):
+            runner.clear()
+            headers = dict(case_headers)
+            if "X-Omnigent-Orchestration-Source" in headers:
+                headers = {
+                    ORCHESTRATION_SOURCE_HEADER: headers.pop("X-Omnigent-Orchestration-Source")
+                }
+            path = FILES if label != "an unknown terminal id" else FILES.replace(TERMINAL, "nope")
+            sent = {**_headers(), "Content-Length": "3", **headers}
+            resp = await _post(
+                app,
+                _never_read(),
+                headers={key: value for key, value in sent.items() if value is not None},
+                path=path,
+            )
 
-    assert resp.status_code == status, (label, resp.text)
-    if code is not None:
-        assert resp.json()["detail"]["code"] == code
-    assert runner == []
+            assert resp.status_code == status, (label, resp.text)
+            if code is not None:
+                assert resp.json()["detail"]["code"] == code
+            assert runner == []
 
 
 @pytest.mark.asyncio
@@ -238,28 +240,34 @@ async def test_is_off_without_the_server_flag(runner: list[httpx.Request]) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("level", "status"), [(None, 404), (LEVEL_EDIT, 403), (LEVEL_OWNER, 200)])
-async def test_only_the_owner_may_send(
-    runner: list[httpx.Request], level: int | None, status: int
-) -> None:
+async def test_only_the_owner_may_send(runner: list[httpx.Request], subtests: Any) -> None:
     permissions = _StubPermissionStore()
-    if level is not None:
-        permissions.add_grant(OWNER, SESSION, level)
+    permissions.add_grant("editor@example.com", SESSION, LEVEL_EDIT)
+    permissions.add_grant(OWNER, SESSION, LEVEL_OWNER)
     app = _app(permissions=permissions)
 
-    resp = await _post(app, headers=_headers(**{"X-Forwarded-Email": OWNER}))
-    other = await _post(
-        app,
-        headers=_headers(**{"X-Forwarded-Email": OWNER}),
-        path=f"/v1/sessions/{OTHER_SESSION}/resources/terminals/terminal_other_s1/files",
-    )
+    for user, status in [
+        ("stranger@example.com", 404),
+        ("editor@example.com", 403),
+        (OWNER, 200),
+    ]:
+        with subtests.test(user=user):
+            runner.clear()
+            resp = await _post(app, headers=_headers(**{"X-Forwarded-Email": user}))
+            other = await _post(
+                app,
+                headers=_headers(**{"X-Forwarded-Email": user}),
+                path=f"/v1/sessions/{OTHER_SESSION}/resources/terminals/terminal_other_s1/files",
+            )
 
-    assert resp.status_code == status, resp.text
-    # The owner gets only a path, never anything typed; no grant on another session reaches it.
-    if status == 200:
-        assert set(resp.json()) == {"path"}
-    assert other.status_code in {403, 404}
-    assert [request.url.path for request in runner] == ([FILES, FILES] if status == 200 else [])
+            assert resp.status_code == status, resp.text
+            # The owner gets only a path, never anything typed; no grant on another session
+            # reaches it.
+            if status == 200:
+                assert set(resp.json()) == {"path"}
+            assert other.status_code in {403, 404}
+            expected = [FILES, FILES] if status == 200 else []
+            assert [request.url.path for request in runner] == expected
 
 
 # --- Length and stream ---
@@ -323,19 +331,23 @@ async def test_a_type_the_composer_caps_lower_keeps_its_lower_cap(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("declared", "sent", "status"), [(3, b"longer", 413), (10, b"short", 400)]
-)
 async def test_a_body_that_isnt_its_declared_length_forwards_nothing(
-    runner: list[httpx.Request], declared: int, sent: bytes, status: int
+    runner: list[httpx.Request], subtests: Any
 ) -> None:
-    async def body() -> AsyncIterator[bytes]:
-        yield sent
+    app = _app()
+    for declared, sent, status in [(3, b"longer", 413), (10, b"short", 400)]:
+        with subtests.test(declared=declared, sent=sent):
+            runner.clear()
 
-    resp = await _post(_app(), body(), headers={**_headers(), "Content-Length": str(declared)})
+            async def body(sent: bytes = sent) -> AsyncIterator[bytes]:
+                yield sent
 
-    assert resp.status_code == status
-    assert [request.method for request in runner] == ["GET"]
+            resp = await _post(
+                app, body(), headers={**_headers(), "Content-Length": str(declared)}
+            )
+
+            assert resp.status_code == status
+            assert [request.method for request in runner] == ["GET"]
 
 
 @pytest.mark.asyncio
@@ -460,35 +472,36 @@ async def test_a_second_file_for_the_session_waits_its_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "payload", "code"),
-    [
+async def test_a_runner_that_cant_take_files_is_refused_before_the_body(
+    runner_globals_reset: None,  # noqa: F811
+    data_dir: Path,
+    subtests: Any,
+) -> None:
+    del runner_globals_reset, data_dir
+    app = _app()
+    for status, payload, code in [
         (404, {"detail": "Not Found"}, "runner_outdated"),
         (409, {"error": {"code": "sandbox_unsupported"}}, "sandbox_unsupported"),
         (409, {"error": {"code": "unsupported_platform"}}, "unsupported_platform"),
         (409, {"error": {"code": "something_new"}}, "failed"),
-    ],
-)
-async def test_a_runner_that_cant_take_files_is_refused_before_the_body(
-    runner_globals_reset: None,  # noqa: F811
-    data_dir: Path,
-    status: int,
-    payload: dict[str, Any],
-    code: str,
-) -> None:
-    del runner_globals_reset, data_dir
+    ]:
+        with subtests.test(code=code):
 
-    def answer(request: httpx.Request) -> httpx.Response:
-        assert request.method == "GET"
-        return httpx.Response(status, json=payload)
+            def answer(
+                request: httpx.Request, status: int = status, payload: Any = payload
+            ) -> httpx.Response:
+                assert request.method == "GET"
+                return httpx.Response(status, json=payload)
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="http://runner")
-    set_runner_router(_Router(client))  # type: ignore[arg-type]
+            transport = httpx.MockTransport(answer)
+            async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+                set_runner_router(_Router(client))  # type: ignore[arg-type]
+                resp = await _post(
+                    app, _never_read(), headers={**_headers(), "Content-Length": "3"}
+                )
 
-    resp = await _post(_app(), _never_read(), headers={**_headers(), "Content-Length": "3"})
-
-    assert resp.json()["detail"]["code"] == code
-    assert resp.status_code == (502 if code == "failed" else status)
+            assert resp.json()["detail"]["code"] == code
+            assert resp.status_code == (502 if code == "failed" else status)
 
 
 @pytest.mark.asyncio
@@ -601,16 +614,25 @@ async def test_a_file_at_the_cap_crosses_the_real_tunnel_framing_in_about_six_co
         for start in range(0, len(content), 1 << 20):
             yield content[start : start + (1 << 20)]
 
-    tracemalloc.start()
-    try:
-        baseline, _ = tracemalloc.get_traced_memory()
-        tracemalloc.reset_peak()
-        resp = await _post(
-            _app(), body(), headers={**_headers(), "Content-Length": str(len(content))}
+    # App construction compiles code that can resize coverage's cache inside the measured window.
+    app = _app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        request = client.build_request(
+            "POST",
+            FILES,
+            content=body(),
+            headers={**_headers(), "Content-Length": str(len(content))},
         )
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            resp = await client.send(request)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
 
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"path": "/staged/shot.png"}
@@ -717,34 +739,36 @@ async def test_says_a_quota_refusal_the_runner_answers_after_its_probe(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "answer",
-    [{"path": "relative/shot.png"}, {"path": 7}, {}, "not json"],
-    ids=["relative", "not a string", "missing", "not json"],
-)
 async def test_refuses_a_path_the_runner_answers_badly(
     runner_globals_reset: None,  # noqa: F811
     data_dir: Path,
-    answer: object,
+    subtests: Any,
 ) -> None:
     del runner_globals_reset, data_dir
+    app = _app()
+    answers: dict[str, object] = {
+        "relative": {"path": "relative/shot.png"},
+        "not a string": {"path": 7},
+        "missing": {},
+        "not json": "not json",
+    }
+    for label, answer in answers.items():
+        with subtests.test(answer=label):
 
-    def respond(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(200, json={"max_bytes": TERMINAL_FILE_MAX_BYTES})
-        if isinstance(answer, str):
-            return httpx.Response(200, text=answer)
-        return httpx.Response(200, json=answer)
+            def respond(request: httpx.Request, answer: object = answer) -> httpx.Response:
+                if request.method == "GET":
+                    return httpx.Response(200, json={"max_bytes": TERMINAL_FILE_MAX_BYTES})
+                if isinstance(answer, str):
+                    return httpx.Response(200, text=answer)
+                return httpx.Response(200, json=answer)
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
-    set_runner_router(_Router(client))  # type: ignore[arg-type]
-    try:
-        resp = await _post(_app())
-    finally:
-        await client.aclose()
+            transport = httpx.MockTransport(respond)
+            async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+                set_runner_router(_Router(client))  # type: ignore[arg-type]
+                resp = await _post(app)
 
-    assert resp.status_code == 502
-    assert resp.json()["detail"]["code"] == "failed"
+            assert resp.status_code == 502
+            assert resp.json()["detail"]["code"] == "failed"
 
 
 class _SilentRunner(httpx.AsyncBaseTransport):
@@ -766,35 +790,30 @@ class _SilentRunner(httpx.AsyncBaseTransport):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stalls", "status", "code"),
-    [("GET", 503, "runner_unavailable"), ("POST", 504, "runner_timeout")],
-    ids=["probe", "stage"],
-)
 async def test_a_runner_that_never_answers_is_refused_in_time_and_frees_the_slot(
     runner_globals_reset: None,  # noqa: F811
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stalls: str,
-    status: int,
-    code: str,
+    subtests: Any,
 ) -> None:
     del runner_globals_reset, data_dir
     monkeypatch.setattr(terminal_file_upload, "RUNNER_PROBE_DEADLINE_S", 0.2)
     monkeypatch.setattr(terminal_file_upload, "MIN_RUNNER_STAGE_DEADLINE_S", 0.2)
-    silent = _SilentRunner(stalls)
-    client = httpx.AsyncClient(transport=silent, base_url="http://runner")
-    set_runner_router(_Router(client))  # type: ignore[arg-type]
     app = _app()
-    try:
-        resp = await asyncio.wait_for(_post(app), timeout=budget(10))
-        assert silent.waiting.is_set()
-        assert resp.status_code == status
-        assert resp.json()["detail"]["code"] == code
-        # The slot is free again: the session's next file is taken, not told to wait.
-        silent.stalls = "nothing"
-        assert (await _post(app)).status_code == 200
-        # Each runner call asks the tunnel to drop it, not deliver it late, once given up.
-        assert silent.abandonable and all(silent.abandonable)
-    finally:
-        await client.aclose()
+    for stalls, status, code in [
+        ("GET", 503, "runner_unavailable"),
+        ("POST", 504, "runner_timeout"),
+    ]:
+        with subtests.test(stalls=stalls):
+            silent = _SilentRunner(stalls)
+            async with httpx.AsyncClient(transport=silent, base_url="http://runner") as client:
+                set_runner_router(_Router(client))  # type: ignore[arg-type]
+                resp = await asyncio.wait_for(_post(app), timeout=budget(10))
+                assert silent.waiting.is_set()
+                assert resp.status_code == status
+                assert resp.json()["detail"]["code"] == code
+                # The slot is free again: the session's next file is taken, not told to wait.
+                silent.stalls = "nothing"
+                assert (await _post(app)).status_code == 200
+                # Each runner call asks the tunnel to drop it, not deliver it late, once given up.
+                assert silent.abandonable and all(silent.abandonable)

@@ -303,8 +303,14 @@ def test_a_reminder_set_in_a_sandbox_session_wakes_that_sandbox(
     _hold(page)
     run_now.click()
     page.goto(f"{rig.ui}/c/{session_id}")
-    user = page.locator('[data-testid="message-bubble"][data-role="user"]')
-    expect(user.filter(has_text=message)).to_be_visible(timeout=_WAKE_TIMEOUT_MS)
+    # The reminder arrives as a muted marker row, not a user bubble; expanding
+    # the row shows the reminder's message.
+    reminder_row = page.get_by_test_id("system-message").filter(has_text="Reminder")
+    expect(reminder_row).to_be_visible(timeout=_WAKE_TIMEOUT_MS)
+    reminder_row.get_by_role("button").click()
+    expect(page.get_by_test_id("system-message").get_by_text(message, exact=True)).to_be_visible(
+        timeout=_WAKE_TIMEOUT_MS
+    )
     assistant = page.locator('[data-testid="message-bubble"][data-role="assistant"]')
     expect(assistant.filter(has_text=fired_reply)).to_be_visible(timeout=_WAKE_TIMEOUT_MS)
     _hold(page)

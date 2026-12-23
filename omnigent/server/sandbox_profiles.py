@@ -32,7 +32,7 @@ from omnigent.stores.sandbox_profile_store import (
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.stores.conversation_store import ConversationStore
-    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.host_store import Host, HostStore
 
 
 def _invalid_reference(error: ValueError) -> HTTPException:
@@ -152,7 +152,8 @@ class SandboxProfileCatalog:
             return None
         return [
             {
-                **profile.model_dump(),
+                # Undeclared harnesses stay absent, so existing references are unchanged.
+                **profile.model_dump(exclude_none=True),
                 "provider": provider,
             }
             for profile in profiles
@@ -221,7 +222,7 @@ class SandboxProfileCatalog:
                     "user_id": context.user_id,
                     "workspace_id": context.workspace_id,
                 }
-            ).model_dump()
+            ).model_dump(exclude_none=True)
             return self.validate_snapshot(snapshot, user_id=context.user_id)
         raise HTTPException(
             status_code=422, detail="Sandbox profiles are unavailable for this provider"
@@ -232,7 +233,9 @@ class SandboxProfileCatalog:
     ) -> dict[str, Any]:
         """Recheck authorization for a session's accepted provider reference."""
         try:
-            saved_reference = ProviderProfileSnapshot.model_validate(snapshot).model_dump()
+            saved_reference = ProviderProfileSnapshot.model_validate(snapshot).model_dump(
+                exclude_none=True
+            )
             if saved_reference["user_id"] != profile_context(user_id).user_id:
                 raise HTTPException(
                     status_code=403, detail="Sandbox profile execution identity mismatch"
@@ -379,8 +382,9 @@ class SandboxProfileCatalog:
             sandbox_provider=host.sandbox_provider,
             user_id=host.user_id,
             allow_unprofiled_runner=True,
+            host=host,
         )
-        host_profile = self.get_host_snapshot(host_id)
+        host_profile = self.get_host_snapshot(host_id, host=host)
         if host_profile is None and (
             host.sandbox_provider is None
             or host.sandbox_provider not in self.managed_providers(host.sandbox_provider)
@@ -443,9 +447,14 @@ class SandboxProfileCatalog:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     def get_host_snapshot(
-        self, host_id: str, *, reference_session_id: str | None = None
+        self,
+        host_id: str,
+        *,
+        reference_session_id: str | None = None,
+        host: Host | None = None,
     ) -> dict[str, Any] | None:
-        host = self._host_store.get_host(host_id) if self._host_store else None
+        if host is None and self._host_store is not None:
+            host = self._host_store.get_host(host_id)
         if (
             host is None
             or not host.sandbox_provider
@@ -500,7 +509,7 @@ class SandboxProfileCatalog:
                                 "user_id": host.user_id,
                                 "workspace_id": profile_context(host.user_id).workspace_id,
                             }
-                        ).model_dump()
+                        ).model_dump(exclude_none=True)
                         try:
                             self.validate_snapshot(
                                 snapshot, user_id=host.user_id, sandbox_id=host.sandbox_id
@@ -537,9 +546,14 @@ class SandboxProfileCatalog:
         sandbox_provider: str | None = None,
         user_id: str | None = None,
         allow_unprofiled_runner: bool = False,
+        host: Host | None = None,
     ) -> dict[str, Any] | None:
-        """After host ownership checks, inherit or match the host's accepted profile."""
-        host = self._host_store.get_host(host_id) if self._host_store else None
+        """After host ownership checks, inherit or match the host's accepted profile.
+
+        Pass the host row the caller already loaded as *host* to skip a re-read.
+        """
+        if host is None and self._host_store is not None:
+            host = self._host_store.get_host(host_id)
         if host is not None:
             if user_id is not None and host.user_id != user_id:
                 raise HTTPException(status_code=403, detail="Host owner mismatch")
@@ -549,7 +563,7 @@ class SandboxProfileCatalog:
             raise HTTPException(
                 status_code=403, detail="Sandbox profile execution identity mismatch"
             )
-        host_snapshot = self.get_host_snapshot(host_id, reference_session_id=session_id)
+        host_snapshot = self.get_host_snapshot(host_id, reference_session_id=session_id, host=host)
         if host_snapshot is not None:
             self.validate_snapshot(host_snapshot, user_id=user_id)
         elif session_snapshot is None:
