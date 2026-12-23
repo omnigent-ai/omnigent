@@ -131,6 +131,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({}),
   useHarnessSetupSteps: () => ({}),
 }));
@@ -197,6 +199,7 @@ function delayIdentity(): (user: string) => void {
 
 beforeEach(() => {
   serverInfo.factory_available = false;
+  serverInfo.features = {};
   vi.mocked(useHosts).mockReturnValue({
     data: [{ host_id: "host_1", name: "box", owner: "me", status: "online" } as Host],
   } as ReturnType<typeof useHosts>);
@@ -283,25 +286,28 @@ async function submitWhenReady() {
   );
 }
 
+function showFactoryIdeas(): void {
+  serverInfo.factory_available = true;
+  serverInfo.features = { factory: true, factory_home_ideas: true };
+}
+
 describe("embedded prompt link", () => {
   // Choosing an idea must not let a host remount restore an older linked prompt.
   it.each([true, false])(
     "replaces the draft and survives a host remount (linked prompt: %s)",
     async (linked) => {
       if (!linked) searchParams = new URLSearchParams();
-      serverInfo.factory_available = true;
+      showFactoryIdeas();
       const { rerender } = renderLanding();
       fireEvent.change(composer(), { target: { value: "My existing draft" } });
-      fireEvent.click(await screen.findByRole("button", { name: /^Build a feature/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /^Codebase migration/ }));
       expect(composer()).toHaveValue(
-        "Build a feature. Turn an idea into working code, from the first plan to a feature ready to ship." +
-          "\n\nHelp me scope the work and make a plan before making changes.",
+        "Build a factory that migrates a codebase from an old framework, API, or build target to a new one. Have an orchestrator build a dependency graph and spawn parallel workers in isolated worktrees once upstream targets are green. Run the build and test suite with bounded retries, then open small reviewable PRs for human merge. Ask me for the repo, source and target patterns, and validation commands.",
       );
-      fireEvent.click(screen.getByRole("button", { name: /^Explore codebase/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
       const draft = (composer() as HTMLTextAreaElement).value;
       expect(draft).toBe(
-        "Explore codebase. Find your way around a repo and understand how the pieces fit together." +
-          "\n\nHelp me scope the work and make a plan before making changes.",
+        "Build a factory that watches a Jira or Linear queue for labeled tickets and splits each one into small dependency-ordered slices. Assign isolated workers to write the spec, implementation, and tests for each slice. Gate every slice on green CI and an independent review pass before opening stacked draft PRs for human approval. Ask me for the tracker filter, repo, and team rules.",
       );
       expect(composer()).toHaveFocus();
       rerender(<Landing visit={2} />);
@@ -313,6 +319,17 @@ describe("embedded prompt link", () => {
     },
   );
 
+  it("hides the Factory starter cards while factory_home_ideas is off", () => {
+    serverInfo.factory_available = true;
+    serverInfo.features = { factory: true };
+    renderLanding();
+    expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Project idea categories" })).toBeNull();
+    fireEvent.change(composer(), { target: { value: "My own project idea" } });
+    expect(composer()).toHaveValue("My own project idea");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeVisible();
+  });
+
   it("keeps the composer usable when Factory is unavailable", () => {
     renderLanding();
     expect(screen.queryByRole("heading", { name: "Build your Agent Factory" })).toBeNull();
@@ -323,15 +340,16 @@ describe("embedded prompt link", () => {
   });
 
   it("keeps hidden category panels out of keyboard navigation and switches tabs with arrows", async () => {
-    serverInfo.factory_available = true;
+    showFactoryIdeas();
     renderLanding();
     const user = userEvent.setup();
-    const engineering = await screen.findByRole("tab", { name: "Engineering" });
+    const buildTab = await screen.findByRole("tab", { name: "Build & Migrate" });
+    expect(buildTab).toHaveAttribute("aria-selected", "true");
     const panels = screen.getAllByRole("tabpanel", { hidden: true });
-    expect(panels).toHaveLength(6);
-    expect(
-      panels.flatMap((panel) => within(panel).getAllByRole("button", { hidden: true })),
-    ).toHaveLength(25);
+    expect(panels).toHaveLength(3);
+    for (const panel of panels) {
+      expect(within(panel).getAllByRole("button", { hidden: true })).toHaveLength(5);
+    }
     for (const panel of panels.filter(
       (candidate) => candidate.getAttribute("data-state") === "inactive",
     )) {
@@ -342,14 +360,17 @@ describe("embedded prompt link", () => {
         expect(card).toHaveAttribute("tabindex", "-1");
       }
     }
-    engineering.focus();
+    buildTab.focus();
     await user.keyboard("{ArrowRight}");
-    expect(screen.getByRole("tab", { name: "Research" })).toHaveFocus();
-    expect(screen.getByRole("tab", { name: "Research" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Reliability & Ops" })).toHaveFocus();
+    expect(screen.getByRole("tab", { name: "Reliability & Ops" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(screen.getByRole("tabpanel")).not.toHaveAttribute("inert");
     await user.tab();
     await user.tab();
-    expect(screen.getByRole("button", { name: /^Research & pitch/ })).toHaveFocus();
+    expect(screen.getByRole("button", { name: /^On-call alert investigator/ })).toHaveFocus();
   });
 
   it("keeps the prompt when the host remounts the composer in the same commit", () => {

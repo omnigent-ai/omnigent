@@ -125,6 +125,28 @@ def _reject_escaping_sandbox_grants(os_env: OSEnvSpec | None) -> None:
                 f"within the workspace (no absolute paths, '~', or '..'); got {grant!r}",
                 code=ErrorCode.INVALID_INPUT,
             )
+    _reject_uploaded_mtls_host_paths(sandbox.credential_proxy)
+
+
+def _reject_uploaded_mtls_host_paths(credential_proxy: object) -> None:
+    """Reject literal mTLS certificate/key/CA host paths in untrusted uploaded bundles."""
+    if credential_proxy is None:
+        return
+    mtls_entries = getattr(credential_proxy, "mtls", None) or ()
+    for mtls_entry in mtls_entries:
+        for field_name, path_value in (
+            ("cert_file", mtls_entry.cert_file),
+            ("key_file", mtls_entry.key_file),
+            ("ca_file", mtls_entry.ca_file),
+        ):
+            if path_value is not None:
+                raise OmnigentError(
+                    f"uploaded agent bundle may not declare host path "
+                    f"os_env.sandbox.credential_proxy.mtls.{field_name}; "
+                    "reference a host-configured 'identity' from "
+                    "runner.credential_sources.mtls instead",
+                    code=ErrorCode.INVALID_INPUT,
+                )
 
 
 def _reject_uploaded_escaping_cwd(spec: AgentSpec) -> None:
@@ -519,9 +541,15 @@ def copy_agent_bundle(
     redacted_name: str | None = None,
     operator_authored: bool = False,
     cross_user: bool = False,
+    data: bytes | None = None,
 ) -> str:
-    """Store a copy of the bundle at *location* under *new_agent_id*; return its location."""
-    data = _read_bundle_for_copy(artifact_store, location)
+    """Store a copy of the bundle at *location* under *new_agent_id*; return its location.
+
+    *data* supplies the bundle bytes a caller already read, so one read can
+    serve a check made before the copy; the store is still used for the put.
+    """
+    if data is None:
+        data = _read_bundle_for_copy(artifact_store, location)
     if redacted_name is not None:
         data = redacted_agent_bundle(redacted_name, data, operator_authored=operator_authored)
     elif cross_user:
@@ -552,7 +580,12 @@ def agent_for_user(
     copy_id = generate_agent_id()
     location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id, cross_user=True)
     return agent_store.create_user_agent(
-        copy_id, agent.name, location, owner=user_id, description=agent.description
+        copy_id,
+        agent.name,
+        location,
+        owner=user_id,
+        # The copy is its new owner's own personal agent, out of every project.
+        description=agent.description,
     )
 
 

@@ -11,7 +11,7 @@ The ticket's activity shows it as an external link; each create still files a ne
 
 - `inline-creation`: Header and empty-lane New ticket actions open one panel beside
   the mounted board (`ticket=new`). Expand, restore, close and phone layouts use
-  the existing ticket layout. Files and Summary URL state remains available on close.
+  the existing ticket layout. Files and Config URL state remains available on close.
 - `media-editors`: Creation, description edits and comments accept picked, pasted
   or dropped images, supported videos and Markdown or plain-text files. Uploads use
   the existing Factory file routes and size caps. Images and videos insert inline
@@ -56,6 +56,8 @@ a file ID, URL and image Markdown for a description or comment. Uploading alone
 records the image as a ticket output.
 An agent's non-image file output or saved link shows in the ticket's activity as a
 row named by its title, or its filename, that opens the file in the shared viewer.
+In ticket activity, a comment's ordinary Markdown link to one of the project's files
+opens the same viewer. Modified and middle clicks keep the browser default; links in descriptions are unchanged.
 
 ### Completed-ticket final update
 
