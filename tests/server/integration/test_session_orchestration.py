@@ -3960,7 +3960,7 @@ async def test_cancelled_request_still_finishes_an_independent_create(
             return
         assert interrupted == []
         release_save.set()
-        await asyncio.wait_for(launched.wait(), timeout=2)
+        await poll_until_async(launched.is_set)
         pending = store.list_pending_inputs(session_id)
         assert [item.data.content[0]["text"] for item in pending] == [
             f"[Message from session {source['id']}]\nGo"
