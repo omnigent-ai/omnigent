@@ -228,15 +228,7 @@ function useSidebarRosterSessionUpdates(
               active_session: {
                 ...summary,
                 ...Object.fromEntries(
-                  [
-                    "host_id",
-                    "harness",
-                    "model",
-                    "harness_uses_agent_default",
-                    "model_uses_agent_default",
-                    "sandbox_status",
-                    "is_sandbox",
-                  ]
+                  ["host_id", "harness", "sandbox_status", "is_sandbox"]
                     .filter(
                       (key) =>
                         Object.hasOwn(item, key) && (key !== "harness" || item.harness !== "auto"),

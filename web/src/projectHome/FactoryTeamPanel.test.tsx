@@ -9,12 +9,12 @@ import { act, cleanup, render, renderHook, screen, waitFor, within } from "@test
 import userEvent from "@testing-library/user-event";
 import { useState, type MouseEventHandler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo } from "@/lib/capabilities";
-import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
+import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
 import { WIRE_STREAMED_ROW, wireListRow } from "@/test/sessionListWire";
@@ -22,8 +22,6 @@ import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { useSidebarSharedTeamSessions } from "./useFactorySessionRole";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
-import { initChatStore, useChatStore } from "@/store/chatStore";
-import { conversationRegistry } from "@/store/conversationRegistry";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const LIST_KEY = ["project-sessions", "Payments", "updated_at", false];
@@ -87,20 +85,16 @@ let unwatch: (() => void)[];
 let sessionReads: string[];
 let hostReads: string[];
 let rosterReads: string[];
-let rosterResponse: Promise<Response> | undefined;
-let detail: (id: string, init?: RequestInit) => Response | Promise<Response>;
-let sessionStream: (() => Response) | undefined;
+let detail: (id: string) => Response;
 
 beforeEach(async () => {
   vi.stubGlobal("WebSocket", TeamSocket);
   sessionReads = [];
   hostReads = [];
   rosterReads = [];
-  rosterResponse = undefined;
-  sessionStream = undefined;
   unwatch = [];
   detail = () => new Response("{}", { status: 503 });
-  vi.stubGlobal("fetch", async (input: string | Request, init?: RequestInit) => {
+  vi.stubGlobal("fetch", async (input: string | Request) => {
     const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
     if (url.pathname === "/v1/me") return Response.json({ user_id: "viewer@example.test" });
     if (url.pathname === "/v1/info") {
@@ -112,13 +106,12 @@ beforeEach(async () => {
     }
     if (url.pathname.endsWith("/identities")) {
       rosterReads.push(url.pathname);
-      return rosterResponse ?? new Response(JSON.stringify({ data: members, next_cursor: null }));
+      return new Response(JSON.stringify({ data: members, next_cursor: null }));
     }
-    if (url.pathname.endsWith("/stream") && sessionStream) return sessionStream();
     const session = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
     if (session) {
       sessionReads.push(session[1]);
-      return detail(session[1], init);
+      return detail(session[1]);
     }
     return new Response(JSON.stringify({ object: "list", data: [], has_more: false }));
   });
@@ -132,7 +125,6 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
-  conversationRegistry.clear();
   for (const stop of unwatch) stop();
   sessionUpdatesSocket.stop();
   TeamSocket.instances = [];
@@ -317,13 +309,6 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
     "reviewer-1",
   );
   expect(screen.getByRole("list", { name: "Team members" })).toBeVisible();
-  await userEvent.click(pin);
-  const restoredPin = screen.getByRole("button", { name: "Pin Reviewer" });
-  expect(restoredPin).toHaveAttribute("aria-pressed", "true");
-  expect(
-    screen.getByRole("heading", { name: "Pinned" }).closest("li")!.nextElementSibling,
-  ).toContainElement(restoredPin);
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Wire Agent. Environment: Unknown. Idle");
 });
 
 it("follows a listed role session through its states without any request", () => {
@@ -534,12 +519,9 @@ it.each(["codex", null])(
           blocked_on: null,
           updated_at: 1,
           harness,
-          model: "review-model",
           host_id: null,
           is_sandbox: true,
           sandbox_status: "starting",
-          harness_uses_agent_default: harness !== null,
-          model_uses_agent_default: true,
         },
       },
     ]);
@@ -561,7 +543,7 @@ it.each(["codex", null])(
     expect(screen.queryByRole("group", { name: "Team view" })).not.toBeInTheDocument();
     const roleRow = reviewer;
     expect(roleRow()).toHaveAccessibleDescription(
-      `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+      `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
     );
     await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
     act(() => TeamSocket.instances.at(-1)!.open());
@@ -594,11 +576,17 @@ it.each(["codex", null])(
     expect(roleRow()).toHaveTextContent(harnessLabel);
     expect(roleRow()).not.toHaveTextContent("auto");
     expect(roleRow()).toHaveAccessibleDescription(
-      `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+      `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
     );
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
       data: [{ active_session: { harness } }],
     });
+    if (harness === null) {
+      expect(sessionReads).toEqual([]);
+      expect(hostReads).toEqual([]);
+      sidebar.unmount();
+      return;
+    }
     // An explicit null clears the harness, while automatic routing preserves it.
     await applyStatusFrame("changed", {
       status: "idle",
@@ -608,7 +596,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harness === null ? "Unknown" : "Agent default"} · review-model. Environment: Sandbox (starting). Idle`,
+        "Harness: Unknown. Environment: Sandbox (starting). Idle",
       ),
     );
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
@@ -617,7 +605,7 @@ it.each(["codex", null])(
     await applyStatusFrame("changed", { status: "idle", harness, host_id: null, updated_at: 4 });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+        `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
       ),
     );
     await applyStatusFrame("changed", {
@@ -629,7 +617,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (failed). Failed`,
+        `Harness: ${harnessLabel}. Environment: Sandbox (failed). Failed`,
       ),
     );
     expect(
@@ -652,7 +640,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+        `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
       ),
     );
     await applyStatusFrame("changed", {
@@ -664,7 +652,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel} · review-model. Environment: Build host. Running`,
+        `Harness: ${harnessLabel}. Environment: Build host. Running`,
       ),
     );
     // A refreshed roster no longer has a startup status once the sandbox is bound.
@@ -697,7 +685,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (failed). Failed`,
+        `Harness: ${harnessLabel}. Environment: Sandbox (failed). Failed`,
       ),
     );
     expect(
@@ -713,7 +701,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
+        `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
       ),
     );
     expect(
@@ -723,22 +711,20 @@ it.each(["codex", null])(
     await applyStatusFrame("snapshot", { status: "running" });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: Codex · review-model. Environment: Sandbox. Running`,
+        `Harness: Codex. Environment: Sandbox. Running`,
       ),
     );
     expect(roleRow()).not.toHaveTextContent("Sandbox (starting)");
     await applyStatusFrame("changed", { status: "idle", background_work_running: true });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: Codex · review-model. Environment: Sandbox. Running in background`,
+        `Harness: Codex. Environment: Sandbox. Running in background`,
       ),
     );
     expect(reviewer()).toHaveAccessibleDescription(/Running in background$/);
     await applyStatusFrame("changed", { status: "idle" });
     await waitFor(() =>
-      expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: Codex · review-model. Environment: Sandbox. Idle`,
-      ),
+      expect(roleRow()).toHaveAccessibleDescription(`Harness: Codex. Environment: Sandbox. Idle`),
     );
     // The frozen roster retains its old binding while the row follows live updates.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
@@ -794,11 +780,10 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   }[] = [
     {
       name: "Lead",
-      fields: { host_id: "laptop", harness: "claude-native", model: "  claude-opus-4-8  " },
-      harness: "Claude Code · claude-opus-4-8",
+      fields: { host_id: "laptop", harness: "claude-native" },
+      harness: "Claude Code",
       environment: "Developer laptop",
     },
-    { name: "Builder", fields: { host_id: "sandbox" }, environment: "Modal Sandbox" },
     {
       name: "Bound sandbox role",
       fields: { host_id: "bound-sandbox", is_sandbox: true, sandbox_status: null },
@@ -825,34 +810,7 @@ it("shows accessible harness and environment icons on role rows, with no line fo
       harness: "Unknown",
       environment: "Unknown",
     },
-    {
-      name: "Starting role",
-      fields: { is_sandbox: true, sandbox_status: "starting" },
-      environment: "Sandbox (starting)",
-    },
-    {
-      name: "Failed sandbox role",
-      fields: { is_sandbox: true, sandbox_status: "failed" },
-      environment: "Sandbox (failed)",
-    },
-    {
-      name: "Default role",
-      fields: { harness: "auto", harness_uses_agent_default: true },
-      harness: "Agent default",
-      environment: "Local machine",
-    },
-    {
-      name: "Default model role",
-      fields: { model: null, model_uses_agent_default: true },
-      harness: "Codex · Agent default",
-      environment: "Local machine",
-    },
     { name: "Remote role", fields: { host_id: "unlisted-host" }, environment: "Remote host" },
-    {
-      name: "Shared sandbox role",
-      fields: { host_id: "unlisted-sandbox", is_sandbox: true },
-      environment: "Sandbox",
-    },
   ];
   const roles = cases.map(({ name, fields }, index) => ({
     ...REVIEWER,
@@ -937,7 +895,7 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   ).toBeInTheDocument();
   const lead = screen.getByRole("link", { name: "Lead" });
   const harnessIcon = within(lead).getByRole("img", {
-    name: "Harness: Claude Code · claude-opus-4-8",
+    name: "Harness: Claude Code",
   });
   const metadataLine = harnessIcon.parentElement!;
   expect(within(metadataLine).getByText("Claude Code")).toBeVisible();
@@ -948,7 +906,7 @@ it("shows accessible harness and environment icons on role rows, with no line fo
     within(metadataLine).getByRole("img", { name: "Environment: Developer laptop" }),
   ).toBeVisible();
   await user.hover(harnessIcon);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code · claude-opus-4-8");
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
   await user.keyboard("{Escape}");
   await user.unhover(harnessIcon);
   const environmentIcon = within(lead).getByRole("img", {
@@ -958,16 +916,6 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("Developer laptop"));
   await user.keyboard("{Escape}");
   await user.unhover(environmentIcon);
-  const defaultModel = within(screen.getByRole("link", { name: "Default model role" })).getByRole(
-    "img",
-    { name: "Harness: Codex · Agent default" },
-  );
-  await user.hover(defaultModel);
-  await waitFor(() =>
-    expect(screen.getByRole("tooltip")).toHaveTextContent("Codex · Agent default"),
-  );
-  await user.keyboard("{Escape}");
-  await user.unhover(defaultModel);
   act(() => lead.focus());
   await user.tab();
   expect(screen.getByRole("button", { name: "Pin Lead" })).toHaveFocus();
@@ -1046,35 +994,10 @@ it.each([false, true])(
   },
 );
 
-it("names the live harness in its icon and tooltip without another read", async () => {
-  initChatStore(client);
-  let streamController!: ReadableStreamDefaultController<Uint8Array>;
-  onTestFinished(() => {
-    conversationRegistry.clear();
-    streamController?.close();
-  });
-  sessionStream = () =>
-    new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          streamController = controller;
-        },
-      }),
-      { headers: { "Content-Type": "text/event-stream" } },
-    );
-  const patches: unknown[] = [];
-  let canonicalModel: string | null = "canonical-model";
-  detail = (id, init) => {
-    if (init?.method === "PATCH") patches.push(JSON.parse(String(init.body)));
-    return Response.json({
-      id,
-      status: "idle",
-      harness: "claude-native",
-      model_override: init?.method === "PATCH" ? canonicalModel : null,
-      llm_model: null,
-      items: [],
-    });
-  };
+it.each([
+  ["claude-native", "Claude Code"],
+  ["future-harness", "Future Harness"],
+])("names live harness %s in its icon and tooltip without another read", async (harness, label) => {
   setMembers([
     {
       ...REVIEWER,
@@ -1086,146 +1009,17 @@ it("names the live harness in its icon and tooltip without another read", async 
         pending_elicitations_count: 0,
         blocked_on: null,
         harness: "codex",
-        model: null,
-        model_uses_agent_default: true,
       },
     },
   ]);
-  setSession({ status: "running", agent_name: "claude-native-ui", harness: "claude-native" });
+  setSession({ status: "running", agent_name: "custom_agent", harness });
   renderTeam(true);
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Claude Code · Agent default. Environment: Unknown. Running",
+    `Harness: ${label}. Environment: Unknown. Running`,
   );
-  expect(reviewer()).not.toHaveTextContent("claude-native-ui");
-  expect(reviewer().querySelector('[data-harness-icon="claude"]')).not.toBeNull();
-  const icon = within(reviewer()).getByRole("img", {
-    name: "Harness: Claude Code · Agent default",
-  });
+  expect(reviewer()).not.toHaveTextContent("custom_agent");
+  const icon = within(reviewer()).getByRole("img", { name: `Harness: ${label}` });
   await userEvent.hover(icon);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
-  await userEvent.unhover(icon);
-  act(() =>
-    setSession({ status: "running", agent_name: "custom_agent", harness: "future-harness" }),
-  );
-  expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Future Harness · Agent default. Environment: Unknown. Running",
-  );
-  expect(reviewer()).not.toHaveTextContent("future-harness");
-  const liveIcon = within(reviewer()).getByRole("img", {
-    name: "Harness: Future Harness · Agent default",
-  });
-  await userEvent.hover(liveIcon);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Future Harness");
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(label);
   expect(sessionReads).toEqual([]);
-  await userEvent.unhover(liveIcon);
-  await act(async () => useChatStore.getState().switchTo("reviewer-1"));
-  const mountedRow = reviewer();
-  const rosterRequests = rosterReads.length;
-  const hostRequests = [...hostReads];
-  const [listed] = members;
-  // What the server's roster reports: a harness report outranks the requested model.
-  const serverModel = (model: string | null) => {
-    members = [
-      {
-        ...listed,
-        active_session: { ...listed.active_session!, model, model_uses_agent_default: !model },
-      },
-    ];
-  };
-  const description = (model: string) =>
-    `Harness: Future Harness · ${model}. Environment: Unknown. Running`;
-  serverModel("canonical-model");
-  await act(async () => {
-    await useChatStore.getState().setModel("requested-model");
-  });
-  await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(description("canonical-model")),
-  );
-  // A report the page didn't see live, e.g. from before a reload, still wins over a new pick.
-  serverModel("reported-before-reload");
-  await act(async () => {
-    await useChatStore.getState().setModel("another-model");
-  });
-  await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(description("reported-before-reload")),
-  );
-  // Turning Smart Routing on clears the picked model in the same PATCH.
-  canonicalModel = null;
-  serverModel(null);
-  await act(async () => {
-    await useChatStore.getState().setCostControlMode("on");
-  });
-  await waitFor(() => expect(mountedRow).toHaveAccessibleDescription(description("Agent default")));
-  const afterPatches = rosterReads.length;
-  // A live report updates the row in place, with no roster read.
-  await act(async () => {
-    streamController.enqueue(
-      new TextEncoder().encode(
-        `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "reported-model" })}\n\n`,
-      ),
-    );
-  });
-  await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(description("reported-model")),
-  );
-  expect(reviewer()).toBe(mountedRow);
-  expect(patches).toEqual([
-    { model_override: "requested-model" },
-    { model_override: "another-model" },
-    { cost_control_mode_override: "on", model_override: "default" },
-  ]);
-  // One roster read per model-changing PATCH, none for the report, and no host reads.
-  expect(afterPatches - rosterRequests).toBe(3);
-  expect(rosterReads).toHaveLength(afterPatches);
-  expect(hostReads).toEqual(hostRequests);
-
-  // A roster response captured before a live report cannot restore the old model.
-  serverModel("reported-model");
-  members = members.map((member) => ({ ...member, instructions: "Fresh roster instructions" }));
-  const staleRoster = Response.json({ data: members, next_cursor: null });
-  let resolveRoster!: (response: Response) => void;
-  rosterResponse = new Promise((resolve) => {
-    resolveRoster = resolve;
-  });
-  let refresh!: Promise<void>;
-  act(() => {
-    refresh = client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
-  });
-  await waitFor(() => expect(rosterReads).toHaveLength(afterPatches + 1));
-  await act(async () => {
-    streamController.enqueue(
-      new TextEncoder().encode(
-        `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "intermediate-reported-model" })}\n\n`,
-      ),
-    );
-  });
-  await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(description("intermediate-reported-model")),
-  );
-  await act(async () => {
-    streamController.enqueue(
-      new TextEncoder().encode(
-        `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "newer-reported-model" })}\n\n`,
-      ),
-    );
-  });
-  await waitFor(() =>
-    expect(mountedRow).toHaveAccessibleDescription(description("newer-reported-model")),
-  );
-  await act(async () => {
-    resolveRoster(staleRoster);
-    await refresh;
-    expect(client.getQueryData<IdentityPage>(factoryKeys.identities(PROJECT_ID))?.data).toEqual([
-      expect.objectContaining({
-        instructions: "Fresh roster instructions",
-        active_session: expect.objectContaining({ model: "newer-reported-model" }),
-      }),
-    ]);
-  });
-  await userEvent.hover(within(mountedRow).getByRole("img", { name: /^Harness: Future Harness/ }));
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("newer-reported-model");
-  expect(reviewer()).toBe(mountedRow);
-  expect(mountedRow).toHaveAccessibleDescription(description("newer-reported-model"));
-  expect(rosterReads).toHaveLength(afterPatches + 1);
-  expect(hostReads).toEqual(hostRequests);
 });

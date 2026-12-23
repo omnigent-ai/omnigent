@@ -1343,9 +1343,6 @@ export interface ProjectIdentity {
     updated_at: number;
     host_id?: string | null;
     harness?: string | null;
-    model?: string | null;
-    harness_uses_agent_default?: boolean;
-    model_uses_agent_default?: boolean;
     sandbox_status?: "starting" | "failed" | null;
     is_sandbox?: boolean;
   } | null;

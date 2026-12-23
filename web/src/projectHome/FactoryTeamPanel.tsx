@@ -39,7 +39,6 @@ import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { harnessDisplayName } from "@/lib/agentLabels";
-import { formatStatusModelLabel } from "@/lib/composerModelLabel";
 import { SessionMetaLine, sessionLocationLabel } from "@/shell/sessionRowMeta";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
@@ -478,13 +477,7 @@ function TeamMemberRow({
         : liveHarness?.harness === "auto"
           ? null
           : liveHarness;
-  const harnessLabel =
-    (harness && harnessDisplayName(harness.harness, harness.name)) ||
-    (summary?.harness_uses_agent_default ? "Agent default" : "Unknown");
-  const modelLabel =
-    formatStatusModelLabel(summary?.model ?? null) ??
-    (summary?.model_uses_agent_default ? "Agent default" : null);
-  const harnessDescription = modelLabel ? `${harnessLabel} · ${modelLabel}` : harnessLabel;
+  const harnessLabel = (harness && harnessDisplayName(harness.harness, harness.name)) || "Unknown";
   const environment = environmentLabel(session, hostsById);
   const showMetadata = hasPinButton && !!sessionId;
   const state = row ? rowSessionState(row) : null;
@@ -519,16 +512,12 @@ function TeamMemberRow({
         {showMetadata && (
           <>
             <span id={metadataId} className="sr-only">
-              Harness: {harnessDescription}. Environment: {environment}.
+              Harness: {harnessLabel}. Environment: {environment}.
             </span>
             <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span
-                    role="img"
-                    aria-label={`Harness: ${harnessDescription}`}
-                    className="flex min-w-0"
-                  >
+                  <span role="img" aria-label={`Harness: ${harnessLabel}`} className="flex min-w-0">
                     {/* FactoryHarnessLabel's look, without its native title beside this tooltip. */}
                     <span className="inline-flex min-w-0 items-center gap-1">
                       {harness && <FactoryHarnessIcon agent={harness} className="size-3.5" />}
@@ -536,7 +525,7 @@ function TeamMemberRow({
                     </span>
                   </span>
                 </TooltipTrigger>
-                <TooltipContent side="bottom">{harnessDescription}</TooltipContent>
+                <TooltipContent side="bottom">{harnessLabel}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>

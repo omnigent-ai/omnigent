@@ -32,14 +32,10 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
 from omnigent.factory.ticket_card_status import _agent_state, _readable
-from omnigent.models.model_metadata import concrete_reported_model
-from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.server.auth import LEVEL_MANAGE
-from omnigent.server.launch_resolver import _spec_harness
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._session_create_validation import server_sandbox_providers
-from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
@@ -173,21 +169,12 @@ _ROSTER_SESSION_LABEL_KEYS = (
 
 
 def _session_metadata(
-    session: Conversation, spec: AgentSpec | None, sandbox_placement: bool, host: Host | None
+    session: Conversation, sandbox_placement: bool, host: Host | None
 ) -> dict[str, Any]:
-    """Describe the bound session from persisted fields and an already cached spec."""
+    """Describe the session harness and environment from persisted fields."""
     harness = session.harness_override
     if not harness or harness == "auto":
         harness = (session.inference_snapshot or {}).get("harness")
-    if not harness and session.harness_override is None and spec is not None:
-        harness = _spec_harness(spec)
-    model = concrete_reported_model(session.reported_model) or session.model_override
-    if (
-        model is None
-        and spec is not None
-        and not harness_owns_its_credential(harness or _spec_harness(spec))
-    ):
-        model = spec.executor.model
     sandbox_status = None
     is_sandbox = bool(
         (host and host.sandbox_provider) or session.labels.get(REQUESTED_HOST_ID_LABEL_KEY)
@@ -198,9 +185,6 @@ def _session_metadata(
     return {
         "host_id": session.host_id,
         "harness": harness if harness != "auto" else None,
-        "model": model,
-        "harness_uses_agent_default": session.harness_override is None,
-        "model_uses_agent_default": session.model_override is None,
         "sandbox_status": sandbox_status,
         "is_sandbox": is_sandbox,
     }
@@ -212,7 +196,6 @@ def _include_active_sessions(
     conversations: ConversationStore | None,
     rows: list[dict[str, Any]],
     loaded_sessions: dict[str, Conversation | None],
-    cached_agent_specs: dict[str, AgentSpec],
     sandbox_placements: dict[str, bool],
     host_store: HostStore | None,
     loaded_hosts: dict[str, Host],
@@ -261,7 +244,6 @@ def _include_active_sessions(
                 "updated_at": session.updated_at,
                 **_session_metadata(
                     session,
-                    cached_agent_specs.get(session.agent_id or ""),
                     sandbox_placements.get(row["id"], False),
                     hosts.get(session.host_id or ""),
                 ),
@@ -300,7 +282,6 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         include_sessions: bool = Query(default=False),
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
-        cached_agent_specs: dict[str, AgentSpec] = {}
         sandbox_placements: dict[str, bool] = {}
         loaded_hosts: dict[str, Host] = {}
         result = await run(
@@ -310,7 +291,6 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             launch_request=request,
             after=after,
             limit=limit,
-            cached_agent_specs=cached_agent_specs if include_sessions else None,
             sandbox_placements=sandbox_placements if include_sessions else None,
             loaded_hosts=loaded_hosts if include_sessions else None,
         )
@@ -362,7 +342,6 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                 conversations,
                 result["data"],
                 loaded_sessions,
-                cached_agent_specs,
                 sandbox_placements,
                 getattr(request.app.state, "host_store", None),
                 loaded_hosts,

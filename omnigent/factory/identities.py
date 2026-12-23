@@ -603,7 +603,6 @@ def list_identities(
     after: str | None,
     limit: int,
     launch_request: Request | None = None,
-    cached_agent_specs: dict[str, AgentSpec] | None = None,
     sandbox_placements: dict[str, bool] | None = None,
     loaded_hosts: dict[str, Host] | None = None,
 ) -> dict[str, Any]:
@@ -651,12 +650,6 @@ def list_identities(
             present=[item.id for item in all_identities],
         ),
     }
-    if cached_agent_specs is not None and factory.agent_cache is not None:
-        for agent in agents.agents.values():
-            if agent is not None:
-                spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
-                if spec is not None:
-                    cached_agent_specs[agent.id] = spec
     if loaded_hosts is not None:
         loaded_hosts.update(agents.hosts or {})
     return result

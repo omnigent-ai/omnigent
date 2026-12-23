@@ -128,10 +128,6 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
-import {
-  refreshFactorySessionRoster,
-  updateFactorySessionModel,
-} from "@/lib/factoryIdentityQueries";
 import type { LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
@@ -5008,7 +5004,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // The override belongs to the session that was PATCHed, so apply it there
       // even if the user has since switched away.
       setterFor(conversationId)({ sessionModelOverride: canonical });
-      if (queryClient !== null) refreshFactorySessionRoster(queryClient, conversationId);
     }
     return true;
   },
@@ -5047,8 +5042,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         costControlModeOverride: session.costControlModeOverride ?? null,
         ...(clearModel ? { sessionModelOverride: session.modelOverride ?? null } : {}),
       });
-      if (clearModel && queryClient !== null)
-        refreshFactorySessionRoster(queryClient, conversationId);
     } catch (err) {
       // The server holds whatever landed: this change (a retry in flight can land after a
       // newer write replaced it), a newer write, or neither. Show its routing, and the model
@@ -11009,7 +11002,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       return;
     }
-    case "session_model": {
+    case "session_model":
       // The harness's model report — the launch's own model, or a switch
       // made inside the pane. The value is VERBATIM (the harness's own
       // spelling); it lands on `llmModel`, the reported-model slot every
@@ -11023,11 +11016,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         sessionModelSeeded: false,
         pendingModelChange: null,
       });
-      if (event.conversationId === sourceConversationId && queryClient !== null) {
-        updateFactorySessionModel(queryClient, event.conversationId, event.model);
-      }
       return;
-    }
     case "error":
       if (event.error.code === "pi_compact_unavailable") settleLegacyPiCompact();
       // A `model_change_not_applied` error is the loud outcome of a model
