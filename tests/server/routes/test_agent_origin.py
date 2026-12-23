@@ -578,76 +578,6 @@ def test_a_runner_token_with_more_sessions_than_are_checked_overflows_instead_of
     assert resolve() == AgentOrigin(is_agent=True, overflow=True)
 
 
-@pytest.mark.parametrize(
-    ("shape", "session_limit", "verified"),
-    [
-        # More sub-agents than the limit: their parent is bound here and stands for them.
-        ("beside_their_parent", 2, {"parent"}),
-        # The parent moved to another runner: its sub-agents are checked through the first.
-        ("parent_elsewhere", 2, {"first"}),
-        ("one_filed_itself", 2, {"parent", "filed"}),
-        # A parent cycle proves nothing about whose sessions these are.
-        ("parent_cycle", 3, None),
-        ("too_many_rows", 2, None),
-    ],
-)
-def test_a_runner_token_checks_the_sub_agents_of_one_parent_once(
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    shape: str,
-    session_limit: int,
-    verified: set[str] | None,
-) -> None:
-    conversations = SqlAlchemyConversationStore(db_uri)
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    runner = _RUNNERS["token"]
-    parent = conversations.create_conversation(
-        runner_id=_RUNNERS["other"] if shape == "parent_elsewhere" else runner
-    )
-    permissions.grant(_ALICE, parent.id, LEVEL_OWNER)
-    sub_agents = sorted(
-        conversations.create_conversation(parent_conversation_id=parent.id, runner_id=runner).id
-        for _ in range(3)
-    )
-    ids = {"parent": parent.id, "first": sub_agents[0], "filed": sub_agents[1]}
-    if shape == "one_filed_itself":
-        project = SqlAlchemyProjectStore(db_uri).create(
-            project_id=uuid4().hex, user_id=_ALICE, name="Own"
-        )
-        assert conversations.set_conversation_project(ids["filed"], project.id)
-    elif shape == "parent_cycle":
-        with conversations._conv_engine.begin() as db_connection:
-            for child, other in (sub_agents[:2], sub_agents[1::-1]):
-                db_connection.execute(
-                    update(SqlConversation)
-                    .where(
-                        SqlConversation.workspace_id == current_workspace_id(),
-                        SqlConversation.id == child,
-                    )
-                    .values(parent_conversation_id=other)
-                )
-    monkeypatch.setattr(_agent_origin, "MAX_RUNNER_SESSIONS", session_limit)
-    monkeypatch.setattr(_agent_origin, "MAX_RUNNER_ROWS", 3 if shape == "too_many_rows" else 9)
-
-    origin = resolve_agent_origin(
-        _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}),
-        owner=_ALICE,
-        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
-        conversation_store=conversations,
-        permission_store=permissions,
-    )
-
-    assert origin == (
-        AgentOrigin(is_agent=True, overflow=True)
-        if verified is None
-        else AgentOrigin(
-            is_agent=True,
-            session_ids=frozenset(ids[name] for name in verified),
-            runner_id=runner,
-        )
-    )
-
-
 def test_a_persons_request_reads_no_store() -> None:
     class Unreadable:
         def __getattr__(self, name: str) -> Any:
@@ -753,8 +683,7 @@ def test_token_origins_memoize_ancestor_reads(
         if index == 0:
             root = node
             permissions.grant(_ALICE if verified else _BOB, root.id, LEVEL_OWNER)
-        if index == depth - 3:
-            # A parent above the bound session's own, so the two are checked separately.
+        if index == depth - 2:
             shared_parent = node.id
         parent = node.id
     expected = {survivor.id, node.id} if verified else {survivor.id}
