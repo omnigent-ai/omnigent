@@ -401,10 +401,10 @@ export function usePullRequestListEntries(
         }
       : null,
   );
-  // Until the host serves the catalog, only what the session's current host read is shown;
-  // where that host isn't known, nothing kept is, and rows read as they do without the catalog.
+  // Until the host serves the catalog, only what the session's current host read is shown. A
+  // session not read yet waits, reading and showing nothing; a hostless one reads as without it.
   const metadataHostId = metadata?.hostId ?? null;
-  const paintsKept = metadataAsks || metadataHostId !== null;
+  const hostless = !metadataAsks && !!metadata?.hostObserved && metadataHostId === null;
   const catalogEntries = useMemo(() => {
     if (metadataAsks) return keptEntries;
     const current = [...keptEntries].filter(
@@ -412,15 +412,15 @@ export function usePullRequestListEntries(
     );
     return current.length === keptEntries.size ? keptEntries : new Map(current);
   }, [keptEntries, metadataAsks, metadataHostId]);
-  // Whether a row the catalog shows nothing for has none: its kept entries have loaded.
-  const keptKnown = !!metadata?.hydrated;
+  // Whether a row the catalog shows nothing for has none: its kept entries loaded, for a host.
+  const keptKnown = !!metadata?.hydrated && metadataHostId !== null;
   const catalogUrls = useMemo(
     () => new Set(catalogTargets.map((target) => target.url)),
     [catalogTargets],
   );
   const exceptions = readWindow?.exceptions;
   const readUrls = useMemo(() => {
-    if (!metadata || !paintsKept) return readWindow ? readTargets : undefined;
+    if (!metadata || hostless) return readWindow ? readTargets : undefined;
     const windowed = (url: string) => !readWindow || readTargets.has(url);
     return new Set(
       associations
@@ -437,7 +437,7 @@ export function usePullRequestListEntries(
   }, [
     metadata,
     metadataAsks,
-    paintsKept,
+    hostless,
     keptKnown,
     readWindow,
     readTargets,

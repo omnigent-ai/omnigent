@@ -534,7 +534,7 @@ describe("the Pull Requests list on the catalog", () => {
     expect(stops).toBe(0);
   });
 
-  it("reads rows as before while the session's host isn't known yet", async () => {
+  it("reads rows as before for a session whose snapshot names no host", async () => {
     await keptSizeAndReviewers("OPEN");
     setSessionHost(SESSION, null);
     route.decided = false;
@@ -549,7 +549,7 @@ describe("the Pull Requests list on the catalog", () => {
     expect(options.readUrls).toBeUndefined();
   });
 
-  it("reads only a windowed list's read targets while the session's host isn't known yet", async () => {
+  it("reads only a windowed list's read targets for a session whose snapshot names no host", async () => {
     await keptSizeAndReviewers("OPEN");
     setSessionHost(SESSION, null);
     route.decided = false;

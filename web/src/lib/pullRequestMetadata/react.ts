@@ -5,7 +5,11 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
-import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
+import {
+  getSessionHost,
+  getSessionHostRouting,
+  subscribeSessionHostChanges,
+} from "@/lib/sessionHost";
 import {
   usePullRequestCapabilityServed,
   usePullRequestPageRoute,
@@ -49,8 +53,10 @@ export interface PullRequestMetadataSessionCatalog extends PullRequestMetadataCa
   asks: boolean;
   /** Whether the catalog has loaded what this device kept, so a missing entry means none. */
   hydrated: boolean;
-  /** The host the session is bound to now, or null while that isn't known. */
+  /** The host the session is bound to now, or null while that isn't known or it has none. */
   hostId: string | null;
+  /** Whether the session's snapshot was read, so a null `hostId` means it has no host. */
+  hostObserved: boolean;
 }
 
 /**
@@ -79,6 +85,11 @@ export function usePullRequestMetadataSession(
   const hostId = useSyncExternalStore(client ? subscribeSessionHostChanges : noSubscription, () =>
     client && session ? getSessionHost(session) : null,
   );
+  // Whether a snapshot of the session (or its parent) has been read, so a null host means none.
+  const hostObserved = useSyncExternalStore(
+    client ? subscribeSessionHostChanges : noSubscription,
+    () => !!client && !!session && getSessionHostRouting(session).revision > 0,
+  );
   const [hydratedClient, setHydratedClient] = useState<PullRequestMetadataClient | null>(null);
   useEffect(() => {
     if (!client) return undefined;
@@ -95,8 +106,8 @@ export function usePullRequestMetadataSession(
   const painting = options.paintWhileLoading === true && route === "loading";
   const shown = !!catalog && !!session && !disabled && (asks || painting);
   return useMemo(
-    () => (shown && catalog ? { ...catalog, asks, hydrated, hostId } : null),
-    [shown, catalog, asks, hydrated, hostId],
+    () => (shown && catalog ? { ...catalog, asks, hydrated, hostId, hostObserved } : null),
+    [shown, catalog, asks, hydrated, hostId, hostObserved],
   );
 }
 
