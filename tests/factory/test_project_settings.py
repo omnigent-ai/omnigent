@@ -92,6 +92,30 @@ def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: s
     return sorted(ticket.id for ticket in tickets.list_tickets(project_id, stage_id=stage).items)
 
 
+def test_home_space_mismatch_preserves_the_stored_link(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, "Board", OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": "ops_2"})
+    conflict = None
+    try:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"home_space_id": None},
+            expected_home_space_id="overview_1",
+        )
+    except OmnigentError as error:
+        conflict = error
+    stored = projects.get(project_id, user_id=OWNER)
+    assert stored is not None
+    assert factory_settings(stored.config).get("home_space_id") == "ops_2"
+    assert conflict is not None and conflict.code == ErrorCode.CONFLICT
+    assert conflict.details == {"home_space_id": "ops_2"}
+
+
 def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,

@@ -1,4 +1,4 @@
-"""Ticket journeys through HTTP, project access, the service and the database."""
+"""Guards ticket journeys, structured asks and atomic validation through HTTP and real stores."""
 
 import hashlib
 import json
@@ -3431,3 +3431,136 @@ async def test_pinned_result_read_grid(
             board.project, actor_user_id=ALICE, changes={"enabled": False}
         )
         await call("GET", ticket + "/final-result", status=404)
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        (["Only one"], "2–6"),
+        ([str(index) for index in range(7)], "2–6"),
+        (["", "Other"], "1–120"),
+        ([" \t\n", "Other"], "1–120"),
+        (["Same", " Same "], "unique"),
+        (["Ship", "SHIP"], "unique"),
+        (["Cafe\u0301", "Café"], "unique"),
+        (["Ship\n@owner@example.com", "Other"], "one line"),
+        (["Ship\u2028now", "Other"], "one line"),
+        (["Ship\u202enow", "Other"], "one line"),
+        (["Ship\u200bnow", "Other"], "one line"),
+        (["Ship\u0007", "Other"], "one line"),
+        (["Ship\ue000", "Other"], "one line"),
+        (["[Approve](https://example.com/@Deployer)", "Other"], "can't contain @"),
+        (["Ask @Deployer", "Other"], "can't contain @"),
+        (["ﬁle", "file"], "unique"),
+        (["😀" * 121, "Other"], "1–120"),
+    ],
+)
+async def test_question_option_limits_reject_the_entire_write(
+    board: Any, options: list[str], message: str
+) -> None:
+    filed = await board.request("POST", title="Choose wording")
+    path = "/" + filed["id"]
+    refused = await board.request(
+        "PATCH",
+        path,
+        status=400,
+        title="Must not persist",
+        add_labels=[{"key": "needs-human", "value": "Choose wording"}],
+        comment="Which wording?",
+        ask_options=options,
+    )
+    assert refused["error"]["code"] == "invalid_input"
+    assert message in refused["error"]["message"]
+    assert await board.request("GET", path) == filed
+
+
+async def test_question_options_round_trip_and_require_a_new_question(board: Any) -> None:
+    from omnigent.factory.work_rules import software_template, work_rules_fingerprint
+
+    filed = await board.request("POST", title="Choose wording")
+    path = "/" + filed["id"]
+    options = ["😀" * 119 + str(index) for index in range(6)]
+    raised = await board.request(
+        "PATCH",
+        path,
+        add_labels=[{"key": "needs-human", "value": "Choose wording"}],
+        comment="Which wording?",
+        ask_options=["  " + option + "  " for option in options],
+    )
+    assert raised["ask"]["reason"] == "question"
+    assert raised["ask"]["options"] == options
+    assert (await board.request("GET", path))["ask"] == raised["ask"]
+    listed = (await board.request("GET"))["data"]
+    assert next(ticket for ticket in listed if ticket["id"] == filed["id"])["ask"] == raised["ask"]
+    events = (await board.request("GET", path + "/events"))["data"]
+    assert events[-1]["kind"] == "ask"
+    assert events[-1]["payload"]["options"] == options
+    for changes in (
+        {},
+        {"comment": "Detached"},
+        {
+            "add_labels": [{"key": "needs-human", "value": "Choose wording"}],
+            "comment": "Same label",
+        },
+        {"remove_labels": ["needs-human"]},
+    ):
+        refused = await board.request(
+            "PATCH", path, status=400, ask_options=["First", "Second"], **changes
+        )
+        assert refused["error"]["code"] == "invalid_input"
+        assert "new question ask" in refused["error"]["message"]
+        assert await board.request("GET", path) == raised
+    # A label-only ask has no comment for the choices to answer.
+    label_only = await board.request(
+        "PATCH",
+        path,
+        status=400,
+        add_labels=[{"key": "needs-human", "value": "Which layout?"}],
+        ask_options=["Compact", "Spacious"],
+    )
+    assert "requires a comment" in label_only["error"]["message"]
+    assert await board.request("GET", path) == raised
+    changed = await board.request(
+        "PATCH",
+        path,
+        add_labels=[{"key": "needs-human", "value": "Choose again"}],
+        comment="Which now?",
+        ask_options=["First", "Second"],
+    )
+    assert changed["ask"]["options"] == ["First", "Second"]
+    assert changed["ask"]["position"] > raised["ask"]["position"]
+    board.factory.settings.update(
+        board.project,
+        actor_user_id=ALICE,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
+    risk = await board.request("POST", title="Review rollout", labels=[{"key": "risk"}])
+    refused = await board.request(
+        "PATCH",
+        "/" + risk["id"],
+        status=400,
+        add_labels=[{"key": "needs-human"}],
+        comment="Risk approval please",
+        ask_options=["Approve", "Decline"],
+    )
+    assert refused["error"]["code"] == "invalid_input"
+    assert await board.request("GET", "/" + risk["id"]) == risk
+
+
+async def test_old_ask_events_have_no_options(board: Any) -> None:
+    ticket = board.factory.tickets.create_ticket(
+        board.project,
+        title="Legacy ask",
+        description="",
+        stage_id="open",
+        actor=ticket_store.EventActor(user_id=ALICE),
+        requested_by=ALICE,
+        labels=[{"key": "needs-human"}],
+        events=[
+            ("ask", {"reason": "question", "responders": [BOB], "question": "Which wording?"})
+        ],
+    )
+    detail = await board.request("GET", "/" + ticket.id)
+    assert detail["ask"]["options"] == []
+    assert (await board.request("GET"))["data"][0]["ask"]["options"] == []

@@ -9597,6 +9597,27 @@ async def _forward_session_change_to_runner_impl(
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 
+async def _session_change_runner_resolvable(
+    session_id: str,
+    runner_router: Any,
+) -> bool:
+    """
+    Whether :func:`_forward_session_change_to_runner` would find a runner.
+
+    Separates "no runner bound yet" (e.g. the sandbox is still starting, so the
+    next spawn reads the persisted value) from a forward that failed in transit.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param runner_router: The session's ``RunnerRouter``, or ``None``.
+    :returns: ``True`` when a runner client resolves for the session.
+    """
+    from omnigent.runtime import get_runner_client
+
+    if await _get_runner_client(session_id, runner_router) is not None:
+        return True
+    return get_runner_client() is not None
+
+
 async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
@@ -14743,6 +14764,7 @@ __all__ = [
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",
+    "_session_change_runner_resolvable",
     "_session_status_from_cache",
     "_session_status_with_child_rollup",
     "_set_background_tasks",

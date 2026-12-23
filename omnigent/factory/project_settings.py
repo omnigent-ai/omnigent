@@ -634,6 +634,7 @@ class SqlAlchemyFactorySettingsStore:
         changes: Mapping[str, Any],
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | str | None = None,
+        expected_home_space_id: str | None = None,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -649,6 +650,7 @@ class SqlAlchemyFactorySettingsStore:
 
         :param expected_config: The full project config for opt-in, or the quoted work rules
             ETag for a registry edit. Both are checked under the project lock.
+        :param expected_home_space_id: If given, unlink only this Home space under the lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -668,6 +670,12 @@ class SqlAlchemyFactorySettingsStore:
             key: None if value is None else _checked(key, value, project_id)
             for key, value in changes.items()
         }
+        if expected_home_space_id is not None and (
+            home_space_id_or_none(expected_home_space_id) is None
+            or HOME_SPACE_SETTING not in checked
+            or checked[HOME_SPACE_SETTING] is not None
+        ):
+            raise _invalid("expected_home_space_id requires unlinking a valid Home space id")
         enabled = checked.get("enabled")
 
         def write(session: Session) -> Project | None:
@@ -687,6 +695,14 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            if expected_home_space_id is not None:
+                current = home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
+                if current != expected_home_space_id:
+                    raise OmnigentError(
+                        "The Home space changed.",
+                        code=ErrorCode.CONFLICT,
+                        details={"home_space_id": current},
+                    )
             if (
                 isinstance(expected_config, str)
                 and f'"{work_rules_fingerprint(settings)}"' != expected_config
