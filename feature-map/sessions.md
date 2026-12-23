@@ -176,6 +176,11 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
   `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-pin-every-session`: with the tabs sidebar, the right-click menu of a
+  Files, Changes, Pull requests, Agents or Tasks tab offers **Pin for every session**,
+  or **Unpin for every session** when that page is pinned. It changes Settings >
+  Appearance > Workspace > Sidebar tabs, as its toggle there does
+  (`web/src/shell/workspaceTabs/WorkspaceTabsPanel.test.tsx`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
   Project settings, Rename project and Delete project. The project in view is the
