@@ -519,6 +519,7 @@ from omnigent.server.startup_inputs import (
     SENT_AT_LABEL,
     STARTUP_LABEL,
     StartupInputContext,
+    _feature_enabled,
     awaits_saved_echo,
     failed_managed_launch_reason,
     restore_pending_inputs,
@@ -10772,6 +10773,7 @@ async def _dispatch_session_event_to_runner_impl(
     user_authored: bool = False,
     factory_live: bool | None = None,
     factory_project: Project | None = None,
+    saved_message_delivery: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10964,7 +10966,9 @@ async def _dispatch_session_event_to_runner_impl(
         )
         if queues_message and web_stable_id is not None:
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
-                session_id, web_stable_id, include_interrupted=False
+                session_id,
+                web_stable_id,
+                include_interrupted=not saved_message_delivery,
             )
             if repeated_pending_id is not None:
                 # A client retry of a send the runner already received (its
@@ -11002,6 +11006,7 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
+                include_interrupted=not saved_message_delivery,
             )
             if queues_message
             else None
@@ -16507,6 +16512,9 @@ async def _create_session_from_existing_agent(
                         factory_project=factory_project,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
+                        saved_message_delivery=_feature_enabled(
+                            request.app, Feature.SAVED_MESSAGE_DELIVERY
+                        ),
                         background_titles_enabled=background_session_titles_enabled(
                             request.headers
                         ),

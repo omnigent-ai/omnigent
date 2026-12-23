@@ -448,6 +448,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    include_interrupted: bool = True,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -474,6 +475,7 @@ def record(
     :param origin: What sent the message when no human typed it, e.g. ``"loop"``
         for a ``/loop`` run, kept so the committed item carries it. A malformed
         one is dropped, as on a stored message.
+    :param include_interrupted: Deduplicate against stopped submissions too.
     :returns: The index-assigned pending id, e.g. ``"pending_a1b2c3"``.
 
     Beyond :data:`_MAX_ENTRIES_PER_CONVERSATION` unheld entries the oldest
@@ -488,12 +490,14 @@ def record(
         # and re-dispatching it would duplicate the turn.
         if stable_id is not None:
             for existing in _pending.get(conversation_id, {}).values():
-                if existing.stable_id == stable_id and not existing.interrupted:
+                if existing.stable_id == stable_id and (
+                    include_interrupted or not existing.interrupted
+                ):
                     return existing.pending_id
         pending_id = make_pending_id(conversation_id, stable_id)
         entries = _pending.setdefault(conversation_id, {})
         # Keep the interrupted attempt in place for its own delayed mirror.
-        if pending_id in entries:
+        if not include_interrupted and pending_id in entries:
             pending_id = make_pending_id(conversation_id)
         entry = _Entry(
             pending_id=pending_id,

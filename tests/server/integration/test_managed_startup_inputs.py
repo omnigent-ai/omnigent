@@ -1321,6 +1321,10 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
         "receipt_expiry_flag_off",  # A stopped submission expires as it does without delivery.
+        "resend_flag_off",  # A client retry of a stopped stable id stays deduplicated.
+        "retry_flag_off",  # Retrying a failed row preserves its pending correlation.
+        "retry_factory_flag_off",  # The Factory queue also retains correlation with delivery off.
+        "retry_factory_flag_on",  # The Factory queue reads the live delivery flag on retry.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
         "repair_flag_off",  # The live flag leaves an older cancelled queue untouched.
         "repair_index_order",  # Repair uses the response index with bounded reads off.
@@ -1357,7 +1361,14 @@ async def test_stopped_startup_queue(
     if original_echo_first or resend_settlement in ("second_stop", "receipt_expiry"):
         scenario = "resend_after_stop"
     env = startup_env
-    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    create_options = {}
+    retry_factory = scenario.startswith("retry_factory_")
+    if retry_factory or scenario in ("resend_flag_off", "retry_flag_off"):
+        create_options["initial_input"] = {
+            **_INPUT,
+            "data": {**_INPUT["data"], "stable_id": uuid4().hex},
+        }
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, **create_options)
     entry = _bind(env, session_id)
     startup = env.app.state.startup_inputs
     forwarded: list[dict[str, Any]] = []
@@ -1391,6 +1402,53 @@ async def test_stopped_startup_queue(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if retry_factory or scenario in ("resend_flag_off", "retry_flag_off"):
+            env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+            await startup._deliver(env.app, session_id, entry)
+            pending_id = pending_inputs.pending_id_for_stable_id(session_id, entry.id)
+            assert pending_id is not None
+            if scenario == "resend_flag_off":
+                response = await env.client.post(
+                    f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+                )
+                assert response.status_code == 202, response.text
+                assert pending_inputs.snapshot_for(session_id) == []
+                response = await env.client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={**_INPUT, "data": {**_INPUT["data"], "stable_id": entry.id}},
+                )
+                assert response.status_code == 202, response.text
+                assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 1
+                assert response.json()["pending_id"] == pending_id
+                assert pending_inputs.snapshot_for(session_id) == []
+            else:
+                assert env.conv_store.transition_pending_input(
+                    session_id, entry.id, expected="incomplete", status="failed"
+                )
+                before = pending_inputs.snapshot_for(session_id)
+                assert before
+                retry_inputs = startup
+                if retry_factory:
+                    retry_inputs = ManagedStartupInputs(
+                        env.conv_store, startup.hosts, feature_app=env.app
+                    )
+                    env.app.state.feature_flags = resolve_feature_flags(
+                        {
+                            "OMNIGENT_FEATURES": "saved_message_delivery"
+                            if scenario.endswith("_flag_on")
+                            else ""
+                        }
+                    )
+                assert (await retry_inputs.retry(session_id)).changed
+                assert env.conv_store.get_item(session_id, entry.id).status == "in_progress"
+                assert pending_inputs.snapshot_for(session_id) == (
+                    [] if scenario.endswith("_flag_on") else before
+                )
+            assert pending_inputs.pending_id_for_stable_id(session_id, entry.id) == (
+                None if scenario.endswith("_flag_on") else pending_id
+            )
+            assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 1
+            return
         if scenario == "receipt_expiry_flag_off":
             env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
             await startup._deliver(env.app, session_id, entry)

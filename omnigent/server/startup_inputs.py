@@ -710,12 +710,18 @@ class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
     def __init__(
-        self, conversations: ConversationStore, hosts: HostRegistry, *, app: Any | None = None
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        app: Any | None = None,
+        feature_app: Any | None = None,
     ) -> None:
         self.conversations = conversations
         self.hosts = hosts
         # The app-bound startup service settles Stop immediately; ordinary turns await receipts.
         self._app = app
+        self._feature_app = app if app is not None else feature_app
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -2127,8 +2133,13 @@ class ManagedStartupInputs:
             return
         pending_id = (
             pending_id
-            or pending_inputs.pending_id_for_stable_id(
-                session_id, item_id, include_interrupted=False
+            or (
+                pending_inputs.pending_id_for_stable_id(
+                    session_id, item_id, include_interrupted=False
+                )
+                if self._feature_app is not None
+                and _feature_enabled(self._feature_app, Feature.SAVED_MESSAGE_DELIVERY)
+                else None
             )
             or pending_inputs.pending_id_for_stable_id(session_id, item_id)
             or pending_inputs.make_pending_id(session_id, item_id)
@@ -2249,9 +2260,12 @@ class ManagedStartupInputs:
                     created_at=item.created_at,
                 ):
                     changed = True
-                    pending_inputs.resolve(
-                        session_id, pending_inputs.make_pending_id(session_id, item.id)
-                    )
+                    if self._feature_app is not None and _feature_enabled(
+                        self._feature_app, Feature.SAVED_MESSAGE_DELIVERY
+                    ):
+                        pending_inputs.resolve(
+                            session_id, pending_inputs.make_pending_id(session_id, item.id)
+                        )
         return PendingInputRetryResult(changed=changed, waiting=waiting or changed)
 
     async def cancel(self, session_id: str) -> None:

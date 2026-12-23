@@ -1180,13 +1180,20 @@ def test_delayed_interrupted_echo_does_not_skip_a_live_message_before_a_resend(
     cancelled = pending_inputs.record("conv_a", content, stable_id=stable_id)
     pending_inputs.mark_interrupted("conv_a", [cancelled])
     other = pending_inputs.record("conv_a", [_text_block("something else")])
-    resend = pending_inputs.record("conv_a", content, stable_id=stable_id)
+    resend = pending_inputs.record(
+        "conv_a", content, stable_id=stable_id, include_interrupted=False
+    )
 
     if echo_first == "original":
         delayed = pending_inputs.resolve_matching_text("conv_a", mirror, hold=True)
         assert delayed.matched is not None and delayed.matched.pending_id == cancelled
         assert delayed.skipped == [] and delayed.uncertain == []
-        assert pending_inputs.record("conv_a", content, stable_id=stable_id) == resend
+        assert (
+            pending_inputs.record(
+                "conv_a", content, stable_id=stable_id, include_interrupted=False
+            )
+            == resend
+        )
         pending_inputs.release("conv_a", delayed.matched)
     else:
         assert pending_inputs.pending_ids("conv_a") == [cancelled, other, resend]
@@ -1337,12 +1344,18 @@ def test_interrupted_entry_still_answers_a_stable_id_retry(hold: bool) -> None:
     pending_inputs.mark_interrupted("conv_a", [cancelled])
 
     assert pending_inputs.pending_id_for_stable_id("conv_a", stable_id) == cancelled
+    assert (
+        pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
+        == cancelled
+    )
     later = pending_inputs.record("conv_a", [_text_block("later")])
     attempt = pending_inputs.delivery_attributes_for("conv_a", cancelled)["delivery_attempt_id"]
     if hold:
         drained = pending_inputs.resolve_matching_text("conv_a", "cancelled", hold=True).matched
         assert drained is not None
-    resend = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
+    resend = pending_inputs.record(
+        "conv_a", [_text_block("cancelled")], stable_id=stable_id, include_interrupted=False
+    )
     assert resend != cancelled
     if hold:
         assert (
@@ -1362,7 +1375,10 @@ def test_interrupted_entry_still_answers_a_stable_id_retry(hold: bool) -> None:
         == resend
     )
     assert (
-        pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id) == resend
+        pending_inputs.record(
+            "conv_a", [_text_block("cancelled")], stable_id=stable_id, include_interrupted=False
+        )
+        == resend
     )
     match = pending_inputs.resolve_matching_text("conv_a", "later")
     assert match.matched is not None and match.matched.pending_id == later
@@ -1435,7 +1451,9 @@ def test_interrupted_entries_expire_with_the_ttl(monkeypatch: pytest.MonkeyPatch
     pending_inputs.mark_interrupted("conv_a", [cancelled])
 
     clock["t"] += 1
-    resend = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
+    resend = pending_inputs.record(
+        "conv_a", [_text_block("cancelled")], stable_id=stable_id, include_interrupted=False
+    )
     clock["t"] = 1000.0 + pending_inputs._TTL_S - 0.1
     assert pending_inputs.pending_ids("conv_a") == [cancelled, resend]
 

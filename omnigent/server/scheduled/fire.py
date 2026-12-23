@@ -3876,6 +3876,11 @@ async def _send_prompt(
             factory=getattr(deps.app_state, "factory", None),
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
+            saved_message_delivery=(
+                deps.app_state is not None
+                and (flags := getattr(deps.app_state, "feature_flags", None)) is not None
+                and flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+            ),
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)

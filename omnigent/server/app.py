@@ -3903,7 +3903,7 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(conversation_store, host_registry, feature_app=app)
     )
 
     app.state.session_inputs = factory_inputs

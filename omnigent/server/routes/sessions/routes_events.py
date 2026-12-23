@@ -365,6 +365,7 @@ from omnigent.server.startup_inputs import (
     InterruptContext,
     StartupDispatch,
     StartupInputContext,
+    _feature_enabled,
     failed_managed_launch_reason,
     session_inputs,
 )
@@ -5222,6 +5223,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
+            saved_message_delivery=_feature_enabled(request.app, Feature.SAVED_MESSAGE_DELIVERY),
             factory=factory,
             factory_live=factory_live,
             factory_project=factory_project,
