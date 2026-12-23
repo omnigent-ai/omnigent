@@ -14166,45 +14166,49 @@ describe("Config contents", () => {
       expect(writes()).toEqual([]);
     });
 
-    it("keeps converted owner confirmation outside the ordinary approval limit", async () => {
-      const { server, writes } = serveWorkRules();
-      const confirmation = {
-        ...template.approvals[0],
-        id: "f".repeat(32),
-        name: "Owner confirmation",
-      };
-      server.saved = {
-        ...defaults,
-        approvals: [
-          confirmation,
-          ...Array.from({ length: 19 }, (_, i) => ({
-            ...template.approvals[0],
-            id: String(i).padStart(32, "0"),
-            name: `Review ${i}`,
-          })),
-        ],
-      };
-      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
-      const section = within(await screen.findByRole("region", { name: "Approvals" }));
-      const add = section.getByText("Add approval");
-      expect(add).toBeEnabled();
-      fireEvent.click(add);
-      fireEvent.change(section.getByLabelText("Approval name"), {
-        target: { value: "Legal" },
-      });
-      fireEvent.click(section.getByText("Save"));
-      await section.findByText("Legal");
-      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
-      expect(saved).toHaveLength(21);
-      expect(saved?.[0]).toMatchObject(confirmation);
-      expect(saved?.[20]).toMatchObject({ name: "Legal", id: "" });
-      expect(saved?.[20]).not.toHaveProperty("approvers");
-      expect(section.getByText("Add approval")).toBeDisabled();
-      fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
-      fireEvent.click(section.getByText("Delete approval"));
-      await section.findByText("Add approval");
-      expect(section.getByText("Add approval")).toBeDisabled();
-    });
+    it.each([false, true])(
+      "keeps converted owner confirmation outside the ordinary approval limit (previous limit field: %s)",
+      async (previousLimitField) => {
+        const { server, writes } = serveWorkRules();
+        server.previousLimitField = previousLimitField;
+        const confirmation = {
+          ...template.approvals[0],
+          id: "f".repeat(32),
+          name: "Owner confirmation",
+        };
+        server.saved = {
+          ...defaults,
+          approvals: [
+            confirmation,
+            ...Array.from({ length: 19 }, (_, i) => ({
+              ...template.approvals[0],
+              id: String(i).padStart(32, "0"),
+              name: `Review ${i}`,
+            })),
+          ],
+        };
+        renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+        const section = within(await screen.findByRole("region", { name: "Approvals" }));
+        const add = section.getByText("Add approval");
+        expect(add).toBeEnabled();
+        fireEvent.click(add);
+        fireEvent.change(section.getByLabelText("Approval name"), {
+          target: { value: "Legal" },
+        });
+        fireEvent.click(section.getByText("Save"));
+        await section.findByText("Legal");
+        const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+        expect(saved).toHaveLength(21);
+        expect(saved?.[0]).toMatchObject(confirmation);
+        expect(saved?.[20]).toMatchObject({ name: "Legal", id: "" });
+        expect(saved?.[20]).not.toHaveProperty("approvers");
+        expect(section.getByText("Add approval")).toBeDisabled();
+        fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
+        fireEvent.click(section.getByText("Delete approval"));
+        await section.findByText("Add approval");
+        expect(section.getByText("Add approval")).toBeDisabled();
+      },
+    );
 
     async function chooseRule(trigger: HTMLElement, name: string) {
       fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse", ctrlKey: false });
@@ -14225,6 +14229,7 @@ describe("Config contents", () => {
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
+        previousLimitField: false,
         decisionCount: 0,
         recorded: false,
       };
@@ -14258,7 +14263,9 @@ describe("Config contents", () => {
                 : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
-          approval_limits: { ordinary: 20, confirmation_id: "f".repeat(32) },
+          approval_limits: server.previousLimitField
+            ? { ordinary: 20, confirmation_key: "f".repeat(32) }
+            : { ordinary: 20, confirmation_id: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
@@ -14398,7 +14405,9 @@ describe("Config contents", () => {
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
-                approval_limits: { ordinary: 20, confirmation_id: "f".repeat(32) },
+                approval_limits: server.previousLimitField
+                  ? { ordinary: 20, confirmation_key: "f".repeat(32) }
+                  : { ordinary: 20, confirmation_id: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
             ];

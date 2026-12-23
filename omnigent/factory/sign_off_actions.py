@@ -317,7 +317,8 @@ def approve_sign_off(
             [] if withdraw else [{"key": key, "value": ""}],
             [key] if withdraw else [],
         )
-        marker = {"id": key, "scope": "ticket", "snapshot": snapshot}
+        # Deprecated key event alias; remove in 0.30.0.
+        marker = {"id": key, "key": key, "scope": "ticket", "snapshot": snapshot}
         payload: dict[str, Any] = {"sign_off": marker}
         if withdraw:
             marker["action"] = "withdraw"

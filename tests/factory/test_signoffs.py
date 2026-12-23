@@ -141,6 +141,7 @@ def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
     assert events[-1]["user_id"] == MANAGER and events[-1]["session_id"] is None
     assert events[-1]["payload"]["sign_off"] == {
         "id": "risk-ok",
+        "key": "risk-ok",
         "scope": "ticket",
         "snapshot": signed["snapshot"],
     }
@@ -471,7 +472,7 @@ def test_person_can_add_a_bare_ask(board: tuple[FactoryRuntime, str]) -> None:
     ticket = tickets.create_ticket(factory, owner, title="Confirm wording")["id"]
     raised = tickets.update_ticket(factory, owner, ticket, add_labels=[{"key": "needs-human"}])
     assert raised["ask"]["question"] is None
-    assert raised["ask"]["responders"] == []
+    assert set(raised["ask"]["responders"]) == {EDITOR, MANAGER}
 
 
 @pytest.mark.parametrize("write", ["create", "update"])
@@ -683,6 +684,41 @@ def test_configured_kind_policy_grid() -> None:
     project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
     assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
     assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+    from omnigent.factory.ticket_store import EventActor, TicketEvent
+
+    project.config["factory"] = moving["settings"]
+    raised = TicketEvent(
+        workspace_id=0,
+        project_id=project.id,
+        ticket_id="b" * 32,
+        id="c" * 32,
+        position=0,
+        kind="ask",
+        actor=EventActor(user_id=OWNER, session_id="d" * 32),
+        payload=named.payload(),
+        created_at=0,
+        notification_state=0,
+    )
+    before = [{"key": "needs-human", "value": "Please review"}]
+    for sign_off, comment, cleared_by in (
+        ("product-ok", None, None),
+        ("approved", None, "approved"),
+        ("product-ok", "Owner's reply", "comment"),
+    ):
+        after = [*before, {"key": sign_off, "value": "a" * 40 if sign_off == "approved" else ""}]
+        settled = tickets._settle(
+            FactoryCaller(OWNER, project, LEVEL_MANAGE),
+            tickets._Reads(),
+            before=before,
+            after=after,
+            requested_by=EDITOR,
+            stage_id="in_progress",
+            latest_ask=raised,
+            comment=comment,
+            explicit=False,
+        )
+        assert settled.cleared_by == cleared_by
+        assert (tickets.needs_human(settled.labels) is None) == (cleared_by is not None)
 
     assert (
         pending_sign_offs(
@@ -740,6 +776,20 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     assert routed.reason == "owner-ok" and routed.responders == (OWNER,)
     opened = open_ask(asked, None, **options)
     assert opened and opened.reason == "owner-ok" and opened.responders == (OWNER,)
+    assert pending_sign_offs(labels, agent_ask=False, **options) == []
+    for asker, question, responders in (
+        (MANAGER, f"@{EDITOR} can you check this?", (EDITOR,)),
+        (OWNER, f"@{EDITOR} can you check this?", (EDITOR,)),
+        (OWNER, "Who can check this?", (MANAGER, EDITOR)),
+    ):
+        human = route_ask(
+            asked,
+            **options,
+            members={OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+            asker=asker,
+            question=question,
+        )
+        assert human.reason == "question" and human.responders == responders
 
 
 def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> None:

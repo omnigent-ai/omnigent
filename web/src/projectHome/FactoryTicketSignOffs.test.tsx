@@ -126,6 +126,43 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("shows pending-only legacy requirements read-only without approval permissions", async () => {
+  const { requests } = setup(() => [
+    200,
+    {
+      snapshot: initial.snapshot,
+      last_position: 1,
+      pending: [
+        {
+          key: "risk-ok",
+          name: "Risk approval",
+          scope: "ticket",
+          eligible: true,
+          action: "approve",
+          unavailable_reason: "Needs Editor access",
+        },
+        {
+          key: "owner-ok",
+          name: "Owner approval",
+          scope: "commit",
+          eligible: false,
+          action: null,
+          unavailable_reason: null,
+        },
+      ],
+      stored_commits: [],
+    },
+  ]);
+  const region = await screen.findByRole("region", { name: "Sign-offs are needed" });
+  expect(screen.getAllByRole("region")).toHaveLength(1);
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(region).toHaveTextContent(
+    /Risk approval.*Pending.*Needs Editor access.*Owner approval.*Pending/,
+  );
+  expect(requests).toEqual(["GET"]);
+});
+
 // The current server's shape: each pending row is also its approvals row.
 const approval = { ...requirement, name: "Risk approval", stages: [], applies: true };
 it.each([

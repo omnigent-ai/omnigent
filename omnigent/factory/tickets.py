@@ -90,6 +90,7 @@ from omnigent.factory.signoffs import (
     RISK_LABEL,
     SIGN_OFFS,
     given_sign_offs,
+    label_values,
     pending_sign_offs,
 )
 from omnigent.factory.stages import (
@@ -898,14 +899,22 @@ def _settle(
     signed = [key for key in given if key in SIGN_OFFS]
     if comment is not None:
         cleared_by = "comment"
-    elif signed and not pending_sign_offs(
-        after,
-        requested_by=requested_by,
-        owner=owner,
-        stage_id=stage_id,
-        previous_stage_id=previous_stage_id,
-        settings=settings,
-    ):
+    elif signed:
+        owed = set(
+            pending_sign_offs(
+                after,
+                requested_by=requested_by,
+                owner=owner,
+                stage_id=stage_id,
+                previous_stage_id=previous_stage_id,
+                agent_ask=current.asker is None,
+                settings=settings,
+            )
+        )
+        if current and current.reason in SIGN_OFFS and current.reason not in label_values(after):
+            owed.add(current.reason)
+        if owed:
+            return _Settled(after, previous=current, acted=True)
         cleared_by = signed[-1]
     else:
         return _Settled(after, previous=current, acted=True)

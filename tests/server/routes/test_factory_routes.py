@@ -164,7 +164,11 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 409
     events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
     assert events[-1]["user_id"] == BOB and events[-1]["session_id"] is None
-    assert events[-1]["payload"]["sign_off"]["id"] == "risk-ok"
+    assert (
+        events[-1]["payload"]["sign_off"]["id"]
+        == events[-1]["payload"]["sign_off"]["key"]
+        == "risk-ok"
+    )
     assert (
         await client.post(
             action, json={"id": "owner-ok", "snapshot": submission["snapshot"]}, headers=AS_ALICE
@@ -1944,7 +1948,7 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
     opened = await _view(client, project)
     rules = opened["software_template"]
     rules["approvals"] = [
-        rule for rule in rules["approvals"] if rule["id"] in ("approved", "product-ok")
+        rule for rule in rules["approvals"] if rule["id"] in ("approved", "product-ok", "risk-ok")
     ]
     rules["approvals"][1]["when"] = [{"stages": ["review"]}]
     saved = await client.patch(
@@ -1993,6 +1997,43 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
             persisted = await client.get(ticket, headers=AS_ALICE)
             assert persisted.status_code == 200, persisted.text
             assert persisted.json()["ask"]["reason"] == "approved"
+            unrelated = await client.patch(
+                ticket,
+                headers=AS_ALICE,
+                json={
+                    "add_labels": [{"key": "product-ok", "value": "Reconfirmed"}],
+                },
+            )
+            assert unrelated.status_code == 200, unrelated.text
+            assert unrelated.json()["ask"]["reason"] == "approved"
+            risk = await client.patch(
+                ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]}
+            )
+            assert risk.status_code == 200, risk.text
+            pending = await client.get(ticket + "/sign-offs", headers=AS_ALICE)
+            assert pending.status_code == 200, pending.text
+            given = await client.post(
+                ticket + "/sign-offs",
+                headers=AS_ALICE,
+                json={
+                    "id": "risk-ok",
+                    "snapshot": pending.json()["snapshot"],
+                },
+            )
+            assert given.status_code == 200, given.text
+            retained = await client.get(ticket, headers=AS_ALICE)
+            assert retained.status_code == 200, retained.text
+            assert retained.json()["ask"]["reason"] == "approved"
+            reviewed = await client.patch(
+                ticket,
+                headers=AS_ALICE,
+                json={
+                    "add_labels": [{"key": "approved", "value": "a" * 40}],
+                },
+            )
+            assert reviewed.status_code == 200, reviewed.text
+            assert reviewed.json()["ask"] is None
+
         elif stage == "review":
             assert ask["reason"] == "product-ok"
             assert set(ask["responders"]) == {ALICE, BOB}

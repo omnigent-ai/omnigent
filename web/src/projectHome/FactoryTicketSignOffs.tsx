@@ -188,6 +188,16 @@ export function FactoryTicketSignOffs({
           );
         })
       )}
+      {!query.isError &&
+        !data?.approvals.length &&
+        data?.pending.map((row) => (
+          <div key={row.id}>
+            <strong>{row.name ?? row.id}</strong> · Pending
+            {row.unavailable_reason && (
+              <p className="text-xs text-muted-foreground">{row.unavailable_reason}</p>
+            )}
+          </div>
+        ))}
       {approve.isSuccess && (
         <p role="status">
           {approve.variables?.withdraw ? "Approval withdrawn." : "Sign-off recorded."}

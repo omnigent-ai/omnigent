@@ -689,27 +689,40 @@ function normalizeFactoryResponse<T>(value: T): T {
   if (!value || typeof value !== "object") return value;
   if ("work_rules" in value || "software_template" in value) {
     const settings = value as T & FactorySettings;
+    // Deprecated confirmation_key response alias; remove in 0.30.0.
+    const limits = settings.approval_limits as FactorySettings["approval_limits"] & {
+      confirmation_key?: string;
+    };
     return {
       ...settings,
+      ...(limits && {
+        approval_limits: {
+          ...limits,
+          confirmation_id: limits.confirmation_id ?? limits.confirmation_key ?? "",
+        },
+      }),
       ...(settings.work_rules && { work_rules: normalizeWorkRules(settings.work_rules) }),
       ...(settings.software_template && {
         software_template: normalizeWorkRules(settings.software_template),
       }),
     };
   }
-  if ("approvals" in value && "pending" in value && "snapshot" in value) {
+  if ("pending" in value && "snapshot" in value) {
     const signOffs = value as T & TicketSignOffs;
     return {
       ...signOffs,
-      approvals: signOffs.approvals.map((row) => ({
+      approvals: (signOffs.approvals ?? []).map((row) => ({
         ...normalizeApproval(row),
         stages: row.stages ?? [],
       })),
       pending: signOffs.pending.map((row) => ({
         ...normalizeApproval(row),
+        // Deprecated pending-only responses are read-only; remove in 0.30.0.
+        eligible: signOffs.approvals ? row.eligible : false,
+        action: signOffs.approvals ? row.action : null,
         stages: (row as { stages?: string[] }).stages ?? [],
       })),
-      stored_commits: signOffs.stored_commits.map(normalizeApproval),
+      stored_commits: (signOffs.stored_commits ?? []).map(normalizeApproval),
     };
   }
   return value;
@@ -1217,6 +1230,8 @@ export interface TicketSignOffs {
   last_position: number;
   pending: {
     id: string;
+    /** Deprecated pending-only display name; remove in 0.30.0. */
+    name?: string;
     scope: "ticket" | "commit";
     eligible: boolean;
     action: "approve" | null;

@@ -150,6 +150,7 @@ def route_ask(
         owner=owner,
         stage_id=stage_id,
         previous_stage_id=previous_stage_id,
+        agent_ask=asker is None,
         settings=settings,
     )
     text = normalize_question(question)
@@ -179,7 +180,7 @@ def route_ask(
         elif requested_by in members and requested_by != asker:
             routed = [requested_by]
         else:
-            routed = [owner]
+            routed = [owner] if owner != asker else others
     responders = [user for user in dict.fromkeys(routed) if user is not None and user != asker]
     return Ask(reason, tuple(responders[:ASK_RESPONDERS_MAX]), text, asker=asker)
 
