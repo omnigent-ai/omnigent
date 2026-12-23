@@ -10011,3 +10011,202 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
     )
     monkeypatch.setattr(os, "environ", runner_env)
     assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
+
+
+@pytest.mark.asyncio
+async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -> None:
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    model_context = []
+    model_input = []
+    fake_sdk = _make_recovery_fake_sdk()
+
+    class ContextClient(fake_sdk.ClaudeSDKClient):
+        async def query(self, prompt, session_id="default"):
+            if isinstance(prompt, str):
+                model_input.append({"type": "text", "text": prompt})
+            else:
+                async for message in prompt:
+                    model_input.extend(message["message"]["content"])
+            for matcher in self.options.hooks["UserPromptSubmit"]:
+                for callback in matcher.hooks:
+                    output = await callback({"prompt": prompt}, None, {})
+                    model_context.append(
+                        output.get("hookSpecificOutput", {}).get("additionalContext", "")
+                    )
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", ContextClient)
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(cli))
+    executor = ClaudeSDKExecutor(
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                **framework_text_notice_block(RECOVERY_GUIDANCE),
+                                "context_id": "context_example",
+                            },
+                            *original,
+                        ],
+                    }
+                ],
+                [],
+                "",
+            )
+        ]
+        complete = next(event for event in events if isinstance(event, TurnComplete))
+        assert complete.framework_context_injected is True
+        assert complete.framework_context_ids == ["context_example"]
+        assert RECOVERY_GUIDANCE in "\n".join(model_context)
+        assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
+    finally:
+        await executor.close()
+
+
+@pytest.mark.parametrize(
+    "failed_delivery", [False, True, "exception", "cancelled", "resolved_before_ack"]
+)
+async def test_parent_answer_reaches_sdk_question_hook(
+    db_uri: str, failed_delivery: bool | str
+) -> None:
+    from omnigent.harness_plugins import harness_capabilities
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationRequestEvent, ElicitationResolvedEvent
+    from tests._helpers.child_questions import question_family
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    executor = ClaudeSDKExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    child_app = adapter.build()
+    assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
+    answer_gate = asyncio.Event()
+    answer_ack_gate = asyncio.Event()
+    delivery_failed = failed_delivery not in (False, "resolved_before_ack")
+    async with question_family(
+        db_uri,
+        "claude-sdk",
+        child_app=child_app,
+        answer_statuses=[503] if failed_delivery is True else [],
+        answer_gate=answer_gate,
+        answer_ack_gate=answer_ack_gate if failed_delivery == "resolved_before_ack" else None,
+        answer_errors=[RuntimeError("Runner forward failed")]
+        if failed_delivery == "exception"
+        else [],
+    ) as family:
+        child_app.state.conversation_id = family.child_id
+        queue = asyncio.Queue()
+        turn = TurnContext("response", queue, asyncio.Event(), family.child_id)
+        adapter._current_ctx = turn
+        adapter._in_flight[turn.response_id] = turn
+        executor._ask_question_handler = adapter._stable_ask_question_handler
+        options = SimpleNamespace(hooks=None)
+        hooks = TestAskUserQuestionHook()
+        executor._install_ask_user_question_hook(hooks._fake_sdk(), options)
+        callback = hooks._aq_matcher(options).hooks[0]
+        request = asyncio.create_task(
+            callback(
+                {"tool_input": {"questions": [{"question": "Color?", "options": ["Blue"]}]}},
+                None,
+                {},
+            )
+        )
+        try:
+            event = await asyncio.wait_for(queue.get(), 3)
+            assert isinstance(event, ElicitationRequestEvent)
+            await family.offer(event.model_dump(), "claude-sdk")
+            answering = asyncio.create_task(family.answer())
+            try:
+                await asyncio.wait_for(family.answer_started.wait(), 3)
+                deliveries_before = len(family.answer_deliveries)
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    response = await family.client.post(
+                        f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                        json={"action": "accept", "content": {"Color?": "Green"}},
+                    )
+                assert response.status_code == 409, response.text
+                assert response.headers["retry-after"] == "2"
+                error = response.json()["error"]
+                assert error["code"] == "parent_answer_in_flight" and error["retryable"] is True
+                assert "retry" in error["message"].lower()
+                assert len(family.answer_deliveries) == deliveries_before
+                assert not [sql for sql in statements if is_write_statement(sql)]
+                assert not request.done()
+                if failed_delivery == "exception":
+                    answer_gate.set()
+                    with pytest.raises(RuntimeError, match="Runner forward failed"):
+                        await answering
+                elif failed_delivery == "cancelled":
+                    answering.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await answering
+                else:
+                    answer_gate.set()
+                    if failed_delivery == "resolved_before_ack":
+                        from omnigent.runtime import session_stream
+
+                        resolution = await asyncio.wait_for(queue.get(), 3)
+                        assert isinstance(resolution, ElicitationResolvedEvent)
+                        session_stream.publish(family.child_id, resolution.model_dump())
+                        competing = await asyncio.wait_for(
+                            family.client.post(
+                                f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                                json={"action": "accept", "content": {"Color?": "Green"}},
+                            ),
+                            3,
+                        )
+                        assert competing.status_code == 409, competing.text
+                        answer_ack_gate.set()
+                    assert await answering == (
+                        {"error": "delivery_failed"} if delivery_failed else {"status": "answered"}
+                    )
+            finally:
+                answer_gate.set()
+                answer_ack_gate.set()
+                await asyncio.gather(answering, return_exceptions=True)
+            if delivery_failed:
+                from omnigent.runtime import pending_elicitations
+
+                assert not request.done()
+                for session_id in (family.child_id, family.parent_id):
+                    pending = pending_elicitations.lookup(
+                        event.elicitation_id, conversation_id=session_id
+                    )
+                    assert pending is not None
+                    assert (
+                        pending[1]["params"]["ask_user_question"]
+                        == event.params.model_dump()["ask_user_question"]
+                    )
+                    assert "assigned_parent" not in pending[1]["params"]
+                family.flags[0] = False
+                response = await family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+                assert response.status_code == 202, response.text
+                assert len(family.deliveries) == 1
+            else:
+                response = await family.client.get(
+                    f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}"
+                )
+                assert response.json()["status"] == "resolved"
+            result = await asyncio.wait_for(request, 3)
+            assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {
+                "Color?": "Green" if delivery_failed else "Blue"
+            }
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
