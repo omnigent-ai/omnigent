@@ -114,40 +114,42 @@ export function usePullRequestMetadataEntries(
   // What to want is decided on each render; the effect runs when that changes.
   const latest = useRef({ targets, needs });
   latest.current = { targets, needs };
+  // Keyed by the client and scheduler, not the object holding them: a session's object changes
+  // as it hydrates or its host moves, which must not release and re-want every target.
+  const client = catalog?.client ?? null;
+  const scheduler = catalog?.scheduler ?? null;
   useEffect(() => {
-    if (!catalog) return undefined;
+    if (!scheduler) return undefined;
     const releases = latest.current.targets.flatMap((target, index) => {
       const need = latest.current.needs[index];
-      return need ? [catalog.scheduler.want(target, need)] : [];
+      return need ? [scheduler.want(target, need)] : [];
     });
     return () => {
       for (const release of releases) release();
     };
-  }, [catalog, wantsKey]);
+  }, [scheduler, wantsKey]);
 
   const targetsKey = JSON.stringify(targets);
   const subscribe = useMemo(() => {
-    if (!catalog) return noSubscription;
+    if (!client) return noSubscription;
     const watched = JSON.parse(targetsKey) as Target[];
     return (listener: () => void) => {
       const stops = watched.map((target) =>
-        catalog.client.subscribeTarget(target.sessionId, target.githubHost, target.url, listener),
+        client.subscribeTarget(target.sessionId, target.githubHost, target.url, listener),
       );
       return () => {
         for (const stop of stops) stop();
       };
     };
-  }, [catalog, targetsKey]);
+  }, [client, targetsKey]);
   // The same map until an entry changes, as `useSyncExternalStore` needs.
   const snapshot = useRef<{
     entries: (CatalogEntry | undefined)[];
     map: Map<string, CatalogEntry>;
   }>({ entries: [], map: new Map() });
   const read = () => {
-    const entries = catalog
-      ? targets.map((target) =>
-          catalog.client.lookup(target.sessionId, target.githubHost, target.url),
-        )
+    const entries = client
+      ? targets.map((target) => client.lookup(target.sessionId, target.githubHost, target.url))
       : [];
     const previous = snapshot.current;
     const same =

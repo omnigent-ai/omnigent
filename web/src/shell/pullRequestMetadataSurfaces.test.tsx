@@ -494,6 +494,48 @@ describe("the Pull Requests list on the catalog", () => {
     expect(renders).toBe(before);
   });
 
+  it("keeps a row's want through the catalog's load and a session host change", async () => {
+    await keptSizeAndReviewers("OPEN");
+    const transport = new FakeTransport();
+    // A pass that goes before the load stays in flight, so nothing else moves.
+    transport.listStats = () => new Promise(() => {});
+    const { scheduler } = await openCatalog(transport, { loaded: false });
+    let wants = 0;
+    let releases = 0;
+    const want = scheduler.want.bind(scheduler);
+    scheduler.want = (target, need) => {
+      wants += 1;
+      const release = want(target, need);
+      return () => {
+        releases += 1;
+        release();
+      };
+    };
+
+    renderList();
+    await settle();
+    act(() => setSessionHost(SESSION, "host-2"));
+    await settle();
+
+    expect(wants).toBe(1);
+    expect(releases).toBe(0);
+  });
+
+  it("reads rows as before while the session's host isn't known yet", async () => {
+    await keptSizeAndReviewers("OPEN");
+    setSessionHost(SESSION, null);
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    const { result } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    const options = reads.infoOptions.at(-1) as { readUrls?: unknown };
+    // A list without a window reads every row, as without the catalog.
+    expect(options.readUrls).toBeUndefined();
+  });
+
   it("reads exactly as before with the flag off: the per-row read, and no catalog", async () => {
     const { result } = renderList();
     await settle();
