@@ -166,8 +166,14 @@ def _link_json(
     notice = recovery_notice(payload.get(RECOVERY_FIELD))
     if notice is not None:
         result["manager_recovery"] = notice
-    if reason := payload.get("manager_selection_reason"):
-        result.update(manager_state="needs_repair", manager_reason=reason)
+    diagnosis = payload.get("manager_selection_reason")
+    if (
+        isinstance(diagnosis, dict)
+        and diagnosis.get("manager_task_id") == payload.get("manager_task_id")
+        and diagnosis.get("created_manager_task_id") == payload.get("created_manager_task_id")
+        and isinstance(diagnosis.get("reason"), str)
+    ):
+        result.update(manager_state="needs_repair", manager_reason=diagnosis["reason"])
     if now is not None and payload.get("manager_operation") is not None:
         result["manager_state"] = "needs_repair"
         result["manager_reason"] = (
@@ -380,12 +386,17 @@ def manager_operation(
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
         if current.payload.get("manager_operation") != marker:
             raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
-        yield current.payload
+        try:
+            yield current.payload
+        except _WatcherSelectionError as error:
+            release["manager_selection_reason"] = {
+                "manager_task_id": current.payload.get("manager_task_id"),
+                "created_manager_task_id": current.payload.get("created_manager_task_id"),
+                "reason": error.message,
+            }
+            raise
         if current.payload.get("manager_selection_reason"):
             release["manager_selection_reason"] = None
-    except _WatcherSelectionError as error:
-        release["manager_selection_reason"] = error.message
-        raise
     finally:
         # Expiry permits takeover; it never releases polling on its own.
         if not manager_operation_expired(marker, store.now()):

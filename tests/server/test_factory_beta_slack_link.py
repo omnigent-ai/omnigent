@@ -421,7 +421,7 @@ async def test_repair_selects_watcher_agent(make: Any, saved: str) -> None:
 
 @pytest.mark.asyncio
 async def test_failed_watcher_repair_reason_is_private_and_clears_on_recovery(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, binding, original = await _manager(make)
     SqlProjectShareProvider(db_uri).grant(
@@ -441,8 +441,28 @@ async def test_failed_watcher_repair_reason_is_private_and_clears_on_recovery(
     assert "manager_reason" not in reader and "manager_task_id" not in reader
 
     app.state.host_store.update_harness_readiness(original.host_id, {"claude-sdk": True})
+    # Older servers release the lease without clearing selection advice.
+    store = app.state.factory.beta
+    cleanup = store.cleanup_claim_metadata
+
+    def old_release(scope, kind, key, metadata, **kwargs):
+        return cleanup(
+            scope,
+            kind,
+            key,
+            {k: v for k, v in metadata.items() if k != "manager_selection_reason"},
+            **kwargs,
+        )
+
+    monkeypatch.setattr(store, "cleanup_claim_metadata", old_release)
     recovered = await client.post(repair)
     assert recovered.status_code == 200, recovered.text
+    assert (
+        store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload[
+            "manager_selection_reason"
+        ]["manager_task_id"]
+        == original.id
+    )
     owner = (await client.get(links)).json()["data"][0]
     assert owner["manager_state"] == "active"
     assert owner["manager_task_id"] != original.id
