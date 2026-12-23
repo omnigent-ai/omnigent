@@ -28,7 +28,12 @@ from omnigent.entities import (
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
+from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -37,6 +42,7 @@ from omnigent.server.auth import (
     AuthProvider,
     UnifiedAuthProvider,
 )
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -183,7 +189,9 @@ class _ConversationStore:
         if conv is not None:
             conv.labels.update(updates)
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the conversation or None.
 
@@ -1208,7 +1216,7 @@ async def test_runnerless_side_chat_preserves_source_workspace_requirement(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "missing-human"])
+@pytest.mark.parametrize("project_state", ["none", "missing", "owned", "scoped-missing"])
 async def test_fork_session_happy_path(
     monkeypatch: pytest.MonkeyPatch, project_state: str, db_uri: str
 ) -> None:
@@ -1242,22 +1250,18 @@ async def test_fork_session_happy_path(
             ),
         }
     )
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from omnigent.server.feature_flags import resolve_feature_flags
-
-    scope_project = "e" * 32 if project_state in {"missing", "owned"} else None
-    if project_state == "missing-human":
-        conv.project_id = "e" * 32
+    scope_project = "e" * 32 if project_state != "none" else None
+    conv.project_id = scope_project
     projects = SqlAlchemyProjectStore(db_uri) if project_state == "owned" else None
     if projects is not None:
         projects.create("e" * 32, "Owned project", None)
     app = _build_app(conv_store, agent_store=agent_store, project_store=projects)
-    if scope_project:
+    if project_state == "scoped-missing":
+        conv.runner_id = token_bound_runner_id("local-token")
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-        app.state.agent_session_scope = SimpleNamespace(
-            project_for_create=Mock(return_value=scope_project)
+        app.state.runner_tunnel_tokens = None
+        app.state.agent_session_scope = AgentSessionScope(
+            conv_store, permission_store=None, auth_provider=None
         )
     client = TestClient(app)
     original_resolver = create_validation.resolve_project_session_create
@@ -1273,13 +1277,18 @@ async def test_fork_session_happy_path(
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
         json={"title": "My Fork"},
-        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if scope_project else {},
+        headers={
+            ORCHESTRATION_SOURCE_HEADER: conv.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "local-token",
+        }
+        if project_state == "scoped-missing"
+        else {},
     )
 
-    if project_state == "missing":
+    if project_state == "scoped-missing":
         assert resp.status_code == 404, resp.text
+        assert chokepoint_calls == 1
         assert not conv_store.fork_calls
-        app.state.agent_session_scope.project_for_create.assert_called_once()
         return
 
     assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
@@ -1305,8 +1314,6 @@ async def test_fork_session_happy_path(
     assert body["title"] == "My Fork"
     assert chokepoint_calls == 1
     assert body["project_id"] == (scope_project if project_state == "owned" else None)
-    if scope_project:
-        app.state.agent_session_scope.project_for_create.assert_called_once()
 
     assert len(agent_store.create_calls) == 0, "A fork must not create agent rows"
 

@@ -46,11 +46,12 @@ SESSION_SCOPE_LABEL_KEYS = (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _TURN_LEVEL_CAP_LABEL,
 )
-SessionOperation = Literal["read", "peer_message", "change", "own"]
+SessionOperation = Literal["read", "peer_message", "change", "fork", "own"]
 # Where a request keeps its verified origin, and the projects resolved for it.
 _ORIGIN_SCOPE_KEY = "omnigent.agent_scope_origin"
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
+_FORK_ANCESTRY_KEY = "omnigent.agent_fork_ancestry"
 
 
 @dataclass(frozen=True)
@@ -249,12 +250,18 @@ class AgentSessionScope:
         )
 
     def _ordinary_projects(
-        self, connection: HTTPConnection, project_ids: set[str], *, fresh: bool = False
+        self,
+        connection: HTTPConnection,
+        project_ids: set[str],
+        *,
+        fresh: bool = False,
+        allow_missing: set[str] | None = None,
     ) -> set[str]:
         """Classify project IDs once per request without granting project access."""
         if self._projects is None:
             return set()
-        cache: dict[str, bool] = (
+        # Missing projects stay distinct for the fork-only unfiled fallback.
+        cache: dict[str, bool | None] = (
             connection.scope.setdefault("agent_scope_ordinary_projects", {})
             if connection.scope.get("type") == "http" and not fresh
             else {}
@@ -264,22 +271,52 @@ class AgentSessionScope:
             cache.update(
                 (
                     project_id,
-                    project_id in projects
-                    and not factory_config_enabled(projects[project_id].config),
+                    not factory_config_enabled(projects[project_id].config)
+                    if project_id in projects
+                    else None,
                 )
                 for project_id in chunk
             )
-        return {project_id for project_id in project_ids if cache[project_id]}
+        return {
+            project_id
+            for project_id in project_ids
+            if cache[project_id] is True
+            or (
+                allow_missing is not None
+                and project_id in allow_missing
+                and cache[project_id] is None
+            )
+        }
 
     def ordinary_scope(
-        self, connection: HTTPConnection, source: AgentSource, *destinations: str | None
+        self,
+        connection: HTTPConnection,
+        source: AgentSource,
+        *destinations: str | None,
+        allow_missing: bool = False,
     ) -> bool:
         """Whether all verified origins and destinations are unfiled or ordinary."""
         if source.unresolved or not source.sessions:
             return False
-        ids = {project for _, project in source.sessions if project is not None}
-        ids.update(project for project in destinations if project is not None)
-        return ids <= self._ordinary_projects(connection, ids)
+        origin_projects = {project for _, project in source.sessions if project is not None}
+        ids = origin_projects | {project for project in destinations if project is not None}
+        return ids <= self._ordinary_projects(
+            connection, ids, allow_missing=ids - origin_projects if allow_missing else None
+        )
+
+    def ordinary_fork(
+        self, connection: HTTPConnection, target: Any, cache: dict[str, Any] | None = None
+    ) -> bool:
+        """Use ordinary fork filing for resolved origins without a verified Factory project."""
+        if not agent_scope_enabled(connection):
+            return True
+        cache = connection.scope.get(_FORK_ANCESTRY_KEY, {}) if cache is None else cache
+        source = self.source(connection, cache, include_unfiled=True)
+        lineage = self._lineage(target, cache)
+        if source is None or lineage is None:
+            return False
+        project = next((item.project_id for item in lineage if item.project_id), None)
+        return self.ordinary_scope(connection, source, project, allow_missing=True)
 
     def _ordinary_peers(
         self,
@@ -329,6 +366,8 @@ class AgentSessionScope:
         ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
         if cache is None:
             cache = {} if ancestry is None else ancestry
+        if operation == "fork" and connection.scope.get("type") == "http":
+            connection.scope[_FORK_ANCESTRY_KEY] = cache
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache, fresh=fresh_source):
             return
@@ -337,7 +376,9 @@ class AgentSessionScope:
             return
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        if operation == "own":
+        if operation == "fork":
+            peer = self.ordinary_fork(connection, target, cache)
+        elif operation == "own":
             # A runner's reports follow its other requests when nothing involved uses Factory.
             lineage = self._lineage(target, cache)
             peer = lineage is not None and self.ordinary_scope(
@@ -412,7 +453,7 @@ class AgentSessionScope:
         source = self.source(connection, cache)
         restricted = source is not None
         if session_id is not None:
-            self.require(connection, session_id)
+            self.require(connection, session_id, cache=cache)
         if source is not None:
             target = self._get(session_id, cache)
             lineage = self._lineage(target, cache) if target is not None else None
@@ -511,7 +552,7 @@ class AgentSessionScope:
         """Resolve the creation project without allowing an agent to change its scope."""
         if not agent_scope_enabled(connection):
             return project_id
-        cache: dict[str, Any] = {}
+        cache: dict[str, Any] = connection.scope.get(_FORK_ANCESTRY_KEY, {})
         if parent_id:
             self.require(connection, parent_id, "change", cache=cache)
             parent = self._get(parent_id, cache)
@@ -521,9 +562,9 @@ class AgentSessionScope:
                     "The parent's project could not be checked", code=ErrorCode.FORBIDDEN
                 )
             selected = next((item.project_id for item in lineage if item.project_id), None)
-            # Only a project other than the parent's needs the caller's origins.
+            # Only a project other than the parent's needs the caller's origins, unfiled or not.
             if explicit_project and (project_id or None) != selected:
-                source = self.source(connection, cache)
+                source = self.source(connection, cache, include_unfiled=True)
                 if source is not None and self.ordinary_scope(
                     connection, source, selected, project_id
                 ):
@@ -647,7 +688,9 @@ class AgentSessionScope:
             if method == "POST" and path.endswith("/events"):
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"
-            if method == "POST" and path.endswith(
+            if method == "POST" and path.endswith("/fork"):
+                operation = "fork"
+            elif method == "POST" and path.endswith(
                 (
                     "/mcp",
                     f"/mcp{PI_ASK_MCP_PATH_SUFFIX}",
