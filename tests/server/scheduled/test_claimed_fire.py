@@ -25,6 +25,7 @@ import pytest
 
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun
+from omnigent.errors import WrongReplicaError
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -3335,11 +3336,13 @@ def _set_timer(
     repeat: bool,
     host_id: str | None = _HOST_ID,
     loop_prompt: str | None = None,
+    seconds: int = 30,
 ) -> ScheduledTask:
-    """Save a 30-second timer due now for the test session, as its route does.
+    """Save a timer due now for the test session, as its route does.
 
     :param host_id: The session's host when the timer was set, or ``None`` if it had none.
     :param loop_prompt: Save a ``/loop`` timer repeating this prompt instead of an agent's.
+    :param seconds: The timer's interval, e.g. ``30``.
     """
     now = int(time.time())
     task_id = uuid.uuid4().hex
@@ -3347,7 +3350,7 @@ def _set_timer(
         task_id,
         "Timer" if loop_prompt is None else f"Loop: {loop_prompt}",
         f"[System: timer {task_id} fired]" if loop_prompt is None else loop_prompt,
-        timer_rule(30, repeat=repeat),
+        timer_rule(seconds, repeat=repeat),
         None,
         _AGENT_ID,
         "UTC",
@@ -3356,7 +3359,7 @@ def _set_timer(
         host_id=host_id,
         first_run_at=now,
         kind="timer",
-        schedule_anchor=now - 30,
+        schedule_anchor=now - seconds,
     )
     task = store.get(task_id)
     assert task is not None
@@ -3364,10 +3367,14 @@ def _set_timer(
 
 
 def _claim_timer(
-    store: SqlAlchemyScheduledTaskStore, *, repeat: bool, loop_prompt: str | None = None
+    store: SqlAlchemyScheduledTaskStore,
+    *,
+    repeat: bool,
+    loop_prompt: str | None = None,
+    seconds: int = 30,
 ) -> _Claimed:
-    """Save a 30-second timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt)
+    """Save a timer due now for the test session, then claim it as a poll would."""
+    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt, seconds=seconds)
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -3456,6 +3463,131 @@ def test_only_a_one_shot_timer_retries_its_identity(store) -> None:
     assert fire_mod._timer_identity_retry_at(repeating, repeating.next_run_at) is None
     reminder = _claim(store, one_time=True).task
     assert fire_mod._timer_identity_retry_at(reminder, reminder.next_run_at) is None
+
+
+def _refuse_for_another_replica(*, after_send_began: bool = False, replay_safe: bool = False):
+    """A dispatch whose wake the session's host refuses from another replica."""
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        if after_send_began:
+            progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+            assert progress is not None
+            await progress.begin()
+        raise WrongReplicaError(
+            "host is on another replica", host_id=_HOST_ID, replay_safe=replay_safe
+        )
+
+    return dispatch
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+@pytest.mark.parametrize(
+    "refusal",
+    [{}, {"after_send_began": True, "replay_safe": True}],
+    ids=["before_the_send", "certified_before_any_write"],
+)
+async def test_a_timer_wake_refused_by_another_replicas_host_is_handed_back(
+    store, caplog, repeat, refusal
+) -> None:
+    """The firing goes back unsent, due again after a backoff, with a run that says why."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=repeat, seconds=600)
+    due = claimed.task.next_run_at
+    executor = ClaimedRunExecutor(
+        _timer_deps(store),
+        launch_dispatch=_refuse_for_another_replica(**refusal),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("skipped", "host_on_another_replica")
+    assert "tries again" in (run.error or "")
+    saved = store.get(claimed.task.id)
+    assert saved is not None and saved.state == "active"
+    assert due + 15 <= saved.next_run_at <= due + 30
+    assert _startup_outcomes(caplog) == [("skipped", "host_on_another_replica")]
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+async def test_a_handed_back_timer_wake_reaches_the_replica_holding_the_host_once(
+    store, repeat
+) -> None:
+    timer = _set_timer(store, repeat=repeat, seconds=600)
+    assert timer.next_run_at is not None
+    clock = FakeClock(timer.next_run_at)
+    woken: list[str] = []
+
+    async def deliver(conv: Any, task: ScheduledTask) -> None:
+        woken.append(conv.id)
+
+    def replica(dispatch: Any) -> PersistentTaskScheduler:
+        executor = ClaimedRunExecutor(_timer_deps(store), launch_dispatch=dispatch, now=clock.now)
+        return PersistentTaskScheduler(store, executor.fire, executor.recover, now=clock.now)
+
+    refusing = replica(_refuse_for_another_replica())
+    holding = replica(deliver)
+    try:
+        await refusing.poll_once()
+        await _drain(refusing)
+        assert woken == []
+        retry_at = store.get(timer.id).next_run_at
+        clock.advance(retry_at - clock.now())
+        for scheduler in (holding, refusing, holding):
+            await scheduler.poll_once()
+            await _drain(scheduler)
+    finally:
+        await refusing.stop()
+        await holding.stop()
+    assert woken == [_CONV_ID]
+    if not repeat:
+        assert store.get(timer.id) is None
+        return
+    # The retry keeps the timer's phase: its next tick is the one after the refused one.
+    assert store.get(timer.id).next_run_at == timer.next_run_at + 600
+
+
+async def test_a_timer_wake_that_may_have_reached_the_runner_is_not_sent_again(
+    store, caplog
+) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=True, seconds=600)
+    executor = ClaimedRunExecutor(
+        _timer_deps(store),
+        launch_dispatch=_refuse_for_another_replica(after_send_began=True),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "host_on_another_replica")
+    assert "not sent again" in (run.error or "")
+    # Only the timer's next tick is due; this one is never resent.
+    assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 600
+    assert _startup_outcomes(caplog) == [("failed", "host_on_another_replica")]
+
+
+async def test_a_timer_wake_refused_too_late_to_try_again_fails(store, caplog) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=False, seconds=600)
+    due = claimed.task.next_run_at
+    executor = ClaimedRunExecutor(
+        _timer_deps(store),
+        launch_dispatch=_refuse_for_another_replica(),
+        now=lambda: due + DEFERRED_START_DEADLINE_S - 10,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    assert _startup_outcomes(caplog) == [("failed", "host_on_another_replica")]
+
+
+def test_a_repeating_timers_refused_wake_retries_only_before_its_next_tick(store) -> None:
+    timer = _set_timer(store, repeat=True, seconds=120)
+    due = timer.next_run_at
+    retry = fire_mod._refused_timer_retry(timer, due + 1)
+    assert retry is not None and retry[1] == due + 119
+    # A later tick's refusal counts from that tick.
+    later = fire_mod._refused_timer_retry(timer, due + 2 * 120 + 1)
+    assert later is not None and later[1] == due + 2 * 120 + 119
+    # Too close to the next tick to fit another try; that tick wakes the session.
+    assert fire_mod._refused_timer_retry(timer, due + 110) is None
 
 
 async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store, caplog) -> None:

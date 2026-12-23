@@ -935,12 +935,19 @@ whether new loops are enabled. Cancellation remains available when creation is o
   The wake meets the session's REQUEST-phase input policies first: a deny, or an ASK
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not
-  retried.
+  retried, except when the session's host is connected to another replica (below).
 - **Hosts.** The replica that owns a timer's saved host claims its firings. When the
   session has since moved to another host, or got one after the timer was saved, that
   replica records the firing `skipped` (`timer_host_moved`) without sending it, saves
   the session's host on the timer and makes it due a second later, so the replica
   that owns the new host claims it at its next poll. A one-shot reopens for that.
+  When the wake is refused because the host is connected to another replica, and the
+  refusal came before the prompt was sent, the firing is recorded `skipped`
+  (`host_on_another_replica`) and comes due again after the deferred-start backoff:
+  a one-shot until 30 minutes past its time, a repeating timer until just before its
+  next tick. Past that it fails with the same code. A refusal that may have come
+  after the runner took the prompt fails (`host_on_another_replica`) and is never
+  resent, so a wake can't arrive twice.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and

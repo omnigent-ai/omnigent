@@ -5040,6 +5040,47 @@ def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_elsewhere", [True, False], ids=["on_another_replica", "gone"])
+async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
+    monkeypatch: pytest.MonkeyPatch, host_elsewhere: bool
+) -> None:
+    """A timer's runner unreachable here because another replica holds its host is a wrong-replica
+    refusal certified to precede any write; with the host nowhere, it stays unreachable."""
+    from omnigent.errors import WrongReplicaError
+    from omnigent.server.routes import sessions
+
+    async def _no_runner(*, conv: Any, **_: Any) -> tuple[None, Any]:
+        # Stands in for the runner wake ladder, which finds no runner on this replica.
+        return None, conv
+
+    monkeypatch.setattr(sessions, "ensure_runner_connected", _no_runner)
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    router = SimpleNamespace(host_is_on_another_replica=lambda host_id: host_elsewhere)
+    task = _task(
+        kind="timer", prompt="[System: timer task_1 fired]", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    conv_store = _ExistingConversationStore(_continued_session(agent_id=None))
+    dispatch = fire_mod._make_reuse_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": task}),
+            conversation_store=conv_store,
+            runner_router=router,
+        )
+    )
+
+    if host_elsewhere:
+        with pytest.raises(WrongReplicaError) as refused:
+            await dispatch(conv_store.existing["conv_prev"], task)
+        assert refused.value.host_id == "host_1"
+        assert refused.value.replay_safe
+    else:
+        with pytest.raises(fire_mod._SessionUnreachableError):
+            await dispatch(conv_store.existing["conv_prev"], task)
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @_NEVER_CONNECTED_CASES
 async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_alive(
     monkeypatch: pytest.MonkeyPatch,
