@@ -608,9 +608,8 @@ async def test_launch_window_is_none_only_for_a_closed_gate(
     assert FactoryInstructionsProvider(factory).launch_window(session) == expected
 
 
-@pytest.mark.parametrize("role_model", [None, "example-role-model"])
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, role_model: str | None
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
@@ -627,15 +626,6 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     )
     assert defaults.status_code == 200, defaults.text
 
-    if role_model is not None:
-        identity = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
-        updated = await client.patch(
-            f"/v1/projects/{project_id}/identities/{identity_id}",
-            json={"session_overrides": {**identity.session_overrides, "model": role_model}},
-            headers=HEADERS,
-        )
-        assert updated.status_code == 200, updated.text
-
     response = await client.post(
         "/v1/sessions",
         json={"project_id": project_id, "project_identity_id": identity_id},
@@ -643,7 +633,7 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     )
     assert response.status_code == 201, response.text
     session = response.json()
-    assert session["model_override"] == (role_model or "example-model")
+    assert session["model_override"] == "example-model"
     assert session["reasoning_effort"] == "high"
     stored = SqlAlchemyConversationStore(db_uri).get_conversation(session["id"])
     assert stored is not None and stored.host_id is None

@@ -11050,9 +11050,7 @@ async def _auto_create_claude_terminal(
                         extra={"session_id": session_id},
                     )
                     launch_model = unpinned_launch_model
-        if launch_model is None and (
-            launch_catalog or (discovery_failed and reported_resume_model)
-        ):
+        if launch_model is None and (launch_catalog or (discovery_failed and is_default_resume)):
             # Failed discovery cannot retire the model a Default session last ran.
             resumed_model: str | None = None
             reported_model = reported_resume_model
@@ -11207,6 +11205,7 @@ async def _auto_create_claude_terminal(
             ),
         ),
     )
+    # Stale Default resumes deliberately leave model selection to the CLI.
     if claude_config is not None and claude_config.require_model and not defer_to_cli_default:
         base_claude_args = _merge_default_model_arg(base_claude_args, model=None, required=True)
 

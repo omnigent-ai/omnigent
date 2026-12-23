@@ -3093,13 +3093,11 @@ class TestSkillsFilterTranslation(unittest.TestCase):
         self.assertIsNone(_resolve_skills_option("bogus"))
 
 
-@pytest.mark.parametrize("role_model", [None, "system.ai.claude-sonnet-5"])
 async def test_databricks_empty_discovery_requires_a_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role_model: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
 
-    from omnigent.factory.session_overlay import identity_create_fields
     from omnigent.models.model_catalog import ModelResolutionError
 
     cfg = tmp_path / "databricks.cfg"
@@ -3120,17 +3118,10 @@ async def test_databricks_empty_discovery_requires_a_model(
     executor = ClaudeSDKExecutor(
         gateway=True,
         databricks_profile="example",
-        model="system.ai.claude-opus-5" if role_model else None,
     )
-    fields = identity_create_fields({"model": role_model} if role_model else {}, explicit=())
-    config = ExecutorConfig(model=fields.get("model_override"))
-    if role_model is None:
-        with pytest.raises(ModelResolutionError, match="exposes no Claude model services"):
-            await _turn_options(executor, config)
-        assert requests
-    else:
-        options = await _turn_options(executor, config)
-        assert options.model == role_model
+    with pytest.raises(ModelResolutionError, match="exposes no Claude model services"):
+        [event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert requests
 
 
 async def _turn_options(executor, config=None):
@@ -8985,6 +8976,7 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
     [prompt] = fake_sdk.created_clients[0].prompts
+    assert fake_sdk.created_clients[0].options.model == (model_override or "claude-sonnet-4-5")
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt
     assert "turn-2" in prompt

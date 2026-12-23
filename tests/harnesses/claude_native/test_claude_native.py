@@ -15032,14 +15032,19 @@ async def test_resolve_native_claude_config_connect_broker_fallback(
         assert launched_args[launched_args.index("--model") + 1] == role_model
 
 
-@pytest.mark.parametrize("gateway", [False, True])
-def test_connect_fallback_prefers_ucode_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway: bool
+@pytest.mark.parametrize(
+    ("gateway", "env_only"),
+    [(False, False), (True, False), (True, True)],
+    ids=["serving-route", "gateway-route", "env-only"],
+)
+def test_connect_broker_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway: bool, env_only: bool
 ) -> None:
     """When ucode has populated ~/.ucode/state.json for the connected workspace,
     the managed-connect config uses ucode's base URL and discovered served model,
     while still minting the bearer through our own broker apiKeyHelper."""
     _isolate_to_connect_fallback(monkeypatch)
+    monkeypatch.delenv("OMNIGENT_DATABRICKS_GATEWAY_MODEL", raising=False)
     from omnigent.host import databricks_credential as dc
     from omnigent.onboarding.ucode_state import UcodeAgentState, UcodeWorkspaceState
 
@@ -15056,11 +15061,12 @@ def test_connect_fallback_prefers_ucode_state(
         workspace_url=workspace_url,
         agents={
             "claude": UcodeAgentState(
-                model="system.ai.claude-sonnet-4-6",
+                model=None if env_only else "system.ai.claude-sonnet-4-6",
                 env={
                     "ANTHROPIC_BASE_URL": base_url,
                     "ANTHROPIC_CUSTOM_HEADERS": "User-Agent: ucode/0.1.0 claude/2.1.0",
                     "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "0",
+                    **({"ANTHROPIC_MODEL": "system.ai.claude-sonnet-4-6"} if env_only else {}),
                 },
             )
         },
@@ -15089,6 +15095,18 @@ def test_connect_fallback_prefers_ucode_state(
     # But the bearer is still our own broker command, not ucode's.
     assert config.api_key_helper is not None
     assert "omnigent.host.databricks_credential token" in config.api_key_helper
+
+    if env_only:
+        body = claude_native._claude_terminal_request(
+            (),
+            command="claude",
+            bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+            claude_config=config,
+        )
+        spec = body["spec"]
+        assert isinstance(spec, dict)
+        args = spec["args"]
+        assert args[args.index("--model") + 1] == "system.ai.claude-sonnet-4-6"
 
 
 def test_connect_fallback_rejects_ucode_base_url_off_workspace_host(

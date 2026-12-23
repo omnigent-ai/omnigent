@@ -4134,7 +4134,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             via_ug=adopted_ug_route,
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
-    model = model or _connect_broker_default_model()
+    model = model or env.get(_ANTHROPIC_MODEL_ENV) or _connect_broker_default_model()
     return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
 
 
