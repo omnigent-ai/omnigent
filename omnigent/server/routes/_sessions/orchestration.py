@@ -3541,6 +3541,7 @@ async def _resolve_elicitation(
                 question_resolution_complete = True
                 return
         harness_future = _harness_elicitation_registry.get(elicitation_id)
+        harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
             # Only the session that owns this elicitation
             # may resolve its server-side Future. A mismatch skips
@@ -3568,7 +3569,6 @@ async def _resolve_elicitation(
                     # unconsumed (session-checked, TTL-pruned). The parked
                     # waiter's request fingerprint rides along so a LATER,
                     # different question reusing the id can't inherit it.
-                    _parked_for_fingerprint = _harness_parked_elicitations.get(elicitation_id)
                     _prune_pre_resolved_harness_elicitations()
                     _harness_pre_resolved_elicitations[elicitation_id] = (
                         _PreResolvedHarnessElicitation(
@@ -3576,8 +3576,8 @@ async def _resolve_elicitation(
                             created_at=time.time(),
                             result=verdict_result,
                             request_fingerprint=(
-                                _parked_for_fingerprint.request_fingerprint
-                                if _parked_for_fingerprint is not None
+                                harness_parked.request_fingerprint
+                                if harness_parked is not None
                                 else None
                             ),
                         )
@@ -3645,6 +3645,7 @@ async def _resolve_elicitation(
                     session_id,
                     elicitation_id,
                 )
+                return
             question_resolution_complete = True
             if (
                 written_tombstone is not None
@@ -3667,17 +3668,18 @@ async def _resolve_elicitation(
                 ):
                     retry_future.set_result(written_tombstone.result)
                     verdict_delivered_to_hook = True
+                    harness_parked = retry_parked
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
         # Future: setting the Future alone races the sever/re-park cycle and the
         # ASK-gated call hangs. Set the event directly; the signal helper's
         # parked-is-None branch would clobber the verdict-carrying tombstone.
         if isinstance(elicitation_id, str) and elicitation_id:
-            _parked = _harness_parked_elicitations.get(elicitation_id)
             if (
-                _parked is not None
+                harness_parked is not None
+                and _harness_parked_elicitations.get(elicitation_id) is harness_parked
                 and _harness_elicitation_owners.get(elicitation_id) == session_id
             ):
-                _parked.resolved_elsewhere.set()
+                harness_parked.resolved_elsewhere.set()
 
         # Fan-out for every other subscribed client (other tabs, REPL
         # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
@@ -3729,7 +3731,11 @@ async def _resolve_elicitation(
     finally:
         from omnigent.server.child_questions import finish_child_question
 
-        if question_claim is not None and not runner_forwarded and written_tombstone is not None:
+        if (
+            question_claim is not None
+            and written_tombstone is not None
+            and (not runner_forwarded or not question_resolution_complete)
+        ):
             _discard_pre_resolved_harness_elicitation(
                 session_id, elicitation_id, written_tombstone
             )

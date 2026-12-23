@@ -360,15 +360,16 @@ async def test_question_wake_checks_live_server_admission(
 
 
 @pytest.mark.parametrize(
-    "service_enabled,live_waiter,catalog,retry_status",
+    "service_enabled,live_waiter,catalog,retry_status,replace_question",
     [
-        (False, True, "registered", None),
-        (True, True, "registered", None),
-        (False, False, "registered", None),
-        (False, True, "spec_only", None),
-        (False, True, "none", None),
-        (False, False, "registered", 503),
-        (False, False, "registered", 200),
+        (False, True, "registered", None, False),
+        (True, True, "registered", None, False),
+        (False, False, "registered", None, False),
+        (False, True, "spec_only", None, False),
+        (False, True, "none", None, False),
+        (False, False, "registered", 503, False),
+        (False, False, "registered", 200, False),
+        (False, False, "registered", 200, True),
     ],
     ids=[
         "disabled_service",
@@ -378,6 +379,7 @@ async def test_question_wake_checks_live_server_admission(
         "registry_none",
         "hook_retry_forward_failed",
         "hook_retry_forward_committed",
+        "hook_replaced_during_forward",
     ],
 )
 async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
@@ -388,6 +390,7 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     live_waiter: bool,
     catalog: str,
     retry_status: int | None,
+    replace_question: bool,
 ) -> None:
     from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
@@ -400,19 +403,21 @@ async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
     from tests._helpers.session import bundle_files
     from tests.runner.test_routing import _FakeWebSocket, _hello
 
+    source = "codex-native" if replace_question else "claude-native"
+    answer_key = "database" if replace_question else "Which database should the worker target?"
     bundle = bundle_files(
         {
-            "config.yaml": b"""spec_version: 1
+            "config.yaml": f"""spec_version: 1
 name: question-agent
 executor:
   type: omnigent
   config:
-    harness: claude-native
+    harness: {source}
 tools:
   tracker:
     type: mcp
     transport: registry
-""",
+""".encode(),
         }
     )
     created = await client.post(
@@ -433,7 +438,7 @@ tools:
     answer_gate = asyncio.Event() if retry_status is not None else None
     async with question_family(
         db_uri,
-        "claude-native",
+        source,
         bound_agent_id=agent_id,
         runner_router=router,
         answer_statuses=[retry_status]
@@ -463,13 +468,13 @@ tools:
     ) as family:
         child_runner = "older-runner"
         registry.register(
-            child_runner, _FakeWebSocket(), _hello(harnesses=["claude-native"], capabilities=[])
+            child_runner, _FakeWebSocket(), _hello(harnesses=[source], capabilities=[])
         )
         parent = store.get_conversation(family.parent_id)
         registry.register(
             parent.runner_id,
             _FakeWebSocket(),
-            _hello(harnesses=["claude-native"], capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS]),
+            _hello(harnesses=[source], capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS]),
         )
         store.set_runner_id(family.child_id, child_runner)
         router._clients[child_runner] = get_runner_client()
@@ -480,41 +485,54 @@ tools:
                 **{f"extra_{index}": "value" for index in range(128)},
             },
         )
-        hook_payload = _claude_ask_user_question_payload()
-        if not live_waiter:
-            hook_payload["_omnigent_elicitation_id"] = "elicit_claude_" + "1" * 32
-        hook, event = await _park_permission_hook_on(
-            family.client,
-            family.child_id,
-            family.parent_id,
-            payload=hook_payload,
-        )
+        hook_path = f"/v1/sessions/{family.child_id}/hooks/permission-request"
+        if replace_question:
+            hook_path = f"/v1/sessions/{family.child_id}/hooks/codex-elicitation-request"
+            hook_payload = {
+                "id": 19,
+                "method": "item/tool/requestUserInput",
+                "params": {"questions": [{"id": answer_key, "question": "Database?"}]},
+            }
+            hook = asyncio.create_task(family.client.post(hook_path, json=hook_payload))
+        else:
+            hook_payload = _claude_ask_user_question_payload()
+            if not live_waiter:
+                hook_payload["_omnigent_elicitation_id"] = "elicit_claude_" + "1" * 32
+            hook, event = await _park_permission_hook_on(
+                family.client,
+                family.child_id,
+                family.parent_id,
+                payload=hook_payload,
+            )
         answering = None
         retry_hook = None
         try:
             await asyncio.wait_for(family.delivered.wait(), 5)
+            if replace_question:
+                pending = pending_elicitations.lookup(
+                    family.deliveries[-1]["elicitation_id"], conversation_id=family.child_id
+                )
+                assert pending is not None
+                event = pending[1]
             if not live_waiter:
                 hook.cancel()
                 await asyncio.gather(hook, return_exceptions=True)
             with recorded_statements(db_uri, own_work_only=True) as statements:
                 if answer_gate is None:
-                    result = await family.answer(
-                        content={"Which database should the worker target?": "sqlite"}
-                    )
+                    result = await family.answer(content={answer_key: "sqlite"})
                 else:
                     from omnigent.server._elicitation_registry import _harness_elicitation_registry
 
-                    answering = asyncio.create_task(
-                        family.answer(
-                            content={"Which database should the worker target?": "sqlite"}
-                        )
-                    )
+                    answering = asyncio.create_task(family.answer(content={answer_key: "sqlite"}))
                     await asyncio.wait_for(family.answer_started.wait(), 5)
-                    retry_hook = asyncio.create_task(
-                        family.client.post(
-                            f"/v1/sessions/{family.child_id}/hooks/permission-request",
-                            json=hook_payload,
+                    old_generation = family.deliveries[-1]["generation"]
+                    if replace_question:
+                        family.delivered.clear()
+                        hook_payload["params"]["questions"][0]["question"] = (
+                            "Replacement database?"
                         )
+                    retry_hook = asyncio.create_task(
+                        family.client.post(hook_path, json=hook_payload)
                     )
                     await poll_until_async(
                         lambda: (
@@ -525,8 +543,38 @@ tools:
                         timeout_s=5,
                     )
                     assert not retry_hook.done(), retry_hook.result().json()
+                    if replace_question:
+                        await asyncio.wait_for(family.delivered.wait(), 5)
+                        assert family.deliveries[-1]["generation"] != old_generation
                     answer_gate.set()
                     result = await asyncio.wait_for(answering, 5)
+            if replace_question:
+                assert result == {"status": "answered"}
+                assert retry_hook is not None and not retry_hook.done()
+                for session_id in (family.child_id, family.parent_id):
+                    pending = pending_elicitations.lookup(
+                        event["elicitation_id"], conversation_id=session_id
+                    )
+                    assert pending is not None
+                    assert (
+                        pending[1]["params"]["ask_user_question"]["questions"][0]["question"]
+                        == "Replacement database?"
+                    )
+                    assert pending[1]["params"]["assigned_parent"] == family.parent_id
+                assert await family.answer(content={answer_key: "postgres"}) == {
+                    "status": "answered"
+                }
+                response = await asyncio.wait_for(retry_hook, 5)
+                assert response.status_code == 200, response.text
+                assert response.json() == {"answers": {answer_key: {"answers": ["postgres"]}}}
+                for session_id in (family.child_id, family.parent_id):
+                    assert (
+                        pending_elicitations.lookup(
+                            event["elicitation_id"], conversation_id=session_id
+                        )
+                        is None
+                    )
+                return
             if retry_status == 200:
                 assert result == {"status": "answered"}
                 assert retry_hook is not None
