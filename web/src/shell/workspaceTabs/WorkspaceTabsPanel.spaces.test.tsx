@@ -322,7 +322,7 @@ describe("space tabs in the tabs sidebar", () => {
     const { rerender, props } = renderPanel({ onMaximizeKeepingSidebar });
     await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
 
-    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true, keepSidebar: true }));
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true }));
     await waitFor(() =>
       expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
         "aria-selected",
@@ -351,7 +351,7 @@ describe("space tabs in the tabs sidebar", () => {
     const onMaximizeKeepingSidebar = vi.fn();
     renderPanel({ placement: "drawer", onToggleMaximized, onMaximizeKeepingSidebar });
     await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
-    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true, keepSidebar: true }));
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true }));
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
     expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
       "aria-selected",
@@ -536,10 +536,13 @@ describe("space tabs in the tabs sidebar", () => {
         position: "end",
       });
     }
+    // Tabs in panes still count toward the cap. Keep just one filler in the strip for selection.
+    for (const tab of store.tabs().slice(1)) {
+      setAppPaneHost(SESSION, tab.id, document.createElement("div"));
+    }
     const { queryClient, rerender } = renderPanel();
-    // Read the store: a role query over the full strip of 200 tabs is slow enough to time out.
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
-    // Report is shown too, but the strip is full: its tab can't open, and a request for it waits.
+    // Report is shown too, but the session is at the tab cap.
     shown = [BOARD, REPORT];
     await act(() => queryClient.invalidateQueries());
     await waitFor(() =>

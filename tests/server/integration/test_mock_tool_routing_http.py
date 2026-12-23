@@ -23,7 +23,14 @@ from tests.server.integration import mock_llm_server
 
 
 @pytest.fixture(scope="module")
-def mock_http_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+def mock_server_command() -> list[str]:
+    return [sys.executable, str(Path(mock_llm_server.__file__).resolve())]
+
+
+@pytest.fixture(scope="module")
+def mock_http_url(
+    tmp_path_factory: pytest.TempPathFactory, mock_server_command: list[str]
+) -> Iterator[str]:
     log_path = tmp_path_factory.mktemp("mock-tool-routing") / "server.log"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -34,7 +41,7 @@ def mock_http_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         env.pop(name, None)
     with log_path.open("w") as log:
         process = subprocess.Popen(
-            [sys.executable, str(Path(mock_llm_server.__file__).resolve()), str(port)],
+            [*mock_server_command, str(port)],
             stdout=log,
             stderr=subprocess.STDOUT,
             env=env,

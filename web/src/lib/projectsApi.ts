@@ -11,13 +11,13 @@
 // (`id`, `name`), so no boundary conversion is needed.
 
 import { authenticatedFetch } from "./identity";
+import { ApiError } from "./apiError";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
  * Default session settings a project stores, pre-filled into the new-chat
  * composer. All fields optional — an unset key means "no default for this
- * slot". The vocabulary is client-owned; the server persists the object whole
- * and never acts on it, so adding a key here needs no backend change.
+ * slot". Factory role sessions also use these launch settings.
  */
 export interface ProjectConfig {
   /** Default host id, or the sandbox sentinel. */
@@ -37,6 +37,10 @@ export interface ProjectConfig {
   agent_id?: string;
   /** Harness inherited by Factory role sessions unless the role overrides it. */
   harness?: string;
+  /** Default for roles without their own agent or harness. */
+  permission_mode?: string;
+  /** Default per-turn model routing for Factory role sessions. */
+  cost_control?: "on" | "off";
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
   /**
@@ -87,6 +91,8 @@ export interface Project {
   config?: ProjectConfig;
   /** True when another user owns this Factory project and has shared it with the caller. */
   shared?: boolean;
+  /** Owner user id on an authorized shared-project response. */
+  owner_id?: string | null;
 }
 
 interface ProjectListResponse {
@@ -151,8 +157,16 @@ export async function createProject(
       ...(factoryEnabled ? { factory_enabled: true } : {}),
     }),
   });
-  if (!res.ok) throw new Error(await readError(res));
+  if (!res.ok) throw new ApiError(await readError(res), res.status, null);
   return (await res.json()) as Project;
+}
+
+/** Reuse a project found after a create conflict; other failures still reject. */
+export async function projectAfterCreateConflict(name: string, error: unknown): Promise<Project> {
+  if (!(error instanceof ApiError) || error.status !== 409) throw error;
+  const existing = (await listProjects()).find((project) => project.name === name);
+  if (!existing) throw error;
+  return existing;
 }
 
 /** Rename a project (O(1) — members reference the id, not the name string). */
@@ -282,12 +296,4 @@ export async function saveProjectOrder(ids: string[] | null): Promise<ProjectOrd
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as ProjectOrder;
-}
-
-/** The project was renamed, but some of its sessions weren't moved to the new name. */
-export class ProjectMembersNotMovedError extends Error {
-  constructor(reason: string) {
-    super(`Renamed the project, but some of its sessions weren't moved: ${reason}`);
-    this.name = "ProjectMembersNotMovedError";
-  }
 }

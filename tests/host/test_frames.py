@@ -92,6 +92,34 @@ from omnigent.host.frames import (
 )
 
 
+def test_a_copy_result_names_at_most_a_page_of_sites_whatever_the_host_sends() -> None:
+    """The receiver's own bound: a long list is cut before it's checked or copied."""
+    from omnigent.host.frames import (
+        MAX_REPORTED_COPY_SITES,
+        HostChromeCopySignInsResultFrame,
+    )
+
+    sites = [f"site{index}.example" for index in range(MAX_REPORTED_COPY_SITES * 4)]
+    decoded = decode_host_frame(
+        encode_host_frame(
+            HostChromeCopySignInsResultFrame(
+                request_id="r1",
+                status="ok",
+                copied=len(sites),
+                domains=sites,
+                domains_copied=sites,
+                domains_rejected=sites,
+                sites_total=len(sites),
+                sites_copied_total=len(sites),
+            )
+        )
+    )
+    assert isinstance(decoded, HostChromeCopySignInsResultFrame)
+    assert decoded.domains == decoded.domains_copied == sites[:MAX_REPORTED_COPY_SITES]
+    assert len(decoded.domains_rejected) == MAX_REPORTED_COPY_SITES
+    assert (decoded.sites_total, decoded.sites_copied_total) == (len(sites), len(sites))
+
+
 def test_import_local_frames_round_trip() -> None:
     """Request, per-session, and done frames survive the tunnel (title + source)."""
     request = decode_host_frame(
@@ -224,6 +252,7 @@ def test_import_local_frames_round_trip() -> None:
             agent_id="agent",
             agent_version="2",
             sub_agent_name="child",
+            session_skills=["setup-project"],
         ),
         HostSkillsResultFrame(request_id="session", status="ok", session_id="conv"),
         HostSkillsResultFrame(request_id="filtered", status="ok", agent_id="agent"),
@@ -814,7 +843,7 @@ def test_model_options_frames_round_trip() -> None:
     ]
 
 
-def test_encode_injects_traceparent_under_active_span() -> None:
+def test_encode_injects_traceparent_under_active_span(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Encoding a host frame inside an active span stamps a W3C
     ``traceparent`` into the JSON envelope so the Host Daemon ↔ Server
@@ -836,8 +865,9 @@ def test_encode_injects_traceparent_under_active_span() -> None:
     assert "traceparent" not in json.loads(encode_host_frame(frame))
 
     provider = TracerProvider()
-    otel_trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]
-    otel_trace._TRACER_PROVIDER_SET_ONCE._done = True  # type: ignore[attr-defined]
+    # monkeypatch restores the global provider, so later tests keep the no-op one.
+    monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", provider)
+    monkeypatch.setattr(otel_trace._TRACER_PROVIDER_SET_ONCE, "_done", True)
     tracer = otel_trace.get_tracer("tests.host.frames")
     with tracer.start_as_current_span("rest"):
         encoded = encode_host_frame(frame)
@@ -3193,6 +3223,43 @@ def test_a_review_read_carries_the_servers_ask_for_the_accounts_rights() -> None
     assert decoded.account_rights is False
 
 
+@pytest.mark.parametrize("stamp", [True, False])
+def test_a_workspace_call_carries_the_servers_read_budget_stamp(stamp: bool) -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    stamped = HostWorkspaceCallFrame(
+        "r",
+        "~/p",
+        "GetPullRequest",
+        b"",
+        "conv_1",
+        None,
+        github_read_budget=stamp,
+        github_etag_reads=not stamp,
+    )
+    encoded = json.loads(encode_host_frame(stamped))
+    assert (encoded["github_read_budget"], encoded["github_etag_reads"]) == (stamp, not stamp)
+    assert decode_host_frame(encode_host_frame(stamped)) == stamped
+
+
+def test_an_unstamped_workspace_call_encodes_and_reads_as_an_older_servers() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    unstamped = HostWorkspaceCallFrame("r", "~/p", "GetPullRequest", b"", "conv_1")
+    assert not {"github_read_budget", "github_etag_reads"} & set(
+        json.loads(encode_host_frame(unstamped))
+    )
+    older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+    decoded = decode_host_frame(json.dumps(older))
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.github_read_budget is None
+    assert decoded.github_etag_reads is None
+    with pytest.raises(ValueError, match="github_read_budget"):
+        decode_host_frame(json.dumps({**older, "github_read_budget": "false"}))
+    with pytest.raises(ValueError, match="github_etag_reads"):
+        decode_host_frame(json.dumps({**older, "github_etag_reads": "true"}))
+
+
 @pytest.mark.parametrize("account_rights", ["true", 1, ["yes"]])
 def test_a_workspace_call_whose_account_rights_are_mistyped_is_refused(
     account_rights: object,
@@ -3382,6 +3449,9 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeCopySignInsFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeCopySignInsFrame(
             request_id="r1", session_id="conv_1", preview=True, domains=["example.com"]
+        ),
+        lambda frames: frames.HostChromeCopySignInsFrame(
+            request_id="r1", session_id="conv_1", all_sites=True
         ),
         lambda frames: frames.HostChromeCopySignInsResultFrame(
             request_id="r1",
