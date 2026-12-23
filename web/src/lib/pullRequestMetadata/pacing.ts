@@ -17,6 +17,11 @@ export const IDLE_AFTER_MS = 3 * MINUTE_MS;
 /** Pending CI is checked this long after its last read, doubling while it stays pending. */
 export const PENDING_CI_FIRST_MS = 3 * MINUTE_MS;
 export const PENDING_CI_MAX_MS = 15 * MINUTE_MS;
+/**
+ * The backstop: a shown open pull request is confirmed at least this often in an idle tab,
+ * and its review states read at least this often, whatever else says they're current.
+ */
+export const BACKSTOP_MS = 60 * MINUTE_MS;
 
 /** What the tab asking for a key is doing. */
 export interface Activity {
@@ -29,7 +34,8 @@ export interface Activity {
 /**
  * How long after an entry's last answer to confirm it on its own, or null for only when the
  * user asks (hovering, opening or refreshing it): open pull requests every 15 minutes, drafts
- * every 30, pending CI from 3 minutes doubling to 15. An idle tab watches only pending CI.
+ * every 30, pending CI from 3 minutes doubling to 15. An idle tab watches pending CI every
+ * 15 minutes and the rest hourly.
  *
  * @param pendingReads How many reads in a row have found its CI still pending.
  */
@@ -46,7 +52,7 @@ export function confirmationInterval(
     return activity.idleMs >= IDLE_AFTER_MS
       ? PENDING_CI_MAX_MS
       : Math.min(PENDING_CI_FIRST_MS * 2 ** pendingReads, PENDING_CI_MAX_MS);
-  if (activity.idleMs >= IDLE_AFTER_MS) return null;
+  if (activity.idleMs >= IDLE_AFTER_MS) return BACKSTOP_MS;
   return isDraft ? 30 * MINUTE_MS : 15 * MINUTE_MS;
 }
 

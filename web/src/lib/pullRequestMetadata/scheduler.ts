@@ -34,6 +34,7 @@ import {
   type SchedulerChannel,
 } from "./leadership";
 import {
+  BACKSTOP_MS,
   confirmationInterval,
   DUE_STEP_MS,
   IDLE_AFTER_MS,
@@ -124,13 +125,21 @@ interface TargetState {
   ciAskedAt?: number;
   /** The last CI read was held back or failed, so the next confirmation asks again. */
   ciOwed?: boolean;
-  /** How many confirmations in a row found its CI still pending on the same head. */
-  pendingReads: number;
+  /**
+   * How many reads in a row found CI pending for `head`, which paces the next one. A hint this
+   * tab keeps: a new leader or a reload starts again at 3 minutes.
+   */
+  pending: { head?: string; reads: number };
   /**
    * A revalidation showed the pull request updated or its requested reviewers change: someone
-   * may have reviewed. Revalidation doesn't read review states, so a cold fill does.
+   * may have reviewed. Revalidation doesn't read review states, so a cold fill does. A hint
+   * this tab keeps; the hourly backstop covers one lost to a reload or a new leader.
    */
   reviewsDue?: boolean;
+  /** When this tab last recorded review states with a cold fill, on the browser's clock. */
+  reviewsReadAt?: number;
+  /** The call in flight for it asked for review states. */
+  reviewsAsked?: boolean;
   /** A review re-read that recorded nothing is retried no sooner than this. */
   reviewsRetryAt?: number;
   coldTriedAt?: number;
@@ -228,7 +237,7 @@ function readerKey(target: Target): string {
  * The document's visibility and the person's last input. Listeners hear the tab shown or
  * hidden, and input that ends an idle spell, when an idle tab's held reads may go again.
  */
-export const documentActivity = (): ActivitySource => {
+const documentActivity = (): ActivitySource => {
   let lastInput = Date.now();
   const listeners = new Set<() => void>();
   const notify = () => {
@@ -249,6 +258,8 @@ export const documentActivity = (): ActivitySource => {
       if (listeners.size === 0 && typeof window !== "undefined") {
         window.addEventListener("pointerdown", onInput);
         window.addEventListener("keydown", onInput);
+        // Scrolling back to a list by wheel or trackpad is input too.
+        window.addEventListener("wheel", onInput, { passive: true });
         document.addEventListener("visibilitychange", onVisibility);
       }
       listeners.add(listener);
@@ -257,6 +268,7 @@ export const documentActivity = (): ActivitySource => {
         if (listeners.size === 0 && typeof window !== "undefined") {
           window.removeEventListener("pointerdown", onInput);
           window.removeEventListener("keydown", onInput);
+          window.removeEventListener("wheel", onInput);
           document.removeEventListener("visibilitychange", onVisibility);
         }
       };
@@ -265,19 +277,20 @@ export const documentActivity = (): ActivitySource => {
 };
 
 /**
- * How many reads in a row have found CI pending, after one: one more when this read observed
- * CI still pending for the pull request's current head, none once the head moved or CI isn't
- * pending, and unchanged when this read didn't observe CI (held back, failed or not asked).
+ * The pending-CI reads for the pull request's head after a read: none for a new head, or once
+ * CI isn't pending for the current head; one more when this read observed CI still pending
+ * for it; unchanged when it didn't observe CI (held back, failed or not asked).
  */
-function pendingReadsAfter(
-  count: number,
-  before: PullRequestMetadata | undefined,
+function pendingAfter(
+  previous: { head?: string; reads: number },
   after: PullRequestMetadata | undefined,
   observedCi: boolean,
-): number {
-  if (before?.headSha !== after?.headSha || after?.ci?.rollup !== "pending") return 0;
-  if (!observedCi) return count;
-  return after.ci.headSha === after.headSha ? count + 1 : 0;
+): { head?: string; reads: number } {
+  const head = after?.headSha;
+  // A head this tab hasn't seen read pending for yet counts from this read; a new one restarts.
+  if (previous.head !== undefined && previous.head !== head) return { head, reads: 0 };
+  if (after?.ci?.rollup !== "pending" || after.ci.headSha !== head) return { head, reads: 0 };
+  return { head, reads: observedCi ? previous.reads + 1 : previous.reads };
 }
 
 /** Requested reviewers as a set: GitHub may list the same ones in another order. */
@@ -455,7 +468,7 @@ export class PullRequestMetadataScheduler {
         refresh: false,
         refreshWaiters: [],
         trackedAt: this.now(),
-        pendingReads: 0,
+        pending: { reads: 0 },
         inFlight: false,
       };
       this.targets.set(key, state);
@@ -671,7 +684,10 @@ export class PullRequestMetadataScheduler {
     // A cached entry is confirmed only while it's shown; `near` waits for the next look.
     if (need.visibility !== "visible") return null;
     const reviewsAt = this.reviewsDueAt(state, entry, need, now);
-    const interval = confirmationInterval(entry, this.activity.current(), state.pendingReads);
+    // The leader's own activity paces every key, a follower's too: an idle leader still
+    // confirms them hourly, and hands over when a shown follower asks to lead.
+    const pendingReads = state.pending.head === entry.data.headSha ? state.pending.reads : 0;
+    const interval = confirmationInterval(entry, this.activity.current(), pendingReads);
     // An entry this tab hasn't asked about, as one loaded from IndexedDB, waits its interval
     // from its newest read: a warm load paints with no host call. That read is on the host's
     // clock, so it's capped at when this tab started tracking the key: a host clock ahead of
@@ -685,8 +701,9 @@ export class PullRequestMetadataScheduler {
 
   /**
    * When an open pull request shown with its reviews has them read, with a cold fill: once
-   * none are known, or when a revalidation saw it updated or its requested reviewers change.
-   * Null otherwise, or where the host serves no cold fill.
+   * none are known, when a revalidation saw it updated or its requested reviewers change, and
+   * at least hourly from this tab's last read of them (or since it began showing them). Null
+   * where the host serves no cold fill.
    */
   private reviewsDueAt(
     state: TargetState,
@@ -697,7 +714,8 @@ export class PullRequestMetadataScheduler {
     if (entry.data.state !== "OPEN") return null;
     if (!need.fields.some((field) => field === "reviews" || field === "reviewers")) return null;
     if (!this.serves(state, COLD_FILL_CAPABILITY, now)) return null;
-    if (!state.reviewsDue && entry.setAt.reviews !== undefined) return null;
+    if (!state.reviewsDue && entry.setAt.reviews !== undefined)
+      return roundDue((state.reviewsReadAt ?? state.trackedAt) + BACKSTOP_MS);
     // A re-read that failed, was deferred or found nothing waits as any cold fill does.
     return Math.max(now, state.reviewsRetryAt ?? now);
   }
@@ -874,11 +892,13 @@ export class PullRequestMetadataScheduler {
       }
     }
     call.fields = [...fields].sort((left, right) => left - right);
-    if (mode === "cold_fill")
-      for (const state of batch) {
-        // Not again before then, unless the answer records the row.
-        state.reviewsRetryAt = now + COLD_RETRY_MS;
-      }
+    for (const state of batch) {
+      // What was asked, after any change in what the key needs while its slot was reserved.
+      state.reviewsAsked =
+        mode === "cold_fill" && call.fields.includes(PullRequestListField.REVIEWERS);
+      // Not again before then, unless the answer records the row.
+      if (mode === "cold_fill") state.reviewsRetryAt = now + COLD_RETRY_MS;
+    }
     this.inFlight.add(key);
     let answer: unknown = null;
     let failed = false;
@@ -966,10 +986,12 @@ export class PullRequestMetadataScheduler {
           state.reviewsDue = true;
         const observedCi =
           outcome === "recorded" && sent.get(state.target.url)?.readCi === true && !recorded.ciOwed;
-        state.pendingReads = pendingReadsAfter(state.pendingReads, before, after, observedCi);
+        state.pending = pendingAfter(state.pending, after, observedCi);
       }
       outcomes.push(outcome);
-      if (mode === "cold_fill" && outcome === "recorded") {
+      // Owed reviews are settled only by an answer that read them.
+      if (mode === "cold_fill" && outcome === "recorded" && state.reviewsAsked) {
+        state.reviewsReadAt = this.now();
         state.reviewsDue = false;
         state.reviewsRetryAt = undefined;
       }

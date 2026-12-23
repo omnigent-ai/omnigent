@@ -44,12 +44,20 @@ describe("confirmationInterval", () => {
     );
   });
 
-  it("leaves an idle tab only pending CI, at its slowest", () => {
-    expect(confirmationInterval(entryWith({ state: "OPEN" }), IDLE)).toBeNull();
+  it("leaves an idle tab pending CI at its slowest, and the rest hourly", () => {
+    expect(confirmationInterval(entryWith({ state: "OPEN" }), IDLE)).toBe(60 * MINUTE_MS);
     expect(confirmationInterval(entryWith({ state: "OPEN", ci: pending }), IDLE)).toBe(
       15 * MINUTE_MS,
     );
   });
+
+  it.each(["CLOSED", "MERGED"] as const)(
+    "never confirms a %s pull request on its own, even with CI still pending",
+    (state) => {
+      expect(confirmationInterval(entryWith({ state, ci: pending }), ACTIVE, 2)).toBeNull();
+      expect(confirmationInterval(entryWith({ state, ci: pending }), IDLE)).toBeNull();
+    },
+  );
 
   it("never confirms a missing pull request on its own", () => {
     expect(confirmationInterval({ ...entryWith({}), status: "missing" }, ACTIVE)).toBeNull();

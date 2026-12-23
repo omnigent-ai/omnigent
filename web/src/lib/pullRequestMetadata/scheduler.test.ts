@@ -15,7 +15,6 @@ import { DUE_STEP_MS, IDLE_AFTER_MS } from "./pacing";
 import {
   COALESCE_MS,
   PullRequestMetadataScheduler,
-  documentActivity,
   type ActivitySource,
   type Target,
 } from "./scheduler";
@@ -626,10 +625,76 @@ describe("review states", () => {
         : transport.coldFill(call, Date.now());
     await shown(transport, undefined, Date.now());
 
-    await advance(60 * 60_000);
+    await advance(55 * 60_000);
 
     expect(transport.calls.length).toBeGreaterThanOrEqual(3);
     expect(coldFills(transport)).toBe(0);
+  });
+
+  it("are read again within the hour, even when nothing says they changed", async () => {
+    const transport = new FakeTransport();
+    transport.answer = (call) =>
+      call.revalidate
+        ? revalidation(call, Date.now(), () => ({ unchanged: true }))
+        : transport.coldFill(call, Date.now(), { reviews: [] });
+    // Kept from before this tab: an hour after it starts showing them, they're read again.
+    await shown(transport, undefined, Date.now());
+    await advance(60 * 60_000 + 2 * DUE_STEP_MS);
+    expect(coldFills(transport)).toBe(1);
+
+    // And an hour after that read.
+    await advance(59 * 60_000);
+    expect(coldFills(transport)).toBe(1);
+    await advance(60_000 + 2 * DUE_STEP_MS);
+    expect(coldFills(transport)).toBe(2);
+  });
+
+  it("stay owed when the call sent for them no longer asks for them", async () => {
+    const transport = new FakeTransport();
+    reviewedThen(transport, (call) => transport.coldFill(call, 2000, { reviews: [] }));
+    const shownTab = await tab({ transport, persistent: true, locks: fakeLocks() });
+    shownTab.client.recordRead(READER, URL, {
+      readAt: 500,
+      data: {
+        title: "Seeded",
+        state: "OPEN",
+        isDraft: false,
+        requestedReviewers: [{ login: "reviewer-user", kind: "user" }],
+        reviews: [],
+      },
+      fields: ["title", "state", "reviewers", "reviews"],
+    });
+    let release = shownTab.scheduler.want(TARGET, WITH_REVIEWS);
+    // While the review re-read's slot is reserved, the surface that wanted reviews goes away.
+    const store = shownTab.client.persistentStore!;
+    const reserve = store.reserveCall.bind(store);
+    let swapped = false;
+    vi.spyOn(store, "reserveCall").mockImplementation(async (...args) => {
+      if (coldFills(transport) === 0 && transport.calls.length === 1 && !swapped) {
+        swapped = true;
+        // The row stays shown, now without its reviews.
+        const withoutReviews = shownTab.scheduler.want(TARGET, {
+          fields: ["title"],
+          visibility: "visible",
+        });
+        release();
+        release = withoutReviews;
+      }
+      return reserve(...args);
+    });
+    await settle();
+    await settle();
+    await advance(DUE_STEP_MS);
+    expect(swapped).toBe(true);
+    const sentWithout = transport.calls.find(({ call }) => !call.revalidate)!.call;
+    expect(sentWithout.fields).not.toContain(PullRequestListField.REVIEWERS);
+
+    // Shown with reviews again, they're still owed and read at once.
+    shownTab.scheduler.want(TARGET, WITH_REVIEWS);
+    release();
+    await advance(60_000 + 2 * DUE_STEP_MS);
+    const lastColdFill = transport.calls.filter(({ call }) => !call.revalidate).at(-1)!.call;
+    expect(lastColdFill.fields).toContain(PullRequestListField.REVIEWERS);
   });
 
   it("are read again at once when a revalidation shows the pull request updated", async () => {
@@ -1567,23 +1632,22 @@ describe("pending CI's backoff", () => {
     // 3, then 6 later; the push resets it, so the next is 3 later, not 12.
     expect(minutes.slice(0, 3)).toEqual([3, 9, 12]);
   });
+
+  it("doesn't count a pending rollup that names the head the pull moved from", async () => {
+    const minutes = await pendingFor(
+      // GraphQL still answers for the old head after the push.
+      () => stillPending(),
+      (url, index) =>
+        index === 1
+          ? { etag: 'W/"pushed"', fields: { ...pullFields(url, "Pushed"), head_sha: NEW_HEAD } }
+          : { unchanged: true },
+    );
+    // The second read moved the head with CI for the old one: the next waits 3 minutes.
+    expect(minutes.slice(0, 3)).toEqual([3, 9, 12]);
+  });
 });
 
 describe("an idle tab, on the document's own activity", () => {
-  it("hears input only when it ends an idle spell", () => {
-    const activity = documentActivity();
-    const heard = vi.fn();
-    const stop = activity.subscribe(heard);
-    window.dispatchEvent(new Event("pointerdown"));
-    expect(heard).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(IDLE_AFTER_MS);
-    window.dispatchEvent(new Event("pointerdown"));
-    window.dispatchEvent(new Event("keydown"));
-    expect(heard).toHaveBeenCalledTimes(1);
-    stop();
-  });
-
   it("confirms a row it held while idle as soon as the user is back", async () => {
     const transport = new FakeTransport();
     transport.answer = (call) =>
@@ -1609,5 +1673,55 @@ describe("an idle tab, on the document's own activity", () => {
     await settle();
 
     expect(transport.calls.map(({ call }) => call.revalidate)).toEqual([false, true]);
+  });
+
+  /** A tab on the document's own activity, showing an open PR with settled CI read at once. */
+  async function onDocumentActivity() {
+    const transport = new FakeTransport();
+    transport.answer = (call) =>
+      call.revalidate
+        ? revalidation(call, Date.now(), () => ({ unchanged: true }))
+        : transport.coldFill(call, Date.now());
+    const client = new PullRequestMetadataClient({ namespace: null, enabled: () => true });
+    const scheduler = new PullRequestMetadataScheduler({
+      client,
+      transport,
+      enabled: () => true,
+      locks: null,
+      pacers: testPacers().pacers,
+    });
+    opened.push(scheduler, client);
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    return transport;
+  }
+
+  it("is woken by a scroll of the wheel after an idle spell", async () => {
+    const transport = await onDocumentActivity();
+    await advance(CONFIRM_MS + 60_000);
+    expect(transport.calls).toHaveLength(1);
+
+    window.dispatchEvent(new Event("wheel"));
+    await settle();
+
+    expect(transport.calls.map(({ call }) => call.revalidate)).toEqual([false, true]);
+  });
+
+  it("still confirms its rows hourly while nobody uses it", async () => {
+    const transport = await onDocumentActivity();
+    await advance(59 * 60_000);
+    expect(transport.calls).toHaveLength(1);
+
+    await advance(60_000 + 2 * DUE_STEP_MS);
+    expect(transport.calls.map(({ call }) => call.revalidate)).toEqual([false, true]);
+  });
+
+  it("sends nothing more for input while someone is using it", async () => {
+    const transport = await onDocumentActivity();
+    for (const type of ["pointerdown", "keydown", "wheel"]) window.dispatchEvent(new Event(type));
+    await settle();
+    await advance(60_000);
+
+    expect(transport.calls).toHaveLength(1);
   });
 });
