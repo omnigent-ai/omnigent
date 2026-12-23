@@ -41,10 +41,7 @@ from omnigent.server.startup_inputs import (
     deliver_turn,
     deliver_turn_result,
 )
-from omnigent.stores.conversation_store import (
-    FACTORY_STOPPED_BY_LABEL_KEY,
-    PENDING_INPUT_RESPONSE_ID,
-)
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -678,101 +675,6 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             )
     finally:
         await inputs.shutdown()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("caller", ["human", "source", "runner", "confirmation", "internal"])
-async def test_only_human_input_clears_a_role_stop(db_uri: str, caller: str) -> None:
-    from starlette.requests import Request
-
-    from omnigent.errors import OmnigentError
-    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
-
-    store = SqlAlchemyConversationStore(db_uri)
-    session = store.create_conversation(labels={FACTORY_STOPPED_BY_LABEL_KEY: "owner"})
-    headers = {
-        "source": [(ORCHESTRATION_SOURCE_HEADER.lower().encode(), b"source")],
-        "runner": [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), b"runner")],
-    }.get(caller, [])
-    scope = {"type": "http", "headers": headers}
-    if caller == "confirmation":
-        scope["agent_runner_confirmation"] = (session.id, session.runner_id)
-    request = None if caller == "internal" else Request(scope)
-    if caller == "human":
-        resumed = await session_wake.resume_role_for_human_input(request, session, store)
-        assert resumed.id == session.id
-        assert FACTORY_STOPPED_BY_LABEL_KEY not in resumed.labels
-        assert FACTORY_STOPPED_BY_LABEL_KEY not in store.get_labels(
-            session.id, (FACTORY_STOPPED_BY_LABEL_KEY,)
-        )
-    else:
-        with pytest.raises(OmnigentError, match="A person must message it or press Start"):
-            await session_wake.resume_role_for_human_input(request, session, store)
-        assert (
-            store.get_labels(session.id, (FACTORY_STOPPED_BY_LABEL_KEY,))[
-                FACTORY_STOPPED_BY_LABEL_KEY
-            ]
-            == "owner"
-        )
-
-
-@pytest.mark.asyncio
-async def test_human_input_does_not_ignore_a_replaced_stop_marker(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from starlette.requests import Request
-
-    from omnigent.errors import OmnigentError
-
-    store = SqlAlchemyConversationStore(db_uri)
-    session = store.create_conversation(labels={FACTORY_STOPPED_BY_LABEL_KEY: "owner"})
-    compare_and_swap = store.replace_label_if
-
-    def stop_again(session_id, key, *, expected, value):
-        store.set_labels(session_id, {key: "manager"})
-        return compare_and_swap(session_id, key, expected=expected, value=value)
-
-    monkeypatch.setattr(store, "replace_label_if", stop_again)
-    with pytest.raises(OmnigentError, match="A person must message it or press Start"):
-        await session_wake.resume_role_for_human_input(
-            Request({"type": "http", "headers": []}), session, store
-        )
-    assert (
-        store.get_labels(session.id, (FACTORY_STOPPED_BY_LABEL_KEY,))[FACTORY_STOPPED_BY_LABEL_KEY]
-        == "manager"
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stale", [False, True], ids=["caller-sees-stop", "stop-after-lookup"])
-async def test_background_wake_keeps_stopped_role_asleep(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, stale: bool
-) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
-    session = store.create_conversation()
-    store.set_labels(session.id, {FACTORY_STOPPED_BY_LABEL_KEY: "owner"})
-    caller = store.get_conversation(session.id, label_keys=() if stale else None)
-    wake = AsyncMock(return_value=(object(), session))
-    monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", wake)
-    session_wake.start_session_wake(
-        caller, SimpleNamespace(), store, None, failure_message="Wake failed for %s"
-    )
-    task = session_wake.wake_starts.get(session.id)
-    if task is not None:
-        await task
-    wake.assert_not_awaited()
-    assert session_wake.wake_start_failures.get(session.id) is None
-    # Start and human input share this conditional clear; routes cover both actions.
-    store.replace_label_if(session.id, FACTORY_STOPPED_BY_LABEL_KEY, expected="owner", value=None)
-    session_wake.start_session_wake(
-        store.get_conversation(session.id),
-        SimpleNamespace(),
-        store,
-        None,
-        failure_message="Wake failed for %s",
-    )
-    await session_wake.wake_starts[session.id]
-    wake.assert_awaited_once()
 
 
 @pytest.mark.asyncio

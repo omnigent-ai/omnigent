@@ -79,7 +79,6 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
-    FACTORY_STOPPED_BY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
@@ -2118,13 +2117,8 @@ async def test_failed_legacy_fire_stops_counting_its_session_as_the_run(
 ) -> None:
     """A legacy fire notes its session until the run row exists; a failed fire
     must drop that note, whether it records a failed run or never records one."""
-    from omnigent.db.workspace_cache import WorkspaceScopedCache
     from omnigent.server.scheduled import harness_settings
 
-    # Other tests in this worker may leave unfinished runs noted; count only this fire's.
-    monkeypatch.setattr(
-        harness_settings, "_UNRECORDED_LEGACY_RUN_SESSIONS", WorkspaceScopedCache()
-    )
     store = FakeScheduledTaskStore(rows={"task_1": _task()})
     noted: list[list[str]] = []
 
@@ -3794,11 +3788,6 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
     ("existing", "task_overrides", "error_code"),
     [
         (_continued_session(archived=True), {}, "continued_session_archived"),
-        (
-            _continued_session(labels={FACTORY_STOPPED_BY_LABEL_KEY: "owner"}),
-            {},
-            "continued_session_archived",
-        ),
         (
             _continued_session(parent_conversation_id="conv_root"),
             {},

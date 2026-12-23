@@ -97,10 +97,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
-from omnigent.stores.conversation_store import (
-    FACTORY_STOPPED_BY_LABEL_KEY,
-    PROJECT_IDENTITY_LABEL_KEY,
-)
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -899,15 +896,12 @@ async def test_an_ambiguous_route_waits_out_its_backoff_before_the_next_lookup(
     assert board.sent.turns == []
 
 
-@pytest.mark.parametrize("label", [CLOSED_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY])
-async def test_a_closed_session_the_hook_labels_gets_no_delivery(
-    board: _Board, label: str
-) -> None:
-    # Closed and explicitly stopped roles are unavailable even through a deployment lookup.
+async def test_a_closed_session_the_hook_labels_gets_no_delivery(board: _Board) -> None:
+    # The hook returns the lead with the closed label, so the pass delivers nothing to it.
     project = board.project()
     lead = board.lead(project)
     ticket = board.ticket(project)
-    board.conversations.set_labels(lead, {label: CLOSED_LABEL_VALUE})
+    board.conversations.set_labels(lead, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
     lookup = _Lookup(board, raw=True)
     _use_lookup(board, lookup)
     board.comment(project, ticket, "Status?")

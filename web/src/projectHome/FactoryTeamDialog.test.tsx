@@ -2209,7 +2209,7 @@ describe("the Factory Team", () => {
   });
 
   it.each(["owner-host", null])(
-    "lets a Manager start and stop the Lead and shows who did each (%s)",
+    "lets a Manager stop and resume the same Lead session (%s)",
     async (sliceKey) => {
       // A shared-project journey guards the controls, bodyless requests and provenance together.
       let running = false;
@@ -2253,12 +2253,8 @@ describe("the Factory Team", () => {
                 data: [
                   {
                     ...LEAD,
-                    active_session_id: running ? LIVE_SESSION : null,
-                    ...(running
-                      ? { session_started_by: "riley.stone@example.com" }
-                      : stopped
-                        ? { session_stopped_by: "riley.stone@example.com" }
-                        : {}),
+                    active_session_id: running || stopped ? LIVE_SESSION : null,
+                    ...((running || stopped) && { session_started_by: "riley.stone@example.com" }),
                   },
                 ],
                 router_identity_id: "orchestrator",
@@ -2280,9 +2276,9 @@ describe("the Factory Team", () => {
       const runningDialog = await openTeam();
       expect(await within(runningDialog).findByText("Started by Riley Stone")).toBeVisible();
       fireEvent.click(within(runningDialog).getByRole("button", { name: "Stop session" }));
-      expect(await within(runningDialog).findByText("Stopped by Riley Stone")).toBeVisible();
-      const resume = within(runningDialog).getByRole("button", { name: "Start session" });
-      expect(resume).toBeVisible();
+      await waitFor(() => expect(stopRequests).toBe(2));
+      const resume = within(runningDialog).getByRole("button", { name: "Open session" });
+      await waitFor(() => expect(resume).toBeEnabled());
       fireEvent.click(resume);
       await waitFor(() =>
         expect(screen.getByTestId("location")).toHaveTextContent(`/c/${LIVE_SESSION}`),

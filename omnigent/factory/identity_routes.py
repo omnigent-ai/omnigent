@@ -272,12 +272,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                     and session.project_id == caller.project.id
                     and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
                 ):
-                    stopped = (
-                        session.archived
-                        or bool(session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY))
-                        or is_session_closed(
-                            session.labels, session.title, conversation_id=session.id
-                        )
+                    stopped = session.archived or is_session_closed(
+                        session.labels, session.title, conversation_id=session.id
                     )
                     if stopped:
                         item["active_session_id"] = None

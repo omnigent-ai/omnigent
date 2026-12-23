@@ -362,9 +362,8 @@ Report each send result as it came back. `refused` means nothing was delivered.
 `unconfirmed` means it may or may not have arrived. `queued: true` means the server
 accepted it, not that it ran or that it waits for a reconnect. A reply can carry both
 `queued` and `rejected`, so report each rejection and its reason. When a role's runner
-disconnects while its host stays connected, a message can relaunch it. A role explicitly
-stopped by its owner or a Manager gets no agent messages, timers or digests until a
-person messages it or presses Start in Team settings.
+has stopped but its host is connected, a message relaunches it, so messaging is the
+normal way to bring an offline role back.
 When the host itself is offline, the send fails until the host returns. Resending after
 an uncertain result can deliver the handoff twice, so read the session's history before
 you send again. If no current session remains for the role because it was archived,

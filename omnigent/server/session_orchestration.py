@@ -390,9 +390,6 @@ def require_orchestration_source(
         # so a stopped router produces the dedicated, retryable refusal.
         peer_message_context(request.app.state, source, target_id)
         target = destination_root()
-        from omnigent.server.session_wake import require_session_not_stopped
-
-        require_session_not_stopped(target)
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
         source_root = ownership_cache.get(source.root_conversation_id)

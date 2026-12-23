@@ -715,9 +715,6 @@ async def _wake_runner_for_model_change(
     runner_router: RunnerRouter | None,
 ) -> Conversation:
     """Restore a sleeping native session before applying an explicit model pick."""
-    from omnigent.server.session_wake import resume_role_for_human_input
-
-    conv = await resume_role_for_human_input(request, conv, conversation_store)
     if await _get_runner_client(conv.id, runner_router) is not None:
         return conv
     runner_client, conv = await ensure_runner_connected(

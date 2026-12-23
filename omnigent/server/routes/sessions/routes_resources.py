@@ -168,7 +168,6 @@ from omnigent.server.schemas import (
     TerminalShellState,
 )
 from omnigent.server.session_instructions import session_init_launch_window
-from omnigent.server.session_wake import resume_role_for_human_input
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
@@ -2007,7 +2006,6 @@ def register_resources_routes(
         session_id: str,
         conv: Conversation,
         *,
-        request: Request,
         runner_path: str,
         host_op: str,
         params: dict[str, Any],
@@ -2026,12 +2024,7 @@ def register_resources_routes(
         _refuse_read_only_write(params)
         try:
             status, result = await _proxy_post_to_runner(
-                session_id,
-                runner_path,
-                params,
-                conv,
-                request=request,
-                timeout=_PR_EDIT_PROXY_TIMEOUT_S,
+                session_id, runner_path, params, conv, timeout=_PR_EDIT_PROXY_TIMEOUT_S
             )
         except OmnigentError as exc:
             if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
@@ -2056,7 +2049,6 @@ def register_resources_routes(
         body: dict[str, Any],
         conversation: Conversation,
         *,
-        request: Request | None = None,
         timeout: float = 10.0,
     ) -> tuple[int, dict[str, Any]]:
         """Proxy a POST request to the runner and return status + JSON.
@@ -2069,7 +2061,6 @@ def register_resources_routes(
         :returns: Tuple of (status_code, parsed_json_body).
         :raises HTTPException: On transport failure or an unreadable runner reply.
         """
-        conversation = await resume_role_for_human_input(request, conversation, conversation_store)
         runner_client = await _get_runner_client_for_resource_access(
             session_id,
             conversation=conversation,
@@ -2581,7 +2572,6 @@ def register_resources_routes(
             path,
             forwarded,
             conv,
-            request=request,
         )
         if is_native_bootstrap and status < 400:
             # The native pane is up again, so its catalog is asked for at once.
@@ -2800,7 +2790,6 @@ def register_resources_routes(
             path,
             {"target_session_id": target_session_id},
             conv,
-            request=request,
         )
         if status == 404:
             error = payload.get("error", {})
@@ -3529,7 +3518,6 @@ def register_resources_routes(
         )
         if method == "GET":
             return await _proxy_get_to_runner(session_id, path, conv)
-        conv = await resume_role_for_human_input(request, conv, conversation_store)
         if method == "PUT":
             # Reads can use the host tunnel, but saving needs a runner to
             # enforce the environment's write policy. Reconnect before saving
@@ -3566,7 +3554,6 @@ def register_resources_routes(
                 path,
                 body or {},
                 conv,
-                request=request,
             )
         elif method == "DELETE":
             status, payload = await _proxy_delete_to_runner(
@@ -4791,7 +4778,6 @@ def register_resources_routes(
         url: str,
         action: str,
         *,
-        request: Request,
         store_unlink: bool = False,
         associations_only: bool = False,
     ) -> dict[str, Any]:
@@ -4833,7 +4819,6 @@ def register_resources_routes(
                 f"/v1/sessions/{session_id}/resources/github/prs",
                 params,
                 conv,
-                request=request,
             )
         except OmnigentError as exc:
             if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
@@ -4934,7 +4919,7 @@ def register_resources_routes(
         await asyncio.to_thread(pull_request_store.remove, session_id, url)
         try:
             await _update_host_pull_requests(
-                session_id, conv, url, "remove", request=request, associations_only=True
+                session_id, conv, url, "remove", associations_only=True
             )
         except OmnigentError as exc:
             # The client re-addresses to the replica holding the host; repeating is safe.
@@ -5163,7 +5148,6 @@ def register_resources_routes(
             conv,
             body["url"],
             action,
-            request=request,
             store_unlink=action == "remove",
             associations_only=orchestrated or body.get("reply") == ASSOCIATION_REPLY,
         )
@@ -5204,7 +5188,6 @@ def register_resources_routes(
                 f"/v1/sessions/{session_id}/resources/github/preferences",
                 params,
                 conv,
-                request=request,
             )
         except OmnigentError as exc:
             # Runner asleep — serve the write from the host if it's connected.
@@ -5280,7 +5263,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/labels",
             host_op="github_labels_update",
             params={
@@ -5349,7 +5331,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/merge",
             host_op="github_merge",
             params={
@@ -5388,7 +5369,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/merge-as",
             host_op="github_merge_as",
             params={
@@ -5425,7 +5405,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/disable-auto-merge",
             host_op="github_disable_auto_merge",
             params={"pr_url": body["pr_url"]},
@@ -5490,7 +5469,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/reviewers",
             host_op="github_reviewers_update",
             params={
@@ -5578,7 +5556,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/review-threads",
             host_op="github_review_thread_create",
             non_idempotent=True,
@@ -5609,7 +5586,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=(
                 f"/v1/sessions/{session_id}/resources/github/review-threads/"
                 f"{urllib.parse.quote(thread_id, safe='')}/replies"
@@ -5635,7 +5611,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/comments",
             host_op="github_comment_create",
             non_idempotent=True,
@@ -5668,7 +5643,6 @@ def register_resources_routes(
         return await _post_pr_edit(
             session_id,
             conv,
-            request=request,
             runner_path=f"/v1/sessions/{session_id}/resources/github/details",
             host_op="github_details_update",
             params={

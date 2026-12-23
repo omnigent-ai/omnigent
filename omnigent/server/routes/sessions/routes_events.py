@@ -360,13 +360,7 @@ from omnigent.server.session_orchestration import (
     peer_message_context,
     require_orchestration_source,
 )
-from omnigent.server.session_wake import (
-    require_session_not_stopped,
-    resume_role_for_human_input,
-    start_session_wake,
-    wake_due,
-    wake_start_failures,
-)
+from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
     InterruptContext,
     StartupDispatch,
@@ -1038,7 +1032,6 @@ async def _recover_retry_session(
     if conv is None:
         raise _session_not_found()
 
-    conv = await resume_role_for_human_input(request, conv, conversation_store)
     original_runner_id = conv.runner_id
     runner_client = await _get_runner_client(session_id, runner_router)
     was_connected = runner_client is not None
@@ -1960,21 +1953,6 @@ def register_events_routes(
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
-        if body.type in _IN_FLIGHT_EVENT_TYPES | {
-            _RETRY_SESSION_TYPE,
-            _CLEAR_TYPE,
-            _APPROVAL_TYPE,
-            _MCP_ELICITATION_TYPE,
-            _RUN_IN_BACKGROUND_TYPE,
-        }:
-            if (
-                body.type == "session_message"
-                or body.workflow_run_id is not None
-                or (body.type == "message" and body.data.get("role", "user") != "user")
-            ):
-                require_session_not_stopped(conv)
-            else:
-                conv = await resume_role_for_human_input(request, conv, conversation_store)
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
