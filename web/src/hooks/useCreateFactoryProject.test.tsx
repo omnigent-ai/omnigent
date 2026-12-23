@@ -146,6 +146,22 @@ describe("useCreateFactoryProject", () => {
     ).toEqual({ ...placement, agent_id: "agent_codex", model: "m" });
   });
 
+  it.each([undefined, {}])(
+    "refuses Pi's Ask mode without a server declaration (%j)",
+    (roleModes) => {
+      expect(() =>
+        factoryProjectConfig(
+          placement,
+          {
+            harness: "pi-native",
+            permissionMode: "ask",
+          },
+          roleModes,
+        ),
+      ).toThrow(FactoryProjectSettingsError);
+    },
+  );
+
   it.each([
     [
       "a mode that skips approval",
