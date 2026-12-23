@@ -2322,6 +2322,14 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
+    def get_project_cleanup_family(self, session_id: str) -> list[Conversation]:
+        """Return surviving family members when project cleanup's source history is missing."""
+        return self.get_session_family(session_id)
+
+    def get_session_family_placements(self, session_id: str) -> dict[str, str | None]:
+        """Return metadata project placements for a family, including missing history rows."""
+        return {member.id: member.project_id for member in self.get_session_family(session_id)}
+
     def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
         """Batch-load bounded families in stable creation order, including archived members."""
         raise NotImplementedError

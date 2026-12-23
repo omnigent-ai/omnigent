@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 
 from fastapi import Request
 
@@ -13,8 +14,14 @@ from omnigent.server.session_orchestration import require_archive_outside_source
 from omnigent.stores.conversation_store import ConversationStore
 
 
-def require_family_in_project(members: list[Conversation], project_id: str) -> None:
-    if any(member.project_id != project_id for member in members):
+def require_family_in_project(
+    members: list[Conversation],
+    project_id: str,
+    placements: Mapping[str, str | None] | None = None,
+) -> None:
+    if any(member.project_id != project_id for member in members) or (
+        placements is not None and any(source != project_id for source in placements.values())
+    ):
         raise OmnigentError(
             "Session family spans projects; turn Factory off for the project, "
             "then have an owner move or unfile the family's representative "
@@ -37,11 +44,14 @@ async def archive_project_member(
 
 
 async def unfile_archived_project_family(
-    project: Project, members: list[Conversation], conversation_store: ConversationStore
+    project: Project,
+    session_id: str,
+    members: list[Conversation],
+    conversation_store: ConversationStore,
 ) -> None:
     if not await asyncio.to_thread(
         conversation_store.set_conversation_project,
-        members[0].id,
+        members[0].id if members else session_id,
         None,
         expected_project_id=project.id,
         require_archived=True,

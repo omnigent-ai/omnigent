@@ -12794,9 +12794,39 @@ def test_cleanup_requires_expected_project_for_all_members(request, store_name):
     with store._conv_engine.begin() as connection:
         connection.execute(delete(SqlConversation).where(SqlConversation.id == sibling.id))
     assert store.get_conversation(sibling.id) is None
-    with pytest.raises(OmnigentError, match="family changed"):
-        store.set_conversation_project(sibling.id, None, expected_project_id=expected)
-    assert set(store.list_project_conversation_ids_page(expected)) == {source.id, sibling.id}
+    assert store.get_session_family(sibling.id) == []
+    assert {member.id for member in store.get_project_cleanup_family(sibling.id)} == {source.id}
+    assert store.get_session_family_placements(sibling.id) == {
+        source.id: expected,
+        sibling.id: expected,
+    }
+    store.update_conversation(source.id, archived=True)
+    assert store.set_conversation_project(
+        sibling.id, None, expected_project_id=expected, require_archived=True
+    )
+    assert store.get_session_family_placements(sibling.id) == {
+        source.id: None,
+        sibling.id: None,
+    }
+
+    missing = store.create_conversation(project_id=expected)
+    missing_sibling = store.create_conversation(project_id=expected)
+    store.add_new_sibling(missing.id, missing_sibling.id, user_id="alice")
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            delete(SqlConversation).where(SqlConversation.id.in_([missing.id, missing_sibling.id]))
+        )
+    assert store.get_session_family_placements(missing.id) == {
+        missing.id: expected,
+        missing_sibling.id: expected,
+    }
+    assert store.set_conversation_project(
+        missing.id, None, expected_project_id=expected, require_archived=True
+    )
+    assert store.get_session_family_placements(missing.id) == {
+        missing.id: None,
+        missing_sibling.id: None,
+    }
 
 
 @pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])

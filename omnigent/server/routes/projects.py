@@ -49,7 +49,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.server.session_sharing import project_uses_factory
-from omnigent.stores.conversation_store import RETIRED_PROJECT_LABEL_KEY, ConversationStore
+from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
@@ -458,17 +458,19 @@ def create_projects_router(
                 if session_id in selected:
                     continue
                 members = await asyncio.to_thread(
-                    conversation_store.get_session_family, session_id
+                    conversation_store.get_project_cleanup_family, session_id
                 )
-                if members and not any(member.project_id == project_id for member in members):
+                placements = await asyncio.to_thread(
+                    conversation_store.get_session_family_placements, session_id
+                )
+                if not placements:
                     continue
-                require_family_in_project(members, project_id)
-                member_count = len(members) or 1
+                require_family_in_project(members, project_id, placements)
+                member_count = len(placements)
                 if member_count > remaining_members:
                     break
                 batches.append((session_id, members))
-                selected.update(member.id for member in members)
-                selected.add(session_id)
+                selected.update(placements)
                 remaining_members -= member_count
             else:
                 after = member_ids[-1]
@@ -491,25 +493,25 @@ def create_projects_router(
         try:
             for session_id, members in batches:
                 if not members:
-                    detached = await asyncio.to_thread(
-                        conversation_store.set_conversation_project,
-                        session_id,
-                        None,
-                        expected_project_id=project_id,
+                    await unfile_archived_project_family(
+                        project, session_id, members, conversation_store
                     )
-                    if detached:
-                        await asyncio.to_thread(
-                            conversation_store.delete_label, session_id, RETIRED_PROJECT_LABEL_KEY
-                        )
                     continue
                 for member in local[session_id]:
                     await archive_project_member(request, user_id, project, member)
                 current = await asyncio.to_thread(
-                    conversation_store.get_session_family, session_id
+                    conversation_store.get_project_cleanup_family, session_id
                 )
-                require_family_in_project(current, project_id)
-                if current and all(member.archived for member in current):
-                    await unfile_archived_project_family(project, current, conversation_store)
+                current_placements = await asyncio.to_thread(
+                    conversation_store.get_session_family_placements, session_id
+                )
+                if not current_placements:
+                    continue
+                require_family_in_project(current, project_id, current_placements)
+                if all(member.archived for member in current):
+                    await unfile_archived_project_family(
+                        project, session_id, current, conversation_store
+                    )
             remaining = await asyncio.to_thread(
                 conversation_store.list_project_conversation_ids_page, project_id, limit=1
             )
@@ -548,31 +550,35 @@ def create_projects_router(
                     )
                     if member_ids:
                         selected: set[str] = set()
-                        families: list[list[Conversation]] = []
+                        families: list[tuple[str, list[Conversation]]] = []
                         budget = _PROJECT_DELETE_PAGE_SIZE * _PROJECT_DELETE_PAGES_PER_REQUEST
                         for session_id in member_ids:
                             if session_id in selected:
                                 continue
                             members = await asyncio.to_thread(
-                                conversation_store.get_session_family, session_id
+                                conversation_store.get_project_cleanup_family, session_id
                             )
-                            require_family_in_project(members, project_id)
-                            count = len(members) or 1
+                            placements = await asyncio.to_thread(
+                                conversation_store.get_session_family_placements, session_id
+                            )
+                            if not placements:
+                                continue
+                            require_family_in_project(members, project_id, placements)
+                            count = len(placements)
                             if count > budget:
                                 break
                             budget -= count
-                            selected.add(session_id)
-                            selected.update(member.id for member in members)
-                            if not members or not all(member.archived for member in members):
+                            selected.update(placements)
+                            if members and not all(member.archived for member in members):
                                 raise OmnigentError(
                                     "Project members remain; clean up sessions before deleting.",
                                     code=ErrorCode.CONFLICT,
                                     fields={"cleanup_code": "members_remaining"},
                                 )
-                            families.append(members)
-                        for members in families:
+                            families.append((session_id, members))
+                        for session_id, members in families:
                             await unfile_archived_project_family(
-                                project, members, conversation_store
+                                project, session_id, members, conversation_store
                             )
                         if await asyncio.to_thread(
                             conversation_store.list_project_conversation_ids_page,

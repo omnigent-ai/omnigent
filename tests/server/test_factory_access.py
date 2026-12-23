@@ -83,6 +83,7 @@ def _app(
     plane: str | None = None,
     scheduled_task_store: Any = None,
     scheduled_task_dispatch: Any = None,
+    conversation_store: SqlAlchemyConversationStore | None = None,
     without_project_store: bool = False,
     ticket_activity_peer: Any = None,
 ) -> tuple[FastAPI, _RecordingShares]:
@@ -95,6 +96,7 @@ def _app(
         plane=plane,
         scheduled_task_store=scheduled_task_store,
         scheduled_task_dispatch=scheduled_task_dispatch,
+        conversation_store=conversation_store,
         without_project_store=without_project_store,
         ticket_activity_peer=ticket_activity_peer,
     )
@@ -522,6 +524,7 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
         "split-family",
         "mid-batch-off",
         "legacy-client",
+        "legacy-client-missing-representative",
         "moved-family",
     ],
 )
@@ -586,7 +589,12 @@ async def test_factory_project_session_cleanup_and_delete(
                 member_ids.append(member.id)
             sessions.add_new_sibling(session_id, member_ids[1], user_id=ALICE, move_existing=True)
             sessions.update_conversation(session_id, archived=True)
-            if cleanup_case == "legacy-client":
+            if cleanup_case == "legacy-client-missing-representative":
+                with sessions._conv_engine.begin() as connection:
+                    connection.execute(
+                        sa.delete(SqlConversation).where(SqlConversation.id == session_id)
+                    )
+            if cleanup_case in ("legacy-client", "legacy-client-missing-representative"):
                 permissions.grant(ALICE, member_ids[1], LEVEL_OWNER)
                 representative = await client.patch(
                     f"/v1/sessions/{member_ids[1]}", json=unfile, headers=AS_ALICE
@@ -596,14 +604,15 @@ async def test_factory_project_session_cleanup_and_delete(
                     representative.json().items()
                     >= {"id": member_ids[1], "archived": True, "project_id": None}.items()
                 )
-                archived = await client.patch(
-                    f"/v1/sessions/{session_id}", json={"archived": True}, headers=AS_ALICE
-                )
-                assert archived.status_code == 200, archived.text
+                if cleanup_case == "legacy-client":
+                    archived = await client.patch(
+                        f"/v1/sessions/{session_id}", json={"archived": True}, headers=AS_ALICE
+                    )
+                    assert archived.status_code == 200, archived.text
                 deleted = await client.delete(delete_url, headers=AS_ALICE)
                 assert deleted.status_code == 200, deleted.text
                 assert projects.get(project_id, user_id=ALICE) is None
-                for member in sessions.get_session_family(session_id):
+                for member in sessions.get_project_cleanup_family(session_id):
                     assert member.archived and member.project_id is None
                     assert "omni_project" not in member.labels
                 return
@@ -775,6 +784,106 @@ async def test_factory_project_session_cleanup_and_delete(
                 else:
                     assert kept is not None and kept.archived and kept.project_id is None
                     assert "omni_project" not in kept.labels
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split_database", [False, True])
+@pytest.mark.parametrize("history", ["representative_missing", "all_missing"])
+@pytest.mark.parametrize("mixed_project", [False, True])
+async def test_project_cleanup_recovers_missing_family_history(
+    tmp_path: Path, split_database: bool, history: str, mixed_project: bool
+) -> None:
+    enabled_users = {ALICE}
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    db_uri = f"sqlite:///{tmp_path / 'cleanup.db'}"
+    conversation_uri = f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None
+    sessions = SqlAlchemyConversationStore(db_uri, conversation_uri)
+    app, _provider = _app(db_uri, tmp_path, LiveFlags(), conversation_store=sessions)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    try:
+        async with _client(app) as client:
+            created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+            assert created.status_code == 200, created.text
+            project_id = created.json()["id"]
+            _set_opt_in(db_uri, project_id, enabled=True)
+
+            root = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+            sibling = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+            permissions.grant(ALICE, root.id, LEVEL_OWNER)
+            permissions.grant(ALICE, sibling.id, LEVEL_OWNER)
+            sessions.add_new_sibling(root.id, sibling.id, user_id=ALICE)
+
+            other_project_id = None
+            if mixed_project:
+                other = await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
+                assert other.status_code == 200, other.text
+                other_project_id = other.json()["id"]
+                with sessions._engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == root.id)
+                        .values(project_id=other_project_id)
+                    )
+
+            removed_ids = [root.id]
+            if history == "all_missing":
+                removed_ids.append(sibling.id)
+            with sessions._conv_engine.begin() as connection:
+                connection.execute(
+                    sa.delete(SqlConversation).where(SqlConversation.id.in_(removed_ids))
+                )
+
+            expected_placements = {
+                root.id: other_project_id if mixed_project else project_id,
+                sibling.id: project_id,
+            }
+            anchor_id = sibling.id if history == "representative_missing" else root.id
+            assert sessions.get_session_family_placements(anchor_id) == expected_placements
+            family = sessions.get_session_family(anchor_id)
+            assert {member.id for member in family} == (
+                {sibling.id} if history == "representative_missing" else set()
+            )
+
+            cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
+            with recorded_statements(
+                engines=[sessions._engine, sessions._conv_engine]
+            ) as statements:
+                response = await client.post(cleanup_url, headers=AS_ALICE)
+
+            if mixed_project:
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["cleanup_code"] == "family_spans_projects"
+                assert not any(map(is_write_statement, statements))
+                assert sessions.get_session_family_placements(anchor_id) == expected_placements
+                if history == "all_missing":
+                    assert sessions.get_conversation(sibling.id) is None
+                else:
+                    surviving = sessions.get_conversation(sibling.id)
+                    assert surviving is not None and not surviving.archived
+                assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is not None
+                return
+
+            assert response.status_code == 200 and response.json() == {"remaining": False}, (
+                response.text
+            )
+            assert sessions.get_session_family_placements(anchor_id) == {
+                root.id: None,
+                sibling.id: None,
+            }
+            if history == "representative_missing":
+                restored = sessions.get_conversation(sibling.id)
+                assert restored is not None and restored.archived and restored.project_id is None
+            else:
+                assert sessions.get_conversation(root.id) is None
+                assert sessions.get_conversation(sibling.id) is None
+            deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+            assert deleted.status_code == 200, deleted.text
     finally:
         app.state.factory.close()
 

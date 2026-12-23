@@ -5685,9 +5685,15 @@ def register_core_routes(
                             )
                         if not members:
                             raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-                        require_family_in_project(members, project.id)
+                        cleanup_members = await asyncio.to_thread(
+                            conversation_store.get_project_cleanup_family, session_id
+                        )
+                        placements = await asyncio.to_thread(
+                            conversation_store.get_session_family_placements, session_id
+                        )
+                        require_family_in_project(cleanup_members, project.id, placements)
                         local, remote = await preflight_project_family_archive(
-                            request, members, conversation_store
+                            request, cleanup_members, conversation_store
                         )
                         if remote is not None:
                             # The old client PATCHes each sibling on its host before sending DELETE.
@@ -5696,7 +5702,7 @@ def register_core_routes(
                             for member in local:
                                 await archive_project_member(request, user_id, project, member)
                             await unfile_archived_project_family(
-                                project, members, conversation_store
+                                project, session_id, cleanup_members, conversation_store
                             )
                         return await updated_session_snapshot(
                             request, user_id, session_id, include_usage
