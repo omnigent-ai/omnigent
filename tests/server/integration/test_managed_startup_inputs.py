@@ -1312,6 +1312,7 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "resend_after_stop_receipt_expiry",  # Recovery expires only the resend.
         "resend_after_stop_original_first",  # The original echo leaves the resend queued.
         "repeated_stop",  # Later Stops preserve failures while discarding unsent inputs.
+        "overlapping_stop",  # An earlier Stop cannot clear a later Stop's cancellation.
         "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
@@ -1381,6 +1382,105 @@ async def test_stopped_startup_queue(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario == "overlapping_stop":
+            await startup._deliver(env.app, session_id, entry)
+            settled = threading.Event()
+            closing, release_close = threading.Event(), threading.Event()
+            transitioning, release_transition = threading.Event(), threading.Event()
+            second_submitted = threading.Event()
+
+            def after_settlement(_session):
+                if (current_query_name() or "").endswith(".transition_pending_input"):
+                    settled.set()
+
+            def before_transaction(_conn, _cursor, statement, *_args):
+                operation = (current_query_name() or "").rsplit(".", 1)[-1]
+                upper = statement.lstrip().upper()
+                if not (
+                    upper == "BEGIN IMMEDIATE"
+                    or ("FROM CONVERSATIONS" in upper and "FOR UPDATE" in upper)
+                ):
+                    return
+                if (
+                    settled.is_set()
+                    and not closing.is_set()
+                    and operation in ("replace_label_if", "settle_pending_inputs")
+                ):
+                    closing.set()
+                    assert release_close.wait(10)
+                elif second_submitted.is_set() and operation == "transition_pending_input":
+                    transitioning.set()
+                    assert release_transition.wait(10)
+
+            event.listen(Session, "after_commit", after_settlement)
+            event.listen(env.conv_store._conv_engine, "before_cursor_execute", before_transaction)
+            first_stop = asyncio.create_task(startup.cancel(session_id))
+            second_stop = None
+            try:
+                assert await asyncio.to_thread(closing.wait, 5)
+                assert env.conv_store.get_item(session_id, entry.id).status == "failed"
+                env.app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": "saved_message_delivery"}
+                )
+                conv = env.conv_store.get_conversation(session_id)
+                assert conv is not None and conv.labels[STARTUP_LABEL] == "cancelled"
+                assert not await startup.accepts(conv, env.app)
+                assert env.conv_store.get_labels(session_id, (STARTUP_LABEL,)) == {
+                    STARTUP_LABEL: "ready"
+                }
+                submitted = await startup.enqueue(
+                    session_id,
+                    _message_event("Input for the second Stop"),
+                    user_id=None,
+                    headers=Headers(),
+                    first=False,
+                )
+                await startup._deliver(env.app, session_id, submitted)
+                second_submitted.set()
+                second_stop = asyncio.create_task(startup.cancel(session_id))
+                assert await asyncio.to_thread(transitioning.wait, 5)
+                assert env.conv_store.get_item(session_id, submitted.id).status == "incomplete"
+                assert env.conv_store.get_labels(session_id, (STARTUP_LABEL,)) == {
+                    STARTUP_LABEL: "cancelled"
+                }
+                release_close.set()
+                await asyncio.wait_for(first_stop, timeout=5)
+                release_transition.set()
+                await asyncio.wait_for(second_stop, timeout=5)
+                assert env.conv_store.get_item(session_id, submitted.id).status == "failed"
+                queued, failed = await startup.snapshot(session_id)
+                assert queued == []
+                assert {item["pending_id"] for item in failed} == {
+                    pending_inputs.make_pending_id(session_id, item.id)
+                    for item in (entry, submitted)
+                }
+                followup = await startup.enqueue(
+                    session_id,
+                    _message_event("Message after overlapping Stops"),
+                    user_id=None,
+                    headers=Headers(),
+                    first=False,
+                )
+                await startup._deliver(env.app, session_id, followup)
+                assert env.conv_store.get_item(session_id, followup.id).status == "incomplete"
+                assert (
+                    sum(
+                        "Message after overlapping Stops" in json.dumps(turn) for turn in forwarded
+                    )
+                    == 1
+                )
+            finally:
+                release_close.set()
+                release_transition.set()
+                event.remove(Session, "after_commit", after_settlement)
+                event.remove(
+                    env.conv_store._conv_engine, "before_cursor_execute", before_transaction
+                )
+                for task in (first_stop, second_stop):
+                    if task is not None:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+            return
         if scenario in ("repeated_stop", "cleanup_failure"):
             await startup._deliver(env.app, session_id, entry)
             faults: list[bool] = []
@@ -1915,14 +2015,16 @@ async def test_stopped_startup_queue(
                         env.app, session_id, _connect_host(env, conv.host_id)
                     )
                 if scenario == "repair_index_order":
-                    [repair_sql] = [
+                    repair_reads = [
                         statement
                         for statement in repair_statements
                         if "FROM conversation_items" in statement and "ORDER BY" in statement
                     ]
-                    assert "ORDER BY conversation_items.id" in repair_sql
-                    assert "LIMIT" in repair_sql
-                    assert "position" not in repair_sql.split("WHERE", 1)[1]
+                    assert len(repair_reads) == 2
+                    for repair_sql in repair_reads:
+                        assert "ORDER BY conversation_items.id" in repair_sql
+                        assert "LIMIT" in repair_sql
+                        assert "position" not in repair_sql.split("WHERE", 1)[1]
             for queued in queued_after_stop:
                 assert env.conv_store.get_item(session_id, queued.id).status == "in_progress"
                 await startup._deliver(env.app, session_id, queued)
