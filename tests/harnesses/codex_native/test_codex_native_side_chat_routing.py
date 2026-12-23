@@ -116,6 +116,7 @@ async def test_forward_side_chat_turn_falls_through_without_thread_or_parent() -
             "cannot take direct input",
         ),
         (404, {"detail": "thread not found: t"}, "not_found", "thread not found"),
+        (400, {"detail": "side chat message had no text"}, "invalid_input", "had no text"),
         (
             503,
             {"detail": "The Codex app-server connection was lost"},
