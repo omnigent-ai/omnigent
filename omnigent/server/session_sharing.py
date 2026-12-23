@@ -158,11 +158,16 @@ def _is_public_grantee(user_id: str) -> bool:
     return user_id.strip().casefold() == RESERVED_USER_PUBLIC
 
 
+# Most grants a continuation fork copies; more is refused rather than copied in part.
+CONTINUATION_MAX_GRANTS = 100
+
+
 def drop_disallowed_continuation_grants(
     state: Any,
     grants: dict[str, int],
     *,
     load_workspace: Callable[[], str | None],
+    allow_unknown_workspace: bool = True,
 ) -> dict[str, int]:
     """Return the *grants* a continuation may keep under the current sharing policy.
 
@@ -175,6 +180,8 @@ def drop_disallowed_continuation_grants(
     :param state: ``app.state``, which carries the live policy callables.
     :param grants: The source session's grants, as grantee to level.
     :param load_workspace: Returns the session's working directory, or ``None`` when unknown.
+    :param allow_unknown_workspace: Whether ``RESTRICTED_READ_ONLY`` keeps a grant when the
+        working directory is unknown. ``False`` drops it, failing closed.
     :returns: The grants to copy, in their original order.
     """
     if not any(level != LEVEL_OWNER for level in grants.values()):
@@ -207,6 +214,7 @@ def drop_disallowed_continuation_grants(
                     grantee=grantee,
                     level=level,
                     load_workspace=lambda: workspace,
+                    allow_unknown_workspace=allow_unknown_workspace,
                 )
             except OmnigentError as exc:
                 _logger.info(
@@ -225,8 +233,14 @@ def _require_continuation_grant_allowed(
     grantee: str,
     level: int,
     load_workspace: Callable[[], str | None],
+    allow_unknown_workspace: bool = True,
 ) -> None:
     """Raise unless a new grant of *level* to *grantee* passes the session share route's checks."""
-    require_sharing_mode_allows_grant(state, level=level, load_workspace=load_workspace)
+    require_sharing_mode_allows_grant(
+        state,
+        level=level,
+        load_workspace=load_workspace,
+        allow_unknown_workspace=allow_unknown_workspace,
+    )
     if _is_public_grantee(grantee):
         require_public_grant_allowed(state, level=level)

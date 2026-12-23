@@ -1057,6 +1057,8 @@ function WorkspaceTabsPanelImpl({
         : [],
     ),
   );
+  // The Workspace settings' pinned pages and first page, as far as this session can show them.
+  const tabSettings = useWorkspaceTabSettings();
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1103,6 +1105,7 @@ function WorkspaceTabsPanelImpl({
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    settingsPins: { pinned: tabSettings.pinned },
     // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
     ownsDesktopClose: (event) =>
       event.browserViewId !== null
@@ -1132,8 +1135,6 @@ function WorkspaceTabsPanelImpl({
       tab,
       label: tab === "changes" ? LOCAL_CHANGES_LABEL : WORKSPACE_PANEL_TABS[tab].label,
     }));
-  // The Workspace settings' pinned pages and first page, as far as this session can show them.
-  const tabSettings = useWorkspaceTabSettings();
   const openablePages = openablePanels.map((panel) => panel.tab).join(",");
   // A tab closing makes room for a pinned page that didn't fit; an unchanged apply does nothing.
   const tabCount = tabs.length;
