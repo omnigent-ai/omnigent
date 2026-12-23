@@ -21,6 +21,7 @@ import {
   SidebarDataProvider,
   useLoadedConversation,
   useLoadedConversations,
+  useLoadedConversationsSelector,
   useSidebarData,
 } from "./useSidebarData";
 import { useArchivedSessions } from "./useScopeCache";
@@ -342,6 +343,51 @@ it("re-renders a by-id reader only when its own row changes", async () => {
   expect(result.current).toBe(before.row);
   setStatus("open", "running");
   await waitFor(() => expect(result.current?.status).toBe("running"));
+});
+
+it("skips renders of landing readers while rows update but their selections hold", async () => {
+  fetchMock.mockImplementation((url: string) => {
+    const params = new URL(url, "http://localhost").searchParams;
+    const listed = params.get("visibility") !== "shared" && params.get("pinned") !== "true";
+    const rows = listed ? [{ ...row("a"), host_id: "h1", workspace: "/repo" }] : [];
+    return Promise.resolve({ ok: true, json: async () => sessionRowsPage(rows) });
+  });
+  let renders = 0;
+  const { result } = renderHook(
+    () => {
+      renders++;
+      return {
+        empty: useLoadedConversationsSelector(({ rows }) => rows?.length === 0),
+        directories: useDirectorySessions(true).data,
+        agents: useSessionAgents().data,
+      };
+    },
+    { wrapper },
+  );
+  const full = renderHook(() => useLoadedConversations().data, { wrapper });
+  await waitFor(() => expect(result.current.directories).toHaveLength(1));
+  expect(result.current.empty).toBe(false);
+  expect(result.current.agents?.map((agent) => agent.id)).toEqual(["ag_wire"]);
+  const before = { renders, ...result.current };
+  const setRows = (update: (row: Conversation) => Conversation) =>
+    act(() => {
+      client.setQueriesData<InfiniteData<ConversationsPage>>(
+        { queryKey: ["conversations"] },
+        (data) =>
+          data && {
+            ...data,
+            pages: data.pages.map((page) => ({ ...page, data: page.data.map(update) })),
+          },
+      );
+    });
+  setRows((conversation) => ({ ...conversation, title: "Renamed", status: "running" }));
+  await waitFor(() => expect(full.result.current?.pages[0]?.data[0]?.title).toBe("Renamed"));
+  expect(renders).toBe(before.renders);
+  expect(result.current.directories).toBe(before.directories);
+  expect(result.current.agents).toBe(before.agents);
+  setRows((conversation) => ({ ...conversation, workspace: "/other" }));
+  await waitFor(() => expect(result.current.directories?.[0]?.workspace).toBe("/other"));
+  expect(result.current.agents).toBe(before.agents);
 });
 
 it("shows saved rows in the session list views only, while the viewer's list fails", async () => {

@@ -32,6 +32,8 @@ vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
 vi.mock("@/hooks/useSidebarData", async (original) => ({
   ...(await original<typeof SidebarData>()),
   useSidebarData: () => ({ mine: { data: { pages: [] } } }),
+  useSidebarDataSelector: (select: (data: unknown) => unknown) =>
+    select({ mine: { data: { pages: [] } } }),
 }));
 const AGENTS = [
   {

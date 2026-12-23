@@ -16,7 +16,7 @@ import {
 import { homeProjectFallbackMode, homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { type HomeProjectRequest, useHomeProject } from "./newSessionHome/useHomeProject";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
-import { useLoadedConversations } from "@/hooks/useSidebarData";
+import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useComposerContext } from "@/hooks/useComposerContext";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
@@ -414,7 +414,7 @@ import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
 import { useRecentHarnesses } from "@/hooks/useRecentHarnesses";
 import { useRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
-import { useDirectorySessions } from "@/hooks/useDirectorySessions";
+import { type DirectorySession, useDirectorySessions } from "@/hooks/useDirectorySessions";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import { useHostFilesystem, type HostFilesystemEntry } from "@/hooks/useHostFilesystem";
 import {
@@ -425,7 +425,6 @@ import {
 } from "@/hooks/useHostWorktrees";
 import { useNativeServerSwitcherForMainSurface } from "@/hooks/useNativeServerSwitcher";
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
-import type { Conversation } from "@/hooks/useConversations";
 import type { NativeModelOption } from "@/lib/types";
 import { codexEffortLevelsForModel } from "@/lib/codexNativeModels";
 import {
@@ -897,12 +896,12 @@ export function composerWorktreeHeaderState({
  *   Backed by the shared runner-health poll in the component.
  * @returns Matching connected sessions; callers use ``.length`` for the count.
  */
-export function sessionsSharingDirectory(
-  sessions: Conversation[],
+export function sessionsSharingDirectory<Session extends DirectorySession>(
+  sessions: Session[],
   hostId: string | null,
   workspace: string,
   isRunnerOnline: (sessionId: string) => boolean,
-): Conversation[] {
+): Session[] {
   if (!hostId) return [];
   const target = normalizeWorkspacePath(workspace);
   if (target === null) return [];
@@ -2790,13 +2789,11 @@ function NewChatLandingContent({
   );
 
   // Offer an import affordance on the empty landing: a brand-new user with no
-  // Omnigent sessions can pull in their existing local CLI history. Same query
-  // key ChatPage already holds, so this reuses the cache. Wait for data before
-  // deciding so the button doesn't flash for returning users.
-  const { data: conversationsData } = useLoadedConversations();
-  const hasNoSessions =
-    conversationsData !== undefined &&
-    conversationsData.pages.every((page) => page.data.length === 0);
+  // Omnigent sessions can pull in their existing local CLI history. Wait for data
+  // so the button doesn't flash; select the flag so row updates skip the composer.
+  const hasNoSessions = useLoadedConversationsSelector(
+    ({ rows }) => rows !== undefined && rows.length === 0,
+  );
   const [importPromptDismissed, setImportPromptDismissed] = useState(() => {
     try {
       return localStorage.getItem(LANDING_IMPORT_DISMISSED_STORAGE_KEY) === "true";

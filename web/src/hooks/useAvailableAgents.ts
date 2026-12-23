@@ -1,6 +1,10 @@
 import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
-import { useOptionalMineSessions, useSidebarData } from "./useSidebarData";
+import {
+  type useSidebarData,
+  useOptionalMineSessions,
+  useSidebarDataSelector,
+} from "./useSidebarData";
 import { authenticatedFetch } from "@/lib/identity";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { agentRootName } from "@/lib/forkHarness";
@@ -287,19 +291,42 @@ function discoverSessionAgents(mineData: NonNullable<MineSessions["data"]>): Ava
   return [...agents.values()];
 }
 
-/** Discover agents from the first 30 owned sessions already loaded by the sidebar. */
+const sameSessionAgents = (a: AvailableAgent[] | undefined, b: AvailableAgent[] | undefined) =>
+  a === b ||
+  (a !== undefined &&
+    b !== undefined &&
+    a.length === b.length &&
+    a.every(
+      (agent, index) =>
+        agent.id === b[index]!.id &&
+        agent.name === b[index]!.name &&
+        agent.sessionId === b[index]!.sessionId &&
+        agent.created_at === b[index]!.created_at,
+    ));
+
+function requireSidebarData<T>(data: T | null): T {
+  if (!data) throw new Error("SidebarDataProvider is required");
+  return data;
+}
+
+/**
+ * Discover agents from the first 30 owned sessions already loaded by the sidebar.
+ * Re-renders only when those agents change, not on every row update.
+ */
 export function useSessionAgents(enabled = true) {
-  const { mine } = useSidebarData();
-  const data = useMemo(
-    () => (enabled && mine.data ? discoverSessionAgents(mine.data) : undefined),
-    [enabled, mine.data],
-  );
+  const data = useSidebarDataSelector((sidebar) => {
+    const mineData = requireSidebarData(sidebar).mine.data;
+    return enabled && mineData ? discoverSessionAgents(mineData) : undefined;
+  }, sameSessionAgents);
+  const error = useSidebarDataSelector((sidebar) => requireSidebarData(sidebar).mine.error);
+  const isError = useSidebarDataSelector((sidebar) => requireSidebarData(sidebar).mine.isError);
+  const refetch = useSidebarDataSelector((sidebar) => requireSidebarData(sidebar).mine.refetch);
   // A disabled reader ignores the shared Mine list, including its failures.
   return {
     data,
-    error: enabled ? mine.error : null,
-    isError: enabled && mine.isError,
-    refetch: mine.refetch,
+    error: enabled ? error : null,
+    isError: enabled && isError,
+    refetch,
   };
 }
 

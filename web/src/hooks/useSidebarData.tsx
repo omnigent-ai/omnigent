@@ -448,13 +448,13 @@ export interface LoadedRowsSnapshot {
   isLoading: boolean;
 }
 
-interface LoadedRowsStore {
-  get: () => LoadedRowsSnapshot;
+interface SnapshotStore<T> {
+  get: () => T;
   subscribe: (listener: () => void) => () => void;
-  publish: (next: LoadedRowsSnapshot) => void;
+  publish: (next: T) => void;
 }
 
-function createLoadedRowsStore(initial: LoadedRowsSnapshot): LoadedRowsStore {
+function createSnapshotStore<T>(initial: T, same: (a: T, b: T) => boolean): SnapshotStore<T> {
   let snapshot = initial;
   const listeners = new Set<() => void>();
   return {
@@ -464,11 +464,42 @@ function createLoadedRowsStore(initial: LoadedRowsSnapshot): LoadedRowsStore {
       return () => listeners.delete(listener);
     },
     publish: (next) => {
-      if (next.rows === snapshot.rows && next.isLoading === snapshot.isLoading) return;
+      if (same(next, snapshot)) return;
       snapshot = next;
       for (const listener of listeners) listener();
     },
   };
+}
+
+type LoadedRowsStore = SnapshotStore<LoadedRowsSnapshot>;
+const createLoadedRowsStore = (initial: LoadedRowsSnapshot): LoadedRowsStore =>
+  createSnapshotStore(initial, (a, b) => a.rows === b.rows && a.isLoading === b.isLoading);
+
+type SidebarData = ReturnType<typeof useSidebarSources>;
+const SidebarDataStoreContext = createContext<SnapshotStore<SidebarData | null>>(
+  createSnapshotStore<SidebarData | null>(null, Object.is),
+);
+
+/**
+ * Select from the sidebar data (``null`` without a provider), re-rendering only
+ * when the selection changes by ``isEqual``, not on every row update.
+ */
+export function useSidebarDataSelector<T>(
+  select: (data: SidebarData | null) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const store = useContext(SidebarDataStoreContext);
+  const last = useRef<{ source: SidebarData | null; select: unknown; value: T } | null>(null);
+  const snapshot = () => {
+    const source = store.get();
+    const cached = last.current;
+    if (cached && cached.source === source && cached.select === select) return cached.value;
+    const next = select(source);
+    const value = cached && isEqual(cached.value, next) ? cached.value : next;
+    last.current = { source, select, value };
+    return value;
+  };
+  return useSyncExternalStore(store.subscribe, snapshot);
 }
 
 const NO_LOADED_ROWS = createLoadedRowsStore({ rows: undefined, isLoading: false });
@@ -488,18 +519,23 @@ export function SidebarDataProvider({
   const isLoading = data.loadedData === undefined && data.all.isLoading;
   const [rowsStore] = useState(() => createLoadedRowsStore({ rows, isLoading }));
   useLayoutEffect(() => rowsStore.publish({ rows, isLoading }), [rowsStore, rows, isLoading]);
+  const [dataStore] = useState(() => createSnapshotStore<SidebarData | null>(data, Object.is));
+  useLayoutEffect(() => dataStore.publish(data), [dataStore, data]);
   return (
     <SidebarConfigContext.Provider value={config}>
       <LoadedRowsStoreContext.Provider value={rowsStore}>
-        <SidebarDataContext.Provider value={data}>
-          <PinCapacityContext.Provider
-            value={
-              (data.pinned.data?.conversations.filter(isPinOrderUnit).length ?? 0) >= config.pinCap
-            }
-          >
-            {children}
-          </PinCapacityContext.Provider>
-        </SidebarDataContext.Provider>
+        <SidebarDataStoreContext.Provider value={dataStore}>
+          <SidebarDataContext.Provider value={data}>
+            <PinCapacityContext.Provider
+              value={
+                (data.pinned.data?.conversations.filter(isPinOrderUnit).length ?? 0) >=
+                config.pinCap
+              }
+            >
+              {children}
+            </PinCapacityContext.Provider>
+          </SidebarDataContext.Provider>
+        </SidebarDataStoreContext.Provider>
       </LoadedRowsStoreContext.Provider>
     </SidebarConfigContext.Provider>
   );

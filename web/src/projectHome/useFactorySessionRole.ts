@@ -6,18 +6,10 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useSyncExternalStore } from "react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { useSidebarDataSelector } from "@/hooks/useSidebarData";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
@@ -162,7 +154,7 @@ function useSidebarRosterSessionUpdates(
   rosters: { projectId: string; roles: ProjectIdentity[] }[],
 ) {
   const client = useQueryClient();
-  const registerSummarySessions = useContext(SidebarDataContext)?.registerSummarySessions;
+  const registerSummarySessions = useSidebarDataSelector((data) => data?.registerSummarySessions);
   const watchKey = useId();
   const rostersRef = useRef(rosters);
   rostersRef.current = rosters;
