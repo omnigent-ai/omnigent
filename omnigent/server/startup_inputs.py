@@ -80,9 +80,6 @@ _WITHDRAWN_INPUT_NOTE = (
 _FAILED_INPUT_NOTE = (
     "The message could not be delivered: the sandbox it was waiting for failed to launch."
 )
-_STOPPED_INPUT_NOTE = (
-    "The message wasn't sent: it was still waiting when the session was stopped. Send it again."
-)
 # How long a submitted native input holds back later messages awaiting its transcript
 # echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
 # Matches the in-memory pending-input TTL and restarts while the runner reports it held.
@@ -944,7 +941,7 @@ class ManagedStartupInputs:
                         publish_status=False,
                     )
             elif conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
-                await self._repair_stopped(conv, keep=saved[0].id)
+                await self._repair_stopped(conv)
             elif conv is not None and STARTUP_LABEL not in conv.labels:
                 # The startup finished as this was saved; keep later messages behind it.
                 await asyncio.to_thread(
@@ -2223,21 +2220,15 @@ class ManagedStartupInputs:
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
 
-    async def _repair_stopped(self, conv: Conversation, *, keep: str | None = None) -> None:
+    async def _repair_stopped(self, conv: Conversation) -> None:
         """Repair an older stopped queue only at recovery or a new input."""
         if conv.labels.get(STARTUP_LABEL) != "cancelled":
             return
         connection = self.hosts.get(conv.host_id) if conv.host_id is not None else None
         if connection is None or connection.registered_with_managed_token:
-            await self._close_stopped(conv.id, keep=keep)
+            await self._close_stopped(conv.id)
 
-    async def _close_stopped(
-        self,
-        session_id: str,
-        *,
-        submitted: list[str] | None = None,
-        keep: str | None = None,
-    ) -> None:
+    async def _close_stopped(self, session_id: str, *, submitted: list[str] | None = None) -> None:
         """Settle a bounded stopped queue, preserving inputs saved after Stop."""
         items, after = await asyncio.to_thread(
             self.conversations.list_pending_inputs_page, session_id, limit=MAX_PENDING_INPUTS
@@ -2246,11 +2237,6 @@ class ManagedStartupInputs:
             raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
         if submitted is not None:
             items = [item for item in items if item.id in submitted]
-        if keep is not None:
-            keep_index = next((index for index, item in enumerate(items) if item.id == keep), None)
-            if keep_index is None:
-                return
-            items = items[:keep_index]
         await self._settle_stopped(session_id, items)
         await to_thread_joined(
             self.conversations.replace_label_if,
@@ -2261,23 +2247,22 @@ class ManagedStartupInputs:
         )
 
     async def _settle_stopped(self, session_id: str, items: list[ConversationItem]) -> None:
-        """Keep authored inputs visible and count unsent automatic updates for catch-up."""
-        unsent: str | None = None
+        """Settle only submitted inputs retained by Stop's locked transaction."""
         unconfirmed: str | None = None
         for item in items:
-            if item.status not in ("in_progress", "incomplete"):
+            # Stop deletes unsent rows; queued rows here may have arrived afterward.
+            if item.status != "incomplete":
                 continue
-            sent = item.status == "incomplete"
             automatic = automatic_kind(item, session_id) in EXPIRABLE_AUTOMATIC_KINDS
             try:
                 changed = await to_thread_joined(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
-                    expected=item.status,
+                    expected="incomplete",
                     status=None if automatic else "failed",
                     created_at=item.created_at,
-                    expired_since=item.created_at if automatic and not sent else None,
+                    expired_since=item.created_at if automatic else None,
                     label_change=LabelChange(STARTUP_LABEL, _only_stopped),
                 )
             except _StartupResumed:
@@ -2286,18 +2271,11 @@ class ManagedStartupInputs:
                 continue
             pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
             if not automatic:
-                if sent:
-                    unconfirmed = unconfirmed or item.id
-                else:
-                    unsent = unsent or item.id
-        for failure_id, note in (
-            (unsent, _STOPPED_INPUT_NOTE),
-            (unconfirmed, _UNCONFIRMED_INPUT_NOTE),
-        ):
-            if failure_id is not None:
-                await self._report_failure(
-                    session_id, f"stopped_{failure_id}", note, publish_status=False
-                )
+                unconfirmed = unconfirmed or item.id
+        if unconfirmed is not None:
+            await self._report_failure(
+                session_id, f"stopped_{unconfirmed}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
+            )
 
     async def _report_failure(
         self,
