@@ -42,6 +42,8 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import (
     _build_alembic_config,
+    _get_current_db_revision,
+    _is_serialization_failure,
     clear_engine_cache,
     get_or_create_engine,
 )
@@ -70,6 +72,8 @@ _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
 _OWNER_TEAM_PREVIOUS = "oe1a2b3c4d5f"
 _OWNER_TEAM_REVISION = "0bd57760efae"
+_POLICIES_PREVIOUS = "b06f7f99c355"
+_POLICIES_REVISION = "c41f7a92d5b6"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -125,6 +129,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["source_session_id"]["nullable"] is True
     assert columns["workflow_id"]["nullable"] is True
     assert columns["mcp_services"]["nullable"] is True
+    assert columns["policies"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
     assert columns["owner_team"]["nullable"] is True
@@ -146,6 +151,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "permission_mode",
         "mcp_services",
         "max_cost_usd",
+        "policies",
         "workspace",
         "base_branch",
         "execution_target",
@@ -922,6 +928,19 @@ class _RollbackDatabase:
         (command.downgrade if below_every_head else command.upgrade)(config, revision)
 
 
+def _retry_rollback_setup(operation: Callable[[], Engine]) -> Engine:
+    try:
+        return operation()
+    except DBAPIError as exc:
+        if not _is_serialization_failure(exc):
+            raise
+        logging.getLogger(__name__).warning(
+            "Retrying rollback setup after a serialization failure", exc_info=True
+        )
+    # lend() discards a failed scratch database, including any internally committed DDL.
+    return operation()
+
+
 def test_rollback_database_close_disposes_admin_when_drop_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -965,6 +984,56 @@ def test_rollback_database_does_not_retry_failed_fresh_build(
         assert database._engine is None
         assert not database._sqlite_path.exists()
     finally:
+        database.close()
+
+
+@pytest.mark.parametrize(
+    ("error_code", "failures", "expected_attempts"),
+    [
+        ("40001", 1, 2),
+        ("40001", 2, 2),
+        ("23505", 1, 1),
+    ],
+)
+def test_rollback_setup_retries_only_one_serialization_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
+    failures: int,
+    expected_attempts: int,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    revision = ScriptDirectory.from_config(_build_alembic_config("sqlite://")).get_bases()[0]
+    attempts = 0
+
+    class DatabaseFailure(Exception):
+        sqlstate = error_code
+
+    def fail_commit(_connection: sa.Connection) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= failures:
+            raise DBAPIError("COMMIT", {}, DatabaseFailure(), False)
+
+    def operation() -> Engine:
+        return database.lend(revision)
+
+    sa.event.listen(Engine, "commit", fail_commit)
+    try:
+        if failures < expected_attempts:
+            engine = _retry_rollback_setup(operation)
+            with engine.connect() as connection:
+                assert MigrationContext.configure(connection).get_current_heads() == (revision,)
+        else:
+            with pytest.raises(DBAPIError) as caught:
+                _retry_rollback_setup(operation)
+            assert caught.value.orig.sqlstate == error_code
+            assert database._engine is None
+            assert not database._sqlite_path.exists()
+        assert attempts == expected_attempts
+    finally:
+        sa.event.remove(Engine, "commit", fail_commit)
         database.close()
 
 
@@ -1074,7 +1143,9 @@ def dispatch_migration_engine(
     The starting revision defaults to the dispatch revision; tests choose another
     one with indirect parametrization.
     """
-    engine = _rollback_database.lend(getattr(request, "param", _DISPATCH_REVISION))
+    engine = _retry_rollback_setup(
+        lambda: _rollback_database.lend(getattr(request, "param", _DISPATCH_REVISION)),
+    )
     try:
         yield engine
     finally:
@@ -1984,3 +2055,135 @@ def test_owner_team_downgrade_leaves_the_table_alone_across_interruption(
     with engine.connect() as conn:
         version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
     assert version == _OWNER_TEAM_PREVIOUS
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_POLICIES_PREVIOUS], indirect=True)
+def test_policies_migration_keeps_existing_tasks_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _POLICIES_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    widest = b"x" * 8_191
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.policies)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, policies=widest, **values))
+        stored = conn.execute(
+            sa.select(tasks.c.policies).where(tasks.c.id == b"b" * 16)
+        ).scalar_one()
+    assert bytes(stored) == widest
+    if engine.dialect.name in {"sqlite", "mysql"}:
+        # PostgreSQL and CockroachDB have no bounded binary type; the application caps them.
+        with pytest.raises(sa.exc.DBAPIError), engine.begin() as conn:
+            conn.execute(tasks.insert().values(id=b"c" * 16, policies=widest + b"x", **values))
+    _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "policies" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+    _migrate_on_one_connection(engine, _POLICIES_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.policies)).scalars().all() == [None, None]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_POLICIES_PREVIOUS], indirect=True)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_policies_migration_retries_a_change_whose_version_stamp_was_lost(
+    dispatch_migration_engine: Engine, direction: str
+) -> None:
+    engine = dispatch_migration_engine
+    upgrading = direction == "upgrade"
+    start, target = (
+        (_POLICIES_PREVIOUS, _POLICIES_REVISION)
+        if upgrading
+        else (_POLICIES_REVISION, _POLICIES_PREVIOUS)
+    )
+    _migrate_on_one_connection(engine, start)
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    # The schema change committed, and its version stamp did not.
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE alembic_version SET version_num = :start"), {"start": start})
+
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+
+    assert _get_current_db_revision(engine) == target
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert ("policies" in columns) is upgrading
+
+
+@pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
+def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
+    tmp_path: Path, event: str
+) -> None:
+    """D1 commits every statement, so a rebuild cut short would lose the table or its
+    indexes. The downgrade and its retry there never touch the table."""
+    # Reuse the local D1 dialect and Alembic registration from the migration tests.
+    import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
+    path = tmp_path / "autocommit.db"
+    command.upgrade(_build_alembic_config(f"sqlite:///{path}"), _POLICIES_REVISION)
+    engine = sa.create_engine(f"cloudflare_d1+local_sqlite:///{path}").execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    try:
+        tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+        with engine.connect() as connection:
+            connection.execute(
+                tasks.insert().values(
+                    id=b"a" * 16,
+                    name="nightly",
+                    prompt=b"p",
+                    rrule="FREQ=DAILY;BYHOUR=9",
+                    agent_id=b"g" * 16,
+                    timezone="UTC",
+                    created_at=1,
+                    policies=b"saved",
+                )
+            )
+        upgraded = _scheduled_tasks_schema_and_rows(engine)
+        statements: list[str] = []
+
+        def record(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            statements.append(" ".join(statement.replace('"', "").split()).upper())
+
+        def interrupt(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            if statement.upper().startswith("UPDATE ALEMBIC_VERSION"):
+                raise RuntimeError("injected version-stamp interruption")
+
+        sa.event.listen(engine, "before_cursor_execute", record)
+        sa.event.listen(engine, event, interrupt)
+        try:
+            with pytest.raises(RuntimeError, match="injected version-stamp interruption"):
+                _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
+        finally:
+            sa.event.remove(engine, event, interrupt)
+        try:
+            assert _scheduled_tasks_schema_and_rows(engine) == upgraded
+            _migrate_on_one_connection(engine, _POLICIES_PREVIOUS, downgrade=True)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
+        assert any(statement.startswith("UPDATE ALEMBIC_VERSION") for statement in statements)
+        assert not [
+            statement
+            for statement in statements
+            if "SCHEDULED_TASKS" in statement
+            and re.match(r"(CREATE|ALTER|DROP|INSERT|UPDATE|DELETE)\b", statement)
+        ]
+        assert not sa.inspect(engine).has_table("_alembic_tmp_scheduled_tasks")
+        assert _scheduled_tasks_schema_and_rows(engine) == upgraded
+        assert _get_current_db_revision(engine) == _POLICIES_PREVIOUS
+        # Upgrading again finds the column and adds no second one.
+        _migrate_on_one_connection(engine, _POLICIES_REVISION)
+        assert _scheduled_tasks_schema_and_rows(engine) == upgraded
+    finally:
+        engine.dispose()

@@ -111,7 +111,29 @@ A JSON object. Every field is optional; defaults in brackets.
   replaces it. A plain name caches the default page (100 records). To cache a watch that asks for
   another limit, give `{"collection": "...", "limit": N}`; the SDK serves a cached read only to a
   watch with the same limit.
+- `tickets`: `{"stages": [{"id", "name", "outcome"}], "items": [...]}`. By default it makes tickets
+  available; `client.tickets.canRead` also needs `tickets.read` in the seed's `capabilities` (and the published
+  revision needs that capability too). Each item has `stageId`, `title` and optionally `id`, `number`, `needsInput`,
+  `assignee` (`{"id", "name"}`), `ownedByViewer` and `updatedAgoSeconds` (age, so the page's
+  "2 h ago" stays stable) and `createdAgoSeconds` (creation order; seed order stands in for it).
+  Counts and pages come from the items, newest created first like the server, at most 50 a page. Also
+  `ticketsAvailable` (defaults to true when `tickets` is present), `ticketProjectsAvailable`,
+  `ticketConsent: "denied"` (reads fail `PERMISSION_DENIED`) and `hidden: true` (the space starts off
+  screen).
 - `sessions`, `pendingInput`: arrays the session calls return. Shapes as in `sdk.md`.
+
+For example, a seed for a ticket-reading page can contain the following. Include any other
+capabilities the page needs too: this list replaces the defaults.
+
+```json
+{
+  "capabilities": ["tickets.read"],
+  "tickets": {
+    "stages": [{"id": "open", "name": "Open"}],
+    "items": [{"stageId": "open", "title": "Sample task"}]
+  }
+}
+```
 
 Use made-up values only: never the person's real records, and never anything copied from a
 published space. The preview is for checking the page, not for data.
@@ -143,6 +165,10 @@ A JSON list, run in order in each rendering. Each step is one key:
     applies the write and then fails the answer with `mayHaveApplied`, which checks retries and
     idempotency keys;
   - `outcomes`: as in the seed's `actions`, for later requests;
+  - `hidden`: `true` or `false` sends the SDK's visibility event, and ticket reads fail `UNAVAILABLE`
+    while it is `true`, as in the app. `ticketConsent`: `"granted"` or `"denied"` for later ticket reads.
+    A ticket read error is `failures` with method `tickets.v1.summary` or `tickets.v1.list`;
+  - `tickets`: a new `tickets` seed (`stages` and `items`) that later ticket reads answer from.
   - `height`: the frame's height in pixels. It stays until a step asks for `"auto"`, which goes back
     to sizing the frame to its content (the default).
 
@@ -203,7 +229,7 @@ allow writes the way the app does for a viewer's own records. Only `writeData` g
 
 The stand-in does not gate actions or navigation on a recent user click, as the web host does: a
 space's action or navigation request succeeds here without a click, so a check of that gate needs
-the real host. Viewer-scoped session and ticket data are not modelled either.
+the real host. Viewer-scoped session data is not modelled either, and tickets are only what the seed lists.
 
 `scripts/fake_host.js` implements the SDK's documented calls against memory. It does not enforce
 the revision's schemas or constraints, or the server's access rules beyond the seed's flags. A

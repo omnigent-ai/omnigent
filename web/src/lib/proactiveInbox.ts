@@ -126,11 +126,12 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
 export async function listSuggestions(
   after: string | null,
   statuses: readonly SuggestionStatus[] = OPEN_SUGGESTION_STATUSES,
+  signal?: AbortSignal,
 ): Promise<SuggestionPage> {
   const params = new URLSearchParams({ limit: String(SUGGESTION_PAGE_SIZE) });
   for (const status of statuses) params.append("status", status);
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/inbox/items?${params}`);
+  const res = await authenticatedFetch(`/v1/inbox/items?${params}`, { signal });
   if (!res.ok) throw await apiErrorFromResponse(res);
   const page = (await res.json()) as {
     data: SuggestionWire[];
@@ -382,7 +383,9 @@ export function suggestionKindLabel(kind: SuggestionKind): string {
 export function suggestionPreview(bodyMd: string, maxChars = 200): string {
   const line = bodyMd
     .split("\n")
-    .map((part) => part.replace(/^\s*(?:[#>*-]+|\d+\.)\s*/, "").trim())
+    // Only strip a leading markdown marker when it's a real prefix (followed by
+    // whitespace or end of line), so content like "-5°C" / "3.5 h" stays intact.
+    .map((part) => part.replace(/^\s*(?:[#>*-]+|\d+\.)(?=\s|$)\s*/, "").trim())
     .find(Boolean);
   if (!line) return "";
   return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;

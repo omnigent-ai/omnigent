@@ -230,6 +230,7 @@ from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
     SandboxGoneError,
+    SandboxLifecycle,
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.profiles import PROFILE_ID_PATTERN
@@ -689,6 +690,22 @@ class ManagedLaunch:
     # Keep the exact sandbox generation for handoff or rollback during shutdown.
     handoff_host: ManagedHostLaunch | None = None
     started_sandbox_id: str | None = None
+    # A move owns startup under this claim even after it releases the runner slot.
+    move_claim: str | None = None
+    # A failed tracker wakes waiters before the launch task writes its outcome.
+    settlement_pending: bool = False
+
+    def owns_startup_failure(self, conv: Conversation) -> bool:
+        """Whether the local error still describes an unbound launch without a stored result."""
+        from omnigent.stores.conversation_store import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
+
+        state = conv.labels.get(STARTUP_LABEL)
+        return (
+            conv.host_id is None
+            and conv.runner_id in (None, self.move_claim)
+            and conv.labels.get(STARTUP_SETTLED_BY_LABEL) == self.move_claim
+            and (state is None or (state == "pending" and self.settlement_pending))
+        )
 
 
 @dataclass(eq=False)
@@ -2221,6 +2238,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                     "bootstrap_command",
                     "proxy_bearer",
                     "workspace_host",
+                    "image_uri",
                 },
                 "sandbox.databricks",
             )
@@ -2248,6 +2266,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             bootstrap_command=_parse_provider_string(raw, "databricks", "bootstrap_command"),
             proxy_bearer=bool(_parse_provider_bool(raw, "databricks", "proxy_bearer")),
             workspace_host=workspace_host,
+            image_uri=_parse_provider_string(raw, "databricks", "image_uri"),
         )
         # Sandboxes stop on idle and resume under the same id; the token must
         # outlive an idle weekend. A wake re-arms a fresh token anyway.
@@ -3107,6 +3126,7 @@ def _databricks_launcher_factory(
     bootstrap_command: str | None,
     proxy_bearer: bool = False,
     workspace_host: str | None = None,
+    image_uri: str | None = None,
 ) -> Callable[[], SandboxHostLauncher]:
     """Build the launcher factory for the YAML ``provider: databricks`` path."""
 
@@ -3119,6 +3139,7 @@ def _databricks_launcher_factory(
             bootstrap_command=bootstrap_command,
             proxy_bearer=proxy_bearer,
             workspace_host=workspace_host,
+            image_uri=image_uri,
         )
 
     return _build
@@ -5276,6 +5297,7 @@ async def resume_managed_host(
     host_store: HostStore,
     config: ManagedSandboxDeployment | None,
     *,
+    session_id: str | None = None,
     repos: Sequence[RepoWorkspace] = (),
     force: bool = False,
     on_stage: SandboxStageObserver | None = None,
@@ -5312,6 +5334,7 @@ async def resume_managed_host(
     :param host_store: Persistent host registrations (cross-replica liveness).
     :param config: The deployment's managed-sandbox config, or ``None`` when
         the ``sandbox:`` section has been removed since launch.
+    :param session_id: Session requesting the wake, when known to the caller.
     :param repos: Recorded repositories to restore when an agent-sandbox wake
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
@@ -5356,6 +5379,9 @@ async def resume_managed_host(
         launcher = _launcher_for_teardown(host, config)
         if launcher is None or not launcher.capabilities.resume_stopped or host.sandbox_id is None:
             return
+        set_session_id = getattr(launcher, "set_session_id", None)
+        if set_session_id is not None and session_id is not None:
+            set_session_id(session_id)
         # Agent-sandbox recreates its Pod and may lose HOME. Other resumable
         # providers retain their filesystem and do not need workspace prep.
         workspace_repos = repos if launcher.provider == "agent_sandbox" else ()
@@ -5620,17 +5646,28 @@ async def _sandbox_has_other_users(
     )
     if host_sessions != [session_id]:
         return True
-    side_chats = await asyncio.to_thread(
-        conversation_store.list_side_chat_ids, session_id, limit=1
-    )
-    children = await asyncio.to_thread(
-        conversation_store.list_child_conversation_ids_page, session_id, limit=1
-    )
-    if side_chats or children:
+    if await asyncio.to_thread(conversation_store.has_runner_dependents, session_id):
         return True
     activity = await asyncio.to_thread(conversation_store.get_session_activity, [session_id])
     row = activity.get(session_id)
     return row is None or row.archived is not True
+
+
+def archive_stop_policy(
+    host: Host, config: ManagedSandboxDeployment
+) -> tuple[SandboxHostLauncher, bool, Callable[..., bool] | None] | None:
+    """Return the launcher, setting and optional hook when archive may stop this sandbox."""
+    launcher = _launcher_for_teardown(host, config)
+    if launcher is None or not launcher.capabilities.resume_stopped:
+        return None
+    configured = config.recorded(host.sandbox_provider).stop_on_archive
+    decide = getattr(launcher, "stop_when_archived", None)
+    if getattr(decide, "__func__", None) is SandboxLifecycle.stop_when_archived:
+        decide = None
+    # Only archive runs provider overrides. A restart must allow for either outcome.
+    if not configured and decide is None:
+        return None
+    return launcher, configured, decide
 
 
 async def stop_archived_session_sandbox(
@@ -5683,12 +5720,13 @@ async def stop_archived_session_sandbox(
         host = await asyncio.to_thread(host_store.get_host, conv.host_id)
         if host is None or host.sandbox_id is None:
             return False
-        launcher = _launcher_for_teardown(host, config)
-        if launcher is None or not launcher.capabilities.resume_stopped:
+        policy = archive_stop_policy(host, config)
+        if policy is None:
             return False
-        configured = config.recorded(host.sandbox_provider).stop_on_archive
-        # getattr: embedding deployments may inject duck-typed launchers.
-        decide = getattr(launcher, "stop_when_archived", None)
+        launcher, configured, decide = policy
+        set_session_id = getattr(launcher, "set_session_id", None)
+        if set_session_id is not None:
+            set_session_id(conv.id)
         wanted = (
             configured
             if decide is None
