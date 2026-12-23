@@ -170,7 +170,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
-from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
@@ -2713,6 +2713,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
     space_store: SpaceStore | None = None,
@@ -2984,6 +2985,21 @@ def create_app(
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
+    :param host_liveness_ttl_s: Freshness window (seconds) within which a stored
+        ``online`` host counts as live, for three readers only: the host list
+        and detail status, the offline-versus-wrong-replica answer for a host
+        that isn't on this replica, and the session-import offline message. A
+        float freezes it at boot; a zero-arg ``Callable`` is evaluated on each
+        use. ``None`` (default) keeps the module default
+        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`), as does a
+        callable that raises or returns a value that isn't positive after
+        ``int()``: each reader logs a warning and uses the default. Every other
+        host liveness check, managed-host recovery included, keeps the fixed
+        ``HOST_LIVENESS_TTL_S``. The host tunnel writes a connected host's
+        heartbeat with every ping, and pings at most half this window and at most
+        that fixed window less one default interval apart
+        (:func:`~omnigent.server.routes.host_tunnel.host_ping_interval_s`), so
+        those checks stay correct at any ping cadence and any value here.
     :param base_path: Public URL prefix the server is served under by a
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
@@ -4553,6 +4569,21 @@ def create_app(
     app.state.managed_launches = ManagedLaunchTracker()
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
+    # Optional deployment-configured host liveness window. A zero-arg callable is
+    # evaluated on each use, so a change applies without a restart; a scalar
+    # freezes it at boot. Left unset when None so readers fall back to the module
+    # default.
+    if host_liveness_ttl_s is not None:
+        app.state.host_liveness_ttl_s = (
+            host_liveness_ttl_s
+            if callable(host_liveness_ttl_s)
+            else (lambda _v=float(host_liveness_ttl_s): _v)
+        )
+    # The "host not on this replica" classifier has no request to read app.state
+    # from, so register the same window there; reset when unset so an app built
+    # without it doesn't inherit a previous app's TTL.
+    configure_host_liveness_ttl(getattr(app.state, "host_liveness_ttl_s", None))
+
     from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
 
     app.add_middleware(
@@ -6699,6 +6730,13 @@ def create_app(
 
         if app.state.factory is None or not app.state.factory.may_be_enabled():
             return
+        if (
+            event.get("type") == "response.completed"
+            and event.get("framework_context_injected") is True
+        ):
+            for attempt_id in event.get("framework_context_ids") or ():
+                if isinstance(attempt_id, str):
+                    app.state.factory.backlog.confirmed(session_id, attempt_id)
         owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
         if enabled(app, owner):
             from omnigent.server.routes._sessions.helpers import _resolve_harness

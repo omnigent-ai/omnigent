@@ -1,4 +1,4 @@
-// Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
+// Ticket board journeys guard permissions, mandate notices, setup, live updates and panel navigation.
 import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import {
@@ -220,6 +220,7 @@ function serve({
   owned,
   optedIn = true,
   level,
+  mandate = "Ship the board.",
   extraSettings,
   betaAvailable,
   override,
@@ -227,6 +228,7 @@ function serve({
   owned: boolean;
   optedIn?: boolean;
   level: number;
+  mandate?: string;
   extraSettings?: () => Record<string, unknown>;
   betaAvailable?: boolean;
   override?: (
@@ -242,7 +244,7 @@ function serve({
     project_id: PROJECT_ID,
     enabled: true,
     beta_available: betaAvailable,
-    mandate: "",
+    mandate,
     stages: {
       stages: [
         { id: "open", name: "Open", is_complete: false },
@@ -2019,9 +2021,7 @@ describe("Factory project spend", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Total spend: $2.35 · 7 days" }));
     const details = await screen.findByRole("dialog", { name: "Project spend" });
     expect(within(details).getByRole("table")).toHaveTextContent("Day (UTC)");
-    expect(within(details).getByRole("heading")).toHaveTextContent(
-      "Project spend · last 7 days · Beta",
-    );
+    expect(within(details).getByRole("heading")).toHaveTextContent("Project spend · last 7 days");
     expect(within(details).getAllByRole("row")).toHaveLength(8);
     expect(within(details).getByRole("row", { name: "2024-10-04 $0.00" })).toBeInTheDocument();
     expect(within(details).getByRole("row", { name: "2024-10-10 $2.35" })).toBeInTheDocument();
@@ -3228,6 +3228,94 @@ describe("Factory ticket board levels", () => {
       expect(readComments).not.toHaveClass("text-brand-accent");
     },
   );
+
+  it.each([
+    ["image/png", "chart.png"],
+    ["image/png", "inline.png"],
+    ["text/plain", "notes.txt"],
+    ["video/mp4", "clip.mp4"],
+  ])("opens activity %s in the project viewer", async (contentType, filename) => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fileId = "2".repeat(32);
+    const filePath = `/v1/projects/${PROJECT_ID}/files/${fileId}`;
+    const payload = {
+      type: "file",
+      kind: "artifact",
+      file_id: fileId,
+      filename,
+      content_type: contentType,
+    };
+    const preview = `![${filename}](${filePath}/content)`;
+    const output =
+      contentType === "video/mp4" || filename === "inline.png"
+        ? {
+            ...events[1],
+            payload: {
+              text:
+                filename === "inline.png"
+                  ? `${preview} [![linked](${filePath}/content)](https://example.test/report)`
+                  : preview,
+              audience: "human",
+            },
+          }
+        : { ...events[1], kind: "output", payload };
+    const missing = {
+      ...events[1],
+      kind: "output",
+      id: "event-2",
+      position: 2,
+      payload: {
+        ...payload,
+        file_id: "3".repeat(32),
+        filename: "gone.png",
+        content_type: "image/png",
+      },
+    };
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_, path) => {
+        if (path.endsWith(`/tickets/${TICKET_ID}/events`))
+          return [200, { object: "list", data: [events[0], output, missing], next_cursor: null }];
+        if (path.endsWith(`/files/${"3".repeat(32)}`)) return [404, {}];
+        if (path === filePath)
+          return [
+            200,
+            {
+              id: fileId,
+              type: "artifact",
+              filename,
+              url: filePath + "/content",
+              content_type: contentType,
+              bytes: 4,
+            },
+          ];
+        if (path === filePath + "/content")
+          return [200, new Response("data", { headers: { "Content-Type": contentType } })];
+        if (path === filePath + "/comments")
+          return [200, { object: "list", data: [], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const activity = within(await within(panel).findByRole("region", { name: "Ticket activity" }));
+    expect(
+      (await activity.findByText("Attachment unavailable: gone.png")).closest("button"),
+    ).toBeNull();
+    if (filename === "inline.png") {
+      const linked = await activity.findByRole("img", { name: "linked" });
+      expect(linked.closest("a")).toHaveAttribute("href", "https://example.test/report");
+      expect(linked.closest("button")).toBeNull();
+    }
+    fireEvent.click(
+      await activity.findByRole("button", {
+        name: contentType === "text/plain" ? filename : `Open ${filename}`,
+      }),
+    );
+    expect(await screen.findByRole("dialog", { name: filename })).toBeVisible();
+  });
 
   it("shows a pull request an agent links while the ticket is open", async () => {
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
@@ -4785,6 +4873,7 @@ describe("Set up my project", () => {
     const roster = serveRoster();
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_MANAGE,
       betaAvailable: false,
@@ -4823,20 +4912,63 @@ describe("Set up my project", () => {
   });
 
   it.each([
-    ["the owner", true, LEVEL_EDIT, true, "", [], true],
-    ["a Manager", false, LEVEL_MANAGE, true, "", [], true],
-    ["an Editor", false, LEVEL_EDIT, true, "", [], false],
-    ["a project with a mandate", true, LEVEL_EDIT, true, "Ship the board.", [], false],
-    ["a team with a role", true, LEVEL_EDIT, true, "", [{ id: "builder", name: "Builder" }], false],
-    ["a project without the beta", true, LEVEL_EDIT, false, "", [], false],
-    ["a project with a mandate proposal waiting", true, LEVEL_EDIT, true, "", [], false],
+    ["the owner", true, LEVEL_EDIT, true, "", [], true, null],
+    ["a Manager", false, LEVEL_MANAGE, true, "", [], true, null],
+    ["an Editor", false, LEVEL_EDIT, true, "", [], false, null],
+    ["a project with a mandate", true, LEVEL_EDIT, true, "Ship the board.", [], false, null],
+    [
+      "a Manager with a team",
+      false,
+      LEVEL_MANAGE,
+      true,
+      "",
+      [{ id: "builder", name: "Builder" }],
+      false,
+      "missing",
+    ],
+    ["a project without the beta", true, LEVEL_EDIT, false, "", [], false, "missing"],
+    ["a project without a mandate field", true, LEVEL_EDIT, false, undefined, [], false, null],
+    ["a project with a null mandate", true, LEVEL_EDIT, false, null, [], false, null],
+    ["a Manager without the beta", false, LEVEL_MANAGE, false, " \n ", [], false, "missing"],
+    [
+      "a project with a mandate proposal waiting",
+      true,
+      LEVEL_EDIT,
+      true,
+      "",
+      [],
+      false,
+      "proposal",
+    ],
+    ["a Manager with a proposal", false, LEVEL_MANAGE, true, "", [], false, "proposal"],
+    ["a Manager with two proposals", false, LEVEL_MANAGE, true, "", [], false, "proposal"],
+    [
+      "a Manager with a mandate and proposal",
+      false,
+      LEVEL_MANAGE,
+      true,
+      "Ship the board.",
+      [],
+      false,
+      "proposal",
+    ],
+    ["a reader with a proposal", false, LEVEL_READ, true, "", [], false, null],
+    ["a reader without the beta", false, LEVEL_READ, false, "", [], false, null],
   ] as const)(
-    "shows it to %s only while the project needs setup",
-    async (_case, owned, level, betaAvailable, mandate, roles, shown) => {
+    "shows setup or a mandate notice to %s according to access and project state",
+    async (_case, owned, level, betaAvailable, mandate, roles, shown, notice) => {
       const roster = serveRoster(...roles);
-      const proposals = _case.includes("proposal")
-        ? [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }]
-        : [];
+      const proposal = {
+        id: "p1",
+        text: "Ship daily.",
+        source_session_id: "lead-1",
+        updated_at: 1,
+      };
+      const proposals = _case.includes("two proposals")
+        ? [proposal, { id: "p2", text: "Ship weekly.", source_session_id: "lead-2", updated_at: 2 }]
+        : _case.includes("proposal")
+          ? [proposal]
+          : [];
       serve({
         owned,
         level,
@@ -4855,6 +4987,31 @@ describe("Set up my project", () => {
       await waitFor(() =>
         expect(screen.queryByRole("button", { name: "Set up my project" }) !== null).toBe(shown),
       );
+      if (notice === null) {
+        expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+        return;
+      }
+      const banner = await screen.findByRole("note", { name: "Project mandate" });
+      expect(banner).toHaveTextContent(
+        notice === "proposal"
+          ? proposals.length === 2
+            ? "2 mandate proposals are waiting."
+            : "A mandate proposal is waiting."
+          : "No mandate yet. The team has no instructions.",
+      );
+      expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+      fireEvent.click(
+        within(banner).getByRole("button", {
+          name: notice === "proposal" ? "Review" : "Write a mandate",
+        }),
+      );
+      const dialog = await screen.findByRole("dialog", { name: "Mandate" });
+      expect(await within(dialog).findByRole("textbox", { name: "Mandate" })).toBeEnabled();
+      if (notice === "proposal") {
+        const [listed] = await within(dialog).findAllByRole("group", { name: "Proposed mandate" });
+        expect(listed).toHaveTextContent(/Ship (daily|weekly)\./);
+        expect(within(listed).getByRole("button", { name: "Accept" })).toBeEnabled();
+      }
     },
   );
 
@@ -4875,6 +5032,7 @@ describe("Set up my project", () => {
     const roster = serveRoster();
     const leadChat = serveLeadChat([...skills], harness);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -4915,6 +5073,7 @@ describe("Set up my project", () => {
   it("keeps the prompt and sends nothing when the Lead can't start", async () => {
     const error = vi.spyOn(toast, "error");
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -4954,6 +5113,7 @@ describe("Set up my project", () => {
       const leadChat = serveLeadChat(["setup-project"]);
       let failing = true;
       serve({
+        mandate: "",
         owned: true,
         level: LEVEL_EDIT,
         betaAvailable: true,
@@ -4997,6 +5157,7 @@ describe("Set up my project", () => {
     const roster = serveRoster();
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -5045,6 +5206,7 @@ describe("Set up my project", () => {
       // The Lead's session reads as started only once the test answers.
       const sessionReads: ((reply: Reply) => void)[] = [];
       serve({
+        mandate: "",
         owned: true,
         level: LEVEL_EDIT,
         betaAvailable: true,
@@ -5100,6 +5262,7 @@ describe("Set up my project", () => {
       const leadChat = serveLeadChat(["setup-project"]);
       const sessionReads: ((reply: Reply) => void)[] = [];
       serve({
+        mandate: "",
         owned: true,
         level: LEVEL_EDIT,
         betaAvailable: true,
@@ -5140,7 +5303,13 @@ describe("Set up my project", () => {
   );
 
   it("shows no starting status to a viewer who can't run setup, even with a brief queued", async () => {
-    serve({ owned: false, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    serve({
+      mandate: "",
+      owned: false,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
     // No sender runs for this viewer, so nothing would ever clear it.
     queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
     renderHome(true, "/projects/Payments?session=lead-1");
@@ -5154,6 +5323,7 @@ describe("Set up my project", () => {
     const roster = serveRoster();
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -5184,6 +5354,7 @@ describe("Set up my project", () => {
     let finishStart: (() => void) | undefined;
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -5224,6 +5395,7 @@ describe("Set up my project", () => {
     let starts = 0;
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -5262,6 +5434,7 @@ describe("Set up my project", () => {
     const roster = serveRoster();
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -5289,6 +5462,9 @@ describe("Set up my project", () => {
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    expect(await screen.findByRole("note", { name: "Project mandate" })).toHaveTextContent(
+      "No mandate yet. The team has no instructions.",
+    );
   });
 
   it.each([
@@ -5297,10 +5473,10 @@ describe("Set up my project", () => {
   ] as const)("passes the Lead's chat no notice for %s", async (_case, mandate, proposals) => {
     const roster = serveRoster();
     serve({
+      mandate,
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
-      extraSettings: () => ({ mandate }),
       override: (method, path) =>
         method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
           ? [
@@ -5340,7 +5516,13 @@ describe("Set up my project", () => {
       },
     ],
   ] as const)("keeps the Lead's chat clear while its transcript is %s", async (_case, state) => {
-    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
     conversationRegistry.acquire("lead-1").setState(state as never);
     renderHome(true, "/projects/Payments?session=lead-1");
 
@@ -5352,7 +5534,13 @@ describe("Set up my project", () => {
   });
 
   it("shows above the board again once the viewer closes the Lead's chat unsent", async () => {
-    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
     conversationRegistry.acquire("lead-1");
     renderHome(true, "/projects/Payments?session=lead-1");
 
@@ -5363,34 +5551,80 @@ describe("Set up my project", () => {
     expect(screen.getByRole("region", { name: "Set up this project" })).toBeVisible();
   });
 
-  it("holds the prompt back until the proposals are read", async () => {
-    let answerProposals: ((items: unknown[]) => void) | undefined;
+  it.each([
+    { pending: "proposals", label: "the proposals have" },
+    { pending: "roster", label: "the roster has" },
+  ])("holds notices back until $label loaded", async ({ pending }) => {
+    let finishRead: (() => void) | undefined;
     const roster = serveRoster();
+    const proposalsPath = `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`;
+    const rosterPath = `/v1/projects/${PROJECT_ID}/identities`;
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
-      override: (method, path) =>
-        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
-          ? new Promise<Reply>((resolve) => {
-              answerProposals = (items) => resolve([200, { items, next_cursor: null }]);
-            })
-          : roster(method, path),
+      override: (method, path) => {
+        const response: Reply | undefined =
+          path === proposalsPath ? [200, { items: [], next_cursor: null }] : roster(method, path);
+        if (method === "GET" && path === (pending === "proposals" ? proposalsPath : rosterPath)) {
+          return new Promise<Reply>((resolve) => {
+            finishRead = () => resolve(response!);
+          });
+        }
+        return response;
+      },
     });
     renderHome(true);
 
-    await screen.findByRole("button", { name: "Lead chat" });
-    await waitFor(() => expect(answerProposals).toBeTypeOf("function"));
-    // A proposal may already be waiting, so there's nothing to click yet.
+    await screen.findByRole("region", { name: "Open" });
+    await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+    // Setup may still be available, so the missing-mandate notice must wait too.
     expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
-    await act(async () => answerProposals!([]));
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+    await act(async () => finishRead!());
     expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+  });
+
+  it("holds notices back after a failed roster read, then shows setup once it loads", async () => {
+    let rosterDown = true;
+    const roster = serveRoster();
+    const proposalsPath = `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`;
+    const rosterPath = `/v1/projects/${PROJECT_ID}/identities`;
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (path === proposalsPath) return [200, { items: [], next_cursor: null }];
+        if (method === "GET" && path === rosterPath && rosterDown)
+          return [503, { detail: "Unavailable" }];
+        return roster(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    await screen.findByRole("region", { name: "Open" });
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.identities(PROJECT_ID))?.status).toBe("error"),
+    );
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
+    rosterDown = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+    });
+    expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
   });
 
   it("says why the Lead didn't start even after the viewer opened another view", async () => {
     const error = vi.spyOn(toast, "error");
     let failStart: (() => void) | undefined;
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -5438,6 +5672,7 @@ describe("Set up my project", () => {
     // The started Lead's session reads only once the test answers.
     const sessionReads: ((reply: Reply) => void)[] = [];
     serve({
+      mandate: "",
       owned: true,
       level: LEVEL_EDIT,
       betaAvailable: true,
@@ -10384,7 +10619,10 @@ function serveStages({
     override: (method, path, body, url) => {
       const stage = url.searchParams.get("stage_id");
       if (path === `${project}/factory`) {
-        return [200, { stages: { stages }, permission_level: LEVEL_MANAGE }];
+        return [
+          200,
+          { mandate: "Ship the board.", stages: { stages }, permission_level: LEVEL_MANAGE },
+        ];
       }
       if (path === `${project}/tickets/summary`) {
         const summary = stages.map(({ id }) => ({ id, count: counts[id] ?? 0, more: false }));

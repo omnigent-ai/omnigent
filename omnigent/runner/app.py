@@ -81,6 +81,7 @@ from omnigent.harness_plugins import (
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
+from omnigent.inner.native_attachments import framework_context_ids
 from omnigent.llms.errors import detect_request_size_overflow
 from omnigent.native.failure_telemetry import failure_log_attributes, normalize_failure_context
 from omnigent.native.input_diagnostics import input_attributes
@@ -8087,6 +8088,10 @@ def create_runner_app(
                 await manager.release(conv_id)
         if agent_version is not None:
             _version_cache[conv_id] = agent_version
+
+        if dispatch is None and framework_context_ids(body.get("content")):
+            # Receipt-bearing native forwards need the background path's recovery.
+            await _ensure_native_terminal_for_turn(conv_id, harness_name)
 
         if harness_name == "opencode-native":
             # Turn-path cold-boot: ensure the terminal exists before the turn.
