@@ -1484,14 +1484,23 @@ describe("a role's session settings", () => {
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
       target: { value: "  PM " },
     });
-    if (effort) await pickOption(dialog, "Cost control", "On");
+    // The new role's harness isn't known to a Manager, so Model and Effort are typed.
+    for (const [name, value] of [
+      ["Model", effort && " sonnet "],
+      ["Effort", effort],
+    ]) {
+      const field = within(dialog).getByRole("textbox", { name });
+      expect(field).toBeEnabled();
+      fireEvent.change(field, { target: { value } });
+      fireEvent.blur(field);
+    }
     fireEvent.click(within(dialog).getByRole("button", { name: "Add member" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(writes(recorded)[0].path).toBe(`${PROJECT}/identities`);
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       name: "PM",
       instructions: "",
-      ...(effort && { session_overrides: { cost_control: "on" } }),
+      ...(effort && { session_overrides: { model: "sonnet", effort } }),
     });
     expect(await within(dialog).findByRole("button", { name: "Save" })).toBeDisabled();
     expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("PM");
@@ -1542,7 +1551,9 @@ describe("the Factory Team", () => {
     expect(within(dialog).getByRole("combobox", { name: "Cost control" })).toBeDisabled();
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     expect(dialog).not.toHaveTextContent("/work/design");
-    expect(within(dialog).queryByRole("combobox", { name: "Agent" })).toBeNull();
+    expect(
+      within(within(dialog).getByTestId("factory-identity-agent")).getByRole("button"),
+    ).toBeDisabled();
     expect(writes(recorded)).toEqual([]);
   });
 
@@ -1841,7 +1852,9 @@ describe("the Factory Team", () => {
         "readonly",
       );
       expect(within(dialog).getByRole("button", { name: /^Save$/ })).toBeInTheDocument();
-      expect(within(dialog).queryByRole("combobox", { name: "Agent" })).toBeNull();
+      expect(
+        within(within(dialog).getByTestId("factory-identity-agent")).getByRole("button"),
+      ).toBeDisabled();
       expect(within(dialog).queryByRole("button", { name: "Remove harness" })).toBeNull();
     }
     pick(dialog, "Designer");
@@ -2216,7 +2229,7 @@ describe("the Factory Team", () => {
       expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
       expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
     }
-    expect(within(dialog).getByRole("combobox", { name: "Model" })).toBeDisabled();
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
     if (kind === "create")
       expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
     await act(async () => finishWrite());
@@ -2227,7 +2240,7 @@ describe("the Factory Team", () => {
       expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
       expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
     }
-    expect(within(dialog).getByRole("combobox", { name: "Model" })).toBeDisabled();
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
     if (kind === "create")
       expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
     await act(async () => finishRefresh());
@@ -2302,7 +2315,7 @@ describe("the Factory Team", () => {
       expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
         "readonly",
       );
-      expect(within(dialog).getByRole("combobox", { name: "Model" })).toBeDisabled();
+      expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
       expect(within(dialog).getByRole("button", { name: "Delete" })).toBeDisabled();
       await act(async () => finishWrite());
       await waitFor(() => expect(refreshing).toBe(true));
@@ -4561,10 +4574,12 @@ describe("the Team's layout", () => {
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
-    await pickOption(dialog, "Model", "Project default");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "" },
+    });
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     fireEvent.click(within(dialog).getByRole("button", { name: /^Agent & model/ }));
-    expect(within(dialog).queryByRole("combobox", { name: "Model" })).toBeNull();
+    expect(within(dialog).queryByRole("textbox", { name: "Model" })).toBeNull();
     expect(dialog).toHaveTextContent(
       "Choose a supported permission mode under Agent & model to save these settings.",
     );

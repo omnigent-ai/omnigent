@@ -1,3 +1,4 @@
+// The shared project fields: default labels for Project settings, and inherit rows and locks for a Factory role.
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";

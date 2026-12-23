@@ -4,6 +4,7 @@
 
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -654,14 +655,16 @@ function RoleAgentFields({
     pending = withOverride(pending, key, value === INHERIT ? undefined : value);
     onChange(pending);
   };
+  // With no known harness there is no catalog to pick from, so Model and Effort stay free text.
+  const freeText = !choiceAgent;
   const roleChoices = {
     ...choices,
-    harnessTakesModel: choices.harnessTakesModel || text("model") !== INHERIT || !harness,
+    harnessTakesModel: !freeText && (choices.harnessTakesModel || text("model") !== INHERIT),
     shownEffort: (effort: string | null, model: string | null) => {
       const shown = choices.shownEffort(effort, model);
       return {
         ...shown,
-        options: shown.options ?? (effort || !harness ? [] : null),
+        options: freeText ? null : (shown.options ?? (effort ? [] : null)),
         value: effort,
         dropped: false,
         missing:
@@ -670,24 +673,67 @@ function RoleAgentFields({
     },
   };
   return (
-    <ProjectAgentFields
-      {...fields}
-      model={text("model")}
-      setModel={(value) => set("model", value)}
-      effort={text("effort")}
-      setEffort={(value) => set("effort", value)}
-      permissionMode={fields.permissionMode ?? text("permission_mode")}
-      setPermissionMode={(value) => set("permission_mode", value)}
-      choices={roleChoices}
-      permissionHarness={harness}
-      supportsProjectModes
-      roleModes={undefined}
-      host={host}
-      sandboxSelected={false}
-      disabled={!canEdit}
-      prefetchAgentDetails={false}
-      testIdPrefix="factory-identity"
-      modelCatalogEmptyHint="No model catalog available."
-    />
+    <>
+      <ProjectAgentFields
+        {...fields}
+        model={text("model")}
+        setModel={(value) => set("model", value)}
+        effort={text("effort")}
+        setEffort={(value) => set("effort", value)}
+        permissionMode={fields.permissionMode ?? text("permission_mode")}
+        setPermissionMode={(value) => set("permission_mode", value)}
+        choices={roleChoices}
+        permissionHarness={harness}
+        supportsProjectModes
+        roleModes={undefined}
+        host={host}
+        sandboxSelected={false}
+        disabled={!canEdit}
+        prefetchAgentDetails={false}
+        testIdPrefix="factory-identity"
+        modelCatalogEmptyHint="No model catalog available."
+      />
+      {freeText &&
+        (["model", "effort"] as const).map((key) => (
+          <FreeTextSetting
+            key={key}
+            label={key === "model" ? "Model" : "Effort"}
+            value={typeof overrides[key] === "string" ? overrides[key] : ""}
+            readOnly={!canEdit}
+            onChange={(value) => set(key, value)}
+          />
+        ))}
+    </>
+  );
+}
+
+/** A Model or Effort row for a role whose harness, and so its catalog, isn't known here. */
+function FreeTextSetting({
+  label,
+  value,
+  readOnly,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  readOnly: boolean;
+  onChange: (value: string) => void;
+}) {
+  const fieldId = `factory-identity-${label.toLowerCase()}-text`;
+  return (
+    <ProjectSettingsField label={label} htmlFor={fieldId}>
+      <Input
+        id={fieldId}
+        aria-label={label}
+        value={value}
+        maxLength={200}
+        readOnly={readOnly}
+        placeholder="Project default"
+        onChange={(event) => onChange(event.target.value)}
+        onBlur={() => {
+          if (!readOnly && value !== value.trim()) onChange(value.trim());
+        }}
+      />
+    </ProjectSettingsField>
   );
 }
