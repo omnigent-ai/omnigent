@@ -873,9 +873,16 @@ def test_stable_id_dedup_scoped_per_conversation() -> None:
 
 
 @pytest.mark.parametrize("shell", [False, True])
-def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: bool) -> None:
+@pytest.mark.parametrize("resend", [False, True])
+def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(
+    shell: bool, resend: bool
+) -> None:
     """The queue is bounded: recording past the cap drops the oldest entry."""
     cap = pending_inputs._MAX_ENTRIES_PER_CONVERSATION
+    if resend:
+        original = pending_inputs.record("conv_a", [_text_block("original")], stable_id="c" * 32)
+        pending_inputs.mark_interrupted("conv_a", [original])
+        pending_inputs.record("conv_a", [_text_block("original")], stable_id="c" * 32)
     ids = []
     for i in range(cap + 2):
         pid = pending_inputs.record("conv_a", [_text_block(f"{'!' if shell else ''}m{i}")])
@@ -887,6 +894,9 @@ def test_record_evicts_the_oldest_entry_beyond_the_per_conversation_cap(shell: b
 
     assert len(snapshot) == cap
     assert [entry["pending_id"] for entry in snapshot] == ids[2:]
+    if resend:
+        assert pending_inputs.resolve("conv_a", original) is None
+        assert pending_inputs.resolve_matching_text("conv_a", "original").matched is None
 
 
 def test_held_entries_keep_their_slot_while_the_queue_refills() -> None:
@@ -1156,27 +1166,38 @@ def test_resolve_matching_text_prefers_a_live_resend_over_an_interrupted_twin() 
 
 
 @pytest.mark.parametrize("with_attachment", [False, True])
+@pytest.mark.parametrize("echo_first", ["original", "intervening"])
 def test_delayed_interrupted_echo_does_not_skip_a_live_message_before_a_resend(
     with_attachment: bool,
+    echo_first: str,
 ) -> None:
     content = [_text_block("continue")]
     mirror = "continue"
     if with_attachment:
         content.insert(0, {"type": "input_image", "url": "img://1"})
         mirror = "[Attached: /tmp/x.png]\n\ncontinue"
-    cancelled = pending_inputs.record("conv_a", content)
+    stable_id = "c" * 32
+    cancelled = pending_inputs.record("conv_a", content, stable_id=stable_id)
     pending_inputs.mark_interrupted("conv_a", [cancelled])
     other = pending_inputs.record("conv_a", [_text_block("something else")])
-    resend = pending_inputs.record("conv_a", content)
+    resend = pending_inputs.record("conv_a", content, stable_id=stable_id)
 
-    delayed = pending_inputs.resolve_matching_text("conv_a", mirror)
-
-    assert delayed.matched is not None and delayed.matched.pending_id == cancelled
-    assert delayed.skipped == [] and delayed.uncertain == []
-    assert pending_inputs.pending_ids("conv_a") == [other, resend]
+    if echo_first == "original":
+        delayed = pending_inputs.resolve_matching_text("conv_a", mirror, hold=True)
+        assert delayed.matched is not None and delayed.matched.pending_id == cancelled
+        assert delayed.skipped == [] and delayed.uncertain == []
+        assert pending_inputs.record("conv_a", content, stable_id=stable_id) == resend
+        pending_inputs.release("conv_a", delayed.matched)
+    else:
+        assert pending_inputs.pending_ids("conv_a") == [cancelled, other, resend]
+        assert pending_inputs.snapshot_for("conv_a")[0]["pending_id"] == other
     intervening = pending_inputs.resolve_matching_text("conv_a", "something else")
     assert intervening.matched is not None and intervening.matched.pending_id == other
     assert intervening.skipped == []
+    assert [entry.pending_id for entry in intervening.uncertain] == (
+        [cancelled] if echo_first == "intervening" else []
+    )
+    assert pending_inputs.pending_ids("conv_a") == [resend]
     latest = pending_inputs.resolve_matching_text("conv_a", mirror)
     assert latest.matched is not None and latest.matched.pending_id == resend
     assert latest.skipped == []
@@ -1308,20 +1329,46 @@ def test_interrupted_flag_survives_a_held_drain_that_is_restored() -> None:
     assert [entry.pending_id for entry in again.uncertain] == [cancelled]
 
 
-def test_interrupted_entry_still_answers_a_stable_id_retry() -> None:
-    """A client retry of a cancelled send is answered with its queued entry.
-
-    A second forward would run the prompt the person cancelled.
-    """
+@pytest.mark.parametrize("hold", [False, True])
+def test_interrupted_entry_still_answers_a_stable_id_retry(hold: bool) -> None:
+    """A resend keeps the original receipt and any persistence ownership separate."""
     stable_id = "cd" * 16
     cancelled = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
     pending_inputs.mark_interrupted("conv_a", [cancelled])
 
     assert pending_inputs.pending_id_for_stable_id("conv_a", stable_id) == cancelled
-    assert pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id) == (
-        cancelled
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+    attempt = pending_inputs.delivery_attributes_for("conv_a", cancelled)["delivery_attempt_id"]
+    if hold:
+        drained = pending_inputs.resolve_matching_text("conv_a", "cancelled", hold=True).matched
+        assert drained is not None
+    resend = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
+    assert resend != cancelled
+    if hold:
+        assert (
+            pending_inputs.delivery_attributes_for("conv_a", cancelled)["delivery_attempt_id"]
+            == attempt
+        )
+        assert pending_inputs.pending_ids("conv_a") == [later, resend]
+        pending_inputs.restore("conv_a", drained)
+    assert pending_inputs.pending_ids("conv_a") == [cancelled, later, resend]
+    assert pending_inputs.pending_ids_for_stable_id("conv_a", stable_id) == [cancelled, resend]
+    assert pending_inputs.pending_ids_for_stable_id("conv_b", stable_id) == []
+    assert pending_inputs.pending_ids_for_stable_id(
+        "conv_a", stable_id, include_interrupted=False
+    ) == [resend]
+    assert (
+        pending_inputs.pending_id_for_stable_id("conv_a", stable_id, include_interrupted=False)
+        == resend
     )
-    assert pending_inputs.pending_ids("conv_a") == [cancelled]
+    assert (
+        pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id) == resend
+    )
+    match = pending_inputs.resolve_matching_text("conv_a", "later")
+    assert match.matched is not None and match.matched.pending_id == later
+    assert match.skipped == []
+    assert [entry.pending_id for entry in match.uncertain] == [cancelled]
+    assert pending_inputs.pending_ids("conv_a") == [resend]
 
 
 def test_resolve_oldest_skips_interrupted_entries() -> None:
@@ -1380,16 +1427,21 @@ def test_draining_until_none_settles_live_entries_and_leaves_interrupted_ones() 
 
 
 def test_interrupted_entries_expire_with_the_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A cancelled message nobody ever follows does not linger past the TTL."""
+    """A resend does not extend the interrupted original's retention lease."""
     clock = {"t": 1000.0}
     monkeypatch.setattr(pending_inputs, "_now", lambda: clock["t"])
-    cancelled = pending_inputs.record("conv_a", [_text_block("cancelled")])
+    stable_id = "c" * 32
+    cancelled = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
     pending_inputs.mark_interrupted("conv_a", [cancelled])
 
+    clock["t"] += 1
+    resend = pending_inputs.record("conv_a", [_text_block("cancelled")], stable_id=stable_id)
     clock["t"] = 1000.0 + pending_inputs._TTL_S - 0.1
-    assert pending_inputs.pending_ids("conv_a") == [cancelled]
+    assert pending_inputs.pending_ids("conv_a") == [cancelled, resend]
 
     clock["t"] = 1000.0 + pending_inputs._TTL_S + 0.1
+    assert pending_inputs.pending_ids("conv_a") == [resend]
+    clock["t"] += 1
     assert pending_inputs.pending_ids("conv_a") == []
 
 

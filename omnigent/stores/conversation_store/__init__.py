@@ -887,12 +887,14 @@ class ConversationStore(ABC):
         *,
         after: int | None = None,  # noqa: ARG002
         limit: int = MAX_PENDING_INPUTS,  # noqa: ARG002
+        index_ordered: bool = False,  # noqa: ARG002
     ) -> tuple[list[ConversationItem], int | None]:
         """
         Page the conversation's startup inputs in submission order.
 
         :param after: The cursor a previous page returned, or ``None`` to start.
         :param limit: Most inputs to return.
+        :param index_ordered: Read the capped queue in index order before sorting by position.
         :returns: The inputs and the cursor for the next page, ``None`` at the end.
         """
         return [], None
@@ -943,11 +945,20 @@ class ConversationStore(ABC):
         del conversation_id
         return None
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def settle_pending_inputs(
+        self,
+        conversation_id: str,
+        *,
+        cancel: bool = False,
+        preserve_failed: bool = False,
+        only_if_cancelled: bool = False,
+    ) -> list[str]:
         """Atomically settle the startup label against current pending rows.
 
         Cancelling a failed launch preserves its failure and marks unsent inputs
         failed. Other cancellations delete unsent inputs and cancel submitted ones.
+        With ``preserve_failed``, cancellation also retains retryable failed inputs.
+        With ``only_if_cancelled``, leave any other startup state and details intact.
         Serialize with input claims, appends, and other settlement calls.
         Return the submitted input IDs that remain after settlement.
         """

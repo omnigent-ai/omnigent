@@ -4852,13 +4852,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         after: int | None = None,
         limit: int = MAX_PENDING_INPUTS,
+        index_ordered: bool = False,
     ) -> tuple[list[ConversationItem], int | None]:
         query = select(SqlConversationItem).where(
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
         )
-        if bounded_store_reads_enabled():
+        if index_ordered or bounded_store_reads_enabled():
             # ix_conversation_items_response_id ends in id, not position; append caps the
             # queue at MAX_PENDING_INPUTS, so one index-ordered read avoids a filesort.
             with self._conv_session("list_pending_inputs") as session:
@@ -4893,7 +4894,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def settle_pending_inputs(
+        self,
+        conversation_id: str,
+        *,
+        cancel: bool = False,
+        preserve_failed: bool = False,
+        only_if_cancelled: bool = False,
+    ) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
         def write(session: Session) -> list[str]:
@@ -4901,12 +4909,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = _pending_inputs_to_settle(session, conversation_id)
             submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
             label = None
-            if cancel or rows:
+            if cancel or rows or only_if_cancelled:
                 label = session.get(
                     SqlConversationLabel,
                     (current_workspace_id(), conversation_id, STARTUP_LABEL),
                     with_for_update=cancel,
                 )
+            if only_if_cancelled and (label is None or label.value != "cancelled"):
+                return submitted
             # An interrupt can arrive after the failure commits but before
             # the launch has marked its undelivered inputs failed.
             if cancel and label is not None and label.value == "failed":
@@ -4918,7 +4928,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             if cancel:
                 remaining = []
                 for row in rows:
-                    if row.status == encode_item_status("incomplete"):
+                    if row.status == encode_item_status("incomplete") or (
+                        preserve_failed and row.status == encode_item_status("failed")
+                    ):
                         remaining.append(row)
                     else:
                         session.delete(row)

@@ -10970,7 +10970,7 @@ async def _dispatch_session_event_to_runner_impl(
         )
         if queues_message and web_stable_id is not None:
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
-                session_id, web_stable_id
+                session_id, web_stable_id, include_interrupted=False
             )
             if repeated_pending_id is not None:
                 # A client retry of a send the runner already received (its

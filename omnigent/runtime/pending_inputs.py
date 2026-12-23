@@ -488,9 +488,13 @@ def record(
         # and re-dispatching it would duplicate the turn.
         if stable_id is not None:
             for existing in _pending.get(conversation_id, {}).values():
-                if existing.stable_id == stable_id:
+                if existing.stable_id == stable_id and not existing.interrupted:
                     return existing.pending_id
         pending_id = make_pending_id(conversation_id, stable_id)
+        entries = _pending.setdefault(conversation_id, {})
+        # Keep the interrupted attempt in place for its own delayed mirror.
+        if pending_id in entries:
+            pending_id = make_pending_id(conversation_id)
         entry = _Entry(
             pending_id=pending_id,
             content=copy.deepcopy(content),
@@ -500,7 +504,6 @@ def record(
             stable_id=stable_id,
             background_titles_enabled=background_titles_enabled,
         )
-        entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
         _evict_beyond_cap(entries, conversation_id)
     return pending_id
@@ -544,7 +547,9 @@ def dropped_count(conversation_id: str) -> int:
         return _cap_drops.get(conversation_id, 0)
 
 
-def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None:
+def pending_id_for_stable_id(
+    conversation_id: str, stable_id: str, *, include_interrupted: bool = True
+) -> str | None:
     """
     Return a recorded pending id, including retained shell correlation.
 
@@ -555,15 +560,27 @@ def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :param stable_id: The client's stable 32-char hex message id.
+    :param include_interrupted: Include hidden receipt correlation when recovering a submission.
     :returns: The matching entry's pending id, or ``None`` when the message
         is not queued (never sent, already mirrored, or settled after a failure).
     """
+    pending_ids = pending_ids_for_stable_id(
+        conversation_id, stable_id, include_interrupted=include_interrupted
+    )
+    return pending_ids[0] if pending_ids else None
+
+
+def pending_ids_for_stable_id(
+    conversation_id: str, stable_id: str, *, include_interrupted: bool = True
+) -> list[str]:
+    """Return all retained attempts for a stable id in submission order."""
     with _lock:
         _evict_stale_locked(conversation_id, _now())
-        for entry in _pending.get(conversation_id, {}).values():
-            if entry.stable_id == stable_id:
-                return entry.pending_id
-    return None
+        return [
+            entry.pending_id
+            for entry in _pending.get(conversation_id, {}).values()
+            if entry.stable_id == stable_id and (include_interrupted or not entry.interrupted)
+        ]
 
 
 def delivery_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:

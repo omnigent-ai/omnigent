@@ -3899,7 +3899,7 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(conversation_store, host_registry, app=app)
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )

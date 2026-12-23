@@ -133,6 +133,17 @@ def _unless_stopped(startup: str | None) -> str | None:
     return startup
 
 
+class _StartupResumed(Exception):
+    """The stopped queue was already closed by another caller."""
+
+
+def _only_stopped(startup: str | None) -> str:
+    """Fence repair transitions against messages saved after another caller closed the queue."""
+    if startup != "cancelled":
+        raise _StartupResumed
+    return startup
+
+
 class PendingInputRetryResult(NamedTuple):
     changed: bool
     waiting: bool
@@ -230,6 +241,22 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
     return data.get("content", [])
 
 
+def _record_pending_input(session_id: str, item: ConversationItem) -> str:
+    options = (
+        item.data.startup_options
+        if isinstance(item.data, (MessageData, SlashCommandData))
+        else None
+    )
+    return pending_inputs.record(
+        session_id,
+        input_content(item),
+        stable_id=item.id,
+        created_by=item.created_by,
+        origin=item.data.origin if isinstance(item.data, MessageData) else None,
+        background_titles_enabled=bool(options and options.background_titles_enabled),
+    )
+
+
 async def restore_pending_inputs(
     store: ConversationStore, session_id: str
 ) -> list[ConversationItem]:
@@ -244,19 +271,7 @@ async def restore_pending_inputs(
             item.status == "incomplete"
             and pending_inputs.pending_id_for_stable_id(session_id, item.id) is None
         ):
-            options = (
-                item.data.startup_options
-                if isinstance(item.data, (MessageData, SlashCommandData))
-                else None
-            )
-            pending_id = pending_inputs.record(
-                session_id,
-                input_content(item),
-                stable_id=item.id,
-                created_by=item.created_by,
-                origin=item.data.origin if isinstance(item.data, MessageData) else None,
-                background_titles_enabled=bool(options and options.background_titles_enabled),
-            )
+            pending_id = _record_pending_input(session_id, item)
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
             saved = await asyncio.to_thread(store.get_item, session_id, item.id)
@@ -681,9 +696,13 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self, conversations: ConversationStore, hosts: HostRegistry, *, app: Any | None = None
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        # The app-bound startup service settles Stop immediately; ordinary turns await receipts.
+        self._app = app
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -916,6 +935,8 @@ class ManagedStartupInputs:
                         _WITHDRAWN_INPUT_NOTE if withdrawn else _FAILED_INPUT_NOTE,
                         publish_status=False,
                     )
+            elif conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
+                await self._repair_stopped(conv, self._app)
             elif conv is not None and STARTUP_LABEL not in conv.labels:
                 # The startup finished as this was saved; keep later messages behind it.
                 await asyncio.to_thread(
@@ -1122,6 +1143,8 @@ class ManagedStartupInputs:
             # releases the claim.
             return True
         state = conv.labels.get(STARTUP_LABEL)
+        if state == "cancelled":
+            await self._repair_stopped(conv, app)
         if state not in ("pending", "ready"):
             return False
         tracker = getattr(app.state, "managed_launches", None)
@@ -1179,7 +1202,11 @@ class ManagedStartupInputs:
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if conv.labels.get(STARTUP_LABEL) == "cancelled" and item.status == "incomplete":
+            if (
+                self._app is None
+                and conv.labels.get(STARTUP_LABEL) == "cancelled"
+                and item.status == "incomplete"
+            ):
                 continue
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
@@ -1605,6 +1632,13 @@ class ManagedStartupInputs:
         state = conv.labels.get(STARTUP_LABEL)
         if state == "failed":
             return False
+        if state == "cancelled":
+            try:
+                if await self._repair_stopped(conv, app):
+                    return False
+            except Exception:
+                _logger.exception("Unable to repair stopped inputs for session %s", session_id)
+                return False
         if state != "cancelled":
             await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
@@ -2077,6 +2111,9 @@ class ManagedStartupInputs:
             return
         pending_id = (
             pending_id
+            or pending_inputs.pending_id_for_stable_id(
+                session_id, item_id, include_interrupted=False
+            )
             or pending_inputs.pending_id_for_stable_id(session_id, item_id)
             or pending_inputs.make_pending_id(session_id, item_id)
         )
@@ -2087,8 +2124,9 @@ class ManagedStartupInputs:
         self._receipt_watches[key] = watch
 
         def forget(_done: asyncio.Task[None]) -> None:
-            self._receipt_watches.pop(key, None)
-            self._sent_at.pop(key, None)
+            if self._receipt_watches.get(key) is _done:
+                self._receipt_watches.pop(key, None)
+                self._sent_at.pop(key, None)
 
         watch.add_done_callback(forget)
 
@@ -2140,22 +2178,34 @@ class ManagedStartupInputs:
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
-        cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
+        cancelled_turn = self._app is None and conv.labels.get(STARTUP_LABEL) == "cancelled"
         # The echo replaces the row, so only an input still awaiting it changes here.
-        if not await asyncio.to_thread(
-            self.conversations.transition_pending_input,
-            session_id,
-            item_id,
-            expected="incomplete",
-            status=None if cancelled else "failed",
-        ):
-            return
-        # Its queued bubble now renders from the failed row instead.
-        pending_inputs.resolve(session_id, pending_id)
-        if not cancelled:
-            await self._report_failure(
-                session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
-            )
+        try:
+            if not await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item_id,
+                expected="incomplete",
+                status=None if cancelled_turn else "failed",
+                label_change=LabelChange(STARTUP_LABEL, _unless_stopped)
+                if self._app is not None
+                else None,
+            ):
+                return
+        except _StartupStopped:
+            item = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+            if item is not None:
+                await self._settle_stopped(session_id, [item])
+        else:
+            # Its queued bubble now renders from the failed row instead.
+            pending_inputs.resolve(session_id, pending_id)
+            if not cancelled_turn:
+                await self._report_failure(
+                    session_id,
+                    f"unconfirmed_{item_id}",
+                    _UNCONFIRMED_INPUT_NOTE,
+                    publish_status=False,
+                )
         if conv.host_id is not None:
             wake_startup_worker(conv.host_id)
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
@@ -2167,14 +2217,18 @@ class ManagedStartupInputs:
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             waiting |= item.status in ("in_progress", "incomplete")
             if item.status == "failed":
-                changed |= await asyncio.to_thread(
+                if await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected="failed",
                     status="in_progress",
                     created_at=item.created_at,
-                )
+                ):
+                    changed = True
+                    pending_inputs.resolve(
+                        session_id, pending_inputs.make_pending_id(session_id, item.id)
+                    )
         return PendingInputRetryResult(changed=changed, waiting=waiting or changed)
 
     async def cancel(self, session_id: str) -> None:
@@ -2190,19 +2244,152 @@ class ManagedStartupInputs:
                 return
         key = (current_workspace_id(), session_id)
         interrupted = await to_thread_joined(
-            self.conversations.settle_pending_inputs, session_id, cancel=True
+            self.conversations.settle_pending_inputs,
+            session_id,
+            cancel=True,
+            **({"preserve_failed": True} if self._app is not None else {}),
         )
         task = self._deliveries.get(key)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        for item_id in interrupted:
-            pending_inputs.mark_interrupted(
-                session_id, [pending_inputs.make_pending_id(session_id, item_id)]
-            )
-            self._watch_receipt(session_id, item_id)
+        if interrupted and self._app is not None:
+            try:
+                await self._close_stopped(session_id, submitted=interrupted)
+            except Exception:
+                _logger.exception("Unable to settle stopped inputs for session %s", session_id)
+        else:
+            for item_id in interrupted:
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item_id)]
+                )
+                self._watch_receipt(session_id, item_id)
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
+
+    async def _repair_stopped(self, conv: Conversation, app: Any | None) -> bool:
+        """Repair an older stopped queue only at recovery or a new input."""
+        if (
+            app is None
+            or not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
+            or conv.labels.get(STARTUP_LABEL) != "cancelled"
+        ):
+            return False
+        connection = self.hosts.get(conv.host_id) if conv.host_id is not None else None
+        if self._app is None and (
+            connection is None or not connection.registered_with_managed_token
+        ):
+            return False
+        if connection is None or connection.registered_with_managed_token:
+            await self._close_stopped(conv.id)
+        return True
+
+    async def _close_stopped(self, session_id: str, *, submitted: list[str] | None = None) -> None:
+        """Settle a bounded stopped queue, preserving inputs saved after Stop."""
+        items, after = await asyncio.to_thread(
+            self.conversations.list_pending_inputs_page,
+            session_id,
+            limit=MAX_PENDING_INPUTS,
+            index_ordered=True,
+        )
+        if after is not None:
+            raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+        if submitted is not None:
+            items = [item for item in items if item.id in submitted]
+        await self._settle_stopped(session_id, items)
+        await to_thread_joined(
+            self.conversations.settle_pending_inputs, session_id, only_if_cancelled=True
+        )
+
+    async def _settle_stopped(self, session_id: str, items: list[ConversationItem]) -> None:
+        """Settle only submitted inputs retained by Stop's locked transaction."""
+        # A fenced or failed settlement must leave every submission with a deadline.
+        for item in items:
+            if item.status == "incomplete":
+                self._watch_receipt(session_id, item.id)
+
+        def retain_receipt(item: ConversationItem, automatic: bool, state: str | None) -> str:
+            state = _only_stopped(state)
+            if not automatic:
+                pending_ids = pending_inputs.pending_ids_for_stable_id(session_id, item.id)
+                if not pending_ids:
+                    pending_ids = [_record_pending_input(session_id, item)]
+                pending_inputs.mark_interrupted(session_id, pending_ids)
+            return state
+
+        unconfirmed: str | None = None
+        for item in items:
+            # Stop deletes unsent rows; queued rows here may have arrived afterward.
+            if item.status != "incomplete":
+                continue
+            automatic = automatic_kind(item, session_id) in EXPIRABLE_AUTOMATIC_KINDS
+            counting = (
+                automatic
+                and self._app is not None
+                and _feature_enabled(self._app, Feature.SAVED_MESSAGE_DELIVERY)
+            )
+            key = (current_workspace_id(), session_id, item.id)
+            pending_id = pending_inputs.make_pending_id(session_id, item.id)
+            receipt = pending_inputs.delivery_attributes_for(session_id, pending_id)
+            sent_at = self._sent_at.get(key)
+            # Detach without cancelling: a rolled-back settlement still needs this deadline.
+            watch = self._receipt_watches.pop(key, None)
+            transition = asyncio.create_task(
+                asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="incomplete",
+                    status=None if automatic else "failed",
+                    created_at=item.created_at,
+                    expired_since=item.created_at if counting else None,
+                    label_change=LabelChange(
+                        STARTUP_LABEL, partial(retain_receipt, item, automatic)
+                    ),
+                )
+            )
+            try:
+                changed = await await_joined(transition)
+            except _StartupResumed:
+                break
+            finally:
+                committed = (
+                    transition.done()
+                    and not transition.cancelled()
+                    and transition.exception() is None
+                    and transition.result()
+                )
+                if committed:
+                    if key not in self._receipt_watches and self._sent_at.get(key) == sent_at:
+                        self._sent_at.pop(key, None)
+                    if automatic:
+                        attempt = receipt.get("delivery_attempt_id")
+                        current = pending_inputs.delivery_attributes_for(session_id, pending_id)
+                        if receipt and current.get("delivery_attempt_id") == attempt:
+                            pending_inputs.resolve(
+                                session_id,
+                                pending_id,
+                                delivery_attempt_id=attempt if isinstance(attempt, str) else None,
+                            )
+                    else:
+                        unconfirmed = unconfirmed or item.id
+                    if watch is not None and watch is not asyncio.current_task():
+                        watch.cancel()
+                elif watch is not None:
+                    if not watch.done():
+                        replacement = self._receipt_watches.setdefault(key, watch)
+                        if replacement is not watch and watch is not asyncio.current_task():
+                            watch.cancel()
+                    elif key not in self._receipt_watches and self._sent_at.get(key) == sent_at:
+                        self._sent_at.pop(key, None)
+            if not changed:
+                continue
+            if watch is not None and watch is not asyncio.current_task():
+                await asyncio.gather(watch, return_exceptions=True)
+        if unconfirmed is not None:
+            await self._report_failure(
+                session_id, f"stopped_{unconfirmed}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
+            )
 
     async def _report_failure(
         self,
