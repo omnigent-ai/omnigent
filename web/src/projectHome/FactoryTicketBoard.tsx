@@ -917,12 +917,9 @@ function FactoryProjectHome({
                     <Alert
                       role="note"
                       aria-label="Project mandate"
-                      className="flex flex-wrap items-center gap-3 border-warning/50 bg-warning/10"
+                      className="flex flex-wrap items-center gap-3 border-warning/50 bg-warning/10 *:[svg]:translate-y-0 *:[svg]:text-[#8f5c0a] dark:*:[svg]:text-warning"
                     >
-                      <CircleAlertIcon
-                        aria-hidden
-                        className="size-4 shrink-0 text-[#8f5c0a] dark:text-warning"
-                      />
+                      <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
                       <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
                         {proposalWaiting
                           ? mandateProposals.count === 1
