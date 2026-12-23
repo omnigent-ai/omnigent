@@ -48,7 +48,10 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
+    STARTUP_FAILURE_DETAIL_LABEL_KEYS,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
@@ -1313,6 +1316,8 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "resend_after_stop_original_first",  # The original echo leaves the resend queued.
         "repeated_stop",  # Later Stops preserve failures while discarding unsent inputs.
         "overlapping_stop",  # An earlier Stop cannot clear a later Stop's cancellation.
+        "stop_preserves_failed",  # Stop preserves a launch failure after input handoff.
+        "stop_preserves_pending",  # Stop preserves a newer launch after input handoff.
         "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
         "automatic_expiry_before_settlement",  # Receipt expiry shares Stop's accounting.
@@ -1382,6 +1387,44 @@ async def test_stopped_startup_queue(
             {"OMNIGENT_FEATURES": "saved_message_delivery"}
         )
     try:
+        if scenario.startswith("stop_preserves_"):
+            await startup._deliver(env.app, session_id, entry)
+            env.conv_store.set_labels(session_id, {STARTUP_LABEL: "pending"})
+            await startup.record_launch_failure(session_id, "The sandbox could not start")
+            label = scenario.removeprefix("stop_preserves_")
+            labels = env.conv_store.get_labels(
+                session_id, (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+            )
+            assert labels[STARTUP_LABEL] == "failed"
+            assert labels[STARTUP_FAILURE_DETAIL_LABEL_KEYS[0]] == "The sandbox could not start"
+            assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            resumed = False
+
+            def resume_launch(_session):
+                nonlocal resumed
+                if (
+                    label == "pending"
+                    and not resumed
+                    and (current_query_name() or "").endswith(".settle_pending_inputs")
+                ):
+                    resumed = True
+                    env.conv_store.set_labels(session_id, {STARTUP_LABEL: label})
+
+            event.listen(Session, "after_commit", resume_launch)
+            try:
+                await startup.cancel(session_id)
+            finally:
+                event.remove(Session, "after_commit", resume_launch)
+            assert resumed == (label == "pending")
+            expected = labels if label == "failed" else {STARTUP_LABEL: label}
+            assert (
+                env.conv_store.get_labels(
+                    session_id, (STARTUP_LABEL, *STARTUP_FAILURE_DETAIL_LABEL_KEYS)
+                )
+                == expected
+            )
+            assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+            return
         if scenario == "overlapping_stop":
             await startup._deliver(env.app, session_id, entry)
             settled = threading.Event()

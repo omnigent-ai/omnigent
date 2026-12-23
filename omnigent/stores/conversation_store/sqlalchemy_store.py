@@ -4865,7 +4865,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         return items, rows[-1].position if more else None
 
     def settle_pending_inputs(
-        self, conversation_id: str, *, cancel: bool = False, preserve_failed: bool = False
+        self,
+        conversation_id: str,
+        *,
+        cancel: bool = False,
+        preserve_failed: bool = False,
+        only_if_cancelled: bool = False,
     ) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
@@ -4874,12 +4879,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = _pending_inputs_to_settle(session, conversation_id)
             submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
             label = None
-            if cancel or rows:
+            if cancel or rows or only_if_cancelled:
                 label = session.get(
                     SqlConversationLabel,
                     (current_workspace_id(), conversation_id, STARTUP_LABEL),
                     with_for_update=cancel,
                 )
+            if only_if_cancelled and (label is None or label.value != "cancelled"):
+                return submitted
             # An interrupt can arrive after the failure commits but before
             # the launch has marked its undelivered inputs failed.
             if cancel and label is not None and label.value == "failed":

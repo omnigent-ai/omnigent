@@ -2310,7 +2310,9 @@ class ManagedStartupInputs:
         if submitted is not None:
             items = [item for item in items if item.id in submitted]
         await self._settle_stopped(session_id, items)
-        await self._finish(session_id)
+        await to_thread_joined(
+            self.conversations.settle_pending_inputs, session_id, only_if_cancelled=True
+        )
 
     async def _settle_stopped(self, session_id: str, items: list[ConversationItem]) -> None:
         """Settle only submitted inputs retained by Stop's locked transaction."""

@@ -918,13 +918,19 @@ class ConversationStore(ABC):
         return None
 
     def settle_pending_inputs(
-        self, conversation_id: str, *, cancel: bool = False, preserve_failed: bool = False
+        self,
+        conversation_id: str,
+        *,
+        cancel: bool = False,
+        preserve_failed: bool = False,
+        only_if_cancelled: bool = False,
     ) -> list[str]:
         """Atomically settle the startup label against current pending rows.
 
         Cancelling a failed launch preserves its failure and marks unsent inputs
         failed. Other cancellations delete unsent inputs and cancel submitted ones.
         With ``preserve_failed``, cancellation also retains retryable failed inputs.
+        With ``only_if_cancelled``, leave any other startup state and details intact.
         Serialize with input claims, appends, and other settlement calls.
         Return the submitted input IDs that remain after settlement.
         """
