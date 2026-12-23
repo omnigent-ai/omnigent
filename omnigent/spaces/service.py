@@ -900,6 +900,7 @@ class SpaceService:
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
         home_router: Callable[[str, str | None, str, str | None], Any] | None = None,
+        is_home_delivery: Callable[[str, str], bool] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -924,6 +925,8 @@ class SpaceService:
             to, as ``home_router(space_id, project_id, viewer_id, session_id)``, or ``None``.
             Without a project, resolve it from the target session and reuse that conversation.
             Any exception, including the eligibility check, counts as no route.
+        :param is_home_delivery: Whether delivery to this session targets its project's current
+            Home. Other deliveries keep the ordinary registered-session checks.
         """
         self.store = store
         self.access = access
@@ -949,6 +952,7 @@ class SpaceService:
         # delete that did not finish), so the viewers watching it are checked again.
         self._on_access_lost = on_access_lost
         self._home_router = home_router
+        self._is_home_delivery = is_home_delivery
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -3227,7 +3231,11 @@ class SpaceService:
         viewer = self._viewer_record(space)
         if viewer is None or viewer.value.get("session_id") != session_id:
             raise InvalidInput("Deliver actions only to your registered space session")
-        if not self._takes_space_actions(space, permissions, session_id):
+        if (
+            self._is_home_delivery is not None
+            and self._is_home_delivery(space.id, session_id)
+            and not self._takes_space_actions(space, permissions, session_id)
+        ):
             raise SpaceError(
                 "PERMISSION_DENIED", "That session can't do this space's actions", 403
             )

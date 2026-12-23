@@ -801,7 +801,7 @@ HOME_SESSION_LABEL_KEYS = (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     CLOSED_LABEL_KEY,
 )
-# A session with more grants counts as shared, bounding each router grant check to one page.
+# More grants count as shared, bounding each Space session's privacy check to one page.
 HOME_SESSION_GRANT_LIMIT = 1000
 
 
@@ -1862,6 +1862,9 @@ def create_spaces_router(
         user_invalidations.append(_user_gone)
 
     def _sessions(user_id: str, request: Request) -> SessionStateReader:
+        # Home eligibility and the ordinary fallback share this request's bounded decision.
+        editors_read: dict[str, bool] = {}
+
         def can_read(session_id: str) -> bool:
             return viewer_can_read_session(
                 user_id,
@@ -1901,6 +1904,7 @@ def create_spaces_router(
                     label_keys=HOME_SESSION_LABEL_KEYS,
                     conversation_cache={conversation.id: conversation},
                     grant_page_limit=HOME_SESSION_GRANT_LIMIT,
+                    editor_cache=editors_read,
                     checked_project_id=conversation.project_id if project_input_checked else None,
                 )
             except (OmnigentError, ValueError):
@@ -1919,6 +1923,8 @@ def create_spaces_router(
                     permission_store,
                     private=True,
                     owner_private=True,
+                    grant_page_limit=HOME_SESSION_GRANT_LIMIT,
+                    editor_cache=editors_read,
                     checked_project_id=checked_project_id,
                 )
             except (OmnigentError, ValueError):
@@ -1986,6 +1992,19 @@ def create_spaces_router(
                 if space_owner_cache_enabled(request.app.state):
                     hub.revoke_user(space_id, viewer.user_id)
 
+            def is_home_delivery(space_id: str, session_id: str) -> bool:
+                from omnigent.planes.home_spaces import current_home_space_id
+
+                factory = getattr(request.app.state, "factory", None)
+                if factory is None or not factory.enabled_for(viewer.user_id):
+                    return False
+                conversation = conversation_store.get_conversation(session_id, label_keys=())
+                if conversation is None or conversation.project_id is None:
+                    return False
+                project = factory.project(conversation.project_id, refresh_gate=False)
+                # Classify before resolving the router: stale bindings must still be refused.
+                return project is not None and current_home_space_id(project) == space_id
+
             service = SpaceService(
                 space_store,
                 space_access,
@@ -2002,6 +2021,7 @@ def create_spaces_router(
                 cached_space=app_id,
                 on_created=owner_cache.drop_space,
                 home_router=home_router,
+                is_home_delivery=is_home_delivery,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.

@@ -523,6 +523,16 @@ async def test_a_failed_home_provenance_write_discards_the_candidate(
 
 
 @pytest.mark.parametrize("grant_limit, expected_status", [(1000, 200), (100, 403)])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "source",
+        "home-delivery",
+        "home-non-router-delivery",
+        "ordinary-delivery",
+        "ordinary-delivery-factory-off",
+    ],
+)
 async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -530,17 +540,51 @@ async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
     monkeypatch: pytest.MonkeyPatch,
     grant_limit: int,
     expected_status: int,
+    path: str,
 ) -> None:
     from omnigent.server import spaces as space_routes
     from omnigent.server.auth import LEVEL_READ
 
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    home = _space(store)
+    home = _space(store) if path == "source" else store.create(ALICE, "Home").id
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project, actor_user_id=ALICE, changes={"home_space_id": home}
     )
-    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
     source, _ = _session_of(lead)
+    ordinary_delivery = path.startswith("ordinary-delivery")
+    target = store.create(ALICE, "Ordinary Space").id if ordinary_delivery else home
+    base = f"/v1/spaces/{target}"
+    action_body = {"action": "run", "params": {}, "operation_id": "bounded-delivery"}
+    action_id = None
+    if path != "source":
+        if ordinary_delivery or path == "home-non-router-delivery":
+            source, _ = _session_of(_agent_in(db_uri, project))
+        revision = await client.post(
+            f"{base}/revisions",
+            headers=HEADERS,
+            json={
+                "html": "<main>Actions</main>",
+                "sdk_version": 1,
+                "actions": [
+                    {"name": "run", "description": "Run work", "params": {"type": "object"}}
+                ],
+            },
+        )
+        assert revision.status_code == 201, revision.text
+        publication = await client.post(
+            f"{base}/publish",
+            headers=HEADERS,
+            json={"revision_id": revision.json()["id"], "if_version": None},
+        )
+        assert publication.status_code == 200, publication.text
+        registered = await client.put(
+            f"{base}/session", headers=HEADERS, json={"session_id": source}
+        )
+        assert registered.status_code == 200, registered.text
+        action = await client.post(f"{base}/actions", headers=HEADERS, json=action_body)
+        assert action.status_code == 201, action.text
+        action_id = action.json()["id"]
+    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
     permissions = SqlAlchemyPermissionStore(db_uri)
     # More than two ordinary 100-grant pages, including the source owner's grant.
     for index in range(201):
@@ -548,22 +592,74 @@ async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
         permissions.ensure_user(reader)
         permissions.grant(reader, source, LEVEL_READ)
     monkeypatch.setattr(space_routes, "HOME_SESSION_GRANT_LIMIT", grant_limit)
-    with recorded_statements(db_uri) as statements:
-        response = await client.get(f"/v1/spaces/{home}", headers=lead)
-    assert response.status_code == expected_status, response.text
+    if path == "ordinary-delivery-factory-off":
+        monkeypatch.setattr(
+            client._transport.app.state,
+            "feature_flags",
+            resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"}),
+        )
+    grant_bounds: list[tuple[int, int]] = []
+
+    def record_grant_bound(
+        _connection: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any
+    ) -> None:
+        if "FROM session_permissions" in sql and "ORDER BY session_permissions.user_id" in sql:
+            grant_bounds.append((parameters[-2], parameters[-1]))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_grant_bound)
+    try:
+        with recorded_statements(db_uri) as statements:
+            if path == "source":
+                response = await client.get(base, headers=lead)
+            else:
+                response = await client.post(
+                    f"{base}/actions/{action_id}/delivery",
+                    headers=HEADERS,
+                    json={"session_id": source},
+                )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_grant_bound)
+    status = expected_status
+    if ordinary_delivery:
+        status = 200
+    elif path == "home-non-router-delivery":
+        status = 403
+    assert response.status_code == status, response.text
     grant_pages = [
         sql
         for sql in statements
         if "FROM session_permissions" in sql and "ORDER BY session_permissions.user_id" in sql
     ]
-    assert len(grant_pages) == 1, statements
-    assert "LIMIT" in grant_pages[0]
-    for table, expected in (
-        ("projects", 1 if expected_status == 200 else 0),
-        ("project_identities", 2 if expected_status == 200 else 0),
-    ):
-        reads = [sql for sql in statements if re.search(rf"\bFROM\s+{table}\b", sql)]
-        assert len(reads) == expected, (table, reads)
+    assert len(grant_pages) == (0 if ordinary_delivery else 1), statements
+    assert all("LIMIT" in sql for sql in grant_pages)
+    assert grant_bounds == ([] if ordinary_delivery else [(grant_limit + 1, 0)])
+    if path == "source":
+        for table, expected in (
+            ("projects", 1 if expected_status == 200 else 0),
+            ("project_identities", 2 if expected_status == 200 else 0),
+        ):
+            reads = [sql for sql in statements if re.search(rf"\bFROM\s+{table}\b", sql)]
+            assert len(reads) == expected, (table, reads)
+    else:
+        # Includes account/auth, Home discovery and the existing action-progress reads.
+        reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        assert len(reads) <= 40, statements
+        # Per-connection PRAGMAs vary with pooling; count the statements that do work.
+        assert (
+            len([sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]) <= 40
+        )
+        if ordinary_delivery:
+            for table, expected in (
+                ("projects", 0 if path.endswith("factory-off") else 1),
+                ("project_shares", 0),
+                ("project_identities", 0),
+            ):
+                table_reads = [sql for sql in reads if re.search(rf"\bFROM\s+{table}\b", sql)]
+                assert len(table_reads) == expected, (table, table_reads)
+        replay = await client.post(f"{base}/actions", headers=HEADERS, json=action_body)
+        assert replay.status_code == 201, replay.text
+        assert replay.json()["delivered"] is (status == 200)
     assert not [sql for sql in statements if is_write_statement(sql)]
 
 
