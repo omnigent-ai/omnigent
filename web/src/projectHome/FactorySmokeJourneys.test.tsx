@@ -1,4 +1,4 @@
-// Guards Factory component flows, including reported share levels, through real hooks and HTTP adapters.
+// Guards Factory flows and bounded sharing through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -168,6 +168,7 @@ function serve({
   let remainingRoutingRefusals = routingRefusals;
   const state = {
     enabled,
+    ownedProjects: [{ id: PROJECT_ID, name: "Payments" }],
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
@@ -178,6 +179,7 @@ function serve({
     missingLinks: false,
     connectionsError: null as "unsupported" | "resource" | null,
     refuseSettings: false,
+    settingsFailure: null as 500 | "network" | null,
     claimedChannel: false,
     repairFails,
     ticket: newTicket(),
@@ -283,9 +285,8 @@ function serve({
       });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
-    if (path === "/v1/projects")
-      return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
-    if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
+    if (path === "/v1/projects") return json({ data: state.ownedProjects, has_more: false });
+    if (path === "/v1/sessions/projects") return json(state.ownedProjects);
     if (path === PROJECT)
       return json({
         id: PROJECT_ID,
@@ -294,6 +295,9 @@ function serve({
       });
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
+      if (state.settingsFailure === "network") throw new TypeError("Failed to fetch");
+      if (state.settingsFailure !== null)
+        return json({ error: { message: "Settings unavailable" } }, state.settingsFailure);
       if (state.refuseSettings) return json({ error: { message: "Settings unavailable" } }, 503);
       if (method === "PUT") state.enabled = body.enabled;
       if (method === "GET" && !state.enabled)
@@ -612,8 +616,56 @@ function BoardView() {
   );
 }
 
+it.each([
+  { name: "non-Factory with projectId", withProjectId: true, result: "sessions" },
+  { name: "non-Factory without projectId", withProjectId: false, result: "sessions" },
+  { name: "Factory with projectId", withProjectId: true, result: "board" },
+  { name: "HTTP 500 with projectId", withProjectId: true, result: 500 },
+  { name: "network failure with projectId", withProjectId: true, result: "network" },
+  { name: "unowned projectId with HTTP 404", withProjectId: true, result: 404 },
+] as const)("renders the correct project view for $name", async ({ withProjectId, result }) => {
+  const server = serve({ enabled: result !== "sessions" && result !== 404 });
+  if (result === 404) server.ownedProjects = [];
+  if (result === 500 || result === "network") server.settingsFailure = result;
+  await resolveIdentity();
+  mount(
+    <Routes>
+      <Route path="/projects/:projectName" element={<BoardView />} />
+    </Routes>,
+    `/projects/Payments${withProjectId ? `?projectId=${PROJECT_ID}` : ""}`,
+  );
+
+  if (result === "sessions") {
+    expect(await screen.findByText("Sessions")).toBeVisible();
+  } else if (result === "board") {
+    expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
+    expect(await screen.findByText("Fix the login redirect")).toBeVisible();
+  } else {
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t load this project’s board.",
+    );
+  }
+  if (result !== "sessions") expect(screen.queryByText("Sessions")).toBeNull();
+  if (result !== "board") expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+  if (result === "sessions" || result === "board")
+    expect(screen.queryByText("Couldn’t load this project’s board.")).toBeNull();
+  expect(server.requests.filter((request) => request === `GET ${PROJECT}/factory`)).toEqual([
+    `GET ${PROJECT}/factory`,
+  ]);
+  expect(server.requests.filter((request) => request === "GET /v1/sessions/projects")).toEqual([
+    "GET /v1/sessions/projects",
+  ]);
+  expect(server.requests).not.toContain("GET /v1/factory/shared-projects");
+  if (result !== "board") {
+    expect(server.requests.filter((request) => request.includes("/factory"))).toEqual([
+      `GET ${PROJECT}/factory`,
+    ]);
+    expect(server.requests.filter((request) => /\/tickets\b/.test(request))).toEqual([]);
+  }
+});
+
 /** Opens the share dialog as the project menu's Share does, for its own journeys. */
-function ShareOpener() {
+function ShareOpener({ owner = true }: { owner?: boolean }) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -624,7 +676,7 @@ function ShareOpener() {
         <FactoryShareDialog
           projectId={PROJECT_ID}
           projectName="Payments"
-          owner
+          owner={owner}
           onClose={() => setOpen(false)}
         />
       )}
@@ -2571,52 +2623,91 @@ it("keeps ticket search through permission changes and a phone header remount", 
   expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
 });
 
-it.each<{ levels?: FactoryShareLevel[] }>([
-  {},
-  { levels: ["viewer"] },
-  { levels: ["viewer", "editor"] },
-  { levels: ["viewer", "editor", "manager"] },
-  { levels: [] },
-])("offers reported share levels while preserving stored access ($levels)", async ({ levels }) => {
-  const server = serve();
-  server.grantableLevels = levels;
-  server.shares = [{ user_id: PERSON, level: "editor", factory_enabled: true }];
-  await resolveIdentity();
-  mount(<ShareOpener />);
-  fireEvent.click(screen.getByRole("button", { name: "Share" }));
-  const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
-  await within(dialog).findByText(PERSON);
-  expect(within(dialog).getByLabelText(`Level for ${PERSON}`)).toHaveTextContent("Editor");
-  const selector = within(dialog).getByRole("combobox", { name: "Level for the new share" });
-  if (levels?.length === 0) {
-    expect(selector).toBeDisabled();
-    expect(within(dialog).getByRole("button", { name: "Share" })).toBeDisabled();
-    expect(within(dialog).getByRole("status")).toHaveTextContent(
-      "Sharing is turned off on this server.",
-    );
-  } else {
-    fireEvent.click(selector);
-    expect(
-      screen.getAllByRole("option").map((option) => option.textContent?.toLowerCase()),
-    ).toEqual(levels ?? ["viewer", "editor", "manager"]);
-    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
-  }
-  if (levels?.length === 1) {
-    expect(
-      within(dialog).getByText("Only read-only sharing is available for this project."),
-    ).toBeVisible();
-    // A stored Editor share can still be lowered in place to an allowed level.
-    fireEvent.click(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }));
-    expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
-    await waitFor(() =>
-      expect(server.shares).toEqual([{ user_id: PERSON, level: "viewer", factory_enabled: true }]),
-    );
-  }
-  fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
-  await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
-  expect(server.shares).toEqual([]);
-});
+it.each<{ levels?: FactoryShareLevel[]; owner: boolean; checkLayout?: boolean }>([
+  { owner: true, checkLayout: true },
+  { levels: ["viewer"], owner: true },
+  { levels: ["viewer", "editor"], owner: true },
+  { levels: ["viewer", "editor", "manager"], owner: true },
+  { levels: [], owner: true },
+  { levels: ["viewer", "editor", "manager"], owner: false },
+])(
+  "offers reported share levels while preserving stored access ($levels, $owner)",
+  async ({ levels, owner, checkLayout }) => {
+    const server = serve();
+    server.grantableLevels = levels;
+    const otherShares: FactoryShare[] = Array.from({ length: 16 }, (_, index) => ({
+      user_id: `person-${index}@example.test`,
+      level: "viewer",
+      factory_enabled: true,
+    }));
+    server.shares = [{ user_id: PERSON, level: "editor", factory_enabled: true }, ...otherShares];
+    await resolveIdentity();
+    mount(<ShareOpener owner={owner} />);
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+    await within(dialog).findByText(PERSON);
+    expect(within(dialog).queryByText(/^(The project owner|You|Owner)$/)).toBeNull();
+    if (checkLayout) {
+      expect(dialog).toHaveClass("flex", "flex-col", "max-h-[min(85dvh,40rem)]");
+      expect(dialog).not.toHaveClass("grid");
+      expect(dialog).not.toHaveClass("overflow-hidden");
+      expect(dialog).not.toHaveClass("overflow-y-auto");
+      const people = within(dialog).getByRole("list", { name: "People with access" });
+      const scroller = people.parentElement!;
+      expect(scroller.parentElement).toBe(dialog);
+      expect(scroller).toHaveClass("min-h-0", "flex-1", "overflow-y-auto");
+      expect(dialog.querySelectorAll(".overflow-y-auto")).toHaveLength(1);
+      expect(within(people).getAllByRole("listitem")).toHaveLength(17);
+      expect(
+        within(dialog).getByRole("heading", { name: "Share Payments" }).parentElement,
+      ).toHaveClass("shrink-0");
+      const userField = within(dialog).getByRole("combobox", { name: "User ID" });
+      const form = userField.closest("form")!;
+      expect(form.parentElement).toBe(dialog);
+      expect(form).toHaveClass("shrink-0", "flex-wrap");
+      expect(userField.parentElement!.parentElement).toHaveClass("basis-full", "sm:basis-0");
+      fireEvent.change(userField, { target: { value: "reader" } });
+      const suggestions = await within(dialog).findByRole("listbox");
+      expect(form).toContainElement(suggestions);
+      expect(scroller).not.toContainElement(suggestions);
+      fireEvent.keyDown(userField, { key: "Escape" });
+      fireEvent.change(userField, { target: { value: "" } });
+    }
+    expect(within(dialog).getByLabelText(`Level for ${PERSON}`)).toHaveTextContent("Editor");
+    const selector = within(dialog).getByRole("combobox", { name: "Level for the new share" });
+    if (levels?.length === 0) {
+      expect(selector).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Share" })).toBeDisabled();
+      expect(within(dialog).getByRole("status")).toHaveTextContent(
+        "Sharing is turned off on this server.",
+      );
+    } else {
+      fireEvent.click(selector);
+      expect(
+        screen.getAllByRole("option").map((option) => option.textContent?.toLowerCase()),
+      ).toEqual(levels ?? ["viewer", "editor", "manager"]);
+      fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+    }
+    if (levels?.length === 1) {
+      expect(
+        within(dialog).getByText("Only read-only sharing is available for this project."),
+      ).toBeVisible();
+      // A stored Editor share can still be lowered in place to an allowed level.
+      fireEvent.click(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }));
+      expect(screen.getByRole("option", { name: "Editor" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.click(screen.getByRole("option", { name: "Viewer" }));
+      await waitFor(() =>
+        expect(server.shares.find((share) => share.user_id === PERSON)?.level).toBe("viewer"),
+      );
+    }
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
+    await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+    expect(server.shares).toEqual(otherShares);
+  },
+);
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {

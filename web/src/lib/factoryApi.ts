@@ -284,6 +284,7 @@ export interface TicketAsk {
   /** `question`, or the sign-off it waits on. */
   reason: string;
   question: string | null;
+  options?: string[];
   /** The people the server routed it to. */
   responders?: string[];
   /** Where its `ask` event sits in the ticket's activity. */

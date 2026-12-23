@@ -142,6 +142,8 @@ export function useFactoryProject(projectName: string): {
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
+  const unownedRequestedProject =
+    requestedId !== null && projects.data !== undefined && ownProject === undefined;
   const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
@@ -180,7 +182,7 @@ export function useFactoryProject(projectName: string): {
         : featureOn
           ? ((projects.data === undefined ? projects.error : null) ??
             (sharedLookupFailed ? shared.error : null) ??
-            ((!unavailable || requestedId !== null) && (settings.data === undefined || denied)
+            ((!unavailable || unownedRequestedProject) && (settings.data === undefined || denied)
               ? settings.error
               : null))
           : null,

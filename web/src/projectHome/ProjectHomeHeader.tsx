@@ -322,7 +322,7 @@ function ProjectHomeName({
   draftName: string;
   onRename: (oldName: string, newName: string) => Promise<boolean>;
   restoreFocus: { current: boolean };
-  /** A Factory board's title keeps a readable width beside its header actions. */
+  /** A wide Factory header keeps a readable title beside its actions. */
   factory: boolean;
 }) {
   const [editing, setEditing] = useState(false);
@@ -340,7 +340,7 @@ function ProjectHomeName({
     if (await onRename(savedName, newName)) setSavedName(newName);
   };
   return (
-    <div className={cn("flex-1", factory ? "min-w-24" : "min-w-0")}>
+    <div className={cn("min-w-0 flex-1", factory && "min-w-16 @3xl/project-header:min-w-24")}>
       <h1 title={savedName} className="min-w-0 truncate text-xl font-medium text-foreground">
         {canRename && editing ? (
           <InlineRenameInput
@@ -502,7 +502,7 @@ function FactoryHeaderBoardActions({
               size="sm"
               aria-expanded={open}
               aria-controls={open ? "project-session-panel" : undefined}
-              className="w-7 min-w-0 px-0 xl:w-auto xl:max-w-56 xl:px-2.5"
+              className="w-7 min-w-0 px-0 xl:@3xl/project-header:w-auto xl:@3xl/project-header:max-w-56 xl:@3xl/project-header:px-2.5"
               aria-label={`Chat with ${lead.name}`}
               onClick={() => {
                 if (open) {
@@ -518,12 +518,12 @@ function FactoryHeaderBoardActions({
               }}
             >
               <MessageCircleIcon />{" "}
-              <span className="hidden truncate xl:block">Chat with {lead.name}</span>
+              <span className="hidden truncate xl:@3xl/project-header:block">
+                Chat with {lead.name}
+              </span>
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom" className="xl:hidden">
-            Chat with {lead.name}
-          </TooltipContent>
+          <TooltipContent side="bottom">Chat with {lead.name}</TooltipContent>
         </Tooltip>
       )}
       {canEdit && (

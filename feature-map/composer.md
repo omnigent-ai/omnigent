@@ -130,7 +130,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
 - `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  **Slack channels** only to the project owner when Factory and beta storage
   are available. The owner can page through linked channels and link or unlink
   one immediately. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
