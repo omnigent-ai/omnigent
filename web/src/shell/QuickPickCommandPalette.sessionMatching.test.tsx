@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import type * as SidebarDataModule from "@/hooks/useSidebarData";
 
-import { PULL_REQUEST_NOT_FOUND, QuickPickCommandPalette } from "./QuickPickCommandPalette";
+import { QuickPickCommandPalette } from "./QuickPickCommandPalette";
+import { PULL_REQUEST_NOT_FOUND } from "./usePaletteSessionSearch";
 
 const navigate = vi.fn();
 vi.mock("@/lib/routing", () => ({
@@ -17,7 +18,7 @@ vi.mock("@/lib/routing", () => ({
   useLocation: () => ({ pathname: "/", search: "", hash: "", state: null, key: "default" }),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ session_search_scope: true }),
+  useServerInfo: () => ({ session_search_scope: true, session_pull_requests: true }),
 }));
 // The palette reads the sidebar's rows through its selector hooks; feed them the same rows.
 const sidebarPages = vi.hoisted(() => ({
@@ -177,7 +178,7 @@ describe("QuickPickCommandPalette session matching", () => {
     expect(sessionNames()).toEqual([expect.stringContaining("Archived")]);
   });
 
-  it.each(["#42", "https://github.com/acme/app/pull/42/files"])(
+  it.each(["#42", "PR 42", "42", "https://github.com/acme/app/pull/42/files"])(
     "finds the session linked to %s and opens it",
     (reference) => {
       listLoaded([

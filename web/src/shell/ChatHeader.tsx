@@ -11,7 +11,6 @@ import {
   GitCompareIcon,
   GitForkIcon,
   GitPullRequestIcon,
-  KanbanIcon,
   ListChecksIcon,
   InfoIcon,
   ListIcon,
@@ -23,6 +22,7 @@ import {
   PanelRightIcon,
   SearchIcon,
   ShareIcon,
+  SquareKanbanIcon,
   TerminalIcon,
   UserPlusIcon,
   XIcon,
@@ -686,6 +686,7 @@ export function ChatHeader({
           "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
         "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
         "md:has-[[data-factory-project-header]]:gap-3",
+        "md:has-[[data-factory-project-header]]:@container/project-header",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -773,7 +774,7 @@ export function ChatHeader({
             title="View board"
             className="shrink-0 gap-1.5 whitespace-nowrap"
           >
-            <KanbanIcon aria-hidden className="size-4" />
+            <SquareKanbanIcon aria-hidden className="size-4" />
             {!isMobile && <span>View board</span>}
           </MobileHeaderLink>
         )}
