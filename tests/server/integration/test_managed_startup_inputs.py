@@ -1294,8 +1294,6 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
 @pytest.mark.parametrize(
     "scenario",
     [
-        "unsent",  # Stop discards messages that have never been handed over.
-        "handed_over",  # A handed-over message remains undelivered after its receipt deadline.
         "late_echo",  # A delayed native receipt replaces the stopped failure.
         "retry_after_stop",  # An intentional retry is forwarded despite retained correlation.
         "resend_after_stop",  # A new POST with the stopped stable id reaches the runner.
@@ -1304,7 +1302,6 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "repair_flag_off",  # The live flag leaves an older cancelled queue untouched.
         "repair_index_order",  # Repair uses the response index with bounded reads off.
         "post_stop",  # A message saved after Stop still reaches the agent.
-        "repair_reconnect",  # Reconnect repairs authored leftovers and summarises automatic ones.
         "repair_message",  # A new message repairs the same leftovers without being discarded.
         "repair_with_post_stop_messages",  # Repair delivers new rows and fails only submissions.
         "post_stop_pair_accepts",  # Admission must preserve both inputs saved after Stop.
@@ -1319,6 +1316,8 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
 async def test_stopped_startup_queue(
     startup_env: _Env, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
+    from types import SimpleNamespace
+
     from sqlalchemy import event
     from sqlalchemy.orm import Session
 
@@ -1332,6 +1331,26 @@ async def test_stopped_startup_queue(
     startup = env.app.state.startup_inputs
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
+    if scenario == "retry_after_stop":
+        receipt_now = 0.0
+        receipt_waits: list[tuple[float, asyncio.Future[None]]] = []
+
+        async def receipt_sleep(delay: float) -> None:
+            future = asyncio.get_running_loop().create_future()
+            receipt_waits.append((receipt_now + delay, future))
+            await future
+
+        def advance_receipts(now: float) -> None:
+            nonlocal receipt_now
+            receipt_now = now
+            for deadline, future in receipt_waits:
+                if deadline <= now and not future.done():
+                    future.set_result(None)
+
+        monkeypatch.setattr(
+            "omnigent.server.startup_inputs.asyncio",
+            SimpleNamespace(**{**vars(asyncio), "sleep": receipt_sleep}),
+        )
     repairing = scenario.startswith("repair_") and scenario != "repair_flag_off"
     if repairing or scenario.startswith("post_stop_pair_"):
         env.app.state.feature_flags = resolve_feature_flags(
@@ -1643,10 +1662,14 @@ async def test_stopped_startup_queue(
                     created_at=submitted.created_at,
                 )
             env.conv_store.set_labels(session_id, {STARTUP_LABEL: "cancelled"})
-            pending_id = pending_inputs.record(
-                session_id, _INPUT["data"]["content"], stable_id=entry.id
-            )
-            pending_inputs.mark_interrupted(session_id, [pending_id])
+            if scenario == "repair_index_order":
+                pending_inputs.reset_for_tests()
+                assert pending_inputs.pending_id_for_stable_id(session_id, entry.id) is None
+            else:
+                pending_id = pending_inputs.record(
+                    session_id, _INPUT["data"]["content"], stable_id=entry.id
+                )
+                pending_inputs.mark_interrupted(session_id, [pending_id])
             queued_after_stop = []
             if scenario == "repair_with_post_stop_messages":
                 queued_after_stop = env.conv_store.append(
@@ -1664,7 +1687,6 @@ async def test_stopped_startup_queue(
                     ],
                 )
             if scenario in (
-                "repair_reconnect",
                 "repair_with_post_stop_messages",
                 "repair_index_order",
             ):
@@ -1693,7 +1715,6 @@ async def test_stopped_startup_queue(
                 assert sum(title in json.dumps(turn) for turn in forwarded) == 1
         else:
             if scenario in (
-                "handed_over",
                 "post_stop",
                 "late_echo",
                 "retry_after_stop",
@@ -1701,7 +1722,13 @@ async def test_stopped_startup_queue(
             ):
                 await startup._deliver(env.app, session_id, entry)
                 assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
-                await startup.enqueue(
+                if scenario == "retry_after_stop":
+                    receipt_key = (current_workspace_id(), session_id, entry.id)
+                    original_watch = startup._receipt_watches[receipt_key]
+                    advance_receipts(590)
+                elif scenario == "late_echo":
+                    pending_inputs.reset_for_tests()
+                unsent = await startup.enqueue(
                     session_id,
                     _message_event("Unsent follow-up"),
                     user_id=None,
@@ -1712,6 +1739,7 @@ async def test_stopped_startup_queue(
                 f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
             )
             assert response.status_code == 202, response.text
+            assert env.conv_store.get_item(session_id, unsent.id) is None
 
         if scenario in ("post_stop", "repair_message"):
             followup = await startup.enqueue(
@@ -1733,7 +1761,6 @@ async def test_stopped_startup_queue(
                 [entry.id]
                 if scenario
                 in (
-                    "handed_over",
                     "post_stop",
                     "late_echo",
                     "retry_after_stop",
@@ -1774,12 +1801,29 @@ async def test_stopped_startup_queue(
             if scenario in ("late_echo", "retry_after_stop", "resend_after_stop"):
                 assert pending_inputs.snapshot_for(session_id) == []
                 if scenario == "retry_after_stop":
+                    advance_receipts(591)
                     assert (await startup.retry(session_id)).changed
                     await startup._deliver(
                         env.app, session_id, env.conv_store.get_item(session_id, entry.id)
                     )
                     assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                    retry_watch = startup._receipt_watches[receipt_key]
+                    advance_receipts(600)
+                    await asyncio.gather(original_watch, return_exceptions=True)
+                    assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                    assert startup._receipt_watches[receipt_key] is retry_watch
+                    assert receipt_key in startup._sent_at and not retry_watch.done()
+                    advance_receipts(1190)
+                    assert env.conv_store.get_item(session_id, entry.id).status == "incomplete"
+                    advance_receipts(1191)
+                    await asyncio.wait_for(asyncio.shield(retry_watch), timeout=5)
+                    assert env.conv_store.get_item(session_id, entry.id).status == "failed"
+                    assert (await startup.retry(session_id)).changed
+                    await startup._deliver(
+                        env.app, session_id, env.conv_store.get_item(session_id, entry.id)
+                    )
+                    assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 3
                 elif scenario == "resend_after_stop":
                     resend = {
                         **_INPUT,
@@ -1815,12 +1859,22 @@ async def test_stopped_startup_queue(
             assert env.conv_store.get_item(session_id, entry.id).status == "failed"
             _, failed_after_timeout = await startup.snapshot(session_id)
             assert failed_after_timeout == failed
-        if scenario == "unsent":
-            assert kept == []
-            history = await env.client.get(f"/v1/sessions/{session_id}/items")
-            assert history.status_code == 200 and history.json()["data"] == []
-            await startup._deliver(env.app, session_id, entry)
-            assert not [turn for turn in forwarded if turn.get("type") == "message"]
+            if scenario == "repair_index_order":
+                assert pending_inputs.snapshot_for(session_id) == []
+                for repaired, text in ((entry, _TEXT), (peer, "Another agent's message")):
+                    await _forwarder_echo(env.client, session_id, text, f"late-{repaired.id}")
+                    delivered = [
+                        item
+                        for item in env.conv_store.list_items(session_id).data
+                        if isinstance(item.data, MessageData)
+                        and text in json.dumps(item.data.model_dump())
+                    ]
+                    assert len(delivered) == 1
+                    assert env.conv_store.get_item(session_id, repaired.id) is None
+                assert (await startup.snapshot(session_id))[1] == []
+                assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [
+                    catch_up[0].id
+                ]
     finally:
         await runner.aclose()
 
