@@ -127,7 +127,10 @@ from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    FACTORY_STOPPED_BY_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.factory_delivery import (
     DELIVERY_RETRY_WINDOW,
     DELIVERY_SAVE_GRACE,
@@ -2412,7 +2415,11 @@ class FactoryNotifications:
         keys = {} if label_keys is None else {"label_keys": label_keys}  # As upstream calls it.
         if self._resolve_sessions is None or session_id is None:
             return self._runtime.project_session(project, session_id, **keys)
-        session = self._lookup_session(project, session_id, label_keys=label_keys or ())
+        session = self._lookup_session(
+            project,
+            session_id,
+            label_keys=tuple(sorted({FACTORY_STOPPED_BY_LABEL_KEY, *(label_keys or ())})),
+        )
         return self._runtime.eligible_project_session(project, session)
 
     def _lookup_session(
@@ -2432,7 +2439,10 @@ class FactoryNotifications:
         # Null: the lookup isn't in use for this project, so the runtime reads the session.
         if known is None:
             return self._runtime.session_conversation(
-                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
+                session_id,
+                label_keys=tuple(
+                    sorted({CLOSED_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, *label_keys})
+                ),
             )
         session = known.get(session_id, _UNREAD)
         if isinstance(session, _Unread):

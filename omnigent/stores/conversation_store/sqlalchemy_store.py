@@ -7175,7 +7175,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationLabel.key.in_(
                                 (
                                     ARCHIVED_AT_LABEL_KEY,
-                                    FACTORY_STOPPED_BY_LABEL_KEY,
                                     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
                                 )
                             ),

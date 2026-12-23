@@ -74,6 +74,7 @@ from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
@@ -123,6 +124,7 @@ COORDINATION_LABEL_KEYS = (
 )
 #: The labels that say whether a session still works as its identity.
 LIVE_IDENTITY_LABEL_KEYS = (
+    FACTORY_STOPPED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     CLOSED_LABEL_KEY,
@@ -366,9 +368,10 @@ IDENTITY_START_TIMEOUT_SECONDS = 300
 
 
 def _session_ended(project_id: str, identity_id: str, session: Conversation) -> bool:
-    """Whether *session* is archived or closed, left the project, or lost its identity label."""
+    """Whether the session stopped serving its role, including an explicit Stop."""
     return (
         session.archived
+        or bool(session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY))
         or is_session_closed(session.labels, session.title, conversation_id=session.id)
         or session.project_id != project_id
         or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
@@ -1383,7 +1386,7 @@ class FactoryRuntime:
         conversation: Conversation | None = None,
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
-        deleted, archived or closed, and still in the project under its label.
+        deleted, archived, explicitly stopped or closed, and still in the project.
 
         A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
         Otherwise, read only those labels; other labels need a separate read.
@@ -1435,17 +1438,21 @@ class FactoryRuntime:
             session = self.session_conversation(session_id)
         else:
             session = self.session_conversation(
-                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
+                session_id,
+                label_keys=tuple(
+                    sorted({CLOSED_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, *label_keys})
+                ),
             )
         return self.eligible_project_session(project, session)
 
     def eligible_project_session(
         self, project: Project, session: Conversation | None
     ) -> Conversation | None:
-        """Check a loaded destination whose labels include the closed-session marker."""
+        """Check a loaded destination whose labels include the closed and Stop markers."""
         if (
             session is None
             or session.archived
+            or bool(session.labels.get(FACTORY_STOPPED_BY_LABEL_KEY))
             or is_session_closed(session.labels, session.title, conversation_id=session.id)
         ):
             return None

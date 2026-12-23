@@ -2911,7 +2911,7 @@ async def test_lead_lifecycle_actor_grid(
                 f"/v1/sessions/{session_id}", json={"archived": archived}, headers=HEADERS
             )
             assert changed.status_code == 200, changed.text
-            assert FACTORY_STOPPED_BY_LABEL_KEY not in store.get_conversation(session_id).labels
+            assert store.get_conversation(session_id).labels[FACTORY_STOPPED_BY_LABEL_KEY] == BOB
         assert (await _start(client, project_id, other_role, AS_BOB)).status_code == 403
         assert (
             await client.patch(
@@ -3044,6 +3044,160 @@ async def test_failed_lead_stop_preserves_session(
     resumed = await _start(client, project_id, "orchestrator")
     assert resumed.status_code == 200, resumed.text
     assert resumed.json()["session_id"] == session_id
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize("state", ["on", "off", "non-managed", "no-resume", "failure", "shared"])
+async def test_lead_stop_applies_managed_sandbox_policy(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    form: str,
+    state: str,
+) -> None:
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from tests.server.helpers import FakeSandboxLauncher
+
+    client = client_for("factory")
+    _use_role_form(client, form)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    host_id = uuid.uuid4().hex
+    launcher = FakeSandboxLauncher(can_resume=state != "no-resume")
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            "https://sandbox.example.test",
+            lambda: launcher,
+            3600,
+            provider=launcher.provider,
+            stop_on_archive=state != "off",
+        )
+    )
+    if state == "non-managed":
+        host_id = _online_host(app, monkeypatch)
+        assert app.state.host_registry.get(host_id) is not None
+    else:
+        app.state.host_store.register_managed_host(
+            host_id=host_id,
+            name="Role sandbox",
+            user_id=ALICE,
+            token="test-host-token",
+            provider=launcher.provider,
+            sandbox_id="sb-role",
+            token_expires_at=2**31 - 1,
+        )
+    store.set_host_id(session_id, host_id, workspace="/work/p")
+    if state == "shared":
+        store.create_conversation(host_id=host_id, workspace="/work/shared")
+    attempts = []
+    if state == "failure":
+
+        def fail_stop(sandbox_id: str) -> None:
+            attempts.append(sandbox_id)
+            raise RuntimeError("Provider unavailable")
+
+        monkeypatch.setattr(launcher, "stop", fail_stop)
+    stopped = await client.post(
+        f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+    )
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["stopped"] is True
+    assert launcher.stopped == (["sb-role"] if state == "on" else [])
+    assert launcher.terminated == []
+    assert store.get_conversation(session_id).archived is False
+    assert (
+        app.state.factory.identities.get_identity(project_id, "orchestrator").active_session_id
+        == session_id
+    )
+    if state == "failure":
+        assert attempts == ["sb-role"]
+        assert "Failed to stop the managed sandbox" in caplog.text
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_stopped_lead_holds_digest_and_refuses_role_message_until_start(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, form: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.factory import tickets
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.notifications import FactoryNotifications
+    from omnigent.factory.ticket_store import (
+        NOTIFICATION_BATCH_PENDING,
+        NOTIFICATION_DIGEST_PENDING,
+        NOTIFICATION_QUEUED,
+        EventActor,
+    )
+    from tests.server.helpers import install_recording_runner
+
+    client = client_for("factory,session_orchestration,peer_session_messaging")
+    _use_role_form(client, form)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    factory = client._transport.app.state.factory
+    project = factory.project(project_id)
+    caller = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+    ticket = tickets.create_ticket(factory, caller, title="Keep the stopped Lead asleep")
+    for event in factory.tickets.list_events(project_id, ticket["id"]).items:
+        factory.tickets.set_notification_state(event, NOTIFICATION_QUEUED)
+    recording = install_recording_runner(monkeypatch)
+    deliver = AsyncMock(return_value=True)
+    worker = FactoryNotifications(
+        factory, deliver, elect_scanner=lambda: False, batch_writes_enabled=lambda: True
+    )
+    async with recording.client:
+        stopped = await client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+        assert stopped.status_code == 200, stopped.text
+        recording.requests.clear()
+        event = factory.tickets.append_event(
+            project_id,
+            ticket["id"],
+            kind="updated",
+            actor=EventActor(ALICE),
+            payload={"title": "New work after Stop"},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        batch = factory.tickets.reserve_notification_batch(
+            [event], session_id=session_id, text="Ticket changed while stopped"
+        )
+        assert batch is not None
+        clock = [float(batch.created_at)]
+        worker._clock = lambda: clock[0]
+        await worker.run_pass()
+        deliver.assert_not_awaited()
+        assert (
+            factory.tickets.notification_event(event).notification_state
+            == NOTIFICATION_BATCH_PENDING
+        )
+        assert factory.live_router_session(project) is None
+        headers = _agent_in(db_uri, project_id)
+        refused = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "session_message", "data": {"message": "New work"}},
+            headers=headers,
+        )
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["error"]["code"] == "factory_router_unavailable"
+        assert recording.requests == []
+        resumed = await _start(client, project_id, "orchestrator")
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["session_id"] == session_id
+        assert resumed.json()["created"] is False
+        assert factory.live_router_session(project).id == session_id
+        clock[0] += 600
+        await worker.run_pass()
+        deliver.assert_awaited_once()
+        assert deliver.await_args.args[0].id == session_id
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])

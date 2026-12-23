@@ -364,6 +364,7 @@ accepted it, not that it ran or that it waits for a reconnect. A reply can carry
 `queued` and `rejected`, so report each rejection and its reason. When a role's runner
 has stopped but its host is connected, a message relaunches it, so messaging is the
 normal way to bring an offline role back.
+An explicit role Stop by the owner or a Manager blocks deliveries until they use Start.
 When the host itself is offline, the send fails until the host returns. Resending after
 an uncertain result can deliver the handoff twice, so read the session's history before
 you send again. If no current session remains for the role because it was archived,

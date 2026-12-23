@@ -1272,14 +1272,35 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
                     caller.project.user_id,
                     before_stop=require_same_session,
                 )
-                stopped_by = caller.user_id or caller.project.user_id
-                if stopped_by:
-                    await asyncio.to_thread(
-                        conversations.set_labels,
-                        session.id,
-                        {FACTORY_STOPPED_BY_LABEL_KEY: stopped_by},
-                    )
+                stopped_by = caller.user_id or caller.project.user_id or RESERVED_USER_LOCAL
+                await asyncio.to_thread(
+                    conversations.set_labels,
+                    session.id,
+                    {FACTORY_STOPPED_BY_LABEL_KEY: stopped_by},
+                )
                 stopped = True
+                try:
+                    from omnigent.server.managed_hosts import stop_archived_session_sandbox
+
+                    host_store = getattr(request.app.state, "host_store", None)
+                    if host_store is not None:
+                        current = await asyncio.to_thread(
+                            conversations.get_conversation, session.id
+                        )
+                        if current is not None:
+                            await stop_archived_session_sandbox(
+                                current,
+                                host_store,
+                                conversations,
+                                getattr(request.app.state, "sandbox_config", None),
+                                allow_stopped=True,
+                            )
+                except Exception:
+                    _logger.warning(
+                        "Failed to stop the managed sandbox after role Stop for %s",
+                        session.id,
+                        exc_info=True,
+                    )
             if not stopped:
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
         return {

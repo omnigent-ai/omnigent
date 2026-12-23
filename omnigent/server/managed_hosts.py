@@ -5622,17 +5622,21 @@ async def release_session_managed_host(
 
 
 async def _sandbox_has_other_users(
-    host_id: str, session_id: str, conversation_store: ConversationStore
+    host_id: str,
+    session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    allow_stopped: bool = False,
 ) -> bool:
     """
-    Whether anything but the archived *session_id* may still use *host_id*.
+    Whether anything but the archived or explicitly stopped session may use the host.
 
     Only a lone sandbox is stopped: another session bound to the host, or a side
     chat or sub-agent of the session (they run on its runner without a host
     binding), keeps it running whether archived or not. An archived sibling may
     still be inside its Undo grace or finishing its last turn, which only its own
-    teardown knows. The session itself must still be archived, since an unarchive
-    cannot cancel a teardown that has started.
+    teardown knows. The session must remain archived or, with *allow_stopped*,
+    carry its explicit Stop marker; Start clears that marker.
 
     Fails closed: a host listing that omits *session_id* (a store that can't list
     a host's sessions) or an unknown archived state counts as in use.
@@ -5646,13 +5650,24 @@ async def _sandbox_has_other_users(
         return True
     activity = await asyncio.to_thread(conversation_store.get_session_activity, [session_id])
     row = activity.get(session_id)
-    return row is None or row.archived is not True
+    if row is None:
+        return True
+    if row.archived is True:
+        return False
+    if row.archived is not False or not allow_stopped:
+        return True
+    from omnigent.stores.conversation_store import FACTORY_STOPPED_BY_LABEL_KEY
+
+    labels = await asyncio.to_thread(
+        conversation_store.get_labels, session_id, (FACTORY_STOPPED_BY_LABEL_KEY,)
+    )
+    return not labels.get(FACTORY_STOPPED_BY_LABEL_KEY)
 
 
 def archive_stop_policy(
     host: Host, config: ManagedSandboxDeployment
 ) -> tuple[SandboxHostLauncher, bool, Callable[..., bool] | None] | None:
-    """Return the launcher, setting and optional hook when archive may stop this sandbox."""
+    """Return the launcher, setting and optional hook for resumable lifecycle stops."""
     launcher = _launcher_for_teardown(host, config)
     if launcher is None or not launcher.capabilities.resume_stopped:
         return None
@@ -5660,7 +5675,7 @@ def archive_stop_policy(
     decide = getattr(launcher, "stop_when_archived", None)
     if getattr(decide, "__func__", None) is SandboxLifecycle.stop_when_archived:
         decide = None
-    # Only archive runs provider overrides. A restart must allow for either outcome.
+    # Teardown runs provider overrides. A restart must allow for either outcome.
     if not configured and decide is None:
         return None
     return launcher, configured, decide
@@ -5671,9 +5686,11 @@ async def stop_archived_session_sandbox(
     host_store: HostStore,
     conversation_store: ConversationStore,
     config: ManagedSandboxDeployment | None,
+    *,
+    allow_stopped: bool = False,
 ) -> bool:
     """
-    Best-effort stop of an opted-in archived session's sandbox, keeping it resumable.
+    Best-effort stop of an opted-in session's sandbox, keeping it resumable.
 
     The provider's ``stop_on_archive`` setting, passed through the launcher's
     ``stop_when_archived`` hook, decides. Only the sandbox of a session bound to
@@ -5682,11 +5699,12 @@ async def stop_archived_session_sandbox(
     and retained host are skipped. Any failure before the stop leaves it running.
 
     Nothing holds new work off while the provider stops the sandbox: a session
-    unarchived and messaged during that call can start a runner the stop then
+    resumed and messaged during that call can start a runner the stop then
     ends. That turn fails, and the session's next message wakes the sandbox
     through the normal wake path, which restores its profile and routing.
 
-    :param conv: The archived session, as re-read by the teardown.
+    :param conv: The session, as re-read after its runner stops.
+    :param allow_stopped: Also accept an unarchived session carrying its Stop marker.
     :param host_store: Store holding the session's host row.
     :param conversation_store: Store used to find other sessions on the host.
     :param config: The deployment's sandbox config, or ``None`` when managed
@@ -5732,13 +5750,15 @@ async def stop_archived_session_sandbox(
             return False
         # After the hook, which may be slow: an unarchive can't cancel a started
         # teardown.
-        if await _sandbox_has_other_users(host.host_id, conv.id, conversation_store):
+        if await _sandbox_has_other_users(
+            host.host_id, conv.id, conversation_store, allow_stopped=allow_stopped
+        ):
             return False
         try:
             await run_launcher_call(launcher.stop, host.sandbox_id)
         except SandboxCapabilityError:
             _logger.debug(
-                "Managed sandbox provider cannot stop sandboxes; leaving archived "
+                "Managed sandbox provider cannot stop sandboxes; leaving "
                 "session %s's sandbox running",
                 conv.id,
                 extra={"session_id": conv.id},
@@ -5746,14 +5766,14 @@ async def stop_archived_session_sandbox(
             return False
     except Exception:
         _logger.warning(
-            "Failed to stop the managed sandbox of archived session %s",
+            "Failed to stop the managed sandbox of session %s",
             conv.id,
             exc_info=True,
             extra={"session_id": conv.id},
         )
         return False
     _logger.info(
-        "Stopped managed sandbox %s of archived session %s",
+        "Stopped managed sandbox %s of session %s",
         host.sandbox_id,
         conv.id,
         extra={"session_id": conv.id},
