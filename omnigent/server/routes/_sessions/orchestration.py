@@ -15751,6 +15751,11 @@ async def _create_session_from_existing_agent(
             _parent_for_routing,
             selected_harness,
             own_spec,
+            parent_agent=(
+                agent
+                if _parent_for_routing is not None and _parent_for_routing.agent_id == agent.id
+                else None
+            ),
         )
         inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
         inherited_launch_choice = bool(

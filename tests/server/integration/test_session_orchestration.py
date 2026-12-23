@@ -3552,32 +3552,58 @@ async def test_named_sub_agent_without_a_pinned_mode_remembers_nothing(auth_clie
     assert _CLAUDE_LAUNCH_MEMORY_LABEL not in child.labels
 
 
-async def test_custom_native_parent_passes_on_its_mode(auth_client, peers, db_uri):
+@pytest.mark.parametrize("same_agent", [False, True], ids=["different-agent", "same-agent"])
+async def test_custom_native_parent_passes_on_its_mode(
+    auth_client, peers, db_uri, same_agent, monkeypatch
+):
+    from omnigent.server.routes._sessions import orchestration
     from tests._helpers.session import post_session_bundle
+    from tests._helpers.statements import recorded_statements
     from tests.server.helpers import build_agent_bundle
 
     # A custom agent declaring a native harness runs chat-first, without a wrapper label.
+    harness = "codex-native" if same_agent else "claude-native"
     bundle = build_agent_bundle(
-        "custom-claude-parent", executor={"config": {"harness": "claude-native"}}
+        "custom-codex-parent" if same_agent else "custom-claude-parent",
+        executor={"config": {"harness": harness}},
     )
     uploaded = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
     assert uploaded.status_code == 201, uploaded.text
     parent_id = uploaded.json()["session_id"]
     store = SqlAlchemyConversationStore(db_uri)
     assert WRAPPER_LABEL_KEY not in store.get_conversation(parent_id).labels
-    store.set_labels(parent_id, {"omnigent.claude_native.permission_mode": "auto"})
-    worker_agent_id = await _upload_native_worker(auth_client)
-    result = json.loads(
-        await execute_tool(
-            tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": worker_agent_id}),
-            server_client=auth_client,
-            conversation_id=parent_id,
+    if same_agent:
+        store.set_labels(parent_id, _CODEX_APPROVE_PARENT[1])
+        store.update_conversation(parent_id, terminal_launch_args=_CODEX_APPROVE_PARENT[2])
+        worker_agent_id = uploaded.json()["agent_id"]
+    else:
+        store.set_labels(parent_id, {"omnigent.claude_native.permission_mode": "auto"})
+        worker_agent_id = await _upload_native_worker(auth_client)
+    creation_agent_reads = []
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        if same_agent:
+            snapshot = orchestration._get_session_snapshot
+
+            async def capture_creation_agent_reads(*args, **kwargs):
+                creation_agent_reads.append(sum("FROM agents" in sql for sql in statements))
+                return await snapshot(*args, **kwargs)
+
+            monkeypatch.setattr(
+                orchestration, "_get_session_snapshot", capture_creation_agent_reads
+            )
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"agent_id": worker_agent_id}),
+                server_client=auth_client,
+                conversation_id=parent_id,
+            )
         )
-    )
     assert result.get("conversation_id"), result
     child = store.get_conversation(result["conversation_id"])
     assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    if same_agent:
+        assert creation_agent_reads == [1]
 
 
 @pytest.mark.parametrize(
