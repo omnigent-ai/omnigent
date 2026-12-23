@@ -2517,6 +2517,10 @@ class ConversationStore(ABC):
         generation represents an external identity, not a future registration.
         The owner is the live non-public grantee whose level ranks highest (see
         ``level_rank``), the lowest user id breaking a tie.
+
+        :raises ValueError: If a store that bounds the grants it reads reaches
+            its bound before settling the owner. It never answers from a
+            lower-ranked grantee while a higher-ranked one may still be live.
         """
         ...
 

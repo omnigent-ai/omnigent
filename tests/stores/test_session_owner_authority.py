@@ -1,9 +1,10 @@
-"""The session owner lookup picks the rank-sort reference's grant from indexed seeks.
+"""The session owner lookup picks the rank-sort reference's grant from bounded index reads.
 
 The reference ranks every live, non-public grant by level rank, the lowest user id
 breaking a tie. The lookup must agree for every mix of levels and account states,
-answer at any grant count, and read each level from
-``ix_session_permissions_conversation_level`` without sorting.
+read each level in pages from ``ix_session_permissions_conversation_level`` without
+sorting, and fail rather than answer from a lower level once it has spent its grant
+budget skipping deleted and public grantees.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     level_rank,
 )
+from omnigent.stores.conversation_store import sqlalchemy_store
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -52,19 +54,33 @@ def _reference(grants: Grants, *, owner_only: bool) -> str | None:
 def _seed(db_uri: str, grants: Grants) -> tuple[SqlAlchemyConversationStore, str, dict[str, str]]:
     """Store the grants as rows, as legacy data or any writer may have left them."""
     conversations = SqlAlchemyConversationStore(db_uri)
-    permissions = SqlAlchemyPermissionStore(db_uri)
     conv_id = conversations.create_conversation().id
     # Shared databases keep users across sessions, so each session gets its own names.
     prefix = uuid.uuid4().hex[:8]
+    return conversations, conv_id, _grant(db_uri, conv_id, prefix, grants)
+
+
+def _grant(db_uri: str, conv_id: str, prefix: str, grants: Grants) -> dict[str, str]:
+    """Add the grants to the session, with each grantee's user row in its state."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
     ids = {
         name: name if name == RESERVED_USER_PUBLIC else f"{prefix}{name}@example.test"
         for name in grants
     }
     for name, (_, state) in grants.items():
-        if state != EXTERNAL and name != RESERVED_USER_PUBLIC:
+        if state == LIVE and name != RESERVED_USER_PUBLIC:
             permissions.ensure_user(ids[name])
     deleted = [ids[name] for name, (_, state) in grants.items() if state == DELETED]
     with get_or_create_engine(db_uri).begin() as connection:
+        if deleted:
+            # One statement, so a test can afford a grant budget's worth of them.
+            connection.execute(
+                sa.insert(SqlUser),
+                [
+                    {"workspace_id": current_workspace_id(), "id": user_id, "deleted_at": 1}
+                    for user_id in deleted
+                ],
+            )
         if grants:
             connection.execute(
                 sa.insert(SqlSessionPermission),
@@ -78,13 +94,7 @@ def _seed(db_uri: str, grants: Grants) -> tuple[SqlAlchemyConversationStore, str
                     for name, (level, _) in grants.items()
                 ],
             )
-        if deleted:
-            connection.execute(
-                sa.update(SqlUser)
-                .where(SqlUser.workspace_id == current_workspace_id(), SqlUser.id.in_(deleted))
-                .values(deleted_at=1)
-            )
-    return conversations, conv_id, ids
+    return ids
 
 
 def _generation(db_uri: str, user_id: str) -> str | None:
@@ -94,6 +104,13 @@ def _generation(db_uri: str, user_id: str) -> str | None:
                 SqlUser.workspace_id == current_workspace_id(), SqlUser.id == user_id
             )
         ).scalar_one_or_none()
+
+
+@pytest.fixture
+def small_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pages of 2 grants and a budget of 5, so a few grants exercise both bounds."""
+    monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_PAGE_SIZE", 2)
+    monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_SCAN_BUDGET", 5)
 
 
 def _assert_matches_reference(db_uri: str, grants: Grants) -> None:
@@ -205,6 +222,121 @@ def test_owner_lookup_answers_at_any_grant_count(db_uri: str) -> None:
     assert conversations.get_session_owner(ownerless, owner_only=True) is None
 
 
+@pytest.mark.usefixtures("small_budget")
+@pytest.mark.parametrize(
+    "grants",
+    [
+        pytest.param(
+            {
+                "a1": (LEVEL_OWNER, DELETED),
+                "a2": (LEVEL_OWNER, DELETED),
+                "a3": (LEVEL_OWNER, DELETED),
+                "b1": (LEVEL_OWNER, LIVE),
+                "a0": (LEVEL_MANAGE, LIVE),
+            },
+            id="pages-past-deleted-owners",
+        ),
+        pytest.param(
+            {
+                "a1": (LEVEL_OWNER, DELETED),
+                "a2": (LEVEL_OWNER, DELETED),
+                "a3": (LEVEL_OWNER, DELETED),
+                "b1": (LEVEL_MANAGE, DELETED),
+                "b2": (LEVEL_MANAGE, LIVE),
+                "a0": (LEVEL_EDIT, LIVE),
+            },
+            id="answer-is-the-budgets-last-grant",
+        ),
+        pytest.param(
+            {
+                # However the public id collates, b1 follows two skipped grants.
+                RESERVED_USER_PUBLIC: (LEVEL_EDIT, EXTERNAL),
+                "a1": (LEVEL_EDIT, DELETED),
+                "a2": (LEVEL_EDIT, DELETED),
+                "b1": (LEVEL_EDIT, EXTERNAL),
+                "a0": (LEVEL_READ, LIVE),
+            },
+            id="public-and-deleted-grantees-skipped-across-pages",
+        ),
+    ],
+)
+def test_owner_pages_past_skipped_grantees_within_the_budget(db_uri: str, grants: Grants) -> None:
+    _assert_matches_reference(db_uri, grants)
+
+
+_DELETED_OWNERS: Grants = {f"a{i}": (LEVEL_OWNER, DELETED) for i in range(1, 6)}
+
+
+@pytest.mark.usefixtures("small_budget")
+@pytest.mark.parametrize(
+    ("grants", "owner_only_answer"),
+    [
+        pytest.param(
+            {**_DELETED_OWNERS, "z1": (LEVEL_OWNER, LIVE), "b1": (LEVEL_MANAGE, LIVE)},
+            ValueError,
+            id="live-owner-past-the-budget",
+        ),
+        pytest.param(
+            {**_DELETED_OWNERS, "b1": (LEVEL_MANAGE, LIVE)},
+            ValueError,
+            id="owner-level-unsettled",
+        ),
+        pytest.param(
+            {
+                "a1": (LEVEL_OWNER, DELETED),
+                **{f"b{i}": (LEVEL_MANAGE, DELETED) for i in range(1, 5)},
+                "c1": (LEVEL_EDIT, LIVE),
+            },
+            None,
+            id="budget-spent-below-the-owner-level",
+        ),
+    ],
+)
+def test_owner_lookup_fails_rather_than_answer_from_a_lower_level(
+    db_uri: str, grants: Grants, owner_only_answer: type[ValueError] | None
+) -> None:
+    conversations, conv_id, _ = _seed(db_uri, grants)
+    # The reference would name a live grantee; one past the budget must not be guessed.
+    assert _reference(grants, owner_only=False) is not None
+    with pytest.raises(ValueError, match="budget"):
+        conversations.get_session_owner_authority(conv_id)
+    with pytest.raises(ValueError, match="budget"):
+        conversations.get_session_owner(conv_id)
+    if owner_only_answer is None:
+        # The owner level fit in the budget, so an owner-only read still settles.
+        assert _reference(grants, owner_only=True) is None
+        assert conversations.get_session_owner_authority(conv_id, owner_only=True) is None
+    else:
+        with pytest.raises(owner_only_answer, match="budget"):
+            conversations.get_session_owner_authority(conv_id, owner_only=True)
+
+
+def test_owner_lookup_budget_counts_every_grant_it_reads(db_uri: str) -> None:
+    budget = sqlalchemy_store._SESSION_OWNER_SCAN_BUDGET
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv_id = conversations.create_conversation().id
+    prefix = uuid.uuid4().hex[:8]
+    # Deleted owners sorting before the live owner fill all but the budget's last grant.
+    ids = _grant(
+        db_uri,
+        conv_id,
+        prefix,
+        {
+            **{f"d{i:05d}": (LEVEL_OWNER, DELETED) for i in range(budget - 1)},
+            "z00000": (LEVEL_OWNER, LIVE),
+            "a00000": (LEVEL_MANAGE, LIVE),
+        },
+    )
+    assert conversations.get_session_owner(conv_id) == ids["z00000"]
+    assert conversations.get_session_owner(conv_id, owner_only=True) == ids["z00000"]
+
+    # One more deleted owner moves the live owner past the budget.
+    _grant(db_uri, conv_id, prefix, {f"d{budget - 1:05d}": (LEVEL_OWNER, DELETED)})
+    for owner_only in (False, True):
+        with pytest.raises(ValueError, match="budget"):
+            conversations.get_session_owner_authority(conv_id, owner_only=owner_only)
+
+
 def _explain(connection: sa.Connection, statement: str, parameters: Any) -> str:
     dialect = connection.dialect.name
     if dialect == "sqlite":
@@ -234,15 +366,19 @@ def _explain(connection: sa.Connection, statement: str, parameters: Any) -> str:
                 connection.exec_driver_sql(f"RESET {setting}")
 
 
-def test_each_owner_read_seeks_the_level_index(db_uri: str) -> None:
+def test_each_owner_read_seeks_the_level_index(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_PAGE_SIZE", 5)
     levels = [level for level in LEVEL_RANKS if level != LEVEL_OWNER]
-    # Many grants at every level below owner, and no owner, so both reads run.
+    # Many grants at every level below owner, and no owner. The first seven
+    # managers are deleted, so the manager level takes a second, keyset page.
     grants: Grants = {
-        f"{letter}{i:03d}": (level, EXTERNAL)
+        f"{letter}{i:03d}": (level, DELETED if level == LEVEL_MANAGE and i < 7 else EXTERNAL)
         for letter, level in zip("abcd", levels, strict=True)
         for i in range(50)
     }
-    conversations, ownerless, _ = _seed(db_uri, grants)
+    conversations, ownerless, ids = _seed(db_uri, grants)
     _seed(db_uri, {**grants, "z000": (LEVEL_OWNER, EXTERNAL)})
     engine = get_or_create_engine(db_uri)
     if engine.dialect.name != "sqlite":
@@ -261,18 +397,21 @@ def test_each_owner_read_seeks_the_level_index(db_uri: str) -> None:
         if statement.lstrip().upper().startswith("SELECT") and "session_permissions" in statement:
             reads.append((statement, parameters))
 
+    manager = next(f"d{i:03d}" for i in range(50) if grants[f"d{i:03d}"][1] != DELETED)
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        assert conversations.get_session_owner(ownerless) is not None
+        assert conversations.get_session_owner(ownerless) == ids[manager]
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
 
-    # The owner seek, then one statement with a seek per lower level.
-    assert len(reads) == 2, reads
+    # The owner page, then the manager level's first page and its keyset page.
+    assert len(reads) == 3, reads
+    cursor = "session_permissions.user_id >"
+    assert [cursor in statement for statement, _ in reads] == [False, False, True], reads
     with engine.connect() as connection:
         plans = [_explain(connection, statement, parameters) for statement, parameters in reads]
-    for plan, seeks in zip(plans, (1, len(levels)), strict=True):
-        assert plan.count(_INDEX) == seeks, plan
+    for plan in plans:
+        assert plan.count(_INDEX) == 1, plan
         # Each seek's equality prefix leaves user_id in index order: nothing sorts.
         assert "TEMP B-TREE" not in plan, plan
         assert "sort" not in plan.lower() and "top-k" not in plan.lower(), plan

@@ -274,6 +274,11 @@ _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 _RUNNER_HOST_PAGE_SIZE = 500
+# get_session_owner_authority reads a level's grants a page at a time, skipping
+# deleted and public grantees, and fails once it has read this many grants
+# without settling the owner.
+_SESSION_OWNER_PAGE_SIZE = 500
+_SESSION_OWNER_SCAN_BUDGET = 10_000
 
 
 def _decode_session_state(
@@ -4377,57 +4382,63 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         The owner is the live grantee whose level ranks highest, the lowest user
         id breaking a tie. Ranks don't follow stored levels (a comment grant's 5
-        is above the owner's 4), so each level is its own seek on
-        ``ix_session_permissions_conversation_level`` that stops at the level's
-        first live grantee: first the owner level, then, without a live owner
-        and unless ``owner_only``, one statement with a seek per lower level.
-        The read doesn't grow with the session's grants. A deleted user is
-        skipped, and a grantee with no user row is an external identity.
+        is above the owner's 4), so levels are read one at a time from the
+        highest rank (only the owner level with ``owner_only``), each in user id
+        order from ``ix_session_permissions_conversation_level``, a page at a
+        time, with each grantee's user row. The first live grantee is the owner:
+        a deleted user and the public grant are skipped here rather than in the
+        query, which the index can't filter, and a grantee with no user row is an
+        external identity.
+
+        :raises ValueError: If ``_SESSION_OWNER_SCAN_BUDGET`` grants were read
+            without settling the owner, instead of answering from a lower level.
         """
         from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC, level_rank
 
         workspace_id = current_workspace_id()
-
-        def first_live_grantee(level: int) -> Select[Any]:
-            return (
-                select(
-                    SqlSessionPermission.user_id,
-                    SqlSessionPermission.level,
-                    SqlUser.account_generation,
-                )
-                .outerjoin(
-                    SqlUser,
-                    and_(
-                        SqlUser.workspace_id == SqlSessionPermission.workspace_id,
-                        SqlUser.id == SqlSessionPermission.user_id,
-                    ),
-                )
-                .where(SqlSessionPermission.workspace_id == workspace_id)
-                .where(SqlSessionPermission.conversation_id == conversation_id)
-                .where(SqlSessionPermission.level == level)
-                .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
-                .where(SqlUser.deleted_at.is_(None))
-                .order_by(SqlSessionPermission.user_id)
-                .limit(1)
-            )
-
+        levels = [LEVEL_OWNER] if owner_only else sorted(LEVEL_RANKS, key=level_rank, reverse=True)
+        budget = _SESSION_OWNER_SCAN_BUDGET
         with self._session("select_session_owner") as session:
-            owner = session.execute(first_live_grantee(LEVEL_OWNER)).one_or_none()
-            if owner is None and not owner_only:
-                # Each seek is wrapped so its ORDER BY and LIMIT stay inside its arm.
-                seeks = [
-                    select(first_live_grantee(level).subquery())
-                    for level in LEVEL_RANKS
-                    if level != LEVEL_OWNER
-                ]
-                owner = max(
-                    session.execute(union_all(*seeks)).all(),
-                    key=lambda row: level_rank(row.level),
-                    default=None,
-                )
-        if owner is None:
-            return None
-        return AccountAuthority(owner.user_id, owner.account_generation, workspace_id)
+            for level in levels:
+                after: str | None = None
+                while True:
+                    if budget == 0:
+                        raise ValueError(
+                            "Session owner lookup read its grant budget without settling the owner"
+                        )
+                    page_size = min(_SESSION_OWNER_PAGE_SIZE, budget)
+                    page = (
+                        select(
+                            SqlSessionPermission.user_id,
+                            SqlUser.deleted_at,
+                            SqlUser.account_generation,
+                        )
+                        .outerjoin(
+                            SqlUser,
+                            and_(
+                                SqlUser.workspace_id == SqlSessionPermission.workspace_id,
+                                SqlUser.id == SqlSessionPermission.user_id,
+                            ),
+                        )
+                        .where(SqlSessionPermission.workspace_id == workspace_id)
+                        .where(SqlSessionPermission.conversation_id == conversation_id)
+                        .where(SqlSessionPermission.level == level)
+                        .order_by(SqlSessionPermission.user_id)
+                        .limit(page_size)
+                    )
+                    if after is not None:
+                        page = page.where(SqlSessionPermission.user_id > after)
+                    rows = session.execute(page).all()
+                    budget -= len(rows)
+                    for row in rows:
+                        if row.user_id != RESERVED_USER_PUBLIC and row.deleted_at is None:
+                            return AccountAuthority(
+                                row.user_id, row.account_generation, workspace_id
+                            )
+                    if len(rows) < page_size:
+                        break
+                    after = rows[-1].user_id
+        return None
 
     def search(
         self,

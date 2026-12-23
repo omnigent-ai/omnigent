@@ -193,13 +193,15 @@ def level_satisfies(granted: int | None, required: int) -> bool:
 class SharingMode(str, Enum):
     """Server policy for creating new session permission grants.
 
-    - ``ON``: grants at any level (read/edit/manage) plus workspace/public read.
-    - ``READ_ONLY``: grants are capped at read (view) — edit/manage grants are
-      rejected; workspace/public read still allowed.
-    - ``RESTRICTED_READ_ONLY``: like ``READ_ONLY`` (grants capped at read), but
-      sessions whose working directory is a user home directory or the
-      filesystem root (see :func:`workspace_sharing_blocked`) cannot be shared
-      at all — not even read — because that cwd exposes an entire home/filesystem.
+    - ``ON``: grants at any level (read/comment/edit/manage) plus
+      workspace/public read. Comment grants also need comment sharing enabled.
+    - ``READ_ONLY``: grants are capped at read or comment — edit/manage grants
+      are rejected; workspace/public read still allowed.
+    - ``RESTRICTED_READ_ONLY``: like ``READ_ONLY`` (grants capped at read or
+      comment), but sessions whose working directory is a user home directory
+      or the filesystem root (see :func:`workspace_sharing_blocked`) cannot be
+      shared at all — not even read — because that cwd exposes an entire
+      home/filesystem.
     - ``OFF``: no new grants at all.
 
     Value is the lowercase name so ``GET /v1/info`` and the
