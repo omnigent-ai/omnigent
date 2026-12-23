@@ -6,7 +6,6 @@
 import { writeRetentionDays } from "@/lib/retentionPreferences";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { writeThemePalette } from "@/lib/themePalette";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -104,7 +103,8 @@ const ARCHIVED_PAGE = {
 /** The archived session, filed in a project. */
 const ARCHIVED_IN_PROJECT = {
   ...ARCHIVED_PAGE.data[0],
-  labels: { [PROJECT_LABEL_KEY]: "Docs site" },
+  project_id: "p_docs",
+  labels: {},
 };
 const page = (data: unknown[]) => ({ data, has_more: false, last_id: null });
 const STARTUP = { resolved_path: "/usr/local/bin/agent", command_source: "default", arg_count: 0 };
@@ -1122,6 +1122,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     // Kept 7 days, so the old session is expired; filed in a project; and a page follows.
     setup: () => writeRetentionDays(7),
     routes: [
+      { url: "/v1/projects", body: { data: [{ id: "p_docs", name: "Docs site" }] } },
       {
         url: "/v1/sessions?order=desc&sort_by=updated_at&limit=100&visibility=archived&include_archived=true",
         body: { ...ARCHIVED_PAGE, data: [ARCHIVED_IN_PROJECT] },

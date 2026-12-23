@@ -147,7 +147,6 @@ function sessionSignature(sessions: readonly Conversation[]): string {
         row.parent_session_id,
         row.owner,
         row.permission_level,
-        row.labels?.omni_project,
       ].join("\0"),
     )
     .join("\x01");
@@ -325,8 +324,7 @@ function sameCard(left: Conversation, right: Conversation): boolean {
     (left.archived ?? false) === (right.archived ?? false) &&
     left.parent_session_id === right.parent_session_id &&
     left.owner === right.owner &&
-    left.permission_level === right.permission_level &&
-    left.labels?.omni_project === right.labels?.omni_project
+    left.permission_level === right.permission_level
   );
 }
 
