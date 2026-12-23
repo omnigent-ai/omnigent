@@ -143,6 +143,10 @@ function renderSharedProjects(
     loadedSharedSessions: [] as Conversation[],
     ownedProjectSessions: [] as unknown[],
     ownedProjectCursor: null as string | null,
+    ownedProjectPages: {} as Record<
+      string,
+      { data: unknown[]; has_more: boolean; last_id: string | null }
+    >,
     identityWait: null as Promise<void> | null,
     moves: [] as { id: string; project_id: string }[],
   };
@@ -197,13 +201,14 @@ function renderSharedProjects(
         const visibility = url.searchParams.get("visibility");
         if (url.searchParams.has("project"))
           return Response.json(
-            url.searchParams.get("project") === namesake.name
-              ? {
-                  ...page(sharing.ownedProjectSessions),
-                  has_more: sharing.ownedProjectCursor !== null,
-                  last_id: sharing.ownedProjectCursor,
-                }
-              : page([]),
+            sharing.ownedProjectPages[url.searchParams.get("after") ?? "first"] ??
+              (url.searchParams.get("project") === namesake.name
+                ? {
+                    ...page(sharing.ownedProjectSessions),
+                    has_more: sharing.ownedProjectCursor !== null,
+                    last_id: sharing.ownedProjectCursor,
+                  }
+                : page([])),
           );
         body = page(
           visibility === "archived"
@@ -1024,6 +1029,9 @@ it.each([true, false])(
     sharing.identityWait = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const settingsReads = () =>
+      sharing.requests.filter((path) => path === `/v1/projects/${other.id}/factory`).length;
+    const settingsReadsBeforeExpansion = settingsReads();
     const toggle = screen.getByRole("button", { name: `Expand shared project ${other.name}` });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(sharing.identityRequests).toEqual([]);
@@ -1043,10 +1051,12 @@ it.each([true, false])(
       const lead = await within(folder).findByRole("link", { name: /Team lead/ });
       expect(within(folder).getAllByText("Team approval")).toHaveLength(1);
       expect(lead).toHaveAttribute("href", "/c/lead");
+      expect(within(lead).getByTestId("factory-avatar")).toBeVisible();
       for (const id of ["approval", "question"]) {
         const row = within(folder).getByText(`Team ${id}`).closest("li")!;
         expect(within(row).getByText("Needs response")).toBeVisible();
         expect(within(row).getByRole("link")).toHaveAttribute("href", `/c/${id}`);
+        expect(within(row).getByTestId("factory-avatar")).toBeVisible();
         expect(row).not.toHaveAttribute("data-sibling-session");
       }
       expect(within(folder).queryByText("Team idle")).toBeNull();
@@ -1065,6 +1075,8 @@ it.each([true, false])(
     }
     const awaitingRow = within(folder).getByText("Loaded awaiting role").closest("li")!;
     expect(within(awaitingRow).getByText("Needs response")).toBeVisible();
+    expect(within(awaitingRow).getByTestId("factory-avatar")).toBeVisible();
+    expect(settingsReads()).toBe(settingsReadsBeforeExpansion);
     expect(within(awaitingRow).getByRole("link")).toHaveAttribute("href", "/c/newly-awaiting");
     expect(within(folder).queryByText("Loaded resolved role")).toBeNull();
     expect(within(folder).queryByText("Team resolved")).toBeNull();
@@ -1699,5 +1711,58 @@ it.each(["rename", "delete", "create"] as const)(
       archived: false,
       labels: {},
     });
+  },
+);
+
+it.each([true, false])(
+  "walks hidden role and worker pages on one folder click (visible tail: %s)",
+  async (visibleTail) => {
+    const { namesake, mine, sharing } = renderSharedProjects("all", true);
+    sharing.ownedFactory = true;
+    const idle = wireListRow("hidden-role", {
+      project_id: namesake.id,
+      owner: mine.owner,
+      labels: { "omnigent.project_identity_id": "reviewer" },
+    });
+    const worker = wireListRow("hidden-worker", {
+      project_id: namesake.id,
+      owner: mine.owner,
+      parent_session_id: idle.id,
+    });
+    sharing.ownedIdentities = [{ id: "reviewer", name: "Reviewer", active_session_id: idle.id }];
+    const first = Array.from({ length: 5 }, (_, index) =>
+      wireListRow(`visible-${index}`, {
+        project_id: namesake.id,
+        owner: mine.owner,
+        updated_at: 100 - index,
+      }),
+    );
+    const tail = wireListRow("visible-tail", {
+      project_id: namesake.id,
+      owner: mine.owner,
+      updated_at: 1,
+    });
+    sharing.ownedProjectPages = {
+      first: { data: first, has_more: true, last_id: "hidden-page" },
+      "hidden-page": { data: [idle, worker], has_more: true, last_id: "last-page" },
+      "last-page": { data: visibleTail ? [tail] : [], has_more: false, last_id: null },
+    };
+    await screen.findByText(mine.title);
+    act(() => {
+      client.setQueryData(factoryKeys.settings(namesake.id), { enabled: true });
+      client.setQueryData(factoryKeys.identities(namesake.id), { data: sharing.ownedIdentities });
+    });
+    const header = await screen.findByRole("button", { name: namesake.name });
+    fireEvent.click(header.querySelector("[data-section-toggle]")!);
+    const folder = within(header.closest("section")!);
+    await folder.findByText(first[4].title!);
+    expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(0);
+    fireEvent.click(folder.getByTestId("project-show-more"));
+    await waitFor(() => expect(folder.queryByTestId("project-show-more")).toBeNull());
+    expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(2);
+    expect(folder.queryByText(idle.title!)).toBeNull();
+    expect(folder.queryByText(worker.title!)).toBeNull();
+    if (visibleTail) expect(folder.getByText(tail.title!)).toBeVisible();
+    else expect(folder.queryByText(tail.title!)).toBeNull();
   },
 );

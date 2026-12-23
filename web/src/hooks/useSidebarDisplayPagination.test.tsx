@@ -1,4 +1,5 @@
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { useState } from "react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useSidebarDisplayPagination } from "./useSidebarDisplayPagination";
 
@@ -132,3 +133,69 @@ it.each([undefined, false, 0, -1, 1.5, Infinity] as const)(
     expect(fetch).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each([true, false])(
+  "skips pages with no listed rows after one click (visible tail: %s)",
+  async (visibleTail) => {
+    const pages = [[0, 1], [2, 3], visibleTail ? [4] : []];
+    const fetch = vi.fn();
+    const { result } = renderHook(() => {
+      const [page, setPage] = useState(0);
+      return useSidebarDisplayPagination(
+        pages.slice(0, page + 1).flat(),
+        "project",
+        2,
+        page < pages.length - 1,
+        async () => {
+          fetch();
+          setPage((value) => value + 1);
+        },
+        -1,
+        (row) => row !== 2 && row !== 3,
+        page,
+      );
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    await act(async () => result.current.loadMore());
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(result.current.rows).toEqual(pages.flat());
+    expect(result.current.hasMore).toBe(false);
+  },
+);
+
+it("bounds a click's page walk and allows another click to continue", async () => {
+  const fetch = vi.fn();
+  const { result } = renderHook(() => {
+    const [page, setPage] = useState(0);
+    return useSidebarDisplayPagination(
+      [],
+      "project",
+      2,
+      true,
+      async () => {
+        fetch();
+        setPage((value) => value + 1);
+      },
+      -1,
+      undefined,
+      page,
+    );
+  });
+  await act(async () => result.current.loadMore());
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(20));
+  expect(result.current.hasMore).toBe(true);
+  await act(async () => result.current.loadMore());
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(40));
+});
+
+it("does not continue a page walk after the folder scope changes", async () => {
+  const fetch = vi.fn().mockResolvedValue(undefined);
+  const { result, rerender } = renderHook(
+    ({ scope, page }) =>
+      useSidebarDisplayPagination([], scope, 2, true, fetch, -1, undefined, page),
+    { initialProps: { scope: "expanded", page: 1 } },
+  );
+  await act(async () => result.current.loadMore());
+  rerender({ scope: "collapsed", page: 2 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

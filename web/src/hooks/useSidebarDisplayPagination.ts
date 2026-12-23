@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 /**
  * Page the display independently of the retained cache and backend page size.
@@ -13,6 +13,7 @@ export function useSidebarDisplayPagination<T>(
   fetchNextPage: () => unknown,
   revealIndex = -1,
   isListed?: (row: T) => boolean,
+  pageVersion: unknown = rows,
 ) {
   const pageSize =
     typeof configuredSize === "number" && Number.isSafeInteger(configuredSize) && configuredSize > 0
@@ -37,17 +38,65 @@ export function useSidebarDisplayPagination<T>(
     [rows, end, pageSize],
   );
   const hasCachedRows = listedIndexes.length > limit;
+  const pageVersionRef = useRef(pageVersion);
+  pageVersionRef.current = pageVersion;
+  const [pending, setPending] = useState<{
+    key: string;
+    listedCount: number;
+    pageVersion: unknown;
+    remaining: number;
+  } | null>(null);
+  const fetchPage = useCallback(() => {
+    const page = fetchNextPage();
+    if (!page || typeof page !== "object" || !("then" in page)) return page;
+    return Promise.resolve(page).then(
+      (result) => {
+        if (result && typeof result === "object" && "isError" in result && result.isError)
+          setPending(null);
+        return result;
+      },
+      () => setPending(null),
+    );
+  }, [fetchNextPage]);
+  useEffect(() => {
+    if (!pending) return;
+    if (pending.key !== key || listedIndexes.length > pending.listedCount || !hasNextPage) {
+      setPending(null);
+      return;
+    }
+    // Continue only after a fetched page arrives, even if all its rows were filtered out.
+    if (pending.pageVersion === pageVersion) return;
+    if (pending.remaining === 0) {
+      setPending(null);
+      return;
+    }
+    setPending({ ...pending, pageVersion, remaining: pending.remaining - 1 });
+    void fetchPage();
+  }, [pending, key, listedIndexes.length, hasNextPage, pageVersion, fetchPage]);
   const loadMore = useCallback(() => {
+    if (pending?.key === key) return;
+
     if (pageSize !== undefined) {
       setWindow({ key, limit: Math.max(limit, Math.min(listedIndexes.length, limit) + pageSize) });
     }
     // Reveal retained rows before requesting another backend page.
-    return !hasCachedRows && hasNextPage ? fetchNextPage() : undefined;
-  }, [pageSize, key, limit, listedIndexes.length, hasCachedRows, hasNextPage, fetchNextPage]);
+    if (hasCachedRows || !hasNextPage) return;
+    if (pageSize !== undefined) {
+      // One click walks at most twenty server pages; a later click can continue.
+      setPending({
+        key,
+        listedCount: listedIndexes.length,
+        pageVersion: pageVersionRef.current,
+        remaining: 19,
+      });
+    }
+    return fetchPage();
+  }, [pageSize, key, limit, listedIndexes.length, hasCachedRows, hasNextPage, fetchPage, pending]);
   return {
     rows: visibleRows,
     hasMore: hasCachedRows || hasNextPage,
     loadMore,
+    isLoadingMore: pending?.key === key,
     maxAutoLoads: pageSize === undefined ? undefined : 0,
   };
 }
