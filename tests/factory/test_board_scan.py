@@ -1786,6 +1786,8 @@ def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str =
     [
         (None, False, False),
         ("Please merge {url}", False, True),
+        ("Please merge {url} and {other_url}?", False, False),
+        ("Please merge {url} after #{other_number}", False, False),
         ("Can you merge PR #{number}?", False, True),
         ("Please merge {repository}#{number}", False, True),
         ("Please merge #{number} in {repository}", False, True),
@@ -1798,6 +1800,8 @@ def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str =
     ids=[
         "no-ask",
         "merge-url",
+        "multiple-pull-requests",
+        "dependent-pull-request",
         "merge-number",
         "merge-qualified-number",
         "merge-number-in-repository",
@@ -1845,7 +1849,13 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
             board.agent(project, role.active_session_id),
             ticket["id"],
             add_labels=[{"key": "needs-human", "value": "Check the published change"}],
-            comment=question.format(url=url, number=number, repository=repository),
+            comment=question.format(
+                url=url,
+                number=number,
+                repository=repository,
+                other_url=_PR.format(number + 1),
+                other_number=number + 1,
+            ),
         )["ask"]
         assert asked is not None
         assert asked["reason"] == ("risk-ok" if sign_off else "question")
@@ -1856,7 +1866,9 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None
     current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])
-    assert current["ask"] == (None if cleared else asked), "merged PR left its merge ask open"
+    assert current["ask"] == (None if cleared else asked), (
+        "merged PR left its merge ask open" if cleared else "merged PR cleared an unfinished ask"
+    )
     assert all(label in stored.labels for label in preserved)
     # Only the ticket's own number and title, the URL and that it merged; nothing else
     # read with the owner's token reaches project members.

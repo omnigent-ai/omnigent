@@ -58,6 +58,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
     EnvelopedJSON,
     EnvelopedText,
@@ -1565,10 +1566,15 @@ class SqlAlchemyProjectTicketStore:
             if clear_ask is not None and any(
                 label["key"] == "needs-human" for label in row.labels
             ):
-                latest = select_envelope_rows(
-                    session, _latest_event_query(key, "ask"), SqlProjectTicketEvent
-                )
-                if latest and clear_ask(_event(latest[0], self._session_ids)):
+                try:
+                    latest = select_envelope_rows(
+                        session, _latest_event_query(key, "ask"), SqlProjectTicketEvent
+                    )
+                    latest_ask = _event(latest[0], self._session_ids) if latest else None
+                except (EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+                    _logger.warning("Board scan skipped unreadable ask on T-%s", snapshot.number)
+                    latest_ask = None
+                if latest_ask is not None and clear_ask(latest_ask):
                     from omnigent.factory.asks import without_needs_human
 
                     row.labels = without_needs_human(row.labels)

@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.mentions import mentioned_people
 from omnigent.factory.signoffs import (
@@ -37,6 +38,7 @@ from omnigent.factory.signoffs import (
     label_values,
     pending_sign_offs,
 )
+from omnigent.factory.ticket_outputs import pull_request_url
 from omnigent.factory.ticket_store import TicketEvent
 from omnigent.git_providers import resolve_pr_url
 from omnigent.server.auth import LEVEL_MANAGE
@@ -250,6 +252,19 @@ def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> 
     """Match an explicit merge request; bare numbers need an unambiguous repository."""
     reference = resolve_pr_url(url)
     if ask.reason != QUESTION or ask.options or not ask.question or reference is None:
+        return False
+    mentioned_urls = []
+    for candidate in re.findall(r"""https?://[^\s<>`()\[\]"']+""", ask.question, re.I):
+        try:
+            mentioned_urls.append(pull_request_url(candidate.rstrip(".,;!?")))
+        except OmnigentError:
+            continue
+    mentioned_numbers = re.findall(r"(?:([\w.-]+/[\w.-]+)\s*)?#([1-9][0-9]*)\b", ask.question)
+    if any(mentioned.lower() != reference.url.lower() for mentioned in mentioned_urls) or any(
+        (mentioned_repository and mentioned_repository.lower() != reference.repository.lower())
+        or mentioned_number != str(reference.number)
+        for mentioned_repository, mentioned_number in mentioned_numbers
+    ):
         return False
     repository = re.escape(reference.repository)
     number = re.escape(str(reference.number))
