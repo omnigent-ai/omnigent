@@ -194,7 +194,9 @@ def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypat
     permissions.is_admin.return_value = False
     permissions.check_access.return_value = True
     scope._permission_store = permissions
-    monkeypatch.setattr(scope, "_calling_sessions", lambda connection, cache: [sessions["source"]])
+    monkeypatch.setattr(
+        scope, "_calling_sessions", lambda connection, cache, **_: [sessions["source"]]
+    )
     scope.require(connection("named"), child.id)
     store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=())
     assert all(
@@ -332,6 +334,43 @@ def test_hosted_target_does_not_enumerate_runner_origins(policy):
     scope, sessions, store, connection, _ = policy
     store.list_conversations_by_runner_id.side_effect = AssertionError("must check target first")
     scope.require(connection("overflow"), sessions["overflow_0"].id, "own")
+
+
+@pytest.mark.parametrize("check", ["create", "placement"])
+async def test_an_ordinary_check_verifies_its_origin_and_reads_each_session_once(policy, check):
+    """Naming another ordinary project costs no second lookup of the caller or the target."""
+    import json
+    from collections import Counter
+
+    from starlette.requests import Request
+
+    scope, sessions, store, connection, create = policy
+    scope._projects = Mock()
+    scope._projects.get_for_access.side_effect = lambda ids: {
+        project_id: SimpleNamespace(config={}) for project_id in ids
+    }
+    caller = connection("named")
+    if check == "create":
+        # A session under the caller itself, filed in another ordinary project.
+        assert scope.project_for_create(caller, sessions["source"].id, "Q", True) == "Q"
+    else:
+        child = create("child", parent=sessions["peer"].id)
+        state = dict(caller.scope)
+        state.update(
+            method="PATCH",
+            path=f"/v1/sessions/{child.id}",
+            query_string=b"",
+            path_params={"session_id": child.id},
+        )
+
+        async def receive():
+            return {"type": "http.request", "body": json.dumps({"project_id": "Q"}).encode()}
+
+        await scope.dependency()(Request(state, receive))
+    reads = Counter(
+        (call.args[0], call.kwargs["label_keys"]) for call in store.get_conversation.call_args_list
+    )
+    assert set(reads.values()) == {1}, reads
 
 
 def test_factory_off_never_reads_storage(policy):

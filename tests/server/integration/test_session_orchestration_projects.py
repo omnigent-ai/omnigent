@@ -352,9 +352,19 @@ async def test_worker_handles_unavailable_source_project(
     assert SqlAlchemyConversationStore(db_uri).get_conversation(source["id"]).family_id is None
 
 
-@pytest.mark.parametrize("requested", ["other", "none", "source"])
+@pytest.mark.parametrize(
+    ("factory", "requested"),
+    [
+        (False, "other"),
+        (False, "none"),
+        (False, "source"),
+        # With Factory available, only a project other than the source's takes a new path.
+        (True, "other"),
+        (True, "none"),
+    ],
+)
 async def test_a_project_named_in_the_request_wins_over_the_source_project(
-    auth_client, auth_app, db_uri, monkeypatch, requested, orchestration_environment
+    auth_client, auth_app, db_uri, monkeypatch, requested, orchestration_environment, factory
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
@@ -362,6 +372,14 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
     await _file(auth_client, db_uri, source["id"], triage)
     other = await _project(auth_client, "Elsewhere")
     project_id = {"other": other, "none": None, "source": triage}[requested]
+
+    if factory:
+        flags = (
+            "sibling_sessions,factory"
+            if orchestration_environment
+            else "-sibling_sessions,factory"
+        )
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
 
     worker_id = await _start_worker(
         auth_client, auth_app, db_uri, monkeypatch, source, body={"project_id": project_id}
@@ -637,7 +655,14 @@ async def _project_tool(client, source, tool_name, **arguments):
 
 
 @_ONE_ENVIRONMENT
-async def test_project_tools_list_and_file_running_sessions(auth_client, peers, db_uri):
+@pytest.mark.parametrize("factory", [False, True])
+async def test_project_tools_list_and_file_running_sessions(
+    auth_app, auth_client, peers, db_uri, factory
+):
+    if factory:
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "sibling_sessions,factory"}
+        )
     source, target, captured = peers
     store = SqlAlchemyConversationStore(db_uri)
     existing_id = await _project(auth_client, "Release prep")
@@ -782,9 +807,14 @@ async def test_project_update_allows_a_source_shared_with_edit_access(
 
 
 @_ONE_ENVIRONMENT
+@pytest.mark.parametrize("factory", [False, True])
 async def test_organizing_tools_rename_pin_archive_and_manage_projects(
-    auth_client, peers, db_uri, monkeypatch
+    auth_app, auth_client, peers, db_uri, monkeypatch, factory
 ):
+    if factory:
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "sibling_sessions,factory"}
+        )
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
 
