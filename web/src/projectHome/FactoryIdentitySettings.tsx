@@ -335,6 +335,7 @@ export function IdentitySessionSettings({
       {owner && (
         <OwnerSettings
           permission={permission}
+          ownerSet={configuredByOwner}
           project={project}
           overrides={overrides}
           agentId={agentId}
@@ -482,6 +483,7 @@ function PermissionReadOnly({
 /** The owner's own keys: the agent and its permission mode, and any others set. */
 function OwnerSettings({
   permission,
+  ownerSet,
   project,
   overrides,
   onChange,
@@ -493,6 +495,7 @@ function OwnerSettings({
   routingFields,
 }: {
   permission?: IdentityPermissionView;
+  ownerSet: string[];
   project: ReturnType<typeof useProjectConfig>;
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
@@ -530,6 +533,12 @@ function OwnerSettings({
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
+  const inheritsAgent =
+    !ownAgent &&
+    !("harness" in overrides) &&
+    !ownerSet.some((key) => ["agent_id", "harness"].includes(key));
+  const inheritsMode =
+    !mode && permission?.saved_permission_mode == null && !ownerSet.includes("permission_mode");
   const projectMode =
     !overrides.harness &&
     identityPermissionModes(projectConfig?.harness, roleModes).find(
@@ -538,7 +547,7 @@ function OwnerSettings({
   const defaultLabel = projectDefaultLabel(
     permissionModeLabel(
       harness,
-      permission?.effective_permission_mode ??
+      (inheritsMode ? permission?.effective_permission_mode : undefined) ??
         (!ownAgent && projectMode ? projectMode.value : undefined) ??
         roleModes?.[harness],
     ),
@@ -557,7 +566,7 @@ function OwnerSettings({
       : resolved && Boolean(harness) && !modes.some((option) => option.value === displayedMode));
   const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const defaultHarness = canonicalNativeHarness(
-    permission?.effective_harness ||
+    (inheritsAgent ? permission?.effective_harness : undefined) ||
       projectConfig?.harness ||
       harnessOf(projectConfig?.agent_id || "") ||
       "",

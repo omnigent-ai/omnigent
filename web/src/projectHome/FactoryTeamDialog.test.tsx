@@ -816,10 +816,7 @@ describe("a role's session settings", () => {
     const dialog = await openTeam({ unfold: false });
     pick(dialog, "Designer");
     expect(dialog).not.toHaveTextContent("Harness:");
-    expect(await optionsOf(dialog, "Permission mode")).toEqual([
-      "Project default (Approve for me)",
-      ...codexModes.slice(1),
-    ]);
+    expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
     expect(within(dialog).getByText(/workspace: "\/work\/design"/)).toBeInTheDocument();
 
     await pickOption(dialog, "Permission mode", "Read Only");
@@ -858,7 +855,7 @@ describe("a role's session settings", () => {
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeEnabled(),
     );
-    await pickOption(dialog, "Agent", "Project default (Codex)");
+    await pickOption(dialog, "Agent", "Project default");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
@@ -3525,6 +3522,73 @@ describe("the Team's layout", () => {
     },
   );
 
+  it.each([{}, { agent_id: "ag_claude" }])(
+    "names the project agent in the inherit option when the role has its own agent: %j",
+    async (projectConfig) => {
+      serve({
+        owned: true,
+        projectConfig,
+        identities: [
+          {
+            ...DESIGNER,
+            agent_id: "ag_codex",
+            owner_set: ["agent_id"],
+            effective_harness: "codex-native",
+            effective_permission_mode: "approve-for-me",
+            available_permission_modes: ["read-only", "approve-for-me"],
+          },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      const agent = await enabledSelect(dialog, "Agent");
+      expect(agent).toHaveAttribute("aria-expanded", "false");
+      expect(agent.textContent).toBe("Codex");
+      const options = await optionsOf(dialog, "Agent");
+      expect(options).toContain(
+        "agent_id" in projectConfig ? "Project default (Claude Code)" : "Project default",
+      );
+      expect(options).not.toContain("Project default (Codex)");
+    },
+  );
+
+  it.each([undefined, "auto", "plan"])(
+    "names the project mode in the inherit option when the role has an explicit mode (project: %s)",
+    async (projectMode) => {
+      serve({
+        owned: true,
+        projectConfig: { harness: "claude-native", permission_mode: projectMode },
+        identities: [
+          {
+            ...DESIGNER,
+            owner_set: ["permission_mode"],
+            session_overrides: { permission_mode: "plan" },
+            saved_permission_mode: "plan",
+            effective_harness: "claude-native",
+            effective_permission_mode: "plan",
+            available_permission_modes: ["default", "plan", "acceptEdits", "auto"],
+          },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      const mode = await enabledSelect(dialog, "Permission mode");
+      expect(mode).toHaveAttribute("aria-expanded", "false");
+      expect(mode.textContent).toBe("Plan");
+      const options = await optionsOf(dialog, "Permission mode");
+      expect(options).toContain(
+        projectMode === "plan"
+          ? "Project default (Plan)"
+          : projectMode === "auto"
+            ? "Project default (Auto)"
+            : "Project default",
+      );
+      if (projectMode !== "plan") expect(options).not.toContain("Project default (Plan)");
+    },
+  );
+
   it.each([
     { owner: false, explicit: false },
     { owner: false, explicit: true },
@@ -3565,8 +3629,8 @@ describe("the Team's layout", () => {
         expect(dialog).not.toHaveTextContent("Set for this role");
         expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default (Codex)");
         if (explicit) {
-          await pickOption(dialog, "Permission mode", "Project default (Approve for me)");
-          expect(mode).toHaveTextContent("Project default (Approve for me)");
+          await pickOption(dialog, "Permission mode", "Project default (Read Only)");
+          expect(mode).toHaveTextContent("Project default (Read Only)");
         }
       } else {
         expect(dialog).toHaveTextContent("Available modes: Read Only, Approve for me");
