@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from unittest import mock
 
 import pytest
 
+from omnigent.server import feature_flags
 from omnigent.server.feature_flags import (
     FEATURE_DEFINITIONS,
     FEATURES_ENV_VAR,
@@ -42,6 +44,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.SESSION_ORCHESTRATION,
             Feature.SIBLING_SESSIONS,
             Feature.SIDEBAR_GROUPING_UI,
+            Feature.SIDEBAR_WINDOWED_ROWS,
             Feature.SPACE_SHARING,
             Feature.USER_INBOX,
             Feature.WORKFLOWS,
@@ -60,10 +63,12 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "automations_v2": True,
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
-        "sidebar_windowed_rows": False,
+        "sidebar_windowed_rows": True,
+        "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
         "session_overview": False,
+        "side_chat_anchors": False,
         "project_kanban": True,
         "vega_lite_charts": False,
         "project_repository_creation": True,
@@ -75,20 +80,22 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
-        "sidebar_saved_views": False,
+        "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
-        "floating_panes": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
         "pull_requests_v2": False,
         "pull_request_open_in_omnigent": False,
+        "pull_request_metadata_sdk": False,
         "factory": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
         "github_read_budget": True,
+        "inbox_subagent_read_only": False,
     }
 
 
@@ -115,6 +122,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "usage_page",
         "user_inbox",
@@ -147,6 +155,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "user_inbox",
         "workflows",
@@ -174,6 +183,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "usage_page",
         "user_inbox",
@@ -203,6 +213,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "user_inbox",
         "workflows",
@@ -215,8 +226,12 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     [
         "custom_agents_settings_ui",
         "-custom_agents_settings_ui",
+        "floating_panes",
+        "-floating_panes",
         "gadgets",
         "-gadgets",
+        "sidebar_saved_views",
+        "-sidebar_saved_views",
     ],
 )
 def test_retired_feature_is_ignored_with_warning(
@@ -270,6 +285,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "session_orchestration",
         "sibling_sessions",
         "sidebar_grouping_ui",
+        "sidebar_windowed_rows",
         "space_sharing",
         "user_inbox",
         "workflows",
@@ -352,42 +368,6 @@ def test_shared_session_updates_socket_is_an_opt_in_frontend_feature() -> None:
     assert flags.frontend_dict()["shared_session_updates_socket"] is True
 
 
-def test_sidebar_saved_views_is_an_opt_in_frontend_feature() -> None:
-    assert not resolve_feature_flags({}).enabled(Feature.SIDEBAR_SAVED_VIEWS)
-
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: "sidebar_saved_views"})
-
-    assert flags.enabled(Feature.SIDEBAR_SAVED_VIEWS)
-    assert flags.frontend_dict()["sidebar_saved_views"] is True
-
-
-@pytest.mark.parametrize(
-    ("override", "enabled", "intent", "page_sees_equal"),
-    [
-        ("", False, FeatureIntent.AUTOMATIC, True),
-        ("workspace_sidebar_v2", True, FeatureIntent.AUTOMATIC, True),
-        ("workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, False),
-        ("-floating_panes,workspace_sidebar_v2", False, FeatureIntent.OFF, False),
-        ("floating_panes", True, FeatureIntent.ON, False),
-        ("floating_panes,-floating_panes", False, FeatureIntent.OFF, True),
-        ("-workspace_sidebar_v2,-floating_panes", False, FeatureIntent.OFF, True),
-        ("workspace_sidebar_v2,floating_panes", True, FeatureIntent.ON, True),
-    ],
-)
-def test_floating_panes_follows_workspace_sidebar_v2_unless_named(
-    override: str, enabled: bool, intent: FeatureIntent, page_sees_equal: bool
-) -> None:
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
-
-    assert flags.enabled(Feature.FLOATING_PANES) is enabled
-    assert flags.frontend_dict()["floating_panes"] is enabled
-    assert flags.intent(Feature.FLOATING_PANES) is intent
-    # The page sees only resolved values: equal ones take a device's sidebar override, an
-    # explicit value equal to the sidebar's too; only a difference shows an explicit one.
-    page = flags.frontend_dict()
-    assert (page["floating_panes"] == page["workspace_sidebar_v2"]) is page_sees_equal
-
-
 @pytest.mark.parametrize(
     ("override", "enabled"),
     [
@@ -424,20 +404,40 @@ def test_automation_deferred_starts_follow_serving_capacity_unless_named(
     assert "automation_deferred_starts" not in flags.frontend_dict()
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
+        ("serving_capacity,-sibling_room_precheck", False),
+        ("sibling_room_precheck", True),
+    ],
+)
+def test_sibling_room_precheck_follows_serving_capacity_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.SIBLING_ROOM_PRECHECK) is enabled
+    assert "sibling_room_precheck" not in flags.frontend_dict()
+
+
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(
         dataclasses.replace(definition, default_enabled=True)
-        if definition.feature is Feature.WORKSPACE_SIDEBAR_V2
+        if definition.feature is Feature.PULL_REQUESTS_V2
         else definition
         for definition in FEATURE_DEFINITIONS
     )
 
-    assert Feature.FLOATING_PANES in resolve_effective_features(ramped, {})
-    assert Feature.FLOATING_PANES not in resolve_effective_features(
-        ramped, {Feature.FLOATING_PANES: FeatureIntent.OFF}
+    assert Feature.PULL_REQUEST_OPEN_IN_OMNIGENT in resolve_effective_features(ramped, {})
+    assert Feature.PULL_REQUEST_OPEN_IN_OMNIGENT not in resolve_effective_features(
+        ramped, {Feature.PULL_REQUEST_OPEN_IN_OMNIGENT: FeatureIntent.OFF}
     )
-    assert Feature.FLOATING_PANES not in resolve_effective_features(FEATURE_DEFINITIONS, {})
+    assert Feature.PULL_REQUEST_OPEN_IN_OMNIGENT not in resolve_effective_features(
+        FEATURE_DEFINITIONS, {}
+    )
 
 
 def test_a_followed_feature_needs_a_definition_and_no_cycle() -> None:
@@ -451,17 +451,17 @@ def test_a_followed_feature_needs_a_definition_and_no_cycle() -> None:
         )
 
     with pytest.raises(ValueError, match="has no definition"):
-        resolve_effective_features((definition(Feature.FLOATING_PANES, Feature.CANVAS),), {})
+        resolve_effective_features((definition(Feature.CHROME_BROWSER, Feature.CANVAS),), {})
     cycle = (
-        definition(Feature.FLOATING_PANES, Feature.WORKSPACE_SIDEBAR_V2),
-        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.FLOATING_PANES),
+        definition(Feature.CHROME_BROWSER, Feature.WORKSPACE_SIDEBAR_V2),
+        definition(Feature.WORKSPACE_SIDEBAR_V2, Feature.CHROME_BROWSER),
     )
     with pytest.raises(ValueError, match="follows itself"):
         resolve_effective_features(cycle, {})
     # An explicit intent doesn't read what the feature follows, so it settles either case.
-    on = {Feature.FLOATING_PANES: FeatureIntent.ON}
-    missing = (definition(Feature.FLOATING_PANES, Feature.CANVAS),)
-    assert resolve_effective_features(missing, on) == {Feature.FLOATING_PANES}
+    on = {Feature.CHROME_BROWSER: FeatureIntent.ON}
+    missing = (definition(Feature.CHROME_BROWSER, Feature.CANVAS),)
+    assert resolve_effective_features(missing, on) == {Feature.CHROME_BROWSER}
     off = {Feature.WORKSPACE_SIDEBAR_V2: FeatureIntent.OFF}
     assert resolve_effective_features(cycle, off) == frozenset()
 
@@ -660,3 +660,51 @@ def test_the_read_budget_stamp_follows_the_flag_the_server_serves(
 
     monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
     assert feature_flags.github_read_budget_stamp() is True
+
+
+def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.github_etag_reads_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "github_etag_reads"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.github_etag_reads_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    # A failing provider stamps the default: off, which adds no calls.
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.github_etag_reads_stamp() is False
+
+
+def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
+    gates = {
+        Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
+        Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
+        Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
+        Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
+        Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
+    }
+    definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
+    for feature in gates:
+        assert definitions[feature].default_enabled is False
+        assert definitions[feature].frontend_visible is False
+        assert feature not in resolve_feature_flags({}).enabled_features
+
+    def serving(enabled: frozenset[Feature]) -> object:
+        return lambda: FeatureFlags(enabled_features=enabled)
+
+    def broken() -> FeatureFlags:
+        raise RuntimeError("no flags yet")
+
+    with mock.patch.object(feature_flags, "_serving_feature_flags", None):
+        assert not any(gate() for gate in gates.values())
+    for feature in gates:
+        with mock.patch.object(
+            feature_flags, "_serving_feature_flags", serving(frozenset({feature}))
+        ):
+            assert {f: gate() for f, gate in gates.items()} == {f: f == feature for f in gates}
+    with mock.patch.object(feature_flags, "_serving_feature_flags", broken):
+        assert not any(gate() for gate in gates.values())

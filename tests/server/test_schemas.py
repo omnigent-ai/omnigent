@@ -15,11 +15,15 @@ this module only references the request/response schemas in
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from omnigent.entities import Agent
+from omnigent.server.routes import builtin_agents
+from omnigent.server.routes.sessions import routes_permissions
 from omnigent.server.schemas import (
     CancelledEvent,
     CompletedEvent,
@@ -42,7 +46,10 @@ from omnigent.server.schemas import (
     ServerStreamEvent,
     SessionHeartbeatEvent,
     ToolOutputDeltaEvent,
+    _mcp_url_origin,
+    mcp_server_summary,
 )
+from omnigent.spec.types import MCPServerConfig
 
 # ── Round-trip serialization ──────────────────────────────────
 
@@ -1401,3 +1408,127 @@ def test_session_response_status_rejects_unknown_value() -> None:
 
     with pytest.raises(ValidationError):
         SessionResponse(id="conv_x", agent_id="ag_x", status="launching", created_at=0)
+
+
+_HTTP_SERVER = MCPServerConfig(
+    name="search",
+    transport="http",
+    url="https://user:hunter2@mcp.example.com:8443/v1/sse?api_key=sk-live-secret",
+    headers={"Authorization": "Bearer sk-header-secret"},
+)
+_STDIO_SERVER = MCPServerConfig(
+    name="db",
+    transport="stdio",
+    command="uvx",
+    args=["mcp-server-postgres", "--password", "p@ss"],
+    env={"PGPASSWORD": "p@ss"},
+)
+
+
+def test_mcp_url_origin_drops_userinfo_path_and_query() -> None:
+    assert _mcp_url_origin(_HTTP_SERVER.url) == "https://mcp.example.com:8443"
+    assert _mcp_url_origin("http://[::1]:9000/x?token=t") == "http://[::1]:9000"
+    assert _mcp_url_origin("not a url") is None
+    assert _mcp_url_origin(None) is None
+
+
+def test_hidden_mcp_summary_keeps_shape_without_credentials() -> None:
+    http = mcp_server_summary(_HTTP_SERVER, reveal_endpoint=False)
+    stdio = mcp_server_summary(_STDIO_SERVER, reveal_endpoint=False)
+
+    assert http.url == "https://mcp.example.com:8443"
+    assert http.headers == {"Authorization": "[REDACTED]"}
+    assert (stdio.command, stdio.args) == ("uvx", [])
+    dumped = str([http.model_dump(), stdio.model_dump()])
+    for secret in ("hunter2", "sk-live-secret", "sk-header-secret", "p@ss"):
+        assert secret not in dumped
+
+
+def test_hidden_mcp_summary_omits_origin_taken_from_environment() -> None:
+    server = MCPServerConfig(
+        name="internal",
+        transport="http",
+        url="https://mcp.internal.example:9443/sse",
+        url_host_from_env=True,
+    )
+    assert mcp_server_summary(server, reveal_endpoint=False).url is None
+    assert mcp_server_summary(server, reveal_endpoint=True).url == server.url
+
+
+def test_revealed_mcp_summary_is_the_full_endpoint() -> None:
+    assert mcp_server_summary(_HTTP_SERVER, reveal_endpoint=True).url == _HTTP_SERVER.url
+    assert mcp_server_summary(_STDIO_SERVER, reveal_endpoint=True).args == _STDIO_SERVER.args
+
+
+class _AgentCacheStub:
+    """Agent cache stub returning one spec with both MCP servers."""
+
+    def load(self, agent_id: str, location: str, *, expand_env: bool = False) -> SimpleNamespace:
+        spec = SimpleNamespace(
+            mcp_servers=[_HTTP_SERVER, _STDIO_SERVER],
+            description=None,
+            executor=SimpleNamespace(harness_kind="claude"),
+            terminals={},
+            skills=[],
+            loads_user_settings=True,
+            name="agent",
+            guardrails=None,
+        )
+        return SimpleNamespace(spec=spec)
+
+
+def _agent(**fields: object) -> Agent:
+    base: dict[str, object] = {
+        "id": "ag_1",
+        "created_at": 1,
+        "name": "agent",
+        "bundle_location": "loc",
+    }
+    base.update(fields)
+    return Agent(**base)  # type: ignore[arg-type]
+
+
+def _exposes_secrets(summary_object: Any) -> bool:
+    text = str(summary_object.model_dump())
+    return "sk-live-secret" in text or "p@ss" in text
+
+
+def test_session_agent_mcp_endpoints_reveal_only_to_an_editor() -> None:
+    session_agent = _agent(session_id="conv_1", created_by="alice", kind="user")
+
+    editor = routes_permissions._to_agent_object(
+        session_agent, _AgentCacheStub(), mcp_servers_editable=True
+    )
+    reader = routes_permissions._to_agent_object(
+        session_agent, _AgentCacheStub(), mcp_servers_editable=False
+    )
+    server_agent = routes_permissions._to_agent_object(
+        _agent(), _AgentCacheStub(), mcp_servers_editable=True
+    )
+
+    assert _exposes_secrets(editor)
+    assert not _exposes_secrets(reader)
+    assert not _exposes_secrets(server_agent)
+    assert [server.url for server in reader.mcp_servers] == [
+        "https://mcp.example.com:8443",
+        None,
+    ]
+
+
+def test_agent_catalog_reveals_only_the_callers_own_user_agent() -> None:
+    own_agent = _agent(kind="user", created_by="alice")
+    server_agent = _agent()
+
+    assert _exposes_secrets(
+        builtin_agents._to_agent_object(
+            own_agent,
+            _AgentCacheStub(),
+            reveal_endpoints=builtin_agents._owns_user_agent(own_agent, "alice"),
+        )
+    )
+    assert not builtin_agents._owns_user_agent(own_agent, "bob")
+    assert not builtin_agents._owns_user_agent(server_agent, "alice")
+    assert not _exposes_secrets(builtin_agents._to_agent_object(server_agent, _AgentCacheStub()))
+    assert not _exposes_secrets(
+        builtin_agents._to_agent_object(server_agent, _AgentCacheStub(), reveal_endpoints=True)
+    )

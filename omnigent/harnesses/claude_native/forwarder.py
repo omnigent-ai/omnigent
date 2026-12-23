@@ -27,6 +27,7 @@ from omnigent.harnesses.claude_native.bridge import (
     AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
     OBSERVER_HOOK_STDERR_FILE,
+    TRANSCRIPT_TIMESTAMP_RESOLUTION_S,
     ApiRetry,
     BtwOverlay,
     ClaudeHookRecord,
@@ -54,6 +55,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    stop_hook_feedback_cancels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -105,6 +107,9 @@ from omnigent.version import VERSION
 _FORWARDER_STATE_FILE = "transcript_forwarder.json"
 _HOOK_STATE_FILE = "hook_forwarder.json"
 _SUBAGENT_STATE_FILE = "subagent_forwarder.json"
+# This forwarder process's run. A start given up after its retry budget stays parked for the
+# run only, so the next run, after a restart, tries it again.
+_FORWARDER_RUN_ID = os.urandom(8).hex()
 _DELTA_STATE_FILE = "message_deltas_forwarder.json"
 _COMPACTION_STATE_FILE = "compaction_forwarder.json"
 _HOOKS_FILE = "hooks.jsonl"
@@ -195,6 +200,8 @@ _UNSUPPORTED_PERMISSION_MODE_STATUSES = frozenset({400, 422})
 # Pause before offering a rejected mode again, so a server upgraded under a
 # live runner picks the observation up without a footer change.
 _REJECTED_PERMISSION_MODE_RETRY_S = 300.0
+# Consecutive unreadable footers before the mode is reported as unknown.
+_UNREADABLE_PERMISSION_MODE_POLLS = 3
 # Bound on the per-session ring of already-relayed /btw exchange keys. The
 # overlay persists (and stacks history) across polls, so a handful of keys
 # covers a session's side chats while keeping the dedupe set small.
@@ -225,14 +232,14 @@ _FORK_COMMAND_NAMES = frozenset({"/branch", "/fork"})
 _HTTP_POST_MAX_PERMANENT_FAILURES = 3
 _HTTP_POST_RETRY_BASE_DELAY_S = 1.0
 _HTTP_POST_RETRY_MAX_DELAY_S = 30.0
-# Ceiling for the backoff exponent. Transient failures retry with no give-up
-# budget (by design — see _PostRetryTracker), so ``attempts`` is unbounded, and
-# ``min()`` evaluates both operands: without this clamp ``2 ** attempts`` is
-# computed in full before the delay cap can apply, and overflows float once
-# attempts passes ~1025 (OverflowError out of record_failure). Any exponent past
-# the cap is dead weight anyway — with the defaults the cap is already reached at
-# attempt 6 — so 32 leaves the schedule identical while staying far inside float
-# range for any realistic max_delay_s / base_delay_s ratio.
+# How long one event may keep failing transiently before it's given up to the dead-letter
+# file. Only healthy forwarding time counts: between confirmed posts with no failure or rate
+# limit in between. So one stuck event stops looping, and no part of an outage counts.
+_HTTP_POST_RETRY_BUDGET_S = 1800.0
+_HTTP_POST_RETRY_BUDGET_ENV = "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S"
+# Clamp the backoff exponent: during an outage ``attempts`` is unbounded, and ``2 ** attempts``
+# overflows float past ~1025 attempts before the delay cap applies. The cap is reached at
+# attempt 6 with the defaults, so 32 leaves the schedule unchanged.
 _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT = 32
 _HTTP_TRANSIENT_STATUS_CODES = {408, 409, 425, 429}
 _FORWARDER_REJECTION_REASONS = frozenset(
@@ -461,14 +468,19 @@ def _log_new_observer_hook_stderr(
     return new_offset
 
 
+# A longer gap between confirmed posts isn't counted as healthy forwarding: an outage no
+# post noticed could hide in it.
+_HEALTHY_GAP_MAX_S = 10.0
+
+
 @dataclass
 class _ForwardHealth:
     """
     Process-level health of Omnigent transcript/usage forwarding (#1120).
 
     Network trouble (connect timeouts, 503s, resets) makes the forwarder's
-    event posts fail. Transient failures are retried indefinitely and
-    permanent ones are eventually dropped, but either way a sustained
+    event posts fail. Transient failures are retried until they get through
+    and permanent ones are eventually dropped, but either way a sustained
     outage previously surfaced only as scattered per-item warnings. This
     tracks consecutive post failures so a real outage escalates to a
     single loud signal instead of staying effectively silent.
@@ -481,10 +493,16 @@ class _ForwardHealth:
     :param consecutive_failures: Post failures since the last success.
     :param degraded_logged: Whether the degraded-sync edge has already
         been logged for the current outage (so it logs once, not per item).
+    :param healthy_s: Seconds of healthy forwarding: time between confirmed posts with no
+        failed or rate-limited post between them.
+    :param healthy_since: Monotonic time of the last confirmed post with no failure since,
+        or ``None``.
     """
 
     consecutive_failures: int = 0
     degraded_logged: bool = False
+    healthy_s: float = 0.0
+    healthy_since: float | None = None
 
 
 # After this many consecutive post failures, sync is treated as degraded and
@@ -518,6 +536,40 @@ def _note_forward_success() -> None:
         )
     _forward_health.consecutive_failures = 0
     _forward_health.degraded_logged = False
+
+
+def _note_confirmed_delivery() -> None:
+    """Record that the server confirmed a post: forwarding was healthy since the previous one
+    unless a post failed or was rate limited in between, or the gap was too long to tell."""
+    now = time.monotonic()
+    since = _forward_health.healthy_since
+    if since is not None and now - since <= _HEALTHY_GAP_MAX_S:
+        _forward_health.healthy_s += now - since
+    _forward_health.healthy_since = now
+
+
+def _note_forwarding_interrupted() -> None:
+    """Record that a post failed or was rate limited, which ends a healthy stretch."""
+    _forward_health.healthy_since = None
+
+
+def _post_retry_budget_s() -> float:
+    """Return the per-event retry budget, from ``OMNIGENT_NATIVE_POST_RETRY_BUDGET_S`` if set."""
+    raw = os.environ.get(_HTTP_POST_RETRY_BUDGET_ENV)
+    try:
+        budget = float(raw) if raw else _HTTP_POST_RETRY_BUDGET_S
+    except ValueError:
+        return _HTTP_POST_RETRY_BUDGET_S
+    return budget if budget > 0 else _HTTP_POST_RETRY_BUDGET_S
+
+
+def _exhausted_cause(decision: _PostRetryDecision) -> str:
+    """Name why a post was given up, for its drop log line."""
+    if decision.permanent:
+        return "permanent HTTP failures"
+    if decision.budget_exhausted:
+        return "transient HTTP failures that outlasted the retry budget"
+    return "repeated failures past the retry limit"
 
 
 def _note_forward_failure(retry_key: str, exc: httpx.HTTPError, *, session_id: str) -> None:
@@ -737,6 +789,9 @@ class SubagentEntry:
     :param posted_model: Last model reported to the child session via
         ``external_model_change``. Left behind ``observed_model`` after a
         failed post so the next poll retries.
+    :param parked_by_run: For a start given up after its retry budget (empty child id), the
+        forwarder run that parked it; a later run tries it again. ``None`` for a rejected
+        start, which stays parked.
     """
 
     subagent_id: str
@@ -750,6 +805,7 @@ class SubagentEntry:
     mid_turn: bool = False
     observed_model: str | None = None
     posted_model: str | None = None
+    parked_by_run: str | None = None
 
 
 @dataclass(frozen=True)
@@ -886,6 +942,9 @@ class TranscriptForwardState:
         already advanced past the Stop edge and won't re-read it.
     :param pending_settled_at: Hook timestamp distinguishing later peer input
         from delayed observations of the stopped turn's input.
+    :param settled_at: Stop-edge timestamp of ``settled_response_id``.
+    :param stop_hook_feedback_at: Time of the latest Stop hook feedback prompt;
+        Stop edges recorded before it were blocked and must not settle a turn.
     :param api_error_context: Latest explicit API error, kept while the next turn
         has no output yet. Cleared by subsequent output and persisted for retries.
     :param api_error_response_id: Response that produced the retained API error.
@@ -901,6 +960,8 @@ class TranscriptForwardState:
     settled_response_id: str | None = None
     pending_settled_response_id: str | None = None
     pending_settled_at: float | None = None
+    settled_at: float | None = None
+    stop_hook_feedback_at: float | None = None
     api_error_context: FailureContext | None = None
     api_error_response_id: str | None = None
 
@@ -1004,6 +1065,7 @@ class _ForwardDedupeState:
     # survive retries, including a switch back to the last posted mode.
     observed_permission_mode: str | None = None
     permission_mode_change_pending: bool = False
+    unreadable_permission_mode_polls: int = 0
     # Mode the server rejected as unsupported, skipped until the pane shows
     # another mode or the retry deadline passes, so a mixed-version
     # deployment is not re-posted every poll.
@@ -1024,6 +1086,9 @@ class _ForwardDedupeState:
     pending_settled_response_id: str | None = None
     pending_settled_at: float | None = None
     settled_response_id: str | None = None
+    settled_at: float | None = None
+    # Time of the latest Stop hook feedback prompt, i.e. of the latest blocked Stop.
+    stop_hook_feedback_at: float | None = None
     # Failed cost posts are retried by this long-running poll loop. Without a
     # retry gate, an edge 429 turns the poll interval into a request storm and
     # prevents the limiter from recovering.
@@ -1095,10 +1160,15 @@ class _PostRetryEntry:
     :param attempts: Number of failed post attempts observed.
     :param next_attempt_at: Monotonic timestamp before which the
         forwarder should not retry this event.
+    :param healthy_seen: :attr:`_ForwardHealth.healthy_s` at this event's latest failure, or
+        ``None`` before its first failure and after a 429.
+    :param stuck_s: Seconds this event kept failing while other posts got through.
     """
 
     attempts: int = 0
     next_attempt_at: float = 0.0
+    healthy_seen: float | None = None
+    stuck_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1112,12 +1182,15 @@ class _PostRetryDecision:
     :param exhausted: Whether the applicable retry budget was exhausted.
     :param permanent: Whether the failure is classified as a
         permanent HTTP rejection.
+    :param budget_exhausted: Whether a transient failure was given up because it
+        outlasted its retry budget.
     """
 
     attempts: int
     delay_s: float
     exhausted: bool
     permanent: bool
+    budget_exhausted: bool = False
 
 
 class _PostRetryTracker:
@@ -1128,6 +1201,9 @@ class _PostRetryTracker:
     times before the forwarder marks the item failed and advances the
     cursor. Transient HTTP/network failures keep retrying with
     backoff so Omnigent outages do not silently drop transcript data.
+    One event that keeps failing for the retry budget while other posts get
+    through is given up the same way, so it can't loop at the backoff cap
+    forever.
 
     This is not a :mod:`tenacity` wrapper because retry attempts must
     be interleaved with durable cursor writes and the forwarder's poll
@@ -1143,6 +1219,7 @@ class _PostRetryTracker:
         base_delay_s: float = _HTTP_POST_RETRY_BASE_DELAY_S,
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
         rate_limit_gate: RateLimitGate | None = None,
+        transient_budget_s: float | None = None,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1155,9 +1232,15 @@ class _PostRetryTracker:
         :param max_delay_s: Maximum retry delay in seconds.
         :param rate_limit_gate: Gate shared with the session's other trackers: a 429 on
             any of their posts holds back all of them.
+        :param transient_budget_s: Seconds one event may keep failing transiently while
+            other posts get through, e.g. ``1800.0``. Defaults to
+            :data:`_HTTP_POST_RETRY_BUDGET_S`, or ``OMNIGENT_NATIVE_POST_RETRY_BUDGET_S``.
         :returns: None.
         """
         self._rate_limit_gate = rate_limit_gate
+        self._transient_budget_s = (
+            _post_retry_budget_s() if transient_budget_s is None else transient_budget_s
+        )
         self._max_permanent_attempts = max(1, max_permanent_attempts)
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
@@ -1211,6 +1294,11 @@ class _PostRetryTracker:
         self.discard(key)
         if delivered and self._rate_limit_gate is not None:
             self._rate_limit_gate.reset()
+        if delivered:
+            _note_confirmed_delivery()
+        else:
+            # An unconfirmed delivery may mean trouble, so it ends a healthy stretch too.
+            _note_forwarding_interrupted()
         # A cleared key means the post got through (or was ambiguously
         # delivered); reset process-level forward-sync health (#1120).
         _note_forward_success()
@@ -1237,6 +1325,7 @@ class _PostRetryTracker:
         *,
         session_id: str,
         max_transient_attempts: int | None = None,
+        give_up_after_budget: bool = True,
     ) -> _PostRetryDecision:
         """
         Record one failed post and compute the next retry action.
@@ -1245,12 +1334,16 @@ class _PostRetryTracker:
         :param exc: HTTP exception raised while posting the event.
         :param session_id: Session targeted by the failed post.
         :param max_transient_attempts: Optional batch budget before splitting
-            into individual requests. Individual transient failures have no limit.
+            into individual requests. An individual transient failure is given up only
+            once it has failed for the retry budget while other posts got through.
+        :param give_up_after_budget: ``False`` for a caller that retries until the post
+            lands: it keeps its capped backoff past the budget instead of starting over.
         :returns: Retry decision for this failure.
         """
         # Count every failed post (transient or permanent) so a sustained
         # outage escalates once to a degraded-sync signal (#1120).
         _note_forward_failure(key, exc, session_id=session_id)
+        _note_forwarding_interrupted()
         entry = self._entries.get(key)
         if entry is None:
             entry = _PostRetryEntry()
@@ -1258,7 +1351,24 @@ class _PostRetryTracker:
         entry.attempts += 1
         permanent = _is_permanent_http_error(exc)
         not_confirmed = _is_subagent_delivery_not_confirmed(exc)
-        give_up = (
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        if status == 429:
+            # A rate limit isn't specific to this event: neither the stretch up to it nor
+            # the wait after it counts toward the budget.
+            entry.healthy_seen = None
+        else:
+            if entry.healthy_seen is not None and not permanent:
+                # Only healthy forwarding since this event last failed counts toward its
+                # budget, so no part of an outage or a rate limit's wait ever does.
+                entry.stuck_s += _forward_health.healthy_s - entry.healthy_seen
+            entry.healthy_seen = _forward_health.healthy_s
+        stuck = (
+            give_up_after_budget
+            and not permanent
+            and status != 429
+            and entry.stuck_s >= self._transient_budget_s
+        )
+        give_up = stuck or (
             (permanent and entry.attempts >= self._max_permanent_attempts)
             or (not_confirmed and entry.attempts >= self._max_not_confirmed_attempts)
             or (
@@ -1281,6 +1391,7 @@ class _PostRetryTracker:
                 delay_s=0.0,
                 exhausted=True,
                 permanent=permanent,
+                budget_exhausted=stuck,
             )
         exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
         backoff_s = min(
@@ -1708,8 +1819,8 @@ async def forward_claude_transcript_to_session(
                         and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
-                        # loop, so the poll forwards hook records only; the saved
-                        # transcript cursor is left untouched for when the file is usable.
+                        # loop, so the poll forwards hook records and the model only; the
+                        # saved transcript cursor is left untouched for when the file is usable.
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -1724,6 +1835,13 @@ async def forward_claude_transcript_to_session(
                             response_id=state.current_response_id if state is not None else None,
                             diagnostic_health=diagnostic_health,
                             hooks_cutoff_byte_offset=None,
+                        )
+                        await _forward_model_from_status(
+                            client=client,
+                            session_id=current_session_id,
+                            bridge_dir=bridge_dir,
+                            dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
                         )
                     elif transcript_path is not None:
                         state = await _ensure_state_for_transcript(
@@ -1865,6 +1983,7 @@ async def forward_claude_transcript_to_session(
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
                             response_id=state.current_response_id,
+                            rate_limit_gate=rate_limit_gate,
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -1982,6 +2101,12 @@ def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:
         # what keeps the parked sub-agent from being retried.
         if not isinstance(child_id, str):
             continue
+        parked_by_run = row.get("parked_by_run")
+        if not isinstance(parked_by_run, str):
+            parked_by_run = None
+        if child_id == "" and parked_by_run not in (None, _FORWARDER_RUN_ID):
+            # Given up after its retry budget by an earlier run, not rejected: try it again.
+            continue
         if parent_subagent_id is not None and not isinstance(parent_subagent_id, str):
             parent_subagent_id = None
         if not isinstance(byte_offset, int) or byte_offset < 0:
@@ -2008,6 +2133,7 @@ def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:
             mid_turn=row.get("mid_turn") is True,
             observed_model=concrete_reported_model(row.get("observed_model")),
             posted_model=concrete_reported_model(row.get("posted_model")),
+            parked_by_run=parked_by_run,
         )
     return SubagentForwardState(subagents=entries)
 
@@ -2034,6 +2160,7 @@ def _write_subagent_forward_state(bridge_dir: Path, state: SubagentForwardState)
                 "mid_turn": entry.mid_turn,
                 "observed_model": entry.observed_model,
                 "posted_model": entry.posted_model,
+                "parked_by_run": entry.parked_by_run,
             }
             for entry in state.subagents.values()
         },
@@ -2740,7 +2867,7 @@ async def _forward_one_subagent(
                             "response_id": item.response_id,
                         },
                         reason=dead_letter_reason,
-                        delivered_ambiguous=False,
+                        delivered_ambiguous=post_may_have_been_delivered(item_exc),
                         http_status=_http_status_for_log(item_exc),
                     )
                     new_entry = replace(
@@ -2821,7 +2948,7 @@ async def _forward_one_subagent(
             )
     except httpx.HTTPError as exc:
         decision = status_retry_tracker.record_failure(
-            retry_key, exc, session_id=entry.child_conversation_id
+            retry_key, exc, session_id=entry.child_conversation_id, give_up_after_budget=False
         )
         _logger.warning(
             "Failed to forward claude-native sub-agent status; child=%s status=%s "
@@ -2875,8 +3002,10 @@ async def _post_subagent_model_if_new(
             client, session_id=entry.child_conversation_id, model=model
         )
     except httpx.HTTPError as exc:
+        # A transient failure is retried until the report lands: giving up would mark the
+        # model posted without delivering it.
         decision = retry_tracker.record_failure(
-            retry_key, exc, session_id=entry.child_conversation_id
+            retry_key, exc, session_id=entry.child_conversation_id, give_up_after_budget=False
         )
         _logger.warning(
             "Failed to report claude-native sub-agent model; child=%s model=%s "
@@ -3220,6 +3349,7 @@ async def _forward_available_subagents(
                                     subagent_id=subagent_id,
                                     child_conversation_id="",
                                     parent_subagent_id=parent_subagent_id,
+                                    parked_by_run=parent_entry.parked_by_run,
                                 ),
                             }
                         )
@@ -3245,12 +3375,27 @@ async def _forward_available_subagents(
                 )
                 if decision.exhausted:
                     _logger.error(
-                        "Dropping claude-native sub-agent after permanent HTTP failures; "
+                        "Dropping claude-native sub-agent after %s; "
                         "parent_session=%s subagent_id=%s attempts=%s http_status=%s",
+                        _exhausted_cause(decision),
                         immediate_parent_session_id,
                         subagent_id,
                         decision.attempts,
                         _http_status_for_log(exc),
+                        extra={
+                            "session_id": immediate_parent_session_id,
+                            "event_name": "claude_subagent_start_dropped",
+                            "attributes": {
+                                "subagent_id": subagent_id,
+                                "drop_reason": (
+                                    "permanent_http_failure"
+                                    if decision.permanent
+                                    else "transient_retries_exhausted"
+                                ),
+                                "attempts": decision.attempts,
+                                "http_status": _http_status_for_log(exc),
+                            },
+                        },
                     )
                     append_dead_letter(
                         bridge_dir,
@@ -3263,8 +3408,12 @@ async def _forward_available_subagents(
                             **({"tool_use_id": meta["toolUseId"]} if "toolUseId" in meta else {}),
                             "parent_subagent_id": parent_subagent_id,
                         },
-                        reason="permanent HTTP failure after retries",
-                        delivered_ambiguous=False,
+                        reason=(
+                            "permanent HTTP failure after retries"
+                            if decision.permanent
+                            else "transient HTTP failure after retries"
+                        ),
+                        delivered_ambiguous=post_may_have_been_delivered(exc),
                         http_status=_http_status_for_log(exc),
                     )
                     updated = SubagentForwardState(
@@ -3274,6 +3423,11 @@ async def _forward_available_subagents(
                                 subagent_id=subagent_id,
                                 child_conversation_id="",
                                 parent_subagent_id=parent_subagent_id,
+                                # A start given up after its budget is tried again
+                                # by the next run; a rejected one stays parked.
+                                parked_by_run=(
+                                    _FORWARDER_RUN_ID if decision.budget_exhausted else None
+                                ),
                             ),
                         }
                     )
@@ -3738,6 +3892,7 @@ async def _forward_session_cost(
             usage=payload,
         )
     except httpx.HTTPError as exc:
+        _note_forwarding_interrupted()
         dedupe.cost_retry_failures += 1
         delay = min(30.0, float(2 ** min(dedupe.cost_retry_failures - 1, 5)))
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
@@ -3754,6 +3909,7 @@ async def _forward_session_cost(
             extra={"session_id": session_id},
         )
         return
+    _note_confirmed_delivery()
     dedupe.cost_retry_failures = 0
     dedupe.cost_retry_not_before = 0.0
     if "cumulative_cost_usd" in payload:
@@ -4888,6 +5044,24 @@ async def _forward_available_status_events(
                             hook_recorded_at=record.recorded_at,
                         ),
                     )
+            if (
+                record.event_name == "SessionStart"
+                and record.source == "startup"
+                and record.model is not None
+                and dedupe.observed_model is None
+                and not _is_subagent_hook_record(
+                    record, parent_claude_session_ids=parent_claude_session_ids
+                )
+            ):
+                # Launch report for panes whose statusLine never runs; later
+                # statusLine or transcript observations still win.
+                await _post_model_change_if_new(
+                    client,
+                    session_id=session_id,
+                    dedupe=dedupe,
+                    model=record.model,
+                    rate_limit_gate=retry_tracker.rate_limit_gate,
+                )
             # Compaction boundary (PreCompact / SessionStart source=compact)
             # → forward as a compaction-status event so the web UI brackets
             # Claude's real terminal compaction with its spinner. Best-effort:
@@ -5040,9 +5214,10 @@ async def _forward_available_status_events(
                                 if decision.exhausted:
                                     _logger.error(
                                         "Dropping compaction boundary (hook path) after "
-                                        "permanent HTTP failures; session=%s seq=%s "
+                                        "%s; session=%s seq=%s "
                                         "attempts=%s http_status=%s; leaving pending "
                                         "token for a possible transcript-path retry",
+                                        _exhausted_cause(decision),
                                         session_id,
                                         seq,
                                         decision.attempts,
@@ -5253,12 +5428,16 @@ async def _forward_available_status_events(
                 output=record.completion_output if status == "idle" else None,
             )
         except httpx.HTTPError as exc:
-            decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            # A hook status is retried until it lands: it has no dead letter to keep it in.
+            decision = retry_tracker.record_failure(
+                retry_key, exc, session_id=session_id, give_up_after_budget=False
+            )
             if decision.exhausted:
                 _logger.error(
-                    "Dropping Claude hook status after permanent HTTP failures; "
+                    "Dropping Claude hook status after %s; "
                     "session=%s event_cursor=%s status=%s "
                     "attempts=%s http_status=%s",
+                    _exhausted_cause(decision),
                     session_id,
                     record.event_cursor,
                     status,
@@ -5305,7 +5484,7 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
         retry_tracker.clear(retry_key)
-        if status_response_id is not None:
+        if status_response_id is not None and not _is_blocked_stop_edge(record, dedupe):
             # The turn ended — record its id as a pending settle so a later
             # assistant entry still inheriting it is marked as a scheduled
             # wake (see _promote_pending_settle and the bridge parser).
@@ -5433,6 +5612,26 @@ async def _cancel_subagent_forward_task(
         _logger.exception("Claude child-history worker failed during cleanup")
 
 
+def _is_blocked_stop_edge(record: ClaudeHookRecord, dedupe: _ForwardDedupeState) -> bool:
+    """
+    Whether a Stop edge belongs to a stop that a Stop hook blocked.
+
+    Claude writes the feedback prompt only after every Stop hook, including
+    Omnigent's, has exited, so a blocked Stop's edge is recorded before it.
+
+    :param record: Hook record being forwarded.
+    :param dedupe: Per-session state holding the latest feedback time.
+    :returns: ``True`` when the edge must not settle its turn.
+    """
+    feedback_at = dedupe.stop_hook_feedback_at
+    return (
+        record.event_name == "Stop"
+        and record.recorded_at is not None
+        and feedback_at is not None
+        and record.recorded_at < feedback_at + TRANSCRIPT_TIMESTAMP_RESOLUTION_S
+    )
+
+
 def _promote_pending_settle(
     dedupe: _ForwardDedupeState,
     items: list[ClaudeTranscriptItem],
@@ -5467,6 +5666,7 @@ def _promote_pending_settle(
     except FileNotFoundError:
         return False
     dedupe.settled_response_id = pending
+    dedupe.settled_at = dedupe.pending_settled_at
     dedupe.pending_settled_response_id = None
     dedupe.pending_settled_at = None
     return True
@@ -5487,6 +5687,8 @@ def _with_settle_latch(
         settled_response_id=dedupe.settled_response_id,
         pending_settled_response_id=dedupe.pending_settled_response_id,
         pending_settled_at=dedupe.pending_settled_at,
+        settled_at=dedupe.settled_at,
+        stop_hook_feedback_at=dedupe.stop_hook_feedback_at,
     )
 
 
@@ -5623,7 +5825,9 @@ async def _handle_compact_summary_item(
         return False
     except _CompactionItemsReadError as exc:
         http_exc = exc.cause
-        decision = retry_tracker.record_failure(retry_key, http_exc, session_id=session_id)
+        decision = retry_tracker.record_failure(
+            retry_key, http_exc, session_id=session_id, give_up_after_budget=False
+        )
         _logger.warning(
             "Failed to read latest compaction boundary item; "
             "session=%s seq=%s attempt=%s permanent=%s next_retry_s=%.3f http_status=%s",
@@ -5653,7 +5857,9 @@ async def _handle_compact_summary_item(
             compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
             await _mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
             return True
-        decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+        decision = retry_tracker.record_failure(
+            retry_key, exc, session_id=session_id, give_up_after_budget=False
+        )
         _logger.warning(
             "Failed to persist compaction boundary (transcript path); "
             "session=%s seq=%s attempt=%s permanent=%s next_retry_s=%.3f http_status=%s",
@@ -5725,6 +5931,9 @@ async def _forward_available_items(
         # Restart recovery: adopt the persisted settle so a forwarder
         # restart inside a scheduled-wake gap still marks the wake.
         dedupe.settled_response_id = state.settled_response_id
+        dedupe.settled_at = state.settled_at
+    if dedupe.stop_hook_feedback_at is None:
+        dedupe.stop_hook_feedback_at = state.stop_hook_feedback_at
     if (
         dedupe.pending_settled_response_id is None
         and state.pending_settled_response_id is not None
@@ -5733,7 +5942,7 @@ async def _forward_available_items(
         dedupe.pending_settled_at = state.pending_settled_at
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
-        state,
+        replace(state, settled_at=dedupe.settled_at),
         agent_name,
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
@@ -5816,8 +6025,12 @@ async def _forward_available_items(
                 )
                 return False
             # The first queued item retries on its own next, under the per-item rules.
+            # The batch never gives up an item; its own per-item post does.
             decision = retry_tracker.record_failure(
-                f"item:{queued[0].source_id}", exc, session_id=session_id
+                f"item:{queued[0].source_id}",
+                exc,
+                session_id=session_id,
+                give_up_after_budget=False,
             )
             _logger.warning(
                 "Failed to forward a backlog of Claude transcript items; session=%s items=%s "
@@ -5999,9 +6212,10 @@ async def _forward_available_items(
             retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
-                    "Dropping Claude transcript item after permanent HTTP failures; "
+                    "Dropping Claude transcript item after %s; "
                     "session=%s source_id=%s item_type=%s "
                     "attempts=%s http_status=%s",
+                    _exhausted_cause(decision),
                     session_id,
                     item.source_id,
                     item.item_type,
@@ -6019,11 +6233,14 @@ async def _forward_available_items(
                         "item_data": item.data,
                         "response_id": item.response_id,
                     },
-                    reason="permanent HTTP failure after retries",
-                    # Claude only dead-letters permanent 4xx (it retries
-                    # transient failures forever), so the server proved it
-                    # rejected the item: never ambiguous, never replayable (#1579).
-                    delivered_ambiguous=False,
+                    reason=(
+                        "permanent HTTP failure after retries"
+                        if decision.permanent
+                        else "transient HTTP failure after retries"
+                    ),
+                    # Ambiguous only if the request may have reached the server, as after
+                    # a read timeout; an error status or an unsent request isn't.
+                    delivered_ambiguous=post_may_have_been_delivered(exc),
                     http_status=_http_status_for_log(exc),
                 )
                 if _is_session_not_bound(exc):
@@ -6036,7 +6253,11 @@ async def _forward_available_items(
                     await _post_forwarder_failed_status(
                         client,
                         session_id=session_id,
-                        reason=f"transcript item {item.source_id} rejected",
+                        reason=(
+                            f"transcript item {item.source_id} rejected"
+                            if decision.permanent
+                            else f"transcript item {item.source_id} not delivered after retries"
+                        ),
                         source_id=retry_key,
                         http_error=exc,
                         response_id=current_response_id,
@@ -6104,6 +6325,40 @@ async def _forward_available_items(
         _transcript_end_offset(state.transcript_path) <= result.byte_offset
     ):
         retry_tracker.draining = False
+    feedback_at = result.stop_hook_feedback_at
+    if feedback_at is not None:
+        # Omnigent's Stop hook runs beside the blocking one, so its edge did not end
+        # the turn. The hook phase runs after this one and, if that edge is not
+        # forwarded yet, still posts its idle but arms no settle (_is_blocked_stop_edge).
+        dedupe.stop_hook_feedback_at = max(
+            feedback_at, dedupe.stop_hook_feedback_at or feedback_at
+        )
+        # Each settle answers its own Stop edge; a later pending one can coexist.
+        cancel_pending = (
+            dedupe.pending_settled_response_id is not None
+            and stop_hook_feedback_cancels(feedback_at, dedupe.pending_settled_at)
+        )
+        cancel_active = dedupe.settled_response_id is not None and stop_hook_feedback_cancels(
+            feedback_at, dedupe.settled_at
+        )
+        if cancel_pending or cancel_active:
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Claude native Stop hook feedback kept the turn open: session=%s "
+                    "feedback_at=%s pending=%s pending_stop_at=%s active=%s active_stop_at=%s",
+                    session_id,
+                    feedback_at,
+                    dedupe.pending_settled_response_id if cancel_pending else None,
+                    dedupe.pending_settled_at if cancel_pending else None,
+                    dedupe.settled_response_id if cancel_active else None,
+                    dedupe.settled_at if cancel_active else None,
+                    extra={"session_id": session_id},
+                )
+        if cancel_pending:
+            dedupe.pending_settled_response_id = None
+            dedupe.pending_settled_at = None
+        if cancel_active:
+            dedupe.settled_response_id = None
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(
@@ -6136,6 +6391,8 @@ async def _forward_available_items(
         settled_response_id=dedupe.settled_response_id,
         pending_settled_response_id=dedupe.pending_settled_response_id,
         pending_settled_at=dedupe.pending_settled_at,
+        settled_at=dedupe.settled_at,
+        stop_hook_feedback_at=dedupe.stop_hook_feedback_at,
     )
     await _write_forward_state_async(bridge_dir, updated)
     # POST usage AFTER items so the ring never leads the transcript.
@@ -6379,6 +6636,7 @@ def _read_transcript_items_for_state(
             settled_response_id=settled_response_id,
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
+            settled_at=state.settled_at,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6389,6 +6647,7 @@ def _read_transcript_items_for_state(
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        settled_at=state.settled_at,
     )
 
 
@@ -6701,9 +6960,14 @@ async def _forward_available_deltas(
                 batch_capability=batch_capability,
             )
             # Only a delta the server took ends a rate limit; a swallowed 503 doesn't.
-            if delivered and rate_limit_gate is not None:
-                rate_limit_gate.reset()
+            if delivered:
+                _note_confirmed_delivery()
+                if rate_limit_gate is not None:
+                    rate_limit_gate.reset()
+            else:
+                _note_forwarding_interrupted()
         except httpx.HTTPError as exc:
+            _note_forwarding_interrupted()
             _record_rate_limit(rate_limit_gate, exc)
             _logger.debug(
                 "Dropping %d Claude streamed deltas after HTTP failure; session=%s http_status=%s",
@@ -6883,6 +7147,7 @@ async def _forward_pane_signals(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     response_id: str | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Share one throttled Claude pane capture across the pane-signal relays.
@@ -6900,6 +7165,8 @@ async def _forward_pane_signals(
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
     :param response_id: Active turn's response id, or ``None`` when unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate, passed to the
+        permission-mode relay.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
@@ -6909,7 +7176,12 @@ async def _forward_pane_signals(
         _read_pane_observation, bridge_dir, session_id=session_id
     )
     await _relay_permission_mode(
-        client, session_id=session_id, mode=signals.permission_mode, dedupe=dedupe
+        client,
+        session_id=session_id,
+        mode=signals.permission_mode,
+        dedupe=dedupe,
+        decision_dialog=signals.decision_dialog,
+        rate_limit_gate=rate_limit_gate,
     )
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
@@ -7071,6 +7343,8 @@ async def _relay_permission_mode(
     session_id: str,
     mode: str | None,
     dedupe: _ForwardDedupeState,
+    decision_dialog: bool = False,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Mirror the pane's permission-mode footer to the session label.
@@ -7080,10 +7354,10 @@ async def _relay_permission_mode(
     switch. The launch mode is posted too, not just later switches: a session
     started in manual mode carries no ``--permission-mode`` arg and no mode
     label, so with nothing posted the web picker has no mode to render and
-    hides itself. Best-effort and idempotent — an unchanged or unreadable
-    (``None``) mode is a no-op, and a failed POST is retried next poll. A mode
-    the server rejects as unsupported is retried only after a pause, or as
-    soon as the footer changes.
+    hides itself. Best-effort and idempotent. An unreadable footer is reported
+    as ``unknown`` once it stays unreadable for several polls, and a failed POST
+    is retried next poll. A mode the server rejects as unsupported is retried
+    only after a pause, or as soon as the footer changes.
 
     Only a change between readable observations establishes a selection.
     A switch before the first readable footer is indistinguishable from a
@@ -7093,27 +7367,46 @@ async def _relay_permission_mode(
     :param session_id: Omnigent session/conversation id.
     :param mode: The permission-mode footer parsed from the pane, or ``None``.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param decision_dialog: Whether a decision dialog hides the footer. The
+        footer returns when the dialog closes, so a wait for the user's answer
+        does not count toward unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the report waits for a later poll.
     """
-    if mode is None:
+    unreadable = mode is None
+    if unreadable and decision_dialog:
         return
-    if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
-        dedupe.permission_mode_change_pending = True
-        dedupe.rejected_permission_mode = None
-    dedupe.observed_permission_mode = mode
+    if unreadable:
+        dedupe.unreadable_permission_mode_polls += 1
+        if dedupe.unreadable_permission_mode_polls < _UNREADABLE_PERMISSION_MODE_POLLS:
+            return
+        mode = "unknown"
+    else:
+        dedupe.unreadable_permission_mode_polls = 0
+        if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
+            dedupe.permission_mode_change_pending = True
+        dedupe.observed_permission_mode = mode
+        if dedupe.rejected_permission_mode != mode:
+            dedupe.rejected_permission_mode = None
     if mode == dedupe.rejected_permission_mode:
         if time.monotonic() < dedupe.rejected_permission_mode_retry_at:
             return
         dedupe.rejected_permission_mode = None
-    if mode == dedupe.posted_permission_mode and not dedupe.permission_mode_change_pending:
+    if mode == dedupe.posted_permission_mode and (
+        unreadable or not dedupe.permission_mode_change_pending
+    ):
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_permission_mode_change(
             client,
             session_id=session_id,
-            mode=mode,
-            initial_observation=not dedupe.permission_mode_change_pending,
+            mode=mode or "unknown",
+            initial_observation=unreadable or not dedupe.permission_mode_change_pending,
         )
     except httpx.HTTPError as exc:
+        _record_rate_limit(rate_limit_gate, exc)
         if (
             isinstance(exc, httpx.HTTPStatusError)
             and exc.response.status_code in _UNSUPPORTED_PERMISSION_MODE_STATUSES
@@ -7142,7 +7435,10 @@ async def _relay_permission_mode(
         )
         return
     dedupe.posted_permission_mode = mode
-    dedupe.permission_mode_change_pending = False
+    if rate_limit_gate is not None:
+        rate_limit_gate.reset()
+    if not unreadable:
+        dedupe.permission_mode_change_pending = False
 
 
 async def _relay_btw_overlay(
@@ -7409,9 +7705,11 @@ async def _post_model_change_if_new(
             model=dedupe.observed_model,
         )
         dedupe.posted_model = dedupe.observed_model
+        _note_confirmed_delivery()
         if rate_limit_gate is not None:
             rate_limit_gate.reset()
     except httpx.HTTPError as exc:
+        _note_forwarding_interrupted()
         _record_rate_limit(rate_limit_gate, exc)
         # Leave posted_model behind observed_model so the next poll retries.
         _logger.warning(
@@ -7454,9 +7752,8 @@ async def _forward_model_from_status(
     :param dedupe: Shared per-session model dedupe state.
     """
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    if status_state is None:
-        return
-    model = status_state.get("model")
+    # Without a statusLine, still retry a model a hook observed but failed to post.
+    model = status_state.get("model") if status_state is not None else None
     await _post_model_change_if_new(
         client,
         session_id=session_id,
@@ -8750,6 +9047,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
     settled_response_id = raw.get("settled_response_id")
     pending_settled_response_id = raw.get("pending_settled_response_id")
     pending_settled_at = raw.get("pending_settled_at")
+    settled_at = raw.get("settled_at")
+    stop_hook_feedback_at = raw.get("stop_hook_feedback_at")
     cursor_fingerprint = raw.get("cursor_fingerprint")
     seen_source_ids = raw.get("seen_source_ids", [])
     if not isinstance(transcript_path, str) or not isinstance(line_cursor, int):
@@ -8770,6 +9069,10 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         pending_settled_response_id = None
     if pending_settled_response_id is None or type(pending_settled_at) not in (int, float):
         pending_settled_at = None
+    if settled_response_id is None or type(settled_at) not in (int, float):
+        settled_at = None
+    if type(stop_hook_feedback_at) not in (int, float):
+        stop_hook_feedback_at = None
     if cursor_fingerprint is not None and not isinstance(cursor_fingerprint, str):
         return None
     if not isinstance(seen_source_ids, list) or not all(
@@ -8786,6 +9089,8 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        settled_at=settled_at,
+        stop_hook_feedback_at=stop_hook_feedback_at,
         api_error_context=normalize_failure_context(raw.get("api_error_context")) or None,
         api_error_response_id=api_error_response_id,
     )
@@ -8807,6 +9112,8 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         "settled_response_id": state.settled_response_id,
         "pending_settled_response_id": state.pending_settled_response_id,
         "pending_settled_at": state.pending_settled_at,
+        "settled_at": state.settled_at,
+        "stop_hook_feedback_at": state.stop_hook_feedback_at,
         "seen_source_ids": list(state.seen_source_ids),
         "updated_at": time.time(),
     }
