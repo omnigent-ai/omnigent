@@ -159,7 +159,7 @@ async function renderRoleRows(
   );
   const helper = await screen.findByRole("link", { name: new RegExp(title) });
   await waitFor(() =>
-    expect(screen.getAllByTestId("factory-role-status")[0]).toHaveTextContent("Idle"),
+    expect(screen.getAllByTestId("factory-role-status")[0]).toBeEmptyDOMElement(),
   );
   return { ...view, client, title, description, reviewerName, helper };
 }
@@ -315,9 +315,9 @@ async function cardSocketJourney(
   await act(async () => {
     await vi.advanceTimersByTimeAsync(310);
   });
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent(
-    initialReadFails ? "Unavailable" : "Idle",
-  );
+  if (initialReadFails)
+    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Unavailable");
+  else expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   const socket = CardSocket.instances.at(-1)!;
   if (insertAfterUnmount) {
     // A watches the sidebar; B adds the card; C removes its last observer.
@@ -474,7 +474,9 @@ async function cardSocketJourney(
     expect(reads()).toBe(onReads);
     expect(CardSocket.instances).toHaveLength(socketCount);
     expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
-    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Running");
+    expect(screen.getByLabelText("Session running")).toBeVisible();
+    expect(screen.getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(screen.queryByText("Running", { exact: true })).toBeNull();
     view.unmount();
     client.clear();
     return;
@@ -517,7 +519,7 @@ async function cardSocketJourney(
     await vi.advanceTimersByTimeAsync(1_010);
   });
   expect(reads()).toBe(beforeDisconnect + 1);
-  expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Idle");
+  expect(screen.getByTestId("factory-role-status")).toBeEmptyDOMElement();
   view.rerender(<App cards={false} />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(300);
@@ -856,7 +858,7 @@ it("exposes an unbound role's full name and description by tabbing to its row", 
 });
 
 it.each([null, "codex-native"])(
-  "aligns name and status on the first narrow row without an action column (%s harness)",
+  "aligns name and status on the first narrow row through idle and running states (%s harness)",
   async (harness) => {
     const { client, unmount, helper, title } = await renderRoleRows(undefined, harness);
     expect(helper).toHaveTextContent(title);
@@ -876,7 +878,25 @@ it.each([null, "codex-native"])(
     const rows = within(list).getAllByRole("listitem");
     expect(rows).toHaveLength(3);
     const statuses = rows.map((row) => within(row).getByTestId("factory-role-status"));
-    expect(statuses.map((cell) => cell.textContent)).toEqual(["Idle", "Idle", "No session"]);
+    expect(statuses[0]).toBeEmptyDOMElement();
+    expect(statuses[2]).toHaveTextContent(/^No session$/);
+    expect(within(list).queryByText("Idle", { exact: true })).not.toBeInTheDocument();
+    expect(statuses[1]).toBeEmptyDOMElement();
+    expect(helper).toHaveAccessibleName(new RegExp(`^${title}\\s*Implements the fix$`));
+    act(() => {
+      client.setQueryData<ReturnType<typeof conversation>>(
+        ["conversation-backfill", "helper-session"],
+        (previous) => previous && { ...previous, status: "running" },
+      );
+    });
+    await waitFor(() =>
+      expect(within(statuses[1]).getByRole("img", { name: "Session running" })).toBeVisible(),
+    );
+    expect(within(statuses[1]).getByTestId("running-dot")).toHaveClass("animate-spin");
+    expect(within(statuses[1]).queryByText("Running", { exact: true })).not.toBeInTheDocument();
+    expect(helper).toHaveAccessibleName(
+      new RegExp(`^${title}\\s*Implements the fix\\s*Session running$`),
+    );
     for (const row of rows) {
       expect(row).toHaveClass("col-span-full", "grid-cols-subgrid", "min-w-0");
       const card = within(row).getByTestId("factory-role-card");

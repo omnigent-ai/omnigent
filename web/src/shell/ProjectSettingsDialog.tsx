@@ -6,7 +6,6 @@ import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { ChevronDownIcon } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
   Dialog,
   DialogContent,
@@ -23,7 +22,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
@@ -38,14 +36,12 @@ import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import { getCliServerUrl } from "@/lib/host";
 import { useFactoryRoleModes } from "@/lib/agentLabels";
-import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import {
   factoryRuntimeConfigChanged,
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
 import { factoryKeys } from "@/lib/factoryApi";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
@@ -60,35 +56,14 @@ import {
   readProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
-import { AgentHarnessPicker, ConnectHostDialog } from "./NewChatDialog";
+import { ConnectHostDialog } from "./NewChatDialog";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
+import { ProjectAgentFields, ProjectSettingsField as Field } from "./ProjectAgentFields";
+
 const NONE = "__none__";
 const CONNECT_HOST = "__connect_host__";
-
-/** A labeled row: label + optional hint on the left, the control on the right. */
-function Field({
-  label,
-  hint,
-  htmlFor,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  htmlFor?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-      <label htmlFor={htmlFor} className="flex flex-col pt-1.5">
-        <span className="font-medium text-ui">{label}</span>
-        {hint && <span className="text-muted-foreground text-sm">{hint}</span>}
-      </label>
-      <div className="sm:w-64">{children}</div>
-    </div>
-  );
-}
 
 /** Trim a text input to `undefined` when blank, so an empty field stores no
  *  default (an unset key) rather than an empty string. */
@@ -168,6 +143,7 @@ export function ProjectSettingsDialog({
   // alongside the worktree default, but kept independent so it survives toggling.
   const [baseBranch, setBaseBranch] = useState("");
   const [agentId, setAgentId] = useState<string | null>(null);
+  const [permissionHarness, setPermissionHarness] = useState<string | null>(null);
   const [permissionMode, setPermissionMode] = useState(NONE);
   // Default model for new sessions, only meaningful when the default agent is
   // a native harness with a model choice; NONE stores no default (unset key).
@@ -261,6 +237,7 @@ export function ProjectSettingsDialog({
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
+    setPermissionHarness(c.harness ?? null);
     setPermissionMode(c.permission_mode ?? NONE);
     setModel(c.model ?? NONE);
     // The server stores config untyped, so ignore a malformed effort.
@@ -378,6 +355,12 @@ export function ProjectSettingsDialog({
       else delete config.repository;
     }
 
+    if (permissionHarness !== (seeded.harness ?? null)) {
+      // Roles with their own agent inherit the project harness too, so save a new one
+      // only for an explicit mode that needs it; otherwise roles follow their agents.
+      if (permissionHarness && permissionMode !== NONE) config.harness = permissionHarness;
+      else delete config.harness;
+    }
     if (modeEdited) {
       if (permissionMode === NONE) delete config.permission_mode;
       else config.permission_mode = permissionMode;
@@ -439,18 +422,13 @@ export function ProjectSettingsDialog({
   // surfaces must offer the SAME set, or a project could pin a default the
   // composer refuses to show — and then silently substitutes another for.
   const agentList = useMemo(() => selectableSessionAgents(agents ?? []), [agents]);
-  const harnessEntries = useMemo(() => agentList.filter(isNativeCodingAgent), [agentList]);
-  const agentEntries = useMemo(() => agentList.filter((a) => !isNativeCodingAgent(a)), [agentList]);
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
   const supportsProjectModes =
     factoryEnabled && info !== "loading" && info.factory_project_permission_modes === true;
-  const permissionModes = supportsProjectModes
-    ? identityPermissionModes(stored?.harness, roleModes)
-    : [];
-  const modeUnavailable =
-    permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
-  const modeEdited = supportsProjectModes && permissionMode !== (stored?.permission_mode ?? NONE);
-  const agentLabel = selectedAgent ? selectedAgent.display_name : "No default";
+  // Without a picker the mode changes only by a harness reset, which a round trip keeps.
+  const modeEdited =
+    permissionMode !== (stored?.permission_mode ?? NONE) &&
+    (supportsProjectModes || permissionMode === NONE);
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.
   const launchAgentGone =
@@ -471,32 +449,10 @@ export function ProjectSettingsDialog({
   // picker unless a host default was also stored.
   const modelCatalogHostId = browsableHostId ?? onlineHosts[0]?.host_id ?? null;
   const choices = useAgentModelChoices(selectedAgent, modelCatalogHostId);
-  const { modelOptions } = choices;
-  const pinned = (value: string) => (value === NONE ? null : value);
-  // Keep a stored model the current options don't list as a labeled fallback
-  // item, so opening + saving the dialog doesn't silently drop the default.
-  const storedModelMissing = model !== NONE && !modelOptions.some((m) => m.id === model);
-  // With no catalog resolved and nothing stored, the select could only offer
-  // "No default" — an action it can't perform. Degrade honestly (documented
-  // catalog gap for host-resolved harnesses): disable it and say why, rather
-  // than hide the field the harness legitimately supports.
-  const modelPickerEmpty = modelOptions.length === 0 && model === NONE;
-  // Offer the control only for a model-taking harness; when it can only render
-  // "No default" it stays visible but disabled with an explanatory hint.
   const supportsModelDefault = choices.harnessTakesModel;
-  // A stored level a known ladder lacks would never apply, so show and save no default.
-  const shown = choices.shownEffort(pinned(effort), pinned(model));
-  const effortOptions = shown.options;
-  const supportsEffortDefault = effortOptions !== null;
+  const shown = choices.shownEffort(effort === NONE ? null : effort, model === NONE ? null : model);
+  const supportsEffortDefault = shown.options !== null;
   const effortValue = shown.value ?? NONE;
-  const effortDropped = shown.dropped;
-  const storedEffortMissing = shown.missing;
-  const effortPickerEmpty = (effortOptions ?? []).length === 0 && effortValue === NONE;
-  const selectModel = (next: string) => {
-    setModel(next);
-    // Keep only the shown level, and only if the new model's ladder can run it.
-    if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
-  };
   // The host the agent picker's readiness badges check against (its config
   // hints show whether a harness is set up there). Null when no concrete host.
   const warningHost = onlineHosts.find((h) => h.host_id === browsableHostId) ?? null;
@@ -842,189 +798,26 @@ export function ProjectSettingsDialog({
             </Field>
           )}
 
-          <Field label="Agent" hint="Default agent / harness for new sessions">
-            <div className="flex flex-col items-end gap-1" data-testid="project-settings-agent">
-              <AgentHarnessPicker
-                disabled={inputsDisabled}
-                agentEntries={agentEntries}
-                harnessEntries={harnessEntries}
-                effectiveAgentId={agentId}
-                agentLabel={agentLabel}
-                hasAgents={agentList.length > 0}
-                host={warningHost}
-                onSelectAgent={(a) => {
-                  // A model default belongs to the picked harness's vocab —
-                  // don't carry an alias onto a different agent.
-                  if (a.id !== agentId) {
-                    setModel(NONE);
-                    setEffort(NONE);
-                  }
-                  setAgentId(a.id);
-                }}
-                pendingAgent={null}
-                pendingAgentId="__unused_pending_agent__"
-                onSelectPending={() => {}}
-                // No interactive create flow here, so hide the "Create custom
-                // agent" action and leave the handler inert.
-                onCreateCustomAgent={() => {}}
-                allowCreateCustomAgent={false}
-                sandboxSelected={hostId === SANDBOX_HOST_CHOICE}
-                // Modal so the menu establishes its own scroll context and can
-                // scroll inside the Dialog's scroll-lock (a non-modal dropdown
-                // portals outside that lock and can't scroll). The dismiss
-                // guard on DialogContent keeps this modal dropdown's own close
-                // from bubbling up and closing the settings dialog.
-                dropdownModal
-                onOpenChange={onDropdownOpenChange}
-                // Bound the menu height so it scrolls inside the modal instead
-                // of running off the bottom; fixed width matches the composer.
-                contentClassName="max-h-80 w-80"
-                contentAlign="end"
-                // Fill the field column and match the sibling <Select> triggers
-                // (full width, bordered, h-8) so the control right-aligns with
-                // the host / effort dropdowns instead of floating mid-row.
-                triggerClassName="h-8 w-full justify-between rounded-md border border-input bg-transparent px-3 text-foreground hover:bg-transparent hover:text-foreground"
-                triggerLabelClassName="max-w-none flex-1 text-ui"
-                triggerIcon={
-                  selectedAgent ? (
-                    <span
-                      className="flex size-4 shrink-0 items-center justify-center"
-                      data-testid="project-settings-agent-icon"
-                    >
-                      <ComposerAgentIcon agent={selectedAgent} />
-                    </span>
-                  ) : undefined
-                }
-              />
-              {agentId && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
-                  disabled={inputsDisabled}
-                  onClick={() => {
-                    setAgentId(null);
-                    setModel(NONE);
-                    setEffort(NONE);
-                  }}
-                >
-                  Clear
-                </Button>
-              )}
-            </div>
-          </Field>
-
-          {permissionModes.length > 0 && (
-            <Field
-              label="Default permission mode"
-              htmlFor="project-settings-permission-mode"
-              hint="Applies to roles without their own agent, harness or permission mode."
-            >
-              <Select
-                value={modeUnavailable ? "" : permissionMode}
-                onValueChange={setPermissionMode}
-                onOpenChange={onDropdownOpenChange}
-                disabled={inputsDisabled}
-              >
-                <SelectTrigger
-                  className="w-full"
-                  id="project-settings-permission-mode"
-                  data-testid="project-settings-permission-mode"
-                >
-                  <SelectValue placeholder="Unavailable" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>Agent / harness default</SelectItem>
-                  {permissionModes.map(({ value, label }) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          )}
-
-          {supportsProjectModes &&
-            roleModes !== undefined &&
-            permissionModes.length === 0 &&
-            permissionMode !== NONE && (
-              <Button
-                type="button"
-                variant="outline"
-                disabled={inputsDisabled}
-                onClick={() => setPermissionMode(NONE)}
-              >
-                Clear saved permission mode
-              </Button>
-            )}
-
-          {supportsModelDefault && (
-            <Field
-              label="Model"
-              hint={
-                modelPickerEmpty
-                  ? "No model catalog available — pick a Host default (or connect a host) to choose from its models"
-                  : "Default model for new sessions with this agent"
-              }
-            >
-              <Select
-                value={model}
-                onValueChange={selectModel}
-                onOpenChange={onDropdownOpenChange}
-                disabled={inputsDisabled || modelPickerEmpty}
-              >
-                <SelectTrigger className="w-full" data-testid="project-settings-model">
-                  <SelectValue placeholder="No default" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>No default</SelectItem>
-                  {modelOptions.map((m) => (
-                    <SelectItem key={m.id} value={m.id}>
-                      {m.label}
-                    </SelectItem>
-                  ))}
-                  {storedModelMissing && <SelectItem value={model}>{model}</SelectItem>}
-                </SelectContent>
-              </Select>
-            </Field>
-          )}
-
-          {supportsEffortDefault && (
-            <Field
-              label="Effort"
-              hint={
-                effortDropped
-                  ? `The saved effort (${normalizeEffortLabel(effort)}) isn't available for this model; saving clears it.`
-                  : effortPickerEmpty
-                    ? "Pick a model or connect a host to see effort levels."
-                    : "Default reasoning effort for new sessions with this agent"
-              }
-            >
-              <Select
-                value={effortValue}
-                onValueChange={setEffort}
-                onOpenChange={onDropdownOpenChange}
-                disabled={inputsDisabled || effortPickerEmpty}
-              >
-                <SelectTrigger className="w-full" data-testid="project-settings-effort">
-                  <SelectValue placeholder="No default" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>No default</SelectItem>
-                  {(effortOptions ?? []).map((e) => (
-                    <SelectItem key={e.value} value={e.value}>
-                      {e.label}
-                    </SelectItem>
-                  ))}
-                  {storedEffortMissing && (
-                    <SelectItem value={effortValue}>{normalizeEffortLabel(effortValue)}</SelectItem>
-                  )}
-                </SelectContent>
-              </Select>
-            </Field>
-          )}
+          <ProjectAgentFields
+            agentId={agentId}
+            setAgentId={setAgentId}
+            model={model}
+            setModel={setModel}
+            effort={effort}
+            setEffort={setEffort}
+            permissionMode={permissionMode}
+            setPermissionMode={setPermissionMode}
+            agents={agents ?? []}
+            choices={choices}
+            permissionHarness={permissionHarness}
+            onHarnessChange={(next) => setPermissionHarness(permissionHarness ? next : null)}
+            supportsProjectModes={supportsProjectModes}
+            roleModes={roleModes}
+            host={warningHost}
+            sandboxSelected={hostId === SANDBOX_HOST_CHOICE}
+            disabled={inputsDisabled}
+            onDropdownOpenChange={onDropdownOpenChange}
+          />
 
           {projectId !== null && (
             <FactoryOptInField
