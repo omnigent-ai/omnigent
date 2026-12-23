@@ -117,12 +117,24 @@ export function useFactoryUpdatesProject(
         const ids = new Set(changes.keys());
         const stages = new Set(changes.values());
         const kindIndex = factoryKeys.boardView(projectId, null, {}).length;
+        // A pending page can contain a source ticket that isn't cached yet.
+        const interruptedKeys = new Set(
+          client
+            .getQueryCache()
+            .findAll({
+              queryKey: factoryKeys.board(projectId),
+              predicate: (query) =>
+                query.queryKey[kindIndex] === "lane" && query.state.fetchStatus !== "idle",
+            })
+            .map((query) => query.queryHash),
+        );
         const filter: QueryFilters = {
           queryKey: factoryKeys.board(projectId),
           predicate: (query) =>
             query.queryKey[kindIndex] === "summary" ||
             (query.queryKey[kindIndex] === "lane" &&
-              (stages.has(String(query.queryKey[kindIndex + 1])) ||
+              (interruptedKeys.has(query.queryHash) ||
+                stages.has(String(query.queryKey[kindIndex + 1])) ||
                 pages(query.state.data).some((ticket) => ids.has(ticket.id)))),
         };
         await client.cancelQueries(filter);

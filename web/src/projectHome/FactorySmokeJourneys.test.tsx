@@ -1276,36 +1276,57 @@ it.each([false, true])("board push moves an unopened non-beta card (flag: %s)", 
   }
 });
 
-it("board push replaces in-flight lane reads before applying a moved ticket", async () => {
-  const { server, sockets, open, review, client } = await mountPushBoard(true, false);
-  let release!: () => void;
-  server.ticketListGate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const old = client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
-  try {
-    await waitFor(() => expect(server.ticketListGate).toBeNull());
-    server.ticket.stage_id = "review";
-    act(() =>
-      sockets[0].frame({
-        type: "board_ticket_changed",
-        project_id: PROJECT_ID,
-        tickets: [{ id: TICKET_ID, stage_id: "review" }],
-      }),
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2100);
+it.each([false, true])(
+  "board push replaces in-flight lane reads before applying a moved ticket (unseen: %s)",
+  async (unseen) => {
+    const { server, sockets, open, review, client } = await mountPushBoard(true, false);
+    if (unseen) {
+      server.lanePages.set("open:", {
+        data: [{ ...server.ticket, id: "other-ticket", title: "Another ticket" }],
+        next_cursor: "next-open",
+      });
+      server.lanePages.set("open:next-open", { data: [server.ticket], next_cursor: null });
+      await act(() => client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID) }));
+      await within(open).findByText("Another ticket");
+      expect(within(open).queryByText(server.ticket.title)).toBeNull();
+    }
+    let release!: () => void;
+    server.ticketListGate = new Promise<void>((resolve) => {
+      release = resolve;
     });
-    await within(review).findByText(server.ticket.title);
+    let old: Promise<void> | undefined;
+    if (unseen)
+      fireEvent.click(await within(open).findByRole("button", { name: "Show more tickets" }));
+    else old = client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID) });
+    try {
+      await waitFor(() => expect(server.ticketListGate).toBeNull());
+      if (unseen) expect(server.ticketQueries.at(-1)?.get("after")).toBe("next-open");
+      server.ticket.stage_id = "review";
+      server.lanePages.clear();
+      act(() =>
+        sockets[0].frame({
+          type: "board_ticket_changed",
+          project_id: PROJECT_ID,
+          tickets: [{ id: TICKET_ID, stage_id: "review" }],
+        }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      await within(review).findByText(server.ticket.title);
+      expect(within(open).queryByText(server.ticket.title)).toBeNull();
+    } finally {
+      await act(async () => {
+        release();
+        await old;
+      });
+    }
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(within(review).getByText(server.ticket.title)).toBeVisible();
     expect(within(open).queryByText(server.ticket.title)).toBeNull();
-  } finally {
-    await act(async () => {
-      release();
-      await old;
-    });
-  }
-  expect(within(review).getByText(server.ticket.title)).toBeVisible();
-});
+    expect(screen.getAllByText(server.ticket.title)).toHaveLength(1);
+  },
+);
 
 it.each([false, true])("board push measures five idle beta minutes (flag: %s)", async (flag) => {
   const { server, sockets, boardReads, detailReads, client } = await mountPushBoard(flag, true);
