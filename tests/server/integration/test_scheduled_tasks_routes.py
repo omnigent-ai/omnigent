@@ -1608,7 +1608,11 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
     ]
     + [("lead", 400, False, value) for value in ("missing_source", "peer_continue")]
     + [(caller, 400, False, "codex_default") for caller in ("lead", "role")]
-    + [("lead", 200, False, "unavailable_bundle"), ("lead", 400, True, "unavailable_bundle")],
+    + [
+        ("lead", 200, False, "unavailable_bundle"),
+        ("lead", 400, True, "unavailable_bundle"),
+        ("flag_off", 400, True, "unavailable_bundle"),
+    ],
 )
 async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal(
     auth_app, auth_client, db_uri, caller, expected_status, resend_mode, collections
@@ -1844,6 +1848,11 @@ async def test_agent_updates_a_persons_stored_skip_mode_with_role_scoped_refusal
             assert deleted.status_code == 200, deleted.text
             assert auth_app.state.scheduled_task_store.get(before.id) is None
             return
+    if caller == "flag_off" and collections == "unavailable_bundle":
+        assert paused.status_code == 400, paused.text
+        assert "Cannot resolve the agent's harness" in paused.text
+        assert auth_app.state.scheduled_task_store.get(before.id) == before
+        return
     assert paused.status_code == 200, paused.text
     assert paused.json()["state"] == "paused"
     assert paused.json()["permission_mode"] == permission_mode

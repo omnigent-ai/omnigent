@@ -3526,7 +3526,9 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        harmless_pause = is_plain_automation_pause(body.model_dump(exclude_unset=True), existing)
+        harmless_pause = automation_project is not None and is_plain_automation_pause(
+            body.model_dump(exclude_unset=True), existing
+        )
         validate_placement = (
             agent_changed
             or bool({"workspace", "host_id", "execution_target"}.intersection(fields))
