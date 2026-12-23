@@ -1184,6 +1184,11 @@ def _ends_later_turn(entry: _SubagentWorkEntry, turn_id: str | None) -> bool:
     )
 
 
+def _latest_turn_id(entry: _SubagentWorkEntry) -> str | None:
+    """Id of the turn end whose result this entry last delivered, if known."""
+    return entry.completed_turn_ids[-1] if entry.completed_turn_ids else None
+
+
 def _with_turn_id(turn_ids: tuple[str, ...], turn_id: str | None) -> tuple[str, ...]:
     """Append a delivered turn id, keeping the newest few; ``None`` clears the history."""
     if turn_id is None:
@@ -1271,10 +1276,13 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     entry = _subagent_work_by_child.get(child_session_id)
     if entry is None or entry.work_id != work_id or entry.launch_timed_out:
         return
-    # A correction clears ``delivered`` and re-queues its replacement; releasing
-    # then would detach that replacement. Only the delivery that queued the item
-    # may release it.
-    if not entry.delivered or item.get("status") != entry.status:
+    # A correction or resumed turn re-queues a newer result under this dispatch; releasing
+    # for an older item would detach it. Only the delivery that queued the item may release it.
+    if (
+        not entry.delivered
+        or item.get("status") != entry.status
+        or item.get("turn_id") != _latest_turn_id(entry)
+    ):
         return
     # The parent never read this item, so record no drained tombstone; a later report delivers.
     unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
@@ -1329,6 +1337,9 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
+    turn_id = _latest_turn_id(entry)
+    if turn_id is not None:
+        item["turn_id"] = turn_id
     bounded_put(
         inbox,
         item,
