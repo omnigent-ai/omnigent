@@ -111,61 +111,31 @@ function persistStoredWidth() {
   persistWidth(storedWidth);
 }
 
+/** Set by an edge drag on the elements that follow it; see `draggableWidth`. */
+const DRAG_WIDTH_PROPERTY = "--omnigent-drag-width";
+
 /**
- * An inline style property a drag sets directly. `written` is the drag's last value:
- * once the property holds anything else, React has re-rendered it.
+ * A width an edge drag can move without a render. While dragging it reads the drag's
+ * own property, falling back to the rendered width, so React's styles stay React's.
  */
-interface DragWrite {
-  style: CSSStyleDeclaration;
-  property: string;
-  /** Taken off the dragged width (the tabs rail's inner column leaves 1px for its border). */
-  inset: number;
-  /** What React rendered when the drag began. */
-  original: string;
-  written: string;
+export function draggableWidth(px: number, dragging: boolean): string {
+  return dragging ? `var(${DRAG_WIDTH_PROPERTY}, ${px}px)` : `${px}px`;
 }
 
-/** What a drag from `handle` moves directly: the rail around it and the header's offset. */
-function dragWritesFor(handle: EventTarget | null, header: HTMLElement | null) {
+/** What a drag from `handle` moves: the rail around it, its inner column and the header. */
+function dragTargetsFor(handle: EventTarget | null, header: HTMLElement | null) {
   const inner =
     handle instanceof Element ? handle.closest<HTMLElement>("[data-workspace-panel-inner]") : null;
   const rail = inner?.parentElement;
   if (!inner || !rail) return null;
-  const write = (element: HTMLElement, property: string, inset = 0): DragWrite => {
-    const original = element.style.getPropertyValue(property);
-    return { style: element.style, property, inset, original, written: original };
-  };
-  const inset = Math.round(
-    rail.getBoundingClientRect().width - inner.getBoundingClientRect().width,
-  );
-  const writes = [
-    write(rail, "width"),
-    write(rail, "--omnigent-reserved-width"),
-    write(inner, "width", inset),
-  ];
-  if (header) writes.push(write(header, "--workspace-panel-offset"));
-  return writes;
+  return header ? [rail, inner, header] : [rail, inner];
 }
 
-/**
- * Moves every target to `px` without a React render. Writes nothing and returns false
- * once React has re-rendered any of them mid-drag (the rail maximized, closed or swapped).
- */
-function applyDragWidth(writes: DragWrite[], px: number): boolean {
-  if (writes.some((w) => w.style.getPropertyValue(w.property) !== w.written)) return false;
-  for (const w of writes) {
-    w.written = `${px - w.inset}px`;
-    w.style.setProperty(w.property, w.written);
-  }
-  return true;
-}
-
-/** Puts back what React rendered wherever the drag's own value is still in place. */
-function restoreDragWidth(writes: DragWrite[]): void {
-  for (const w of writes) {
-    if (w.style.getPropertyValue(w.property) === w.written) {
-      w.style.setProperty(w.property, w.original);
-    }
+/** Sets the drag's width on its targets, or clears it with `null`. */
+function setDragWidth(targets: HTMLElement[], px: number | null): void {
+  for (const element of targets) {
+    if (px === null) element.style.removeProperty(DRAG_WIDTH_PROPERTY);
+    else element.style.setProperty(DRAG_WIDTH_PROPERTY, `${px}px`);
   }
 }
 
@@ -272,7 +242,7 @@ export function useResizableInlinePanel(
   const persistEnabledRef = useRef(persistEnabled);
   persistEnabledRef.current = persistEnabled;
   const headerOffsetRef = useRef<HTMLElement | null>(null);
-  const dragWritesRef = useRef<DragWrite[] | null>(null);
+  const dragTargetsRef = useRef<HTMLElement[] | null>(null);
 
   // While dragging, a transparent full-window overlay sits above the panel so
   // the pointer stream keeps reaching the parent document. Without it, dragging
@@ -331,9 +301,9 @@ export function useResizableInlinePanel(
       if (!persistEnabled) return;
       e.preventDefault();
       loadSession(sessionId);
-      dragWritesRef.current = rerenderWhileDragging
+      dragTargetsRef.current = rerenderWhileDragging
         ? null
-        : dragWritesFor(e.currentTarget, headerOffsetRef.current);
+        : dragTargetsFor(e.currentTarget, headerOffsetRef.current);
       setIsDragging(true);
       addDragOverlay();
       document.body.style.cursor = "col-resize";
@@ -381,7 +351,7 @@ export function useResizableInlinePanel(
   // DOM is written directly and state commits on release; otherwise each frame sets state.
   useEffect(() => {
     if (!isDragging) return;
-    let writes = dragWritesRef.current;
+    const targets = dragTargetsRef.current;
     let frame = 0;
     let pending: number | null = null;
     let applied: number | null = null;
@@ -391,14 +361,12 @@ export function useResizableInlinePanel(
       if (pending === null || !persistEnabledRef.current) return;
       const next = clamp(pending, minWidthRef.current, reservedRef.current, chatMinRef.current);
       pending = null;
-      if (writes && applyDragWidth(writes, next)) {
-        applied = next;
+      if (!targets) {
+        setStoredWidth(next);
         return;
       }
-      // React re-rendered a target, so it owns them all again for the rest of the drag.
-      if (writes) restoreDragWidth(writes);
-      writes = null;
-      setStoredWidth(next);
+      setDragWidth(targets, next);
+      applied = next;
     }
 
     function onMouseMove(e: MouseEvent) {
@@ -409,9 +377,7 @@ export function useResizableInlinePanel(
     function stop() {
       if (frame !== 0) cancelAnimationFrame(frame);
       flush();
-      // React renders the committed width, so the drag's values become its own.
-      if (writes && applied !== null) setStoredWidth(applied);
-      writes = null;
+      if (applied !== null) setStoredWidth(applied);
       setIsDragging(false);
       removeDragOverlay();
       if (persistEnabledRef.current) persistStoredWidth();
@@ -427,8 +393,8 @@ export function useResizableInlinePanel(
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", stop);
       window.removeEventListener("blur", stop);
-      // Torn down mid-drag (session switch): React never saw the dragged width.
-      if (writes) restoreDragWidth(writes);
+      // The targets stop reading the drag's width once it ends, so it can always go.
+      if (targets) setDragWidth(targets, null);
       // Unmounted mid-drag (panel closed via tab switch): reset the cursor and
       // drop the overlay so it can't swallow later clicks.
       document.body.style.cursor = "";

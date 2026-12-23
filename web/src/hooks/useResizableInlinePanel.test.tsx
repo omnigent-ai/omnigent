@@ -1,8 +1,12 @@
-import { useLayoutEffect } from "react";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { type CSSProperties, useLayoutEffect } from "react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
-import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizableInlinePanel";
+import {
+  draggableWidth,
+  resetWidthStoreForTesting,
+  useResizableInlinePanel,
+} from "./useResizableInlinePanel";
 
 // useResizableInlinePanel keeps its width in a module-level store shared across
 // all callers, re-seeded per conversation. resetWidthStoreForTesting clears it
@@ -416,145 +420,127 @@ describe("useResizableInlinePanel drag overlay", () => {
 });
 
 describe("useResizableInlinePanel drag writes", () => {
-  // A rail as the panels render it: the edge handle sits in the inner column, which
-  // is the rail's child and 1px narrower than it (the tabs rail's border).
-  function mountRail() {
-    const rail = document.createElement("aside");
-    rail.style.width = "500px";
-    rail.style.setProperty("--omnigent-reserved-width", "500px");
-    const inner = document.createElement("div");
-    inner.setAttribute("data-workspace-panel-inner", "");
-    inner.style.width = "calc(500px - 1px)";
-    const handle = document.createElement("div");
-    inner.append(handle);
-    rail.append(inner);
-    const header = document.createElement("header");
-    header.style.setProperty("--workspace-panel-offset", "500px");
-    document.body.append(rail, header);
-    rail.getBoundingClientRect = () => ({ width: 500 }) as DOMRect;
-    inner.getBoundingClientRect = () => ({ width: 499 }) as DOMRect;
-    return { rail, inner, handle, header, remove: () => (rail.remove(), header.remove()) };
+  const DRAG = "--omnigent-drag-width";
+  let renders = 0;
+
+  // A rail, inner column and header rendered as the panels render them, so React owns
+  // their styles; the edge handle sits in the inner column.
+  function DraggedPanel({
+    sessionId,
+    maximized = false,
+  }: {
+    sessionId: string;
+    maximized?: boolean;
+  }) {
+    renders += 1;
+    const { panelWidth, isDragging, handleProps, headerOffsetRef } =
+      useResizableInlinePanel(sessionId);
+    const width = draggableWidth(panelWidth, isDragging);
+    return (
+      <>
+        <aside
+          data-testid="rail"
+          style={
+            maximized ? undefined : ({ width, "--omnigent-reserved-width": width } as CSSProperties)
+          }
+        >
+          <div
+            data-testid="inner"
+            data-workspace-panel-inner
+            style={{ width: maximized ? "100%" : `calc(${width} - 1px)` }}
+          >
+            <div data-testid="handle" {...handleProps} />
+          </div>
+        </aside>
+        <header
+          data-testid="header"
+          ref={headerOffsetRef}
+          style={{ "--workspace-panel-offset": width } as CSSProperties}
+        />
+      </>
+    );
   }
 
-  const nextFrame = () =>
-    act(
+  const el = (id: string) => screen.getByTestId(id);
+  const dragged = () =>
+    ["rail", "inner", "header"].map((id) => el(id).style.getPropertyValue(DRAG));
+  const moveTo = async (clientX: number) => {
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX })));
+    await act(
       () =>
         new Promise<void>((resolve) => {
           requestAnimationFrame(() => resolve());
         }),
     );
-
-  it("moves the rail and header without re-rendering, then commits once on mouseup", async () => {
-    const { rail, inner, handle, header, remove } = mountRail();
-    let renders = 0;
-    const { result, unmount } = renderHook(() => {
-      renders += 1;
-      return useResizableInlinePanel(SESSION);
-    });
-    result.current.headerOffsetRef.current = header;
-    const before = result.current.panelWidth;
-    act(() =>
-      result.current.handleProps.onMouseDown({
-        preventDefault: () => {},
-        currentTarget: handle,
-      } as unknown as React.MouseEvent),
-    );
-    const rendersAtStart = renders;
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
-    await nextFrame();
-    expect(rail.style.width).toBe("800px");
-    expect(rail.style.getPropertyValue("--omnigent-reserved-width")).toBe("800px");
-    expect(inner.style.width).toBe("799px");
-    expect(header.style.getPropertyValue("--workspace-panel-offset")).toBe("800px");
-    expect(result.current.panelWidth).toBe(before);
-    expect(renders).toBe(rendersAtStart);
-    expect(readSessionWorkspaceState(SESSION).widthPx).toBeUndefined();
-
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(result.current.panelWidth).toBe(800);
-    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(800);
-    unmount();
-    remove();
-  });
-
-  function startDrag(handle: HTMLElement, header: HTMLElement) {
-    const hook = renderHook(() => useResizableInlinePanel(SESSION));
-    hook.result.current.headerOffsetRef.current = header;
-    act(() =>
-      hook.result.current.handleProps.onMouseDown({
-        preventDefault: () => {},
-        currentTarget: handle,
-      } as unknown as React.MouseEvent),
-    );
-    return hook;
-  }
-
-  const moveTo = async (clientX: number) => {
-    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX })));
-    await nextFrame();
   };
 
-  it("hands the panel back to React once it re-renders the rail mid-drag", async () => {
-    const { rail, inner, handle, header, remove } = mountRail();
-    const { result, unmount } = startDrag(handle, header);
-    await moveTo(1200);
-    expect(rail.style.width).toBe("800px");
-
-    // Maximizing renders the rail without a width and its inner column at full width.
-    rail.style.removeProperty("width");
-    rail.style.removeProperty("--omnigent-reserved-width");
-    inner.style.width = "100%";
-    await moveTo(1100);
-    expect(rail.style.width).toBe("");
-    expect(rail.style.getPropertyValue("--omnigent-reserved-width")).toBe("");
-    expect(inner.style.width).toBe("100%");
-    // The header still holds the drag's value, so it goes back to what React rendered.
-    expect(header.style.getPropertyValue("--workspace-panel-offset")).toBe("500px");
-    await waitFor(() => expect(result.current.panelWidth).toBe(900));
-
-    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
-    expect(rail.style.width).toBe("");
-    expect(inner.style.width).toBe("100%");
-    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(900);
-    unmount();
-    remove();
+  beforeEach(() => {
+    renders = 0;
+    writeSessionWorkspaceState(SESSION, { widthPx: 500 });
   });
 
-  it("restores only what React hasn't re-rendered when a drag is torn down", async () => {
-    const { rail, inner, handle, header, remove } = mountRail();
-    const innerRendered = inner.style.width;
-    const { unmount } = startDrag(handle, header);
+  it("moves the panel through its own property without re-rendering, then commits on mouseup", async () => {
+    render(<DraggedPanel sessionId={SESSION} />);
+    fireEvent.mouseDown(el("handle"));
+    const rendersAtStart = renders;
     await moveTo(1200);
-    expect(inner.style.width).toBe("799px");
+    expect(dragged()).toEqual(["800px", "800px", "800px"]);
+    // React's own styles are untouched; the 1px inset comes from the inner column's render.
+    expect(el("rail").style.width).toBe(`var(${DRAG}, 500px)`);
+    expect(el("inner").style.width).toBe(`calc(var(${DRAG}, 500px) - 1px)`);
+    expect(renders).toBe(rendersAtStart);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(500);
 
-    // Switching to a session whose rail is closed renders its width as 0 before the drag ends.
-    rail.style.width = "0px";
-    unmount();
-    expect(rail.style.width).toBe("0px");
-    expect(rail.style.getPropertyValue("--omnigent-reserved-width")).toBe("500px");
-    expect(inner.style.width).toBe(innerRendered);
-    expect(header.style.getPropertyValue("--workspace-panel-offset")).toBe("500px");
-    expect(readSessionWorkspaceState(SESSION).widthPx).toBeUndefined();
-    remove();
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(el("rail").style.width).toBe("800px");
+    expect(el("rail").style.getPropertyValue("--omnigent-reserved-width")).toBe("800px");
+    expect(el("inner").style.width).toBe("calc(799px)");
+    expect(el("header").style.getPropertyValue("--workspace-panel-offset")).toBe("800px");
+    expect(dragged()).toEqual(["", "", ""]);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(800);
+  });
+
+  it("shows the incoming session's width when a switch ends a drag at the same width", async () => {
+    // B's saved 1800px clamps to the same 1512px ceiling A is dragged to.
+    writeSessionWorkspaceState("conv_b", { widthPx: 1800 });
+    const { rerender } = render(<DraggedPanel sessionId={SESSION} />);
+    fireEvent.mouseDown(el("handle"));
+    await moveTo(400);
+    expect(dragged()).toEqual(["1512px", "1512px", "1512px"]);
+
+    rerender(<DraggedPanel sessionId="conv_b" />);
+    expect(el("rail").style.width).toBe("1512px");
+    expect(el("inner").style.width).toBe("calc(1511px)");
+    expect(el("header").style.getPropertyValue("--workspace-panel-offset")).toBe("1512px");
+    expect(dragged()).toEqual(["", "", ""]);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(500);
+  });
+
+  it("leaves a panel maximized mid-drag at React's maximized styles after release", async () => {
+    const { rerender } = render(<DraggedPanel sessionId={SESSION} />);
+    fireEvent.mouseDown(el("handle"));
+    await moveTo(1200);
+    rerender(<DraggedPanel sessionId={SESSION} maximized />);
+    await moveTo(1100);
+
+    act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(el("rail").style.width).toBe("");
+    expect(el("inner").style.width).toBe("100%");
+    expect(dragged()).toEqual(["", "", ""]);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(900);
   });
 
   it("sets state every frame for a caller whose layout follows the width live", async () => {
-    const { rail, handle, remove } = mountRail();
     const { result, unmount } = renderHook(() =>
       useResizableInlinePanel(SESSION, undefined, 0, true, undefined, true),
     );
     act(() =>
-      result.current.handleProps.onMouseDown({
-        preventDefault: () => {},
-        currentTarget: handle,
-      } as unknown as React.MouseEvent),
+      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
     );
     act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
     await waitFor(() => expect(result.current.panelWidth).toBe(800));
-    expect(rail.style.width).toBe("500px");
     act(() => window.dispatchEvent(new MouseEvent("mouseup")));
     expect(readSessionWorkspaceState(SESSION).widthPx).toBe(800);
     unmount();
-    remove();
   });
 });

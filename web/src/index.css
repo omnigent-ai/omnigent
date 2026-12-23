@@ -7,6 +7,10 @@
 
 /* A panel resize rewrites these on every frame. Not inheriting keeps each write from
  * restyling every element below its owner; an unset value still takes the var() fallback. */
+@property --omnigent-drag-width {
+  syntax: "*";
+  inherits: false;
+}
 @property --omnigent-reserved-width {
   syntax: "*";
   inherits: false;

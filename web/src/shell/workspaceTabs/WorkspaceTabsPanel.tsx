@@ -67,6 +67,7 @@ import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useInertRef } from "@/hooks/useInertRef";
+import { draggableWidth } from "@/hooks/useResizableInlinePanel";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "../WorkspaceMaskPlaceholder";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
@@ -1739,8 +1740,8 @@ function WorkspaceTabsPanelImpl({
         maximized || inDrawer
           ? undefined
           : ({
-              width: open ? width : 0,
-              "--omnigent-reserved-width": `${width}px`,
+              width: open ? draggableWidth(width, resizing) : 0,
+              "--omnigent-reserved-width": draggableWidth(width, resizing),
             } as CSSProperties)
       }
     >
@@ -1752,7 +1753,9 @@ function WorkspaceTabsPanelImpl({
           // never shows the outgoing session's contents but pays no full recalc.
           masked && "[content-visibility:hidden]",
         )}
-        style={{ width: maximized || inDrawer ? "100%" : `calc(${width}px - 1px)` }}
+        style={{
+          width: maximized || inDrawer ? "100%" : `calc(${draggableWidth(width, resizing)} - 1px)`,
+        }}
       >
         {!maximized && !inDrawer && (
           <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />
