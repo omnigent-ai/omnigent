@@ -2401,7 +2401,12 @@ async def test_a_five_minute_schedule_runs_and_still_skips_an_overlap(store) -> 
     clock = FakeClock(task.next_run_at)
     fire = AsyncMock(side_effect=_start_running)
     scheduler = PersistentTaskScheduler(
-        store, fire, AsyncMock(), session_busy=AsyncMock(return_value=False), now=clock.now
+        store,
+        fire,
+        AsyncMock(),
+        session_busy=AsyncMock(return_value=False),
+        five_minute_automations=lambda: True,
+        now=clock.now,
     )
     await scheduler.poll_once()
     await _drain(scheduler)
@@ -2417,6 +2422,31 @@ async def test_a_five_minute_schedule_runs_and_still_skips_an_overlap(store) -> 
     ]
     assert store.get(task.id).state == "active"
     assert store.get(task.id).next_run_at == task.next_run_at + 600
+
+
+async def test_turning_five_minute_automations_off_slows_a_saved_schedule(store) -> None:
+    task = _task(store, rrule="FREQ=MINUTELY;INTERVAL=5")
+    clock = FakeClock(task.next_run_at)
+    enabled = True
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(side_effect=_start_running),
+        AsyncMock(),
+        five_minute_automations=lambda: enabled,
+        now=clock.now,
+    )
+    for step in range(9):
+        # Off for the occurrences due at 15 through 30 minutes.
+        enabled = step not in range(3, 7)
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        clock.advance(300)
+
+    runs = store.list_runs(task.id, limit=100)[0]
+    offsets = sorted(run.scheduled_at - task.next_run_at for run in runs)
+    # The occurrence saved before the switch still runs; the next waits ten minutes.
+    assert offsets == [0, 300, 600, 900, 1500, 2100, 2400]
+    assert store.get(task.id).state == "active"
 
 
 async def test_stale_runs_do_not_keep_a_skip_automation_from_running(store, monkeypatch) -> None:

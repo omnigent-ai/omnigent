@@ -484,6 +484,33 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
 
 
 @pytest.mark.asyncio
+async def test_a_five_minute_timer_slows_while_the_feature_is_off():
+    enabled = True
+    clock = FakeClock()
+    seam = FakeScheduleSeam()
+    fired = FiredRecord()
+    scheduler = ScheduledTaskScheduler(
+        store=FakeStore([_task("five", "FREQ=MINUTELY;INTERVAL=5")]),
+        on_fire=fired.on_fire,
+        now=clock.now,
+        schedule_call=seam,
+        cancel_call=seam.cancel,
+        five_minute_automations=lambda: enabled,
+    )
+    await scheduler.start()
+    try:
+        delays = [seam.live()[-1].delay]
+        for enabled in (True, False, True):
+            clock.advance(delays[-1])
+            await seam.fire_latest()
+            delays.append(seam.live()[-1].delay)
+        assert len(fired.calls) == 3
+        assert delays == [300, 300, 600, 300]
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
     [

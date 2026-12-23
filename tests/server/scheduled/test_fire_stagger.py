@@ -398,6 +398,8 @@ def test_trigger_polls_respect_schedule_end_and_shorter_user_schedule(store) -> 
         AsyncMock(),
         busy_until=AsyncMock(return_value=None),
         trigger_poll_policy=lambda: lambda task: 360,
+        # Only five_minute_automations lets a schedule run more often than the poll.
+        five_minute_automations=lambda: True,
     )
     asyncio.run(_poll(scheduler))
     task = _trigger_task(store, rrule="FREQ=MINUTELY;INTERVAL=5;COUNT=2")

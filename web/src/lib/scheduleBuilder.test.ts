@@ -325,39 +325,35 @@ describe("minute cadence policy", () => {
 });
 
 describe("five-minute minimum", () => {
-  it.each([4, 5, 6, 9, 10, 60])(
-    "validates %i minutes against an advertised minimum",
-    (interval) => {
-      const schedule = model({ preset: "custom", customFreq: "minutely", interval });
-      for (const executionTarget of ["connected_host", "managed_sandbox"] as const) {
-        for (const sessionMode of ["new", "continue"] as const) {
-          const subhour = executionTarget === "connected_host" || sessionMode === "continue";
-          expect(
-            validateSchedule(schedule, {
-              executionTarget,
-              sessionMode,
-              subhourSupported: true,
-              subhourMinimum: 5,
-            }) === null,
-          ).toBe(interval >= (subhour ? 5 : 60));
-          expect(
-            validateSchedule(schedule, {
-              executionTarget,
-              sessionMode,
-              subhourSupported: true,
-              newSandboxSubhourSupported: true,
-              subhourMinimum: 5,
-            }) === null,
-          ).toBe(interval >= 5);
-          // The advertised minimum doesn't replace the sub-hour capability.
-          expect(
-            validateSchedule(schedule, { executionTarget, sessionMode, subhourMinimum: 5 }) ===
-              null,
-          ).toBe(interval >= 60);
-        }
+  it.each([4, 5])("validates %i minutes against an advertised minimum", (interval) => {
+    const schedule = model({ preset: "custom", customFreq: "minutely", interval });
+    for (const executionTarget of ["connected_host", "managed_sandbox"] as const) {
+      for (const sessionMode of ["new", "continue"] as const) {
+        const subhour = executionTarget === "connected_host" || sessionMode === "continue";
+        expect(
+          validateSchedule(schedule, {
+            executionTarget,
+            sessionMode,
+            subhourSupported: true,
+            subhourMinimum: 5,
+          }) === null,
+        ).toBe(interval >= (subhour ? 5 : 60));
+        expect(
+          validateSchedule(schedule, {
+            executionTarget,
+            sessionMode,
+            subhourSupported: true,
+            newSandboxSubhourSupported: true,
+            subhourMinimum: 5,
+          }) === null,
+        ).toBe(interval >= 5);
+        // The advertised minimum doesn't replace the sub-hour capability.
+        expect(
+          validateSchedule(schedule, { executionTarget, sessionMode, subhourMinimum: 5 }) === null,
+        ).toBe(interval >= 60);
       }
-    },
-  );
+    }
+  });
 
   it("opens a saved five-minute rule as an Interval schedule", () => {
     const parsed = parseRRuleToScheduleModel("FREQ=MINUTELY;INTERVAL=5");

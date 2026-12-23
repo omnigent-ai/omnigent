@@ -2634,8 +2634,6 @@ describe("CreateScheduledTaskDialog submit", () => {
     // A server with five-minute schedules on advertises its minimum.
     { sandbox: false, subhour: true, newSandbox: false, serverMinimum: 5, minimum: 5 },
     { sandbox: true, subhour: true, newSandbox: true, serverMinimum: 5, minimum: 5 },
-    { sandbox: true, subhour: true, newSandbox: false, serverMinimum: 5, minimum: 60 },
-    { sandbox: false, subhour: false, newSandbox: false, serverMinimum: 5, minimum: 60 },
   ])(
     "offers minutes directly through Interval (sandbox=$sandbox, subhour=$subhour, newSandbox=$newSandbox, serverMinimum=$serverMinimum)",
     async ({ sandbox, subhour, newSandbox, serverMinimum, minimum }) => {

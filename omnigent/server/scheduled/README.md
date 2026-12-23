@@ -1183,19 +1183,25 @@ itself.
 ## Five-minute schedule rollout
 
 Both schedulers accept rules as short as five minutes; their fire-time check
-(`_validate_schedule`) uses `MIN_INTERVAL_SECONDS`. Create, update and space
+(`_validate_schedule`) passes `MIN_INTERVAL_SECONDS`. Create, update and space
 uploads use `creation_min_interval_seconds`, which stays at ten minutes until the
-default-off `five_minute_automations` flag is on. The flag is read on each request,
-and `/v1/info` advertises the current value as `scheduled_task_min_interval_minutes`
-so the dialog's Interval minimum follows it. An update that resends the saved rule
+default-off `five_minute_automations` flag is on; `validate_rrule` defaults to that
+ten-minute floor. The flag is read on each request and on each fire. While it is
+off, `execution_search_start` makes both schedulers fire a saved rule with gaps
+under ten minutes at most every ten minutes, on its own grid, without pausing it;
+the occurrence already saved when the flag turns off still runs. `/v1/info`
+advertises the current value as `scheduled_task_min_interval_minutes`, so the
+dialog's Interval minimum follows it. An update that resends the saved rule
 unchanged is checked against five minutes, so turning the flag off never blocks
 editing a saved five-minute task's other fields. Overlap handling does not depend
 on the interval: a run still in flight when the next occurrence is due is skipped,
 queued or allowed by the task's `overlap_mode`.
 
-Upgrade every scheduler that polls the shared database before enabling the flag;
-an older database scheduler pauses a five-minute task as invalid. Before
-downgrading, turn the flag off and change five-minute schedules to ten minutes or more.
+An older database scheduler still pauses a five-minute task as invalid, even one
+whose host it does not own, because it validates before checking ownership. Until
+five-minute rules are saved in a form older schedulers ignore, upgrade every
+scheduler that polls the shared database before enabling the flag, and before
+downgrading turn it off and change five-minute schedules to ten minutes or more.
 
 ## Sub-hour schedule rollout
 

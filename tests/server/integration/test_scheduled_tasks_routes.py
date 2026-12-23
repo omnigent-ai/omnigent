@@ -7986,15 +7986,18 @@ async def test_five_minute_schedules_follow_the_flag_live(auth_client, auth_app)
     )
     assert too_short.status_code == 400, too_short.text
     assert "Minimum interval is 5 minutes" in too_short.text
-    for patch in [
-        {"session_mode": "continue"},
-        {"execution_target": "connected_host", "session_mode": "new"},
-        {"execution_target": "connected_host", "session_mode": "continue"},
-        {"execution_target": "managed_sandbox", "session_mode": "new"},
+    # Each target gets a changed five-minute rule, so the flag decides every save.
+    every_five_minutes_of_the_hour = "FREQ=HOURLY;BYMINUTE=" + ",".join(map(str, range(0, 60, 5)))
+    for patch, rule in [
+        ({"session_mode": "continue"}, every_five_minutes_of_the_hour),
+        ({"execution_target": "connected_host", "session_mode": "new"}, five_minutes),
+        (
+            {"execution_target": "connected_host", "session_mode": "continue"},
+            every_five_minutes_of_the_hour,
+        ),
+        ({"execution_target": "managed_sandbox", "session_mode": "new"}, five_minutes),
     ]:
-        response = await auth_client.patch(
-            url, json={**patch, "rrule": five_minutes}, headers=_headers()
-        )
+        response = await auth_client.patch(url, json={**patch, "rrule": rule}, headers=_headers())
         assert response.status_code == 200, response.text
 
     auth_app.state.feature_flags = flags_off
