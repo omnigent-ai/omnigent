@@ -315,6 +315,17 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
+def _role_agent_launch_settings(project: Project, identity: ProjectIdentity) -> dict[str, Any]:
+    """Keep sandbox placement while merging settings for the role's agent choice."""
+    saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
+    sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
+        identity.session_overrides, project.config
+    )
+    settings = identity_launch_settings(project, identity, managed=sandbox)
+    settings["host_id"] = SANDBOX_HOST_CHOICE if sandbox else saved_host
+    return settings
+
+
 def default_project_agent(
     request: Request | None,
     factory: FactoryRuntime,
@@ -594,7 +605,7 @@ async def replace_identity_session(
             lifecycle.release()
 
         async def resolve_launch(current_session: Conversation) -> tuple[str | None, Agent | None]:
-            launch_settings = identity_launch_settings(current_project, current_target_identity)
+            launch_settings = _role_agent_launch_settings(current_project, current_target_identity)
             model_override = launch_settings.get("model")
             source_agent: Agent | None = None
             if model_override is not None:
@@ -802,10 +813,9 @@ async def _start_identity_session(
         the role already holds a copy. With *keep_on_miss* (a role on a copy of a
         native default), a connected host that resolves no usable native default
         returns ``None``, and the role keeps its copy; otherwise that refuses too."""
-        saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-        sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
-            identity.session_overrides, project.config
-        )
+        launch_settings = _role_agent_launch_settings(project, identity)
+        saved_host = launch_settings.get("host_id")
+        sandbox = saved_host == SANDBOX_HOST_CHOICE
         hosts = request.app.state.host_store
         host = None
         if saved_host and not sandbox and hosts is not None:

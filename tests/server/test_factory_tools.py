@@ -41,6 +41,7 @@ from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, M
 from omnigent.native.native_coding_agents import (
     CLAUDE_NATIVE_AGENT_NAME,
     CLAUDE_NATIVE_CODING_AGENT,
+    CODEX_NATIVE_AGENT_NAME,
 )
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.planes.session_harness import (
@@ -1289,6 +1290,7 @@ def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):
         harness: str | None = None,
         agent_id: str | None = None,
         automatic_copy: bool = False,
+        host_harnesses: dict[str, Any] | None = None,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
@@ -1324,7 +1326,15 @@ def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):
         )
         with monkeypatch.context() as launch_patches:
             if automatic_copy:
-                _online_host(app, launch_patches)
+                host_id = _online_host(app, launch_patches)
+                if host_harnesses is not None:
+                    app.state.host_store.update_harness_readiness(host_id, host_harnesses)
+                    current_project = app.state.factory.project(project)
+                    SqlAlchemyProjectStore(db_uri).update(
+                        project,
+                        user_id=ALICE,
+                        config={**current_project.config, "host_id": host_id},
+                    )
             failed, started = await _call(client, lead, "identity_session", identity_id=role)
         assert not failed, started
         source = started["session_id"]
@@ -1537,12 +1547,14 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         "inherit",
         "harness-change",
         "automatic-copy",
+        "managed-automatic",
         "legacy-wrapper",
     ],
 )
 async def test_restart_uses_current_model(
     restart_case, model_source: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    managed = model_source == "managed-automatic"
     if model_source == "legacy-wrapper":
         monkeypatch.delitem(AGENT_SPECS, NATIVE_AGENT_ID)
         monkeypatch.setitem(
@@ -1557,10 +1569,17 @@ async def test_restart_uses_current_model(
             codex_agent_id,
             ("example-codex-agent", "harness: codex-native\n    permission_mode: read-only"),
         )
+    if managed:
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            uuid.uuid4().hex,
+            (CODEX_NATIVE_AGENT_NAME, "harness: codex-native\n    permission_mode: read-only"),
+        )
     async with restart_case(
         model="example-model-b" if model_source.startswith("role") else None,
         harness="claude-native" if model_source == "harness-change" else None,
-        automatic_copy=model_source == "automatic-copy",
+        automatic_copy=model_source == "automatic-copy" or managed,
+        host_harnesses={"claude-native": False, "codex-native": True} if managed else None,
     ) as case:
         if model_source.startswith("role"):
             assert case.store.get_conversation(case.source).model_override == "example-model-b"
@@ -1573,6 +1592,28 @@ async def test_restart_uses_current_model(
             source = case.store.get_conversation(case.source)
             assert source.harness_override is None
             assert source.labels["omnigent.wrapper"] == CLAUDE_NATIVE_CODING_AGENT.wrapper_label
+        if managed:
+            source = case.store.get_conversation(case.source)
+            assert source.agent_id == native_copy_id(
+                case.project, case.role, CODEX_NATIVE_AGENT_NAME
+            )
+            fake = _configure_managed_project(case, db_uri)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={"config": {"host_id": "__sandbox__", "host_type": "managed"}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+            hosts = case.app.state.host_store
+            hosts.bind_sandbox(
+                source.host_id, provider=fake.provider, sandbox_id="example-sandbox"
+            )
+            hosts.update_harness_readiness(
+                source.host_id, {"claude-native": False, "codex-native": True}
+            )
+            case.store.set_host_id(
+                _session_of(case.lead)[0], source.host_id, source.workspace, source.git_branch
+            )
         if model_source == "automatic-copy":
             source = case.store.get_conversation(case.source)
             assert source.agent_id == native_copy_id(
@@ -1600,7 +1641,7 @@ async def test_restart_uses_current_model(
                     "model": "example-codex-model",
                 },
             )
-        elif model_source.startswith("role") or model_source == "legacy-wrapper":
+        elif model_source.startswith("role") or model_source == "legacy-wrapper" or managed:
             identity = case.app.state.factory.identities.get_identity(case.project, case.role)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}/identities/{case.role}",
@@ -1665,6 +1706,9 @@ async def test_restart_uses_current_model(
             else "example-model-c"
         )
         assert successor.model_override == expected_model
+        if managed:
+            assert successor.agent_id == source.agent_id
+            assert resolve_continuation_harness(successor) == "codex-native"
         if model_source == "legacy-wrapper":
             assert successor.agent_id == source.agent_id
             assert successor.harness_override is None
