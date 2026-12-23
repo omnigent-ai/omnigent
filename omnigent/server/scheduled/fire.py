@@ -66,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -166,10 +167,13 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    DEFERRED_START_STEPS_S,
     RATE_LIMITED_STARTUP_ERROR_CODE,
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    deferred_start_delay_s,
     is_event_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
@@ -177,6 +181,7 @@ from omnigent.server.scheduled.schedule import (
     original_trigger_key,
     strip_trigger_header,
     task_timezone,
+    timer_interval,
     timer_origin,
 )
 from omnigent.server.scheduled.source_session import (
@@ -4231,6 +4236,18 @@ class _ClaimedRunRecorder:
         """Return a timer's firing unsent, for the replica that owns *host_id* to claim."""
         await self._lease.hand_back_timer_firing(host_id)
 
+    async def defer_timer_firing(
+        self, retry_at: int, *, deadline: int, error: str, error_code: str
+    ) -> bool:
+        """Return a timer's firing unsent, due again at *retry_at* on the same host.
+
+        :returns: ``False``, with nothing written, if the write would make it due after
+            *deadline*.
+        """
+        return await self._lease.defer_timer_firing(
+            retry_at, deadline=deadline, error=error, error_code=error_code
+        )
+
     async def finish(
         self,
         status: str,
@@ -4498,6 +4515,41 @@ async def _timer_session_problem(
     return None
 
 
+def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
+    """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_IDENTITY_RETRIES)
+
+
+def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
+    """When a one-shot timer fires again after its owner couldn't be acted for, or ``None``.
+
+    The wait grows with how late the timer already is, over the deferred-start steps,
+    and the firing gives up once the next try would land ``DEFERRED_START_DEADLINE_S``
+    after the timer was due. A repeating timer's next firing is its retry, and other
+    tasks keep their own retry settings, so both get ``None``.
+
+    :param task: The claimed task, e.g. a ``kind="timer"`` task with ``COUNT=1``.
+    :param now: The time of the failed firing, as a Unix time.
+    :returns: When the timer is due again, as a Unix time, or ``None``.
+    """
+    if task.kind != "timer" or not is_one_time_rule(task.rrule):
+        return None
+    due = task.created_at + timer_interval(task.rrule)
+    attempt = 1 + sum(now - due >= step for step in DEFERRED_START_STEPS_S)
+    retry_at = math.ceil(now + deferred_start_delay_s(attempt))
+    return retry_at if retry_at <= _timer_identity_deadline(task) else None
+
+
+def _timer_identity_deadline(task: ScheduledTask) -> int:
+    """The latest a one-shot timer may be due again after its owner couldn't be acted for.
+
+    :param task: A ``kind="timer"`` task with ``COUNT=1``.
+    :returns: ``DEFERRED_START_DEADLINE_S`` after the timer was due, as a Unix time.
+    """
+    return task.created_at + timer_interval(task.rrule) + DEFERRED_START_DEADLINE_S
+
+
 class TimerWakeRefused(Exception):
     """The session's input policies refused a timer's wake; the message is the reason."""
 
@@ -4660,6 +4712,22 @@ class ClaimedRunExecutor:
                 _logger.warning(
                     "scheduled fire: could not act as the owner of task %s", task.id, exc_info=True
                 )
+                # No wake went out, and a lost one-shot timer can't be set again, so retry it.
+                # Off with ``timer_identity_retries``: the firing fails as before. A
+                # deployment's gate may read a remote flag service, so it's read off the loop.
+                retry_at = _timer_identity_retry_at(task, self._now())
+                if retry_at is not None and await asyncio.to_thread(
+                    _timer_identity_retries_enabled, self._deps
+                ):
+                    # The write checks the deadline again, since it can commit well after
+                    # *retry_at* was chosen; past it, the firing fails below.
+                    if await recorder.defer_timer_firing(
+                        retry_at,
+                        deadline=_timer_identity_deadline(task),
+                        error="Could not act as the timer's owner; the firing tries again.",
+                        error_code="owner_identity_unavailable",
+                    ):
+                        return
                 await recorder.finish(
                     "failed",
                     error="Could not act as the automation's owner. "

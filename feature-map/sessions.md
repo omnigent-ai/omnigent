@@ -76,7 +76,11 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  the search. Type `#123` or `PR 123` to find sessions linked to that exact PR
+  number, including sessions with several PRs. A bare `123` puts linked sessions
+  first and also searches titles and messages. **Search older sessions** checks
+  another page of links. The session switcher also matches PR numbers among
+  active sessions. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
   step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
@@ -176,6 +180,11 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
   `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-pin-every-session`: with the tabs sidebar, the right-click menu of a
+  Files, Changes, Pull requests, Agents or Tasks tab offers **Pin for every session**,
+  or **Unpin for every session** when that page is pinned. It changes Settings >
+  Appearance > Workspace > Sidebar tabs, as its toggle there does
+  (`web/src/shell/workspaceTabs/WorkspaceTabsPanel.test.tsx`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
   Project settings, Rename project and Delete project. The project in view is the
@@ -199,6 +208,9 @@ the header menu), and each place is a separate entry point.
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
+  Removing its Home space checks that Home is still the one shown. If it changed,
+  removal leaves it linked and shows the current Home instead; see
+  [Home space controls](factory-rules.md#how-to-get-to-it-user-pov).
   Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
@@ -217,10 +229,13 @@ the header menu), and each place is a separate entry point.
   The width is remembered independently of session panels, clamped to leave
   board space, and restored after Expand/Restore or a temporary viewport squeeze.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
-  Activity names each entry's role or person, says what changed, tags
-  final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. A long
-  question on the ask card folds behind **Show more** and **Show less**, and
+  Activity names each entry's role or person and shows whom an agent acts for
+  in the actor's hover. It tags final and work updates and renders Markdown
+  comments with **Show more** for long ones. Agent notes start open. Each actor's
+  description-only edits fold into one “edited the description N times” row at
+  the newest edit. Expanding lists earlier edits; folds never cross the unread
+  line. A long question on the ask card folds behind **Show more** and
+  **Show less**, and
   expands to the whole comment that raised it once that has loaded. Markdown
   formatting and links work both folded and expanded; following a question link
   leaves its choices and folding alone. **See the full ask** links to, scrolls
@@ -229,8 +244,8 @@ the header menu), and each place is a separate entry point.
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
   Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
-  files the ticket. To focus the comment box, choose **Reply** on a question
-  without suggested replies or **Or reply in your own words** below the suggestions.
+  files the ticket. To focus the comment box, choose **Reply** on a question for
+  you; choices the agent offered show as buttons above it.
   Unsent comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
@@ -246,9 +261,9 @@ the header menu), and each place is a separate entry point.
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the spend control in the project title row on desktop
-  and the board controls row on phones is marked **Beta** and shows the last seven
-  UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the **Total spend** control in the project title row on
+  desktop and the board controls row on phones shows the last seven UTC days of
+  spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -326,7 +341,7 @@ the header menu), and each place is a separate entry point.
   **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
   Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Connections to link or unlink a channel immediately.
+  channels** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
@@ -569,6 +584,7 @@ the header menu), and each place is a separate entry point.
   board. Other Factory tools follow Omnigent policy only. The skill asks one
   question per turn (goal, scope, review, then the plan), skipping what the brief
   answers, and ends each on a question block.
+  Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -932,6 +948,8 @@ in `tests/server/routes/test_spaces_owner_cache.py` and
 `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
 browser.
 
+- Factory Lead or role chat header → **View board** opens the project's board.
+  It is icon-only on phones; ordinary chats do not show it.
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Shared sidebar links include
@@ -948,7 +966,7 @@ browser.
   them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
-  When available, select the spend control marked **Beta** to open its seven-day
+  When available, select **Total spend** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
@@ -970,7 +988,7 @@ browser.
   key shows a replacement note. Escape cancels the form first, then closes the
   picker. The 20-label limit and server permissions for protected labels still
   apply. They pick the role from **Assignee**. The person an open question waits on answers it
-  with one of its choice buttons. Related tickets open in the panel, and file paths
+  with **Reply**, or with a choice button when the agent offered choices. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
   Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
@@ -995,6 +1013,8 @@ browser.
   mandate shows its size against the 32,000-byte limit. Everyone else who can
   read the project gets **View mandate**, a read-only rendered view, so a shared
   Viewer's ⋯ menu holds only that item, plus **Files** and **Team** on phones.
+  On the board, owners and Managers see **Write a mandate** for an empty mandate
+  once setup is known to be hidden.
   With beta available, agents' proposed
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
@@ -1009,6 +1029,7 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
+  They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
   **Mandate proposal** card. The card loads the text by id from the session's own
@@ -1040,9 +1061,21 @@ browser.
   outline and a "The Lead asked a question" tray, which clears on send or when a newer
   reply ends without one (`web/src/lib/factoryReply.test.ts`). An empty composer, but
   not a grid cell's, is pre-filled with the suggested answer, muted until edited; it is
-  taken back if the question closes unedited. The open question's card has **Use this**,
-  which sends the suggestion and leaves any draft alone, and comes back if the send fails
+  taken back if the question closes unedited. While a composer that can answer shows the
+  tray, the question's card in the reply is a "Question" stub. If the composer doesn't hold
+  the suggestion, the tray shows it with **Use this**, which sends it and leaves any draft
+  alone, and comes back if the send fails; a `/` or `!` command gets no **Use this**. A
+  read-only viewer, a sub-agent's chat or an answered question keeps the card in its reply
   (`web/src/components/chat/SideChatPane.test.tsx`, `web/src/pages/ChatPage.composer.test.tsx`).
+  For the owner and Managers of a beta project, the newest reply's waiting mandate
+  proposal, then its last team, pin at the end of the main chat and side chat, above the
+  composer. Every copy of a pinned card in the chat's replies, older ones included, keeps
+  a stub with only the card's name; an edit open on an older copy moves into the pin. A
+  proposal has one open edit: **Edit** on another copy moves it there, text and all. The
+  proposal stays pinned until it's accepted, dismissed or replaced; the team card's X
+  unpins it, remembered per chat in the browser, and brings every copy back. Once the
+  owner sends a newer message, the cards go back in place, and an open edit returns to the
+  reply it was pinned from (`web/src/components/blocks/FactoryCardPins.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -1790,6 +1823,10 @@ linked-session navigation, the focused non-browser contract is
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
+
+- `pnpm --dir web exec vitest run src/shell/ChatHeader.test.tsx`
+  covers desktop/phone links, href and board navigation. Manually, open a
+  Factory project's Lead chat and follow **View board**.
 
 - **`factory-project-automations` (component contract):**
   `pnpm --dir web exec vitest run src/projectHome/FactoryProjectAutomations.test.tsx src/projectHome/FactoryTicketBoard.test.tsx`
