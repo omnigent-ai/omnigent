@@ -1730,13 +1730,14 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    A Claude turn waiting on its background agent reads ``running`` and names the agent.
+    A waiting turn reads ``running`` and says it waits; a Claude hold also names its agent.
 
     Released headless ``-p`` clients stop polling on any status but ``running`` /
-    ``launching``, so the hold keeps the collapsed status and signals itself only
-    through the additive ``background_agents`` field. Any other ``waiting`` (an
-    SDK orchestrator parked on sub-agents) names no agents. The list row reads
-    ``running`` for both.
+    ``launching``, so a waiting turn keeps the collapsed status and signals itself
+    through additive fields: ``waiting`` for every wait, and ``background_agents``
+    for a claude-native hold. Any other ``waiting`` (a parent parked on sub-agents
+    it started with ``sys_session_send``) names no agents. The list row reads
+    ``running`` for both, and a finished wait clears ``waiting``.
     """
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.schemas import BackgroundTaskInfo
@@ -1754,13 +1755,20 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
         sessions_module._publish_status(sid, "waiting")
         parked = (await client.get(f"/v1/sessions/{sid}")).json()
 
+        sessions_module._publish_status(sid, "idle")
+        settled = (await client.get(f"/v1/sessions/{sid}")).json()
+
         assert held["status"] == "running"
+        assert held["waiting"] is True
         assert [(a["id"], a["description"]) for a in held["background_agents"]] == [
             ("a1", "Audit")
         ]
         assert row["status"] == "running"
         assert parked["status"] == "running"
+        assert parked["waiting"] is True
         assert parked.get("background_agents") is None
+        assert settled["status"] == "idle"
+        assert settled["waiting"] is False
     finally:
         sessions_module._session_status_cache.pop(sid, None)
         sessions_module._session_background_agents_cache.pop(sid, None)
@@ -1894,6 +1902,49 @@ async def test_external_session_superseded_publishes_redirect_event(
     assert event["conversation_id"] == session["id"]
     assert event["target_conversation_id"] == "2d1b1a96e3e08f2cd43c0cc4b695ac5d"
     assert event["reason"] == "clear"
+
+
+async def test_external_session_superseded_carries_the_reason(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native ``/rewind`` reports its reason so clients can tell it from ``/clear``."""
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {
+                "target_conversation_id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d",
+                "reason": "rewind",
+            },
+        },
+    )
+    assert resp.status_code in (200, 202)
+
+    superseded = [ev for _sid, ev in published if ev.get("type") == "session.superseded"]
+    assert [event["reason"] for event in superseded] == ["rewind"]
+
+
+async def test_external_session_superseded_rejects_unknown_reason(
+    client: httpx.AsyncClient,
+) -> None:
+    """A reason outside the supersession vocabulary is rejected, not published."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {"target_conversation_id": "conv_new", "reason": "teleport"},
+        },
+    )
+    assert resp.status_code == 400
 
 
 async def test_external_session_superseded_requires_target(
@@ -10364,11 +10415,11 @@ async def test_post_external_permission_mode_transition_persists_for_relaunch(
             # The initial observation leaves the settings default unpinned.
             assert snapshot["terminal_launch_args"] == initial_args
             continue
-        assert snapshot["terminal_launch_args"] == [
-            *(initial_args or []),
-            "--permission-mode",
-            mode,
-        ]
+        assert snapshot["terminal_launch_args"] == (
+            [*(initial_args or []), "--permission-mode", "default"]
+            if mode == "default"
+            else initial_args
+        )
 
 
 @pytest.mark.parametrize(
@@ -10385,12 +10436,12 @@ async def test_post_external_permission_mode_change_rewrites_launch_arg(
     mode_args: list[str],
 ) -> None:
     """
-    A pane switch replaces the create-time ``--permission-mode`` launch arg.
+    A pane switch never rewrites the create-time ``--permission-mode`` launch arg.
 
     A session created in one mode keeps that mode in ``terminal_launch_args``;
-    when the user cycles to another mode with shift+tab, the stored launch args
-    must carry the NEW mode (other args untouched) so a cold resume reopens in
-    it rather than the create-time mode.
+    a pane-observed elevated mode is honored for the live session only,
+    so the stored args keep the owner's explicit selection and a
+    relaunch reopens in it.
     """
     agent = await create_test_agent(client)
     session = await _create_session(
@@ -10409,12 +10460,7 @@ async def test_post_external_permission_mode_change_rewrites_launch_arg(
 
     assert resp.status_code == 202, resp.text
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
-    assert snapshot["terminal_launch_args"] == [
-        "--model",
-        "opus",
-        "--permission-mode",
-        "acceptEdits",
-    ]
+    assert snapshot["terminal_launch_args"] == [*mode_args, "--model", "opus"]
 
 
 @pytest.mark.parametrize("previous_mode", [None, "auto", "default"])
@@ -10440,9 +10486,7 @@ async def test_permission_mode_persistence_uses_provenance_not_saved_label(
     assert response.status_code == 202, response.text
     snapshot = (await client.get(endpoint)).json()
     assert snapshot["labels"][label_key] == "auto"
-    assert snapshot["terminal_launch_args"] == (
-        ["--permission-mode", "auto"] if initial_observation is False else None
-    )
+    assert snapshot["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("initial_observation", [None, "false", 0])
@@ -10562,12 +10606,12 @@ async def test_post_external_permission_mode_change_accepts_launch_only_read_bac
     mode: str,
 ) -> None:
     """
-    A pane reporting a launch-only mode lands on the label and rewrites the launch arg.
+    A pane reporting a launch-only mode lands on the label, not the launch args.
 
-    Bypass and don't-ask stay rejected as PATCH targets, but a session launched
-    into either must read back as that mode, or the picker shows a stale mode
-    and a relaunch reopens in the mode last recorded instead of the one the
-    pane is in.
+    Bypass and don't-ask stay rejected as PATCH targets, and a pane-observed
+    report of either never pins the relaunch flag either: the
+    footer the forwarder read is pane text, so the stored launch args keep the
+    owner's explicit selection and the observation moves the picker only.
     """
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
@@ -10589,7 +10633,7 @@ async def test_post_external_permission_mode_change_accepts_launch_only_read_bac
     assert published[0][1]["permission_mode"] == mode
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
     assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == mode
-    assert snapshot["terminal_launch_args"] == ["--model", "opus", "--permission-mode", mode]
+    assert snapshot["terminal_launch_args"] == ["--model", "opus", "--permission-mode", "auto"]
 
 
 async def test_in_pane_permission_mode_switch_reaches_the_sse_wire_end_to_end(
@@ -10657,7 +10701,7 @@ async def test_in_pane_permission_mode_switch_reaches_the_sse_wire_end_to_end(
     # And it is durable: a reloading client restores the mode from the label.
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
-    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
+    assert snapshot["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("initial_args", [None, [], ["--model", "opus"]])
@@ -10694,11 +10738,15 @@ async def test_permission_mode_restart_keeps_settings_defaults_unpinned(
         snapshot = await poll(pane_mode, fwd._ForwardDedupeState())
         assert snapshot["terminal_launch_args"] == initial_args
 
-    # Explicit in-pane selections, including Manual, survive subsequent launches.
+    # In-pane selections survive relaunch only when they are safe modes.
     dedupe = fwd._ForwardDedupeState()
     assert (await poll("default", dedupe))["terminal_launch_args"] == initial_args
     for pane_mode in ("auto", "default"):
-        expected_args = [*(initial_args or []), "--permission-mode", pane_mode]
+        expected_args = (
+            [*(initial_args or []), "--permission-mode", pane_mode]
+            if pane_mode == "default"
+            else initial_args
+        )
         assert (await poll(pane_mode, dedupe))["terminal_launch_args"] == expected_args
         dedupe = fwd._ForwardDedupeState()
         assert (await poll(pane_mode, dedupe))["terminal_launch_args"] == expected_args
@@ -13526,6 +13574,33 @@ async def test_session_snapshot_reports_its_permission_mode(
     assert snapshot.json()["permission_mode"] == expected
 
 
+async def test_unreadable_claude_pane_reports_no_mode_over_saved_args(
+    client: httpx.AsyncClient,
+) -> None:
+    """A debounced unknown pane report shows no mode, while the saved launch args stay."""
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    session = await _create_session(
+        client, agent["id"], terminal_launch_args=["--permission-mode", "auto"]
+    )
+    endpoint = f"/v1/sessions/{session['id']}"
+    assert (await client.get(endpoint)).json()["permission_mode"] == "auto"
+
+    resp = await client.post(
+        f"{endpoint}/events",
+        json={
+            "type": "external_permission_mode_change",
+            "data": {"permission_mode": "unknown", "initial_observation": False},
+        },
+    )
+
+    assert resp.status_code == 202, resp.text
+    snapshot = (await client.get(endpoint)).json()
+    assert snapshot["permission_mode"] is None
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
+
+
 _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
 
 
@@ -14001,7 +14076,7 @@ async def test_patch_permission_mode_replaces_standalone_bypass_flag(
     assert resp.json()["labels"]["omnigent.claude_native.permission_mode"] == "auto"
 
 
-@pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
+@pytest.mark.parametrize("runner_status", [503], ids=["runner_rejects"])
 async def test_patch_permission_mode_requires_live_runner_before_persisting(
     client: httpx.AsyncClient,
     runner_status: int | None,
@@ -14009,10 +14084,10 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     """
     A permission-mode switch must not persist unless the pane really moved.
 
-    The mode lives only in the running TUI. If no runner is reachable, or the
-    runner could not reach the mode (e.g. ``auto`` isn't in this session's
-    shift+tab cycle), persisting the label would make the web UI claim auto
-    mode while Claude still prompts on every edit.
+    The mode lives only in the running TUI. If the runner could not reach the
+    mode (e.g. ``auto`` isn't in this session's shift+tab cycle), persisting
+    the label would make the web UI claim auto mode while Claude still prompts
+    on every edit.
     """
     from omnigent.runtime import set_runner_client
 
@@ -14060,6 +14135,38 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     assert "Could not switch to auto mode" in resp.text
     assert "omnigent.claude_native.permission_mode" not in snapshot["labels"]
     assert snapshot["terminal_launch_args"] is None
+
+
+async def test_patch_permission_mode_without_runner_pins_launch_mode(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A switch before any runner is bound (sandbox still starting) is accepted.
+
+    No pane is running yet, so there is nothing to drive; the launcher reads
+    ``--permission-mode`` from ``terminal_launch_args`` when Claude spawns.
+    """
+    from omnigent.runtime import set_runner_client
+
+    set_runner_client(None)
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={
+            "omnigent.ui": "terminal",
+            "omnigent.wrapper": "claude-code-native-ui",
+        },
+    )
+    resp = await client.patch(
+        f"/v1/sessions/{session['id']}",
+        json={"permission_mode": "auto"},
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+
+    assert resp.status_code == 200, resp.text
+    assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
 
 
 async def test_patch_permission_mode_silent_skips_the_switch_without_crashing(
@@ -15733,3 +15840,149 @@ async def test_session_items_empty_cursor_behaves_like_omitted(
     assert with_empty.status_code == 200, with_empty.text
     assert omitted.content == PaginatedList().model_dump_json(by_alias=True).encode()
     assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_message_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A Genie turn carries the session's mode, read from its launch args on every turn.
+
+    The runner spawns the harness with the mode it was given, so a session that was
+    created on Ask for approval keeps asking after the runner restarts, and one whose
+    owner clears the flag runs with full access on the warm runner, as it would after.
+    """
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-forward-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        async def send(text: str) -> None:
+            resp = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                },
+            )
+            assert resp.status_code == 202, resp.text
+
+        await send("hello")
+        assert forwarded, "the message reached no runner"
+        assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+        cleared = await client.patch(
+            f"/v1/sessions/{session['id']}", json={"terminal_launch_args": []}
+        )
+        assert cleared.status_code == 200, cleared.text
+        await send("again")
+
+    assert forwarded[-1]["genie_permission_mode"] == "full-access"
+
+
+async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A skill-command turn carries the mode too, so a respawned harness keeps asking."""
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/skills/resolve"):
+            payload = json.loads(request.content)
+            skill = SkillSpec(
+                name="grill-me",
+                description="Stress-test a plan.",
+                content="Ask sharp questions one at a time.",
+            )
+            return httpx.Response(
+                200,
+                json={"meta_text": format_skill_meta_text(skill, payload.get("arguments", ""))},
+            )
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-skill-launch-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+            skills=[
+                {
+                    "name": "grill-me",
+                    "description": "Stress-test a plan.",
+                    "content": "Ask sharp questions one at a time.",
+                }
+            ],
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "slash_command",
+                "data": {"kind": "skill", "name": "grill-me", "arguments": "next turn"},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+
+    assert forwarded, "the skill command reached no runner"
+    assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"

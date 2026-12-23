@@ -17,7 +17,6 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
-from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -98,8 +97,7 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
-    # Accept follow-up arguments before advertising them to mixed-version callers.
-    source_ticket_id: SkipJsonSchema[Id | None] = Field(
+    source_ticket_id: Id | None = Field(
         default=None,
         description=(
             "Optional same-project source ticket for a follow-up (Editor required). "
@@ -107,7 +105,7 @@ class TicketCreate(BaseModel):
             "No source labels or approvals are copied; the actual filer stays in the audit."
         ),
     )
-    follow_up_for: SkipJsonSchema[Literal["source_owner", "caller"] | None] = Field(
+    follow_up_for: Literal["source_owner", "caller"] | None = Field(
         default=None,
         description=(
             "With source_ticket_id: source_owner attributes an autonomous follow-up to the "
@@ -151,6 +149,13 @@ class TicketEdit(BaseModel):
             "@owner@example.com Which wording should we use? Waiting: release notes. "
             "Meanwhile: review the tests."
         ],
+    )
+    ask_options: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without @ or control or invisible characters."
+        ),
     )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)

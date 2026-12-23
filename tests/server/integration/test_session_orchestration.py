@@ -2720,6 +2720,26 @@ async def _upload_native_worker(
     return uploaded.json()["agent_id"]
 
 
+@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
+async def test_json_create_stores_genie_permission_mode(auth_client, peers, db_uri, mode):
+    agent_id = await _upload_native_worker(auth_client, harness="genie")
+    response = await auth_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "permission_mode": mode}
+    )
+    assert response.status_code == 201, response.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["genie"][mode]
+
+
+async def test_json_create_rejects_unsupported_genie_permission_mode(auth_client, peers):
+    agent_id = await _upload_native_worker(auth_client, harness="genie")
+    response = await auth_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "permission_mode": "read-only"}
+    )
+    assert response.status_code == 400, response.text
+    assert "not a mode of 'genie'" in response.text
+
+
 @pytest.mark.parametrize(
     ("placement", "permission_mode", "spec_config", "expected"),
     [
@@ -3023,6 +3043,65 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     )
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
+    assert worker.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize(
+    ("creator_launch_args", "expected"),
+    [
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"],
+            PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"],
+            id="inherits-approve-for-me",
+        ),
+        # Only a person picks full access, so the child asks instead of inheriting it.
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["genie"]["full-access"],
+            PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            id="full-access-asks",
+        ),
+        # An unflagged creator runs with full access too.
+        pytest.param(
+            None, PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], id="unflagged-asks"
+        ),
+    ],
+)
+async def test_an_agent_created_genie_session_never_starts_unflagged(
+    creator_client, auth_app, db_uri, monkeypatch, creator_launch_args, expected
+):
+    """A Genie session an agent starts names a mode, so it can't get full access by default."""
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    bundle = build_agent_bundle("genie-run", executor={"config": {"harness": "genie"}})
+    created = await post_session_bundle(creator_client.post, "/v1/sessions", bundle)
+    assert created.status_code == 201, created.text
+    creator = created.json()
+    host_id = uuid4().hex
+    _register_online_host(auth_app, host_id, "alice")
+    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
+    store.update_conversation(creator["session_id"], terminal_launch_args=creator_launch_args)
+    creator_client.headers.update(_bind_runner(db_uri, creator["session_id"]))
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", _answer_workspace_and_launch)
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "same_host"}),
+            server_client=creator_client,
+            conversation_id=creator["session_id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    worker = store.get_conversation(result["conversation_id"])
     assert worker.terminal_launch_args == expected
 
 
@@ -3399,6 +3478,64 @@ async def test_sub_agent_starts_in_its_parents_permission_mode(
     child = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
     assert child.parent_conversation_id == source["id"]
     assert child.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize("sub_agent_mode", ["auto", "bypassPermissions"])
+async def test_named_sub_agent_remembers_the_mode_its_spec_pins(
+    auth_client, peers, db_uri, sub_agent_mode
+):
+    """A sub-agent spec that pins a Claude mode is owner provenance, so the mode is remembered."""
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(
+        auth_client,
+        sub_agents=[
+            {
+                "name": "helper",
+                "executor": {
+                    "config": {"harness": "claude-native", "permission_mode": sub_agent_mode}
+                },
+            }
+        ],
+    )
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "sub_agent_name": "helper",
+        },
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == ["--permission-mode", sub_agent_mode]
+    assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == sub_agent_mode
+
+
+async def test_named_sub_agent_without_a_pinned_mode_remembers_nothing(auth_client, peers, db_uri):
+    """A sub-agent spec that pins no mode gets no owner memory from the parent pane."""
+    source, _, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(source["id"], {"omnigent.claude_native.permission_mode": "auto"})
+    worker_agent_id = await _upload_native_worker(
+        auth_client,
+        sub_agents=[
+            {
+                "name": "helper",
+                "executor": {"config": {"harness": "claude-native"}},
+            }
+        ],
+    )
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "sub_agent_name": "helper",
+        },
+    )
+    assert response.status_code == 201, response.text
+    child = store.get_conversation(response.json()["id"])
+    assert _CLAUDE_LAUNCH_MEMORY_LABEL not in child.labels
 
 
 async def test_custom_native_parent_passes_on_its_mode(auth_client, peers, db_uri):
@@ -5427,3 +5564,128 @@ async def test_owner_moves_one_session_into_and_out_of_a_nest(auth_client, peers
     assert detached.status_code == 200, detached.text
     assert detached.json().get("family") is None
     assert {row.id for row in store.get_session_family(source["id"])} == {source["id"], peer.id}
+
+
+# The launch memory a create writes for a Claude Code session.
+_CLAUDE_LAUNCH_MEMORY_LABEL = "omnigent.claude_native.launch_permission_mode"
+
+
+@pytest.mark.parametrize("placement", ["managed", "child"])
+async def test_sourced_create_keeps_its_requested_claude_mode_on_relaunch(
+    auth_client, peers, db_uri, monkeypatch, placement
+):
+    """A validated mode a sourced create asks for is its own provenance, so a relaunch keeps it."""
+    from omnigent.harnesses.claude_native.bridge import _safe_stored_permission_args
+    from omnigent.server.routes.sessions import routes_core
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {"agent_id": worker_agent_id, "placement": placement, "permission_mode": "auto"}
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
+    assert worker.terminal_launch_args == ["--permission-mode", "auto"]
+    assert worker.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "auto"
+    assert _safe_stored_permission_args(
+        worker.terminal_launch_args, worker.labels[_CLAUDE_LAUNCH_MEMORY_LABEL]
+    ) == ["--permission-mode", "auto"]
+
+
+async def test_unnamed_child_keeps_its_requested_claude_mode(auth_client, peers, db_uri):
+    """An unnamed child that asks for a guarded mode remembers it, as a top-level create does."""
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "permission_mode": "auto",
+        },
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == ["--permission-mode", "auto"]
+    assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "auto"
+
+
+@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk"])
+async def test_sourced_create_refuses_an_approval_skipping_claude_mode(
+    auth_client, peers, db_uri, mode
+):
+    """An agent-requested mode that skips approval is refused before anything is created."""
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    store = SqlAlchemyConversationStore(db_uri)
+    before = {conversation.id for conversation in store.list_conversations().data}
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": worker_agent_id, "permission_mode": mode}),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert "skips approval" in json.dumps(result), result
+    assert {conversation.id for conversation in store.list_conversations().data} == before
+
+
+async def test_mode_less_child_spec_does_not_remember_an_inherited_mode(
+    auth_client, peers, db_uri
+):
+    """An inherited mode is no owner choice when the child's own spec names none."""
+    from omnigent.harnesses.claude_native.bridge import _safe_stored_permission_args
+
+    source, _, _ = peers
+    # The parent's pane shows auto, but no owner choice was ever pinned for it.
+    _set_native_parent(
+        db_uri,
+        source["id"],
+        ("claude-native", {"omnigent.claude_native.permission_mode": "auto"}, None),
+    )
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": worker_agent_id, "parent_session_id": source["id"]},
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == ["--permission-mode", "auto"]
+    assert _CLAUDE_LAUNCH_MEMORY_LABEL not in child.labels
+    # Without memory only an approval-skipping mode is dropped; auto asks for approval.
+    assert _safe_stored_permission_args(
+        child.terminal_launch_args, child.labels.get(_CLAUDE_LAUNCH_MEMORY_LABEL)
+    ) == ["--permission-mode", "auto"]
+
+
+async def test_child_spec_that_declares_its_mode_remembers_it(auth_client, peers, db_uri):
+    """A child whose own spec declares the guarded mode keeps it across relaunches."""
+    source, _, _ = peers
+    _set_native_parent(
+        db_uri,
+        source["id"],
+        ("claude-native", {"omnigent.claude_native.permission_mode": "auto"}, None),
+    )
+    worker_agent_id = await _upload_native_worker(
+        auth_client, harness="claude-native", permission_mode="auto"
+    )
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": worker_agent_id, "parent_session_id": source["id"]},
+    )
+    assert response.status_code == 201, response.text
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == ["--permission-mode", "auto"]
+    assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == "auto"

@@ -15,7 +15,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import bindparam, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
@@ -243,6 +243,116 @@ def test_replace_label_if_can_require_the_label_to_be_absent(
     assert conversation_store.get_conversation(source.id).labels["k"] == "first"
     with pytest.raises(ValueError, match="expected value or a new value"):
         conversation_store.replace_label_if(source.id, "other", expected=None, value=None)
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("legacy_bytes", [False, True], ids=["legacy-text", "legacy-bytes"])
+def test_role_init_compares_decoded_legacy_launch_args(
+    request: pytest.FixtureRequest, store_fixture: str, legacy_bytes: bool
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    store = request.getfixturevalue(store_fixture)
+    original_args = ["--permission-mode", "auto"]
+    narrowed_args = ["--permission-mode", "plan"]
+    source = store.create_conversation(labels={"mode": "old"})
+    legacy = json.dumps(original_args, separators=(",", ":"))
+    # Untyped SQL preserves the historical value without CompressedText framing.
+    with store._engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE omnigent_conversation_metadata SET terminal_launch_args = :args "
+                "WHERE workspace_id = :workspace AND id = :id"
+            ).bindparams(bindparam("id", type_=SqlConversationMetadata.id.type)),
+            {
+                "args": legacy.encode("utf-8") if legacy_bytes else legacy,
+                "workspace": current_workspace_id(),
+                "id": source.id,
+            },
+        )
+
+    assert not store.set_labels_if_match(
+        source.id,
+        {"mode": "old"},
+        {"mode": "init"},
+        terminal_launch_args=narrowed_args,
+        expected_terminal_launch_args=narrowed_args,
+    )
+    unchanged = store.get_conversation(source.id)
+    assert unchanged is not None
+    assert unchanged.terminal_launch_args == original_args
+    assert unchanged.labels["mode"] == "old"
+    assert store.set_labels_if_match(
+        source.id,
+        {"mode": "old"},
+        {"mode": "init"},
+        terminal_launch_args=narrowed_args,
+        expected_terminal_launch_args=original_args,
+    )
+    saved = store.get_conversation(source.id)
+    assert saved is not None
+    assert saved.terminal_launch_args == narrowed_args
+    assert saved.labels["mode"] == "init"
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("failure", ["metadata-commit", "label-commit", "label-conflict"])
+def test_role_init_launch_args_commit_before_labels(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.factory.role_launch import role_permission_args
+
+    store = request.getfixturevalue(store_fixture)
+    original_args = role_permission_args("claude-native", "auto")
+    narrowed_args = role_permission_args("claude-native", "plan")
+    source = store.create_conversation(labels={"mode": "old"}, terminal_launch_args=original_args)
+    if failure == "label-conflict":
+        store.set_labels(source.id, {"mode": "newer"})
+    else:
+        maker_name = (
+            "_session_immediate" if failure == "metadata-commit" else "_conv_session_immediate"
+        )
+        original = getattr(store, maker_name)
+
+        @contextmanager
+        def fail_commit(operation: str) -> Iterator[Session]:
+            with original(operation) as session:
+                yield session
+                raise RuntimeError("commit failed")
+
+        monkeypatch.setattr(
+            store,
+            maker_name,
+            MagicMock(
+                side_effect=fail_commit,
+                engine=original.engine,
+                query_name_prefix=original.query_name_prefix,
+            ),
+        )
+
+    def initialize() -> bool:
+        return store.set_labels_if_match(
+            source.id,
+            {"mode": "old"},
+            {"mode": "init"},
+            terminal_launch_args=narrowed_args,
+            expected_terminal_launch_args=original_args,
+        )
+
+    if failure == "label-conflict":
+        assert not initialize()
+    else:
+        with pytest.raises(RuntimeError, match="commit failed"):
+            initialize()
+    saved = store.get_conversation(source.id)
+    assert saved is not None
+    assert saved.terminal_launch_args == (
+        original_args if failure == "metadata-commit" else narrowed_args
+    )
+    assert saved.labels["mode"] == ("newer" if failure == "label-conflict" else "old")
 
 
 def test_swap_label_returns_the_value_it_replaced(
@@ -12054,11 +12164,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     family = store.get_session_family(first.id)
     assert [member.id for member in family] == [source.id, first.id, second.id]
     assert all(member.family_id == source.id for member in family)
-    assert [member.labels.get(RETIRED_PROJECT_LABEL_KEY) for member in family] == [
-        "Family project",
-        "Other project",
-        None,
-    ]
+    # Joining a family clears the retired project label, filed or not.
+    assert [member.labels.get(RETIRED_PROJECT_LABEL_KEY) for member in family] == [None] * 3
     assert all("unrelated" not in member.labels for member in family[1:])
     assert {
         row.id for row in store.list_conversations(pinned=True, pinned_owner=user_id).data
@@ -12145,10 +12252,7 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     )
     store.add_new_sibling(another.id, another_sibling.id, user_id=user_id)
     assert store.get_conversation(another_sibling.id).project_id is None
-    assert (
-        store.get_conversation(another_sibling.id).labels[RETIRED_PROJECT_LABEL_KEY]
-        == "Other project"
-    )
+    assert RETIRED_PROJECT_LABEL_KEY not in store.get_conversation(another_sibling.id).labels
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store._FAMILY_READ_BATCH_SIZE", 1
     )

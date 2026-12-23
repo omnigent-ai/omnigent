@@ -169,6 +169,16 @@ async def test_update_files_the_session_and_sends_the_source_header(project, sna
     }
 
 
+async def test_update_sends_nothing_when_already_filed_without_the_retired_label():
+    requests: list[httpx.Request] = []
+    async with _client(_session_server(requests, snapshot={"project_id": PROJECT_ID})) as client:
+        result = json.loads(
+            await execute_session_update({"session_id": SOURCE, "project": "Q3"}, client, SOURCE)
+        )
+    assert result["status"] == "unchanged"
+    assert not [r for r in requests if r.method == "PATCH"]
+
+
 async def test_update_maps_a_family_refusal_from_the_server():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/info":

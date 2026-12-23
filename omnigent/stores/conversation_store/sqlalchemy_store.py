@@ -3222,6 +3222,59 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "restore_startup_failure", write)
 
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
+    ) -> bool:
+        """Compare launch args in metadata before conditionally writing labels."""
+        if not updates and terminal_launch_args is None:
+            return True
+        stamp = now_epoch()
+
+        if terminal_launch_args is not None:
+
+            def write_metadata(session: Session) -> bool:
+                meta = session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
+                )
+                if meta is None:
+                    return False
+                current_args = (
+                    json.loads(meta.terminal_launch_args)
+                    if meta.terminal_launch_args is not None
+                    else None
+                )
+                if current_args != expected_terminal_launch_args:
+                    return False
+                meta.terminal_launch_args = json.dumps(terminal_launch_args)
+                return True
+
+            # Commit arguments first; labels never authorize a launch. A later
+            # label conflict leaves the validated arguments available for retry.
+            if not run_write_transaction(
+                self._session_immediate, "reconcile_role_launch_args", write_metadata
+            ):
+                return False
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            current = _fetch_labels(session, conversation_id, keys=tuple(expected))
+            if any(current.get(key) != value for key, value in expected.items()):
+                return False
+            _upsert_labels(session, conversation_id, updates, stamp)
+            return True
+
+        return bool(
+            run_write_transaction(self._conv_session_immediate, "set_labels_if_match", write)
+        )
+
     def set_session_state(
         self,
         conversation_id: str,
@@ -3539,7 +3592,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
-            project_id: str | None,
         ) -> None:
             if move_existing:
                 labels_session.execute(
@@ -3554,14 +3606,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 labels_session, label_source_id, keys=(pin_key, family_pin_key)
             )
             updates: dict[str, str] = {}
-            if project_id is not None:
-                labels_session.execute(
-                    delete(SqlConversationLabel).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(member_ids),
-                        SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
-                    )
+            # Older servers still file by this label; joining a family clears it until 0.29.0.
+            labels_session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(member_ids),
+                    SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
                 )
+            )
             if promote_pin and pin_key in source_labels:
                 updates[family_pin_key] = source_labels[pin_key]
                 labels_session.execute(
@@ -3660,7 +3712,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
-                        project_id=source_meta.project_id,
                     )
             if self._conv_engine is not self._engine and source_meta.family_id is None:
                 family_lock.value = "pending_initial_labels"
@@ -3691,7 +3742,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if initialize_labels and family_id in members
                         else source_id,
                         promote_pin=initialize_labels,
-                        project_id=source_meta.project_id,
                     )
                 # Clear only after the separate label transaction commits.
                 family_lock.value = "{}"
@@ -9138,6 +9188,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -9301,11 +9352,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             marked. Either way the fork is tracked when the source's root is.
             ``None`` (tracking off) reads nothing beyond the source's own labels,
             so only a fork of a root keeps its tracked stamp.
+        :param max_copied_items: Most items the fork may copy, e.g. ``20000``.
+            Counted with one read of at most this many rows plus one, before any item
+            is loaded; a longer history raises instead of being copied in part.
+            ``None`` copies all of it.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
         :raises ValueError: If *up_to_response_id* is set but no item in
-            the source conversation has that ``response_id``, if
+            the source conversation has that ``response_id``, if the history to
+            copy has more than *max_copied_items* items, if
             *before_item_id* names no source item, or if both are set.
         """
         return self._fork_conversation_with_id(
@@ -9340,6 +9396,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             created_by=created_by,
             side_chat_parent_id=side_chat_parent_id,
             forked_by_owner=forked_by_owner,
+            max_copied_items=max_copied_items,
         )
 
     def _fork_conversation_with_id(
@@ -9376,6 +9433,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         created_by: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -9486,13 +9544,37 @@ class SqlAlchemyConversationStore(ConversationStore):
             truncated = False
             cutoff_position: int | None = None
             if up_to_response_id is not None:
-                cutoff_position = session.execute(
-                    select(func.max(SqlConversationItem.position)).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == source_conversation_id,
-                        SqlConversationItem.response_id == up_to_response_id,
+                if max_copied_items is None:
+                    cutoff_position = session.execute(
+                        select(func.max(SqlConversationItem.position)).where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == source_conversation_id,
+                            SqlConversationItem.response_id == up_to_response_id,
+                        )
+                    ).scalar_one()
+                else:
+                    # A capped copy reads the response's positions through the
+                    # response_id index, at most cap + 1 of them: a response with more
+                    # items than the cap cannot fit, and is refused before anything is
+                    # copied rather than aggregated over in full.
+                    response_positions = (
+                        session.execute(
+                            select(SqlConversationItem.position)
+                            .where(
+                                SqlConversationItem.workspace_id == current_workspace_id(),
+                                SqlConversationItem.conversation_id == source_conversation_id,
+                                SqlConversationItem.response_id == up_to_response_id,
+                            )
+                            .limit(max_copied_items + 1)
+                        )
+                        .scalars()
+                        .all()
                     )
-                ).scalar_one()
+                    if len(response_positions) > max_copied_items:
+                        raise ValueError(
+                            f"history too large to copy: more than {max_copied_items} items"
+                        )
+                    cutoff_position = max(response_positions, default=None)
                 if cutoff_position is None:
                     raise ValueError(
                         f"response not found in conversation "
@@ -9540,6 +9622,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if cutoff_position is not None:
                 items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
+            if copy_items and max_copied_items is not None:
+                # The candidates are read once, one past the cap: an overflow is refused
+                # from that same result, so the copy is exactly what was checked even
+                # while a pending input is replaced in range by a concurrent writer.
+                items_query = items_query.limit(max_copied_items + 1)
             if session.get_bind().dialect.driver == "mysqldb":
                 # mysqlclient's buffered cursor keeps the whole native result while it
                 # builds the rows, about doubling a long history's peak memory; streamed,
@@ -9547,6 +9634,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # so it keeps its default cursor.
                 items_query = items_query.execution_options(stream_results=True)
             source_items = session.execute(items_query).scalars().all() if copy_items else []
+            if (
+                copy_items
+                and max_copied_items is not None
+                and len(source_items) > max_copied_items
+            ):
+                raise ValueError(f"history too large to copy: more than {max_copied_items} items")
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as

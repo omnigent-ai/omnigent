@@ -62,7 +62,6 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -76,6 +75,8 @@ import {
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
+import { forgetStreamLiveness, noteStreamLiveness } from "@/lib/livenessLedger";
 import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
@@ -183,7 +184,7 @@ function applyItemsToCache(
     queryKey: ["conversations"],
   });
   for (const [key, data] of entries) {
-    const filters = filtersFromConversationQueryKey(key);
+    const filters = filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"]));
     const snapshot =
       queryClient.getQueryCache().find({ queryKey: key, exact: true })?.meta?.snapshot === true;
     const {
@@ -220,7 +221,7 @@ function applyItemsToCache(
       viewerId,
     );
     for (const row of inserted) {
-      if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
+      if (row.project_id == null) foundAnywhere.add(row.id);
       // Keep the new row in the list-fetch until the search index catches up,
       // so the create-path refetch (or any reconcile) can't drop it before it's
       // queryable — otherwise it flashes in and out. Mirrors the delete tombstone.
@@ -507,7 +508,12 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     } else {
       summaryOnlyIdsRef.current.clear();
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    const prioritized = [
+      ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
+    ];
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    );
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -668,6 +674,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
+          forgetStreamLiveness(frame.ids);
           setStreamedIds(
             (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
           );
@@ -709,6 +716,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
               )
             : frame.items;
           noteStreamPendingState(items);
+          noteStreamLiveness(items);
           syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for

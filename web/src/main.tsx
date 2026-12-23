@@ -38,6 +38,7 @@ import {
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
+import { applyFullWidthChat, readFullWidthChat } from "./lib/fullWidthChatPreferences";
 import { initChatStore } from "./store/chatStore";
 import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
@@ -125,6 +126,7 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+applyFullWidthChat(readFullWidthChat());
 // The floating panel is a second window on this origin; it follows a palette changed in another.
 followThemePaletteChanges();
 
@@ -149,7 +151,6 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
     if (info === "loading") return;
-    if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
     let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');

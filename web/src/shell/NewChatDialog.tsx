@@ -357,6 +357,9 @@ import {
   AUTO_PERMISSION_MODE,
   nativePermissionOptions,
   CODEX_NATIVE_APPROVAL_MODES,
+  GENIE_DEFAULT_PERMISSION_MODE,
+  GENIE_PERMISSION_MODES,
+  genieCreatePermissionMode,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
   CODEX_NATIVE_BYPASS_APPROVAL_VALUE,
   CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
@@ -435,13 +438,9 @@ import {
   isFusionModelUid,
 } from "@/lib/devinFusion";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
-import {
-  useProjectConfig,
-  useProjects,
-  useProjectNameResolution,
-  moveConversationToProject,
-  PROJECT_LABEL_KEY,
-} from "@/hooks/useConversations";
+import { useProjectConfig, useProjects, useProjectNameResolution } from "@/hooks/useConversations";
+import { createProject as apiCreateProject, projectAfterCreateConflict } from "@/lib/projectsApi";
+import { ApiError } from "@/lib/apiError";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import { nextPushedSession } from "@/lib/sessionUpdatesSocket";
 import { CLIENT_CREATE_TOKEN_LABEL, newTempConversation } from "@/lib/tempConversationId";
@@ -2277,6 +2276,8 @@ export interface LandingDraft {
 const LANDING_IMPORT_DISMISSED_STORAGE_KEY = "omnigent:landing-import-dismissed";
 export interface LandingDraftState {
   draft: LandingDraft | null;
+  /** Reuse a successful project create if session creation needs another attempt. */
+  createdProject?: { id: string; name: string; projectsUpdatedAt: number };
   revision: number;
   nestedProvisional?: ReturnType<typeof newTempConversation>;
   /** The composer whose text the stored draft holds; a failed create stores only into its own. */
@@ -2646,10 +2647,22 @@ function NewChatLandingContent({
   // Project prefill source: a project-driven visit seeds the composer from the
   // project's stored defaults, overlaid with its last start (localStorage).
   // `?project=` carries the project NAME, so resolve it to the first-class id
-  // the config endpoint needs; a label-only folder (id null) or plain visit
-  // has no config to read. Resolved before the agent catalog below so the
+  // the config endpoint needs. Resolve before the agent catalog below so the
   // configured agent can be pinned into discovery.
-  const { data: projectList, isLoading: projectListLoading } = useProjects();
+  const {
+    data: projectList,
+    isLoading: projectListLoading,
+    dataUpdatedAt: projectsUpdatedAt = 0,
+  } = useProjects();
+  useEffect(() => {
+    const retained = draftState.createdProject;
+    if (!retained) return;
+    const removed =
+      projectsUpdatedAt > retained.projectsUpdatedAt &&
+      Array.isArray(projectList) &&
+      !projectList.some((project) => project.id === retained.id);
+    if (retained.name !== projectParam || removed) draftState.createdProject = undefined;
+  }, [draftState, projectParam, projectList, projectsUpdatedAt]);
   const resolvedProject = useProjectNameResolution(projectParam, projectList);
   const configProjectId = projectParam !== "" ? (resolvedProject?.id ?? null) : null;
   const { data: storedProjectConfig, isLoading: projectConfigLoading } =
@@ -2683,7 +2696,7 @@ function NewChatLandingContent({
   );
   // Normalize into the machine's shape. `undefined` = still loading (the machine
   // waits so a generic default can't win the race); `{}` = nothing to wait for
-  // (plain visit / label-only folder / genuinely empty config), so it settles
+  // (plain visit or empty config), so it settles
   // immediately and the generic defaults take over.
   const prefillConfig = useMemo<ProjectPrefillConfig | undefined>(() => {
     // A project-scoped visit must resolve name → id via the projects list
@@ -3329,11 +3342,7 @@ function NewChatLandingContent({
     setBaseBranchEdited(true);
   }, []);
 
-  // Project to file the new session under. Empty = unfiled. Stamped as the
-  // `omni_project` label at create (so the row is filed from its first sidebar
-  // appearance), then promoted to first-class `project_id` right after.
-  // Pre-filled from the `?project=` param so the sidebar's per-project
-  // "new session" pencil lands here with the project already selected.
+  // The sidebar project link preselects atomic project_id filing at create.
   const [selectedProject, setSelectedProject] = useState<string>(() => projectParam);
   // The landing screen stays mounted while the `?project=` param changes (e.g.
   // clicking a different project's pencil), so the lazy initializer above won't
@@ -4074,6 +4083,12 @@ function NewChatLandingContent({
     workspaceTrustPreAnswered(selectedNativeCodingAgent.harness, workspaceTrustPreAnsweredHarnesses)
       ? workspaceTrustDisclosureCopy(selectedNativeCodingAgent.displayName)
       : null;
+  // The harness this start runs: a brain-harness pick over the agent's own. Headless Genie
+  // offers create-time permission modes through the same picker and the same submit.
+  const effectiveHarness = pickedHarness ?? selectedAgent?.harness ?? null;
+  const isGenieAgent = effectiveHarness === "genie";
+  const permissionHarness = selectedNativeHarness ?? (isGenieAgent ? "genie" : null);
+  const approvalModeTable = isGenieAgent ? GENIE_PERMISSION_MODES : CODEX_NATIVE_APPROVAL_MODES;
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -4299,7 +4314,36 @@ function NewChatLandingContent({
   );
   const supportsPermissionMode = nativeAgentHasCapability(selectedAgent, "permissionMode");
   const supportsDevinMode = nativeAgentHasCapability(selectedAgent, "devinMode");
-  const supportsApprovalMode = nativeAgentHasCapability(selectedAgent, "approvalMode");
+  const supportsApprovalMode =
+    nativeAgentHasCapability(selectedAgent, "approvalMode") || isGenieAgent;
+  // The agent and harness the Genie mode was last seeded for. A restored Genie draft starts
+  // seeded for its own agent, so its mode stays; Codex drafts share the same mode values.
+  const genieSeededForRef = useRef<string | null>(
+    GENIE_PERMISSION_MODES.some((mode) => mode.value === restoredDraft?.approvalMode)
+      ? `${restoredDraft?.pickedAgentId ?? ""}|${pickedHarness ?? ""}`
+      : null,
+  );
+  const readRememberedRef = useRef(readRememberedHarnessOptions);
+  readRememberedRef.current = readRememberedHarnessOptions;
+  const selectedAgentId = selectedAgent?.id;
+  useEffect(() => {
+    // Until the agent resolves, its harness isn't known, so a restored seed stays.
+    if (selectedAgentId === undefined) return;
+    if (!isGenieAgent) {
+      genieSeededForRef.current = null;
+      return;
+    }
+    const seedKey = `${selectedAgentId}|${pickedHarness ?? ""}`;
+    if (genieSeededForRef.current === seedKey) return;
+    genieSeededForRef.current = seedKey;
+    const remembered = readRememberedRef.current("genie").mode;
+    setApprovalMode(
+      GENIE_PERMISSION_MODES.some((mode) => mode.value === remembered)
+        ? (remembered as string)
+        : GENIE_DEFAULT_PERMISSION_MODE,
+    );
+    setBypassSandbox(false);
+  }, [isGenieAgent, selectedAgentId, pickedHarness]);
   const supportsCursorMode = nativeAgentHasCapability(selectedAgent, "cursorMode");
   const supportsDevinPermission = nativeAgentHasCapability(selectedAgent, "devinPermission");
   const supportsAgySkipPermissions = nativeAgentHasCapability(selectedAgent, "skipPermissions");
@@ -4380,6 +4424,16 @@ function NewChatLandingContent({
         ...(sandboxModels.data?.provider_label
           ? [{ label: "Connection", value: sandboxModels.data.provider_label }]
           : []),
+        // The provider owns the model rows, but Genie's mode is still the user's pick.
+        ...(isGenieAgent && !smartRoutingHarnessSelected
+          ? [
+              {
+                label: "Permission mode",
+                value:
+                  approvalModeTable.find((m) => m.value === approvalMode)?.label ?? approvalMode,
+              },
+            ]
+          : []),
       ];
     }
     if (smartRoutingHarnessSelected) {
@@ -4441,8 +4495,7 @@ function NewChatLandingContent({
       const approvalValue =
         isCodex && bypassSandbox
           ? CODEX_NATIVE_BYPASS_APPROVAL_OPTION.label
-          : (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.label ??
-            approvalMode);
+          : (approvalModeTable.find((m) => m.value === approvalMode)?.label ?? approvalMode);
       const pickedCodexRow = codexModelOptions.find((m) => m.id === pickedModel);
       const modelRows =
         routingOn || !isCodex
@@ -4468,7 +4521,12 @@ function NewChatLandingContent({
                   : normalizeEffortLabel(pickedEffort),
               },
             ];
+      // A Default agent running Genie keeps the SDK row its approval-mode branch would drop.
+      const genieSdkRows = isGenieAgent
+        ? [{ label: "SDK", value: brainHarnessLabelsAll[effectiveHarness ?? ""] ?? "Genie" }]
+        : [];
       return [
+        ...genieSdkRows,
         ...modelRows,
         ...effortRows,
         { label: "Permission mode", value: approvalValue },
@@ -4534,6 +4592,9 @@ function NewChatLandingContent({
     pickedEffort,
     permissionMode,
     approvalMode,
+    approvalModeTable,
+    effectiveHarness,
+    isGenieAgent,
     bypassSandbox,
     cursorExecMode,
     agySkipMode,
@@ -5086,7 +5147,7 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-    : nativePermissionOptions(selectedNativeHarness);
+    : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -5109,7 +5170,7 @@ function NewChatLandingContent({
       }
       return;
     }
-    if (!selectedNativeHarness) return;
+    if (!permissionHarness) return;
     if (supportsPermissionMode) setPermissionMode(mode);
     else if (supportsApprovalMode) {
       if (selectedNativeHarness === "codex-native") {
@@ -5129,27 +5190,29 @@ function NewChatLandingContent({
     } else if (supportsCursorMode) setCursorExecMode(mode);
     else if (supportsAgySkipPermissions) setAgySkipMode(mode);
     else if (supportsDevinPermission) setDevinPermissionMode(mode);
-    if (remember) rememberPickerOptions(selectedNativeHarness, { mode });
+    if (remember && permissionHarness) rememberPickerOptions(permissionHarness, { mode });
   };
   const selectedDirectMode = smartRoutingHarnessSelected
     ? smartRoutingApproval
-    : selectedNativeHarness === "claude-native"
-      ? permissionMode
-      : selectedNativeHarness === "codex-native"
-        ? bypassSandbox
-          ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-          : approvalMode
-        : selectedNativeHarness === "cursor-native"
-          ? cursorExecMode
-          : selectedNativeHarness === "antigravity-native"
-            ? agySkipMode
-            : selectedNativeHarness === "devin-native"
-              ? devinPermissionMode
-              : undefined;
+    : isGenieAgent
+      ? approvalMode
+      : selectedNativeHarness === "claude-native"
+        ? permissionMode
+        : selectedNativeHarness === "codex-native"
+          ? bypassSandbox
+            ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+            : approvalMode
+          : selectedNativeHarness === "cursor-native"
+            ? cursorExecMode
+            : selectedNativeHarness === "antigravity-native"
+              ? agySkipMode
+              : selectedNativeHarness === "devin-native"
+                ? devinPermissionMode
+                : undefined;
   const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
-  // Only project mode reads role modes, so the plain composer doesn't fetch them.
-  const factoryRoleModes = useFactoryRoleModes(homeProjectDraft !== null);
+  // Read while the starter cards show, so a card's project rarely waits on them.
+  const factoryRoleModes = useFactoryRoleModes(showFactoryIdeas || homeProjectDraft !== null);
   // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
   const projectFallbackMode =
     homeProjectDraft !== null &&
@@ -6429,6 +6492,15 @@ function NewChatLandingContent({
     message: string | null;
   } | null => {
     if (
+      isGenieAgent &&
+      !smartRoutingHarnessSelected &&
+      genieCreatePermissionMode(approvalMode) !== undefined
+    ) {
+      if (effectiveAgentId === PENDING_AGENT_ID) {
+        return { field: "other", message: "Save this agent or choose Full Access to start." };
+      }
+    }
+    if (
       effectiveAgentId === PENDING_AGENT_ID &&
       siblingSourceId &&
       (shouldCreateWorktree || startInExistingWorktree) &&
@@ -6522,6 +6594,10 @@ function NewChatLandingContent({
         };
       }
       if (projectLeadIssue !== null) return { field: "other", message: projectLeadIssue };
+      // Whether the Lead can start waits on the server's declared role modes.
+      if (factoryRoleModes === undefined) {
+        return { field: "other", message: "Loading session configuration…" };
+      }
       // A saved project whose setup can't run now, such as while Factory is off.
       if (homeProjectSaved && homeProject.error?.retryable === false) {
         return { field: "other", message: homeProject.error.message };
@@ -7014,9 +7090,7 @@ function NewChatLandingContent({
     const createLocation = window.location.href;
     if (siblingSourceId && (!siblingSource || info === "loading" || !info.sibling_sessions)) return;
     const returnToCanvas = searchParams.has(CANVAS_QUERY_PARAM) && isFeatureEnabled(info, "canvas");
-    let createdCanvasId = selectedProject
-      ? (configProjectId ?? `name:${selectedProject}`)
-      : MAIN_CANVAS_ID;
+    let createdCanvasId = selectedProject ? (configProjectId ?? MAIN_CANVAS_ID) : MAIN_CANVAS_ID;
     const sessionLocation = (sessionId: string) =>
       returnToCanvas ? canvasLocation(createdCanvasId, sessionId) : `/c/${sessionId}`;
     const stillViewingLocalSession = (sessionId: string) => {
@@ -7086,7 +7160,8 @@ function NewChatLandingContent({
       const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
       const nativeLabels = nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
-      const agentSupportsApprovalMode = nativeAgentHasCapability(agent, "approvalMode");
+      const agentSupportsApprovalMode =
+        nativeAgentHasCapability(agent, "approvalMode") || isGenieAgent;
       const agentSupportsCursorMode = nativeAgentHasCapability(agent, "cursorMode");
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
@@ -7130,21 +7205,29 @@ function NewChatLandingContent({
       // survives reload.
       const baseLabels = {
         ...(nativeLabels ?? {}),
-        ...(agentSupportsApprovalMode && bypassSandbox
+        ...(agentSupportsApprovalMode && !isGenieAgent && bypassSandbox
           ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" }
           : {}),
         ...(codexPlanModeSelectable && codexPlanMode
           ? { [CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY]: "plan" }
           : {}),
       };
-      // First-class project filing: a project-driven visit whose `?project=`
-      // name resolved to a real project id sends `project_id` so the server
-      // files the session atomically at create (born filed, no follow-up
-      // move). A label-only folder (no first-class row yet) keeps the legacy
-      // label + post-create move, which creates the project row on demand.
-      const createProjectId = selectedProject !== "" ? configProjectId : null;
+      // File atomically into the selected project.
+      let createProjectId = selectedProject !== "" ? configProjectId : null;
+      if (selectedProject && createProjectId === null) {
+        const project =
+          draftState.createdProject?.name === selectedProject
+            ? draftState.createdProject
+            : await apiCreateProject(selectedProject).catch((error: unknown) =>
+                projectAfterCreateConflict(selectedProject, error),
+              );
+        draftState.createdProject = { id: project.id, name: selectedProject, projectsUpdatedAt };
+        createProjectId = project.id;
+        createdCanvasId = project.id;
+        void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      }
       const localProject =
-        selectedProject !== "" ? { id: createProjectId, name: selectedProject } : undefined;
+        createProjectId !== null ? { id: createProjectId, name: selectedProject } : undefined;
       // Server-side default-fill: a slot still holding its untouched project-
       // config seed (per the source refs) is OMITTED so the server fills it
       // from the config. Any user interaction — even re-picking the exact
@@ -7161,22 +7244,7 @@ function NewChatLandingContent({
         workspaceFromConfigRef.current &&
         storedProjectConfig?.workspace != null &&
         workspaceTrimmed === storedProjectConfig.workspace;
-      // When filing into a project by LABEL, stamp its legacy `omni_project`
-      // label at create so the session is BORN FILED. The sidebar dual-reads
-      // project membership from this label OR the first-class `project_id` the
-      // follow-up move sets, so the row groups under its project from its very
-      // first sidebar appearance instead of flashing through the ungrouped
-      // "Sessions" section while the search-indexed session list catches up to
-      // the move. A `project_id` create needs no label: the row is born with
-      // first-class membership (and a label would go stale on project rename).
-      const createLabels: Record<string, string> =
-        selectedProject && createProjectId === null
-          ? {
-              ...(baseLabels ?? {}),
-              [PROJECT_LABEL_KEY]: selectedProject,
-              ...composerContextLabels,
-            }
-          : { ...(baseLabels ?? {}), ...composerContextLabels };
+      const createLabels: Record<string, string> = { ...baseLabels, ...composerContextLabels };
 
       if (siblingSource) createLabels[CLIENT_CREATE_TOKEN_LABEL] = nestedProvisional.token;
       const skill = isNativeTerminalAgent
@@ -7257,10 +7325,6 @@ function NewChatLandingContent({
         if (createProjectId !== null) {
           // Atomic filing: the server sets first-class `project_id` at create.
           metadata.project_id = createProjectId;
-        } else if (selectedProject) {
-          // Born-filed: stamp the project's `omni_project` label so a bundled
-          // session groups under its project from its first sidebar appearance,
-          // same as the JSON path (see `createLabels`).
         }
         const bundled = await createBundledSession(
           bundle,
@@ -7269,6 +7333,8 @@ function NewChatLandingContent({
         );
         data = { id: bundled.id };
         createdSessionId = data.id;
+        if (draftState.createdProject?.id === createProjectId)
+          draftState.createdProject = undefined;
         launchedAgentId = bundled.agentId ?? null;
         // Route the new session's first requests by the host id it was created with.
         if (managedBundleHostId) setSessionHost(data.id, managedBundleHostId);
@@ -7384,8 +7450,7 @@ function NewChatLandingContent({
                       ? null
                       : undefined,
               }),
-          // Native-wrapper labels + codex bypass + the born-filed project
-          // label (see `createLabels` above).
+          // Native-wrapper labels and the selected harness options.
           // Smart Routing sends none of these: the bound agent is only a
           // placeholder, so the placeholder's wrapper labels, launch args and
           // model would all describe a CLI the router may not pick. The
@@ -7394,24 +7459,30 @@ function NewChatLandingContent({
             ...(smartRoutingHarnessSelected ? {} : createLabels),
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
-          // Permission / approval / cursor mode → CLI flag pair, persisted as
-          // terminal_launch_args. Omitted for the default and non-native agents.
-          terminal_launch_args: smartRoutingHarnessSelected
-            ? undefined
-            : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-              ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
-                ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
-                  ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                  : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
-                    ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
-                    : agentSupportsDevinPermission &&
-                        devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
-                      ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
-                          ?.args ?? [])
-                      : undefined,
+          ...(isGenieAgent &&
+          !smartRoutingHarnessSelected &&
+          genieCreatePermissionMode(approvalMode) !== undefined
+            ? { permission_mode: genieCreatePermissionMode(approvalMode) }
+            : {}),
+          // Native wrapper mode flags are persisted as terminal launch args.
+          terminal_launch_args:
+            smartRoutingHarnessSelected || isGenieAgent
+              ? undefined
+              : agentSupportsPermissionMode &&
+                  permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
+                ? ["--permission-mode", permissionMode]
+                : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
+                  ? (approvalModeTable.find((m) => m.value === approvalMode)?.args ?? [])
+                  : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
+                    ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
+                    : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
+                      ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
+                      : agentSupportsDevinPermission &&
+                          devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
+                        ? (DEVIN_NATIVE_PERMISSION_MODES.find(
+                            (m) => m.value === devinPermissionMode,
+                          )?.args ?? [])
+                        : undefined,
           // Smart Routing starts the routed CLI in automatic review; Manual asks the
           // server for the routed CLI's explicit manual mode.
           ...(smartRoutingHarnessSelected &&
@@ -7518,6 +7589,8 @@ function NewChatLandingContent({
         }
         data = { id: created.id };
         createdSessionId = data.id;
+        if (draftState.createdProject?.id === createProjectId)
+          draftState.createdProject = undefined;
         // Register create_session (created → first AI activity), split by host.
         // New Chat is the only create path that can produce a managed sandbox;
         // interactionTelemetry completes/settles the span once the session runs.
@@ -7541,7 +7614,7 @@ function NewChatLandingContent({
       let launchedOptions: HarnessOptions | null = null;
       if (!smartRoutingHarnessSelected) {
         launchedOptions = createdHarnessOptions({
-          harness: selectedNativeHarness,
+          harness: permissionHarness,
           supportsPermissionMode: agentSupportsPermissionMode,
           supportsDevinMode,
           supportsApprovalMode: agentSupportsApprovalMode,
@@ -7562,10 +7635,10 @@ function NewChatLandingContent({
           costControlMode,
         });
         if (launchedOptions !== null) {
-          writeHarnessOption(selectedNativeHarness, launchedOptions);
+          writeHarnessOption(permissionHarness, launchedOptions);
         }
       }
-      let launchProjectId = createProjectId;
+      const launchProjectId = createProjectId;
       if (createProjectId !== null) {
         // The create filed the session atomically via first-class
         // `project_id` — no follow-up move. Still refresh the project lists:
@@ -7573,34 +7646,6 @@ function NewChatLandingContent({
         // (useProjectSessions), separate from the global conversations list.
         void queryClient.invalidateQueries({ queryKey: ["projects"] });
         void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
-      } else if (selectedProject) {
-        // Promote the born-filed session to first-class project membership.
-        // The create above already stamped the `omni_project` label (so the
-        // row groups under its project immediately); this move sets the
-        // first-class `project_id` and clears that label — the single source
-        // of truth after the dual-read transition. Non-fatal if it fails: the
-        // session stays filed by its label, so it still shows under the
-        // project either way.
-        try {
-          // File via first-class project_id; the helper resolves the picked
-          // name to a project id, creating an empty project on demand when the
-          // name is new or label-only.
-          const filed = await moveConversationToProject(data.id, selectedProject);
-          if (filed?.project_id) {
-            createdCanvasId = filed.project_id;
-            launchProjectId = filed.project_id;
-          }
-          void queryClient.invalidateQueries({ queryKey: ["projects"] });
-          // Refetch the target project folder's own paginated list so the new
-          // session shows up immediately (the folder fetches via
-          // useProjectSessions, separate from the global conversations list).
-          void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
-        } catch {
-          // Non-fatal: the create already stamped the `omni_project` label, so
-          // the session stays filed under its project by label even if this
-          // `project_id` promotion fails — the sidebar's dual-read grouping
-          // still shows it under the project.
-        }
       }
       // This start becomes the project's default for its next session.
       if (launchProjectId !== null) {
@@ -7697,7 +7742,7 @@ function NewChatLandingContent({
         }
       }
       if (onProjectHome && onScreenRef.current) onSessionStarted?.();
-    } catch {
+    } catch (error) {
       if (siblingSource && createdSessionId) {
         const stillViewing = localConv
           ? stillViewingLocalSession(localConv.tempConvId)
@@ -7717,7 +7762,10 @@ function NewChatLandingContent({
         }
         return;
       }
-      const msg = "Couldn't reach the server. Check your connection and try again.";
+      const msg =
+        error instanceof ApiError
+          ? error.message
+          : "Couldn't reach the server. Check your connection and try again.";
       returnDraftToUser(localConv?.tempConvId);
       tearDownLocalConversation();
       // Toast when the landing screen is gone (navigate-first); inline otherwise.
@@ -8420,14 +8468,8 @@ function NewChatLandingContent({
                 projectId={configProjectId}
                 projectName={selectedProject}
                 config={storedProjectConfig}
-                // Gate editing until the config resolves: the PATCH replaces the
-                // whole blob, so a write before the name→id and config have loaded
-                // would wipe the project's other defaults. A label-only folder
-                // (`configProjectId === null`) has no first-class config to lose.
-                configReady={
-                  !projectListLoading &&
-                  (configProjectId === null || storedProjectConfig !== undefined)
-                }
+                // Wait for the complete config before replacing it with an icon edit.
+                configReady={configProjectId !== null && storedProjectConfig !== undefined}
               />
             ) : (
               <BrandLogo variant="eyes" className="h-14 w-auto shrink-0" />
@@ -8981,7 +9023,7 @@ function NewChatLandingContent({
                         <ComposerPermissionPicker
                           label="Permission mode"
                           value="No host selected"
-                          harness={selectedNativeHarness}
+                          harness={permissionHarness}
                           disabled
                           iconOnly
                           options={directModeOptions}
@@ -8997,7 +9039,7 @@ function NewChatLandingContent({
                         <ComposerPermissionPicker
                           label={visiblePermissionRow.label}
                           value={visiblePermissionRow.value}
-                          harness={smartRoutingHarnessSelected ? null : selectedNativeHarness}
+                          harness={smartRoutingHarnessSelected ? null : permissionHarness}
                           selectedValue={selectedDirectMode}
                           loading={pickerLoading}
                           interactiveWhileLoading={interactiveWhileLoading}

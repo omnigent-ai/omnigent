@@ -1,4 +1,4 @@
-"""Factory's routes: one gate for every route, the opt-in, settings and stage edits."""
+"""Factory routes guard rollout, settings permissions and owner-scoped reader validation."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_CEILING
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -148,12 +149,14 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
 async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     server: Any, db_uri: str
 ) -> None:
-    client, _, app = await server("factory")
+    client, _, _ = await server("factory")
     project = await _project(client, db_uri)
     _share(db_uri, project, LEVEL_MANAGE)
     root = f"/v1/projects/{project}"
     settings = root + "/factory/settings"
     opened = await _view(client, project)
+    assert opened["approval_delegation"]
+    assert opened["approval_label_filters"]
     rules = opened["work_rules"]
     assert not rules["kinds"] and not rules["approvals"]
     rules = opened["software_template"]
@@ -302,14 +305,25 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
 
     # A named Editor signs via the action, never through a Manager label or an agent.
     rules = opened["work_rules"]
+    filters = [{"key": "draft", "exclude": True}]
+    rules["approvals"][0]["when"][0]["labels"] = filters
     rules["approvals"][0]["approvers"] = {"members": [BOB]}
     assert (await save(AS_BOB)).status_code == 403
-    assert not (await _view(client, project))["approval_delegation"]
-    assert (await save()).status_code == 409
-    app.state.factory_approval_writers_ready = lambda: True
-    assert (await _view(client, project))["approval_delegation"]
+    rules["approvals"][0]["when"][0]["labels"] = [{"key": "waiting"}]
+    invalid = await save()
+    assert invalid.status_code == 422, invalid.text
+    rules["approvals"][0]["when"][0]["labels"] = filters
     configured = await save()
     assert configured.status_code == 200, configured.text
+    opened = configured.json()
+    rules = opened["work_rules"]
+    del rules["approvals"][0]["when"][0]["labels"]
+    assert (await save()).status_code == 409
+    rules["approvals"][0]["when"][0]["labels"] = []
+    cleared = await save()
+    assert cleared.status_code == 200, cleared.text
+    opened = cleared.json()
+    assert "labels" not in opened["work_rules"]["approvals"][0]["when"][0]
     state = (await client.get(url, headers=AS_BOB)).json()
     delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
     assert (
@@ -318,10 +332,6 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     recorded = await client.post(url, json=delegated, headers=AS_BOB)
     assert recorded.status_code == 200, recorded.text
     assert recorded.json()["approvals"][0]["approved_by"] == BOB
-    app.state.factory_approval_writers_ready = lambda: False
-    assert (await client.get(url, headers=AS_BOB)).status_code == 409
-    assert (await client.post(url, json=delegated, headers=AS_BOB)).status_code == 409
-    app.state.factory_approval_writers_ready = lambda: True
     assert (await view())["approvals"][0]["recorded"]
 
     # Simulate a pre-delegation writer removing the share without rotating the revision.
@@ -918,6 +928,42 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
 
 
 @pytest.mark.asyncio
+async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
+    server: Any, db_uri: str
+) -> None:
+    """Only newly added projects owned by the caller must have Factory enabled."""
+    client, _, app = await server("factory")
+    project = await _project(client, db_uri)
+    reader = await _project(client, db_uri, opted_in=False)
+    url = f"/v1/projects/{project}/factory/settings"
+    reader_name = (await client.get(f"/v1/projects/{reader}", headers=AS_ALICE)).json()["name"]
+    refused = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "invalid_input"
+    assert refused.json()["error"]["message"] == (
+        f"{reader_name} isn't a Factory project, so it has no Lead to read this board"
+    )
+    settings = app.state.factory.settings
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": True})
+    missing = uuid.uuid4().hex
+    saved = await client.patch(url, json={"board_readers": [reader, missing]}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": False})
+    retained = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert retained.status_code == 200, retained.text
+    assert retained.json()["board_readers"] == [reader]
+    summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+    markers = {item["id"]: item["factory_enabled"] for item in summaries}
+    assert markers[project] is True and markers[reader] is False
+    other = await client.post("/v1/projects", json={"name": "Other reader"}, headers=AS_BOB)
+    assert other.status_code == 200, other.text
+    readers = [reader, other.json()["id"]]
+    accepted = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["board_readers"] == readers
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("level", "status"),
     [(LEVEL_READ, 403), (LEVEL_EDIT, 403), (LEVEL_MANAGE, 200)],
@@ -947,6 +993,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         {"board_readers": [other]},
         {"review_stage": "review"},
         {"home_space_id": "overview_1"},
+        {"home_space_id": None, "expected_home_space_id": "overview_1"},
     ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
@@ -964,7 +1011,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
     limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
     assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
-    for refused_limit in (0, 21):
+    for refused_limit in (0, MAX_CONCURRENT_HELPERS_CEILING + 1):
         out_of_range = await client.patch(
             url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
         )
@@ -979,6 +1026,45 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_id", "expectation", "status", "remaining_id"),
+    [
+        ("overview_1", {"expected_home_space_id": "overview_1"}, 200, None),
+        ("ops_2", {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
+        (None, {"expected_home_space_id": "overview_1"}, 409, None),
+        ("overview_1", {}, 200, None),
+    ],
+)
+async def test_home_space_unlink_compares_the_expected_id(
+    server: Any,
+    db_uri: str,
+    current_id: str | None,
+    expectation: dict[str, str],
+    status: int,
+    remaining_id: str | None,
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/settings"
+    linked = await client.patch(url, json={"home_space_id": current_id}, headers=AS_ALICE)
+    assert linked.status_code == 200, linked.text
+
+    unlinked = await client.patch(
+        url, json={"home_space_id": None, **expectation}, headers=AS_ALICE
+    )
+    assert unlinked.status_code == status, unlinked.text
+    if status == 409:
+        error = unlinked.json()["error"]
+        assert error["code"] == "conflict"
+        assert error["message"] == "The Home space changed."
+        assert error["details"] == {"home_space_id": current_id}
+    else:
+        assert unlinked.json()["home_space_id"] is None
+    settings = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert settings["home_space_id"] == remaining_id
 
 
 @pytest.mark.asyncio

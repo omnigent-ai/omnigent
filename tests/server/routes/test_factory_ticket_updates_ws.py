@@ -119,7 +119,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
-    assert app.state.factory._activity_listeners == []
+    assert app.state.factory._activity_by_project == {}
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -174,6 +174,7 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         info = client.get("/v1/info").json()
         assert info["ticket_activity_push"] is enabled
         assert info["factory_project_updates"] is enabled
+        assert info["factory_project_settings_changes"] is enabled
         with recorded_statements(db_uri) as statements:
             with client.websocket_connect("/v1/sessions/updates", headers=AS_ALICE) as socket:
                 message: dict[str, Any] = {"type": "watch", "session_ids": []}
@@ -628,7 +629,6 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
     # access once per user and reads positions once.
     app, _client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
-    app.state.factory_approval_writers_ready = lambda: True
     app.state.factory.settings.update(
         project,
         actor_user_id=ALICE,

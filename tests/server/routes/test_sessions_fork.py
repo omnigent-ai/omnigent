@@ -4032,3 +4032,48 @@ def test_fork_counts_files_recorded_for_filesystem_delivery(
         assert [f.source_metadata for f in copied if f.filename == "trace.gz"] == [recorded]
     else:
         assert not conv_store.fork_calls
+
+
+@pytest.mark.asyncio
+async def test_continuation_fork_refuses_more_files_than_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A continuation copies a bounded number of files, refusing the rest before any fork exists.
+
+    The item cap alone leaves a session with few items and arbitrarily many files
+    unbounded; an ordinary fork keeps copying every file.
+    """
+    from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+    from omnigent.server.routes.sessions import routes_core
+
+    monkeypatch.setattr(routes_core, "FORK_CONTINUATION_MAX_FILES", 1)
+    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
+    files = {
+        file_id: StoredFile(
+            id=file_id,
+            created_at=1,
+            filename=f"{file_id}.png",
+            bytes=4,
+            content_type="image/png",
+            session_id=source_id,
+        )
+        for file_id in ("aa11bb22cc33dd44ee55ff6677889900", "bb22cc33dd44ee55ff66778899001122")
+    }
+    conv_store = _ConversationStore(conversations={source_id: _make_conversation()})
+    app = _build_app(
+        conv_store, file_store=_FileStore(files=files), artifact_store=_ArtifactStore(blobs={})
+    )
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "terminal_rewind_continuation"}
+    )
+    client = TestClient(app)
+
+    refused = client.post(
+        f"/v1/sessions/{source_id}/fork", json={"continuation": True, "empty": False}
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "too many to copy" in refused.text
+    assert conv_store.fork_calls == []
+    assert client.post(f"/v1/sessions/{source_id}/fork", json={}).status_code == 201

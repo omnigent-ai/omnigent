@@ -160,8 +160,10 @@ _PI = "pi-native"
         (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
         # A reported mode, which editors can write, can only keep the review.
         (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], False),
-        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], False),
+        # Without launch memory, a mode that skips approval is reviewed.
+        # Matching memory exempts it.
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], True),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], True),
         # A reported mode that skips approval counts only from the launch settings.
         (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True),
         # A live mode that keeps approval wins over the launch flags it replaced.

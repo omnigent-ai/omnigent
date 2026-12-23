@@ -42,7 +42,15 @@ import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferenc
 import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { apiRoleId, personName } from "@/projectHome/factoryTicketLabels";
-import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
+import {
+  LEAD_IDENTITY_ID,
+  factoryKeys,
+  type FactorySettings,
+  type IdentityPage,
+  type ProjectIdentity,
+} from "@/lib/factoryApi";
+import { factoryRoleAccessRefused } from "@/lib/factoryRoleAccess";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import {
   useFactorySessionRole,
   useSidebarTeamSessions,
@@ -232,11 +240,11 @@ import {
   useMoveToProject,
   useMoveToNest,
   useSessionSearch,
+  useCreateProject,
   useDeleteProject,
   useRenameProject,
   useProjectConfig,
   useUpdateProjectConfig,
-  PROJECT_LABEL_KEY,
   PINNED_CONVERSATIONS_KEY,
   useTogglePinnedConversation,
   useReorderPinnedConversations,
@@ -248,7 +256,7 @@ import {
 } from "@/hooks/useConversations";
 import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
-import { getProject, projectByIdKey, ProjectMembersNotMovedError } from "@/lib/projectsApi";
+import { getProject, projectByIdKey, projectAfterCreateConflict } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -507,6 +515,7 @@ import {
 import {
   resolvedSharedProjectId,
   sharedProjectLookupOptions,
+  useFactoryFeature,
 } from "@/projectHome/useFactoryProject";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
@@ -586,9 +595,12 @@ const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 const SidebarShowContext = createContext<readonly SidebarShowField[]>([]);
 // The project folder a row is listed in, if any. A row filed there sits under the
 // folder's name; another owner's run placed in the automation folder isn't filed there.
-const EnclosingProjectFolderContext = createContext<{ id: string | null; name: string } | null>(
-  null,
-);
+const EnclosingProjectFolderContext = createContext<{
+  id: string | null;
+  name: string;
+  factory: boolean;
+  rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
+} | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
 // doesn't run `useIsMobileViewport` (a matchMedia-on-every-render store) or
 // `useViewerId` (an identity-resolve effect) per instance.
@@ -2341,7 +2353,7 @@ function ProjectFolder({
   shared,
 }: {
   /** Shared folders use the roster summaries and keep their existing link and menu. */
-  shared?: { ownerId: string | null; header: ReactNode };
+  shared?: { ownerId: string | null; header: (marker: SessionState | null) => ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2356,7 +2368,7 @@ function ProjectFolder({
     last: boolean;
   };
   name: string;
-  /** First-class project id, or null for a label-only folder. */
+  /** Project row id, or null for the automation placeholder. */
   projectId: string | null;
   /**
    * The default automation folder shown for shared runs before the viewer has
@@ -2418,6 +2430,7 @@ function ProjectFolder({
     expanded,
     shared?.ownerId ?? null,
     windowConversations,
+    viewerId,
   );
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
@@ -2448,7 +2461,11 @@ function ProjectFolder({
     }
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
-  const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const ownedRows = useSidebarTeamSessions(
+    shared ? EMPTY_CONVERSATIONS : mergedRows,
+    viewerId,
+    shared ? null : projectId,
+  );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
@@ -2504,7 +2521,7 @@ function ProjectFolder({
   const draftRow = useMemo<Conversation | null>(() => {
     if (!active || archived || selectionMode) return null;
     const now = Math.floor(Date.now() / 1000);
-    const labels: Record<string, string> = projectId === null ? { [PROJECT_LABEL_KEY]: name } : {};
+    const labels: Record<string, string> = {};
     return {
       id: `project-draft:${name}`,
       object: "conversation",
@@ -2610,19 +2627,12 @@ function ProjectFolder({
   const commitInlineRename = async (value: string) => {
     setRenamingInline(false);
     const newName = value.trim();
-    if (newName === "" || newName === name) return;
+    if (newName === "" || newName === name || projectId === null) return;
     setPendingName(newName);
     try {
       await renameProject.mutateAsync({ id: projectId, oldName: name, newName });
       projectRenamed(name, newName);
     } catch (error) {
-      if (error instanceof ProjectMembersNotMovedError) {
-        // The unmoved sessions keep this folder alive under its old name.
-        setPendingName(null);
-        projectRenamed(name, newName);
-        showToast(error.message);
-        return;
-      }
       setPendingName(null);
       // A newer rename of this project, say from its menu, replaced this one while it waited out
       // a 429; that rename owns the outcome.
@@ -2639,7 +2649,47 @@ function ProjectFolder({
   });
   const orderedMenuActions = { ...menuActions, ordering };
 
-  const enclosingFolder = useMemo(() => ({ id: projectId, name }), [projectId, name]);
+  const queryClient = useQueryClient();
+  const factoryAvailable = useFactoryFeature();
+  const serverInfo = useContext(ServerInfoContext);
+  // The folder's existing team hooks subscribe to these caches and access refusals.
+  const roster = projectId
+    ? queryClient.getQueryData<IdentityPage>(factoryKeys.identities(projectId))
+    : undefined;
+  const settings = projectId
+    ? queryClient.getQueryData<FactorySettings>(factoryKeys.settings(projectId))
+    : undefined;
+  const canShowRoles =
+    factoryAvailable &&
+    (!!shared || isFeatureEnabled(serverInfo, "factory")) &&
+    settings?.enabled !== false &&
+    !!projectId &&
+    !factoryRoleAccessRefused(projectId, "settings") &&
+    !factoryRoleAccessRefused(projectId, "identities");
+  const factoryFolder =
+    canShowRoles &&
+    (!!shared ||
+      settings?.enabled === true ||
+      !!roster?.data.length ||
+      mergedRows.some(isFactoryRoleSession));
+  const showHarness = useContext(SidebarShowContext).includes("harness");
+  const enclosingFolder = useMemo(
+    () => ({
+      id: projectId,
+      name,
+      factory: factoryFolder,
+      rolesBySessionId: new Map(
+        canShowRoles
+          ? (roster?.data ?? []).flatMap((role) =>
+              !role.retired && role.active_session_id
+                ? [[role.active_session_id, role] as const]
+                : [],
+            )
+          : [],
+      ),
+    }),
+    [projectId, name, roster, canShowRoles, factoryFolder],
+  );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
   const retrySessions = shared ? sharedRows.refetch : query.refetch;
@@ -2720,7 +2770,7 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            shared?.header ??
+            shared?.header(marker) ??
             (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
@@ -2800,7 +2850,7 @@ function ProjectFolder({
               </span>
             )
           }
-          indentRows
+          indentRows={!factoryFolder || showHarness}
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions
@@ -2861,7 +2911,7 @@ function SharedProjectFolder({
   );
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
-    const projectLink = (
+    const projectLink = (marker: SessionState | null) => (
       <Link
         key={project.id}
         to={projectHomePath(project.name, project.id)}
@@ -2889,20 +2939,26 @@ function SharedProjectFolder({
             {personName(project.owner_id)}
           </span>
         )}
-        {!temporary && (
-          <UsersIcon
-            aria-label="Shared project"
-            className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
-          />
+        {!expanded && marker ? (
+          <span className="ml-auto shrink-0 transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0">
+            <SessionStateBadge state={marker} inSidebar />
+          </span>
+        ) : (
+          !temporary && (
+            <UsersIcon
+              aria-label="Shared project"
+              className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
+            />
+          )
         )}
       </Link>
     );
-    const header = (
+    const header = (marker: SessionState | null) => (
       <div
         key={project.id}
         className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
       >
-        {projectLink}
+        {projectLink(marker)}
         <button
           type="button"
           aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}
@@ -3374,8 +3430,7 @@ function ConversationList({
   );
   const workingIds = useSidebarWorkingIds(allConversations, startingId, statusView);
 
-  // Project folders ({ id, name }) for grouping sessions — first-class id
-  // and/or the legacy omni_project label, unioned server-side.
+  // First-class project folders for grouping sessions.
   const { data: projects = EMPTY_PROJECTS } = useProjects();
   const projectOrder = useProjectOrder();
   const saveOrder = useSaveProjectOrder();
@@ -3573,9 +3628,7 @@ function ConversationList({
       conversations: Conversation[];
     }[] = folders.map((folder) => {
       const { id, name } = folder;
-      // Dual-read membership: a session belongs to this folder if it has
-      // the first-class id OR the legacy omni_project label of this name,
-      // and (filing being owner-only) the viewer owns it.
+      // Folders contain sessions filed by id and owned by the viewer.
       const inProject = folderCandidates.filter(
         (c) =>
           sessionInSidebarFolder(c, { id, name }, viewerId, includeSharedRuns) &&
@@ -3957,9 +4010,7 @@ function ConversationList({
       if (revealedDrafts.current.has(draft.key)) continue;
       const source = allConversations.find((row) => row.id === draft.source.id) ?? draft.source;
       const pinned = isSessionPinned(source, pinnedSet);
-      const projectName =
-        projects.find((project) => project.id !== null && project.id === source.project_id)?.name ??
-        source.labels[PROJECT_LABEL_KEY];
+      const projectName = projects.find((project) => project.id === source.project_id)?.name;
       if (source.project_id && !projectName) continue;
       revealedDrafts.current.add(draft.key);
       setCollapsedFamilies(
@@ -4001,9 +4052,7 @@ function ConversationList({
       setCollapsedFamilies(
         (previous) => new Set([...previous].filter((key) => key !== destination.family!.id)),
       );
-      const project =
-        projects.find((p) => p.id === destination.project_id)?.name ??
-        destination.labels[PROJECT_LABEL_KEY];
+      const project = projects.find((p) => p.id === destination.project_id)?.name;
       if (project) expandProject(project);
     }
     moveToNest.mutate({ id, destination });
@@ -7778,15 +7827,11 @@ function ConversationRowImpl({
       runnerId: conversation.runner_id,
     }) && runnerOnline !== false;
 
-  // The session's current project NAME, or null when unfiled — drives the
-  // kebab submenu label ("Add to project" vs "Move session") and the pinned
-  // flyout. Dual-read: prefer the first-class membership (project_id → name via
-  // the list-level map from context — no per-row query), falling back to the
-  // legacy omni_project label.
+  // Resolve the current project for the row menu and pinned flyout.
   const projectNamesById = useContext(ProjectNamesContext);
   const firstClassProjectName =
     conversation.project_id != null ? projectNamesById.get(conversation.project_id) : undefined;
-  const currentProject = firstClassProjectName ?? conversation.labels?.[PROJECT_LABEL_KEY] ?? null;
+  const currentProject = firstClassProjectName ?? null;
   // Pinned sessions are lifted OUT of their project folder into the flat
   // "Pinned" section, so the row no longer shows which project it belongs to.
   // For those rows only, surface the project in a hover flyout. Non-pinned
@@ -7794,8 +7839,7 @@ function ConversationRowImpl({
   // Mobile has no hover flyout; the native `title` is used instead.
   const projectFlyoutName = !isMobile && isPinned ? currentProject : null;
   const hoverOpenDelay = projectFlyoutName ? 150 : 1000;
-  // First-class projects can carry a chosen emoji; label-only projects have
-  // none, so the flyout falls back to the folder glyph for those.
+  // Projects without a chosen icon use the folder glyph.
   const projectIconsById = useContext(ProjectIconsContext);
   const projectFlyoutIcon =
     conversation.project_id != null
@@ -7891,8 +7935,9 @@ function ConversationRowImpl({
   const trailingLayout =
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
-  const factoryRole = useFactorySessionRole({
+  const resolvedFactoryRole = useFactorySessionRole({
     sidebar: true,
+    cacheOnly: isFactorySessionSummary(conversation),
     sessionId: conversation.id,
     projectId: !isOwner || isFeatureEnabled(serverInfo, "factory") ? conversation.project_id : null,
     labels: conversation.labels,
@@ -7900,6 +7945,15 @@ function ConversationRowImpl({
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
   const enclosingFolder = useContext(EnclosingProjectFolderContext);
+  const factoryRole =
+    resolvedFactoryRole ??
+    (conversation.project_id === enclosingFolder?.id
+      ? enclosingFolder?.rolesBySessionId.get(conversation.id)
+      : null);
+  const showRowIcon = showHarness || !!factoryRole;
+  const iconInGutter =
+    !!factoryRole && enclosingFolder !== null && !enclosingFolder.factory && !showHarness;
+  const iconInFlow = showRowIcon && !iconInGutter;
   const inOwnProjectFolder =
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);
   const metaProject =
@@ -8142,6 +8196,22 @@ function ConversationRowImpl({
     rowHref = `/?project=${encodeURIComponent(conversation.project_draft_name)}`;
   }
 
+  const rowIcon = (
+    <span
+      className={cn(
+        "flex size-4 shrink-0 items-center justify-center",
+        iconInGutter && "absolute top-0.5",
+        iconInGutter && (selectionMode ? "-left-12" : "-left-6"),
+      )}
+    >
+      {factoryRole ? (
+        <FactoryAvatar name={factoryRole.name} colorKey={factoryRole.id} className="size-4" />
+      ) : (
+        <SessionHarnessIcon conversation={conversation} testId="session-row-harness" withFallback />
+      )}
+    </span>
+  );
+
   // The clickable row surface. Extracted so it can be rendered bare (selection
   // mode) or wrapped in the right-click ContextMenuTrigger below.
   const rowLink = (
@@ -8187,7 +8257,7 @@ function ConversationRowImpl({
           "relative flex text-left text-foreground transition-colors",
           // With the harness icon the row takes a project row's shape: a leading
           // icon centered against the title and meta column.
-          showHarness || factoryRole ? "items-center" : "flex-col justify-center",
+          iconInFlow ? "items-center" : "flex-col justify-center",
           SIDEBAR_HOVER_HIGHLIGHT,
           // Full width (not 100%+1rem) so the highlight stays inset from the
           // right edge, aligning with the project/folder rows above.
@@ -8285,23 +8355,14 @@ function ConversationRowImpl({
         }}
         title={isMobile ? (conversation.title ?? conversation.id) : undefined}
       >
-        {showHarness || factoryRole ? (
+        {iconInGutter ? (
+          <div className="relative flex w-full min-w-0">
+            {rowIcon}
+            <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">{rowText}</div>
+          </div>
+        ) : showRowIcon ? (
           <>
-            <span className="flex size-4 shrink-0 items-center justify-center">
-              {factoryRole ? (
-                <FactoryAvatar
-                  name={factoryRole.name}
-                  colorKey={factoryRole.id}
-                  className="size-4"
-                />
-              ) : (
-                <SessionHarnessIcon
-                  conversation={conversation}
-                  testId="session-row-harness"
-                  withFallback
-                />
-              )}
-            </span>
+            {rowIcon}
             <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">{rowText}</div>
           </>
         ) : (
@@ -9264,13 +9325,8 @@ export function useProjectFolderMenu(
   const { data: iconConfig, isError: iconConfigError } = useProjectConfig(
     menuOpen || renameOpen ? projectId : null,
   );
-  // The config PATCH replaces the whole blob, so an ICON save must merge onto a
-  // fully-loaded config or it silently wipes the other defaults. "Ready" means
-  // the config actually resolved (`!== undefined` — `isLoading` alone is false
-  // on a query *error* too, leaving no data to merge onto) — except a
-  // label-only folder (`projectId === null`), whose base is legitimately `{}`.
-  // This gates only the icon path; renaming the name never needs the config.
-  const configReady = projectId === null || iconConfig !== undefined;
+  // Merge icon changes only after the full config has loaded.
+  const configReady = iconConfig !== undefined;
   const savedIcon = iconConfig !== undefined ? iconConfig?.icon : icon;
   // What the modal's tile shows: the staged pick when touched, else the saved
   // icon. `null` (staged removal) renders as the empty folder.
@@ -9287,7 +9343,7 @@ export function useProjectFolderMenu(
       // Like the icon, the mute merges onto the whole config the PATCH replaces.
       disabled: !configReady,
       toggle: () => {
-        if (!configReady) return;
+        if (!configReady || projectId === null) return;
         const config = { ...(iconConfig ?? {}) };
         if (projectMuted) delete config.muted;
         else config.muted = true;
@@ -9425,13 +9481,9 @@ export function useProjectFolderMenu(
               const iconChanged = pendingIcon !== undefined && pendingIcon !== (savedIcon ?? null);
               // Only the icon write needs a loaded config to merge onto; a
               // name-only rename must proceed even if the config fetch failed.
-              if (iconChanged && !configReady) return;
+              if (projectId === null || (iconChanged && !configReady)) return;
               try {
-                // Name first: it promotes a label-only folder (creating the
-                // first-class row) and reconciles members. Capture the resolved
-                // id so the icon write below targets that row — passing the
-                // stale render-time `null` would make the config write try to
-                // create the project a second time and 409 on the duplicate.
+                // Rename before saving the staged icon.
                 let targetId = projectId;
                 if (nameChanged) {
                   targetId = await renameProject.mutateAsync({
@@ -9451,13 +9503,8 @@ export function useProjectFolderMenu(
                     config: next,
                   });
                 }
-              } catch (error) {
-                // Errors surface via the mutation state below. A rename that
-                // lands before a failed icon write or member move is already
-                // persisted; only the rest needs retrying.
-                if (error instanceof ProjectMembersNotMovedError) {
-                  onRenamed?.(projectName, newName);
-                }
+              } catch {
+                // Mutation errors stay visible in the dialog for retry.
                 return;
               }
               setRenameOpen(false);
@@ -9580,7 +9627,7 @@ export function useProjectFolderMenu(
       </Dialog>
       {/* Mount the settings dialog only while open — like the row share modal,
           it runs a full hook tree even when closed. */}
-      {settingsOpen && (
+      {settingsOpen && projectId !== null && (
         <ProjectSettingsDialog
           open={settingsOpen}
           onOpenChange={(o) => {
@@ -9628,6 +9675,7 @@ export function useProjectFolderMenu(
               variant="destructive"
               loading={deleteProject.isPending}
               onClick={() => {
+                if (projectId === null) return;
                 setDeleteTicketsRemaining(null);
                 deleteProject.mutate(
                   {
@@ -9817,6 +9865,8 @@ function ProjectPickerMenu({
   onSelect: (project: string) => void;
 }) {
   const { data: projects = [] } = useProjects();
+  const createProject = useCreateProject({ retryRateLimited: false });
+  const createQueryClient = useQueryClient();
   const [search, setSearch] = useState("");
 
   const trimmed = search.trim();
@@ -9864,7 +9914,26 @@ function ProjectPickerMenu({
       </div>
       {canCreate && (
         <div className="border-t pt-1">
-          <C.Item className="px-2 py-1" onSelect={() => onSelect(trimmed)}>
+          <C.Item
+            className="px-2 py-1"
+            disabled={createProject.isPending}
+            onSelect={async () => {
+              try {
+                const project = await createProject
+                  .mutateAsync({ name: trimmed })
+                  .catch(async (error: unknown) => {
+                    const recovered = await projectAfterCreateConflict(trimmed, error);
+                    void createQueryClient.invalidateQueries({ queryKey: ["projects"] });
+                    return recovered;
+                  });
+                onSelect(project.name);
+              } catch (error) {
+                showToast(
+                  `Couldn't create the project: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }}
+          >
             <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
             Create{" "}
             <span className="truncate rounded bg-muted px-1 py-0.5 font-mono text-[0.95em]">
