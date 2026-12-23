@@ -71,8 +71,6 @@ export interface WorkspaceSidebarTabActionsOptions {
   closeRefusalFor?: (tabId: TabId) => string | undefined;
   /** Whether this user may close `tab` at all, such as a shell without edit access. */
   canClose?: (tab: WorkspaceTab) => boolean;
-  /** Whether a tab may be selected by the strip shortcut. */
-  canSelect?: (tabId: TabId) => boolean;
   /** Called after a closed tab comes back. */
   onReopen?: (tabId: TabId) => void;
   /** How closing `tab` treats its resource, such as a shell ending first. */
@@ -146,7 +144,6 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     selectedLabel,
     closeRefusalFor,
     canClose = () => true,
-    canSelect = () => true,
     onReopen,
     closeStepsFor,
     releaseFor,
@@ -377,9 +374,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     entryIds,
     selectedId: selectedEntryId,
     onSelect: (tabId) => {
-      if (!canSelect(tabId)) return;
-      store.select(tabId);
-      onReveal?.();
+      if (store.select(tabId)) onReveal?.();
     },
     enabled: scopeId !== null,
   });

@@ -2018,6 +2018,106 @@ describe("the Pull Requests app on the session's only pull request", () => {
   );
 });
 
+describe("held selections", () => {
+  it("refuses every Chrome selection before changing history or consuming Reopen", async () => {
+    const first: WorkspaceTab = {
+      id: "C1",
+      place: { kind: "chrome", tab: "one" },
+      binding: { kind: "chrome", tab: "one" },
+      openedBy: "user",
+    };
+    const second: WorkspaceTab = {
+      id: "C2",
+      place: { kind: "chrome", tab: "two" },
+      binding: { kind: "chrome", tab: "two" },
+      openedBy: "user",
+    };
+    const closed: WorkspaceTab = {
+      id: "C3",
+      place: { kind: "chrome", tab: "three" },
+      binding: { kind: "chrome", tab: "three" },
+      openedBy: "user",
+    };
+    const page: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+    const initialState = initial([first, second, page], first.id);
+    initialState.timeline = [
+      { tabId: second.id, place: second.place },
+      { tabId: first.id, place: first.place },
+      { tabId: second.id, place: second.place },
+    ];
+    initialState.cursor = 1;
+    initialState.closed = [{ tab: closed, index: 2 }];
+    const { store } = makeStore({ initial: initialState });
+    const release = store.holdSelection(
+      ({ tabId, place }) => place.kind === "chrome" && tabId !== store.selectedTabId(),
+    );
+    const before = store.serialize();
+    expect(store.select(second.id)).toBe(false);
+    expect(store.selectAmong(second.id, [first.id, second.id])).toBe(false);
+    expect((await store.go("back")).ok).toBe(false);
+    expect((await store.go("forward")).ok).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.openRecent(page.id, "chrome:three").ok).toBe(false);
+    expect((await store.open({ place: second.place }, { opener: "user" })).ok).toBe(false);
+    expect(
+      (await store.open({ place: { kind: "chrome" } }, { opener: "user", disposition: "new" })).ok,
+    ).toBe(false);
+    expect((await store.closeOthers(second.id, () => undefined)).ok).toBe(false);
+    const releaseNavigation = store.holdSelection(
+      ({ tabId, place }) =>
+        tabId === first.id && place.kind === "chrome" && place.url === "https://example.com/held",
+    );
+    expect(
+      (
+        await store.navigate(first.id, {
+          kind: "chrome",
+          tab: "one",
+          url: "https://example.com/held",
+        })
+      ).ok,
+    ).toBe(false);
+    releaseNavigation();
+    expect(store.serialize()).toEqual(before);
+    expect(store.snapshot().canReopen).toBe(true);
+    release();
+    expect(store.reopenClosed()).not.toBeNull();
+  });
+
+  it("rechecks a selection hold after an unsaved-edits question", async () => {
+    const first: WorkspaceTab = {
+      id: "C1",
+      place: { kind: "chrome", tab: "one" },
+      binding: { kind: "chrome", tab: "one" },
+      openedBy: "user",
+    };
+    const second: WorkspaceTab = {
+      id: "C2",
+      place: { kind: "chrome", tab: "two", url: "https://example.com/old" },
+      binding: { kind: "chrome", tab: "two" },
+      openedBy: "user",
+    };
+    const answer = deferred<"leave" | "cancel">();
+    const { store, dirty } = makeStore({
+      initial: initial([first, second], first.id),
+      requestLeave: () => answer.promise,
+    });
+    dirty.add(second.id);
+    let held = false;
+    store.holdSelection(
+      ({ tabId, place }) => held && place.kind === "chrome" && tabId !== store.selectedTabId(),
+    );
+    const opening = store.open(
+      { place: { kind: "chrome", tab: "two", url: "https://example.com/new" }, tab: second.id },
+      { opener: "user" },
+    );
+    held = true;
+    answer.resolve("leave");
+    expect((await opening).ok).toBe(false);
+    expect(store.selectedTabId()).toBe(first.id);
+    expect(store.findTab(second.id)?.place).toEqual(second.place);
+  });
+});
+
 describe("Chrome tab reconciliation", () => {
   it("waits for a host list, binds pending tabs, adds host tabs and forgets vanished ones", async () => {
     const pending: WorkspaceTab = {
@@ -2054,21 +2154,48 @@ describe("Chrome tab reconciliation", () => {
     });
     expect(store.snapshot().canReopen).toBe(false);
     expectInvariant(store);
+    store.reconcileChromeTabs([]);
+    expect(store.findTab(added!.id)).toBeUndefined();
+    expect(store.snapshot().canReopen).toBe(false);
+
+    const existing: WorkspaceTab[] = Array.from({ length: MAX_WORKSPACE_TABS }, (_, index) => ({
+      id: `file-${index}`,
+      place: { kind: "files", path: `file-${index}.txt` },
+      openedBy: "restore",
+    }));
+    const capped = makeStore({ initial: initial(existing, existing[0].id) }).store;
+    const hosts = Array.from({ length: MAX_WORKSPACE_TABS + 1 }, (_, index) => ({
+      id: `host-${index}`,
+      url: `https://example.com/${index}`,
+    }));
+    capped.reconcileChromeTabs(hosts);
+    expect(capped.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(
+      capped.tabs().filter((tab) => "place" in tab && tab.place.kind === "chrome"),
+    ).toHaveLength(0);
+    expect((await capped.close(existing[1].id)).ok).toBe(true);
+    capped.reconcileChromeTabs(hosts);
+    expect(capped.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(
+      capped.tabs().filter((tab) => "place" in tab && tab.place.kind === "chrome"),
+    ).toHaveLength(1);
+    expect((await capped.close(existing[2].id)).ok).toBe(true);
+    capped.reconcileChromeTabs(hosts);
+    expect(
+      capped.tabs().filter((tab) => "place" in tab && tab.place.kind === "chrome"),
+    ).toHaveLength(2);
   });
 
-  it("does not bind a pending request to an unrelated host tab", () => {
+  it("does not bind a reopened page to an unrelated host tab", () => {
     const pending: WorkspaceTab = {
       id: "C",
-      place: { kind: "chrome" },
+      place: { kind: "chrome", url: "https://wanted.example/" },
       binding: { kind: "chrome" },
       openedBy: "user",
     };
     const { store } = makeStore({ initial: initial([files, pending], "C") });
-    store.reconcileChromeTabs(
-      [{ id: "agent-tab", url: "https://agent.example/" }],
-      [{ tabId: "C" }],
-    );
-    expect(store.findTab("C")?.place).toEqual({ kind: "chrome" });
+    store.reconcileChromeTabs([{ id: "agent-tab", url: "https://agent.example/" }]);
+    expect(store.findTab("C")?.place).toEqual({ kind: "chrome", url: "https://wanted.example/" });
     expect(store.tabs()).toHaveLength(3);
     store.reconcileChromeTabs(
       [

@@ -31,6 +31,11 @@ it("subscribes to drawing only while the Chrome feature is enabled", () => {
   expect(result.current).toBe(true);
   rerender({ session: null });
   expect(result.current).toBe(false);
+  subscribe.mockClear();
+  act(() => openTool(chromeBrowserDesignTabId(""), "draw"));
+  rerender({ session: "" });
+  expect(result.current).toBe(false);
+  expect(subscribe).not.toHaveBeenCalled();
 });
 
 const POINT = { x: 1, y: 2, button: "left", buttons: 1, modifiers: 0 } as const;

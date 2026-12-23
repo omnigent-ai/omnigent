@@ -115,6 +115,16 @@ describe("planOpen", () => {
         ok: false,
         reason: "Web pages open in a browser tab.",
       });
+      const chrome: PlanTab = {
+        id: "chrome",
+        place: { kind: "chrome", tab: "host" },
+        binding: { kind: "chrome", tab: "host" },
+        dirty: false,
+      };
+      expect(plan(state([chrome], "chrome"), { kind: "files" }, user, { tab: "chrome" })).toEqual({
+        ok: false,
+        reason: "That tab shows a web page.",
+      });
     });
 
     it("navigates a named tab, selecting it for the user", () => {

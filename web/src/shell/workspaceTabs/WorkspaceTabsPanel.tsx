@@ -65,6 +65,7 @@ import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
 import { showToast } from "@/components/ui/toast";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
 import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import { isChromeBrowserDrawing } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
 import { effectiveDefaultBrowser } from "@/lib/chromeBrowserLinks";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
@@ -762,17 +763,20 @@ function WorkspaceTabsPanelImpl({
   const filePaths = knownTabs.flatMap((tab) =>
     tab.place.kind === "files" && tab.place.path !== undefined ? [tab.place.path] : [],
   );
+  const pageOf = (tab: WorkspaceTab) => {
+    if (tab.binding?.kind === "browser-view") return browserPages.pageFor(tab.binding.viewKey);
+    if (!chromeAllowed || tab.place.kind !== "chrome") return undefined;
+    const { tab: hostId, url } = tab.place;
+    return (
+      chromeTabs.chrome.tabs?.find((candidate) => candidate.id === hostId) ?? {
+        url,
+        title: undefined,
+      }
+    );
+  };
   const titleOf = (tab: WorkspaceTab): TabTitle => {
     const { place, binding } = tab;
-    const page =
-      binding?.kind === "browser-view"
-        ? browserPages.pageFor(binding.viewKey)
-        : chromeAllowed && place.kind === "chrome"
-          ? (chromeTabs.chrome.tabs?.find((candidate) => candidate.id === place.tab) ?? {
-              url: place.url,
-              title: undefined,
-            })
-          : undefined;
+    const page = pageOf(tab);
     const title = placeTitle(place, {
       otherFilePaths: filePaths.filter((path) => !(place.kind === "files" && place.path === path)),
       terminal: place.kind === "terminal" ? { label: terminalLabel(place.key) } : undefined,
@@ -877,7 +881,8 @@ function WorkspaceTabsPanelImpl({
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
   const commandsActive = !pending && keyboardTarget;
   const addDefaultBrowser = () => {
-    if (chromeAllowed && effectiveDefaultBrowser() === "chrome") chromeTabs.open();
+    if (chromeAllowed && (!showBrowserTab || effectiveDefaultBrowser() === "chrome"))
+      chromeTabs.open();
     else if (showBrowserTab) addBrowser();
   };
   useNewBrowserHotkey(addDefaultBrowser, (showBrowserTab || chromeAllowed) && commandsActive);
@@ -1104,10 +1109,6 @@ function WorkspaceTabsPanelImpl({
   );
   // The Workspace settings' pinned pages and first page, as far as this session can show them.
   const tabSettings = useWorkspaceTabSettings();
-  const canSelectTab = (tabId: TabId) => {
-    const tab = store.findTab(tabId);
-    return !(chromeTabs.drawing && tab?.place.kind === "chrome" && tabId !== selectedTabId);
-  };
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1125,9 +1126,8 @@ function WorkspaceTabsPanelImpl({
     closeRefusalFor: (tabId) => closeRefusalFor(tabs.find((tab) => tab.id === tabId)),
     canClose: (tab) =>
       (tab.binding?.kind !== "terminal" || canCloseShells) &&
-      !(tab.place.kind === "chrome" && chromeTabs.drawing),
+      !(tab.place.kind === "chrome" && isChromeBrowserDrawing(conversationId)),
     onReopen: chromeTabs.reopen,
-    canSelect: canSelectTab,
     closeStepsFor,
     releaseFor,
     // A split closes as one, asking once for its shells.
@@ -1320,9 +1320,7 @@ function WorkspaceTabsPanelImpl({
         shellLauncher.launch(command.shell, { remember: !command.isDefault });
         return;
       case "show":
-        if (!canSelectTab(command.panelKey)) return;
-        store.select(command.panelKey);
-        onReveal?.();
+        if (store.select(command.panelKey)) onReveal?.();
         return;
       case "close":
         closeTab(command.panelKey);
@@ -1359,10 +1357,11 @@ function WorkspaceTabsPanelImpl({
   const dirtyTabIds = session.dirtyTabIds();
   const mountedTabs = knownTabs.filter(
     (tab) =>
-      tab.id === selectedTabId ||
-      visitedPages.has(tab.id) ||
-      dirtyTabIds.has(tab.id) ||
-      appPaneHosts.has(tab.id),
+      tab.place.kind !== "chrome" &&
+      (tab.id === selectedTabId ||
+        visitedPages.has(tab.id) ||
+        dirtyTabIds.has(tab.id) ||
+        appPaneHosts.has(tab.id)),
   );
   // The sidebar's own place for tab content; a tab shown as a pane moves to its pane's host.
   const [railSlot, setRailSlot] = useState<HTMLElement | null>(null);
@@ -1700,32 +1699,8 @@ function WorkspaceTabsPanelImpl({
           />
         );
       }
-      case "chrome": {
-        if (tab.id !== selectedTabId) return null;
-        if (!chromeAllowed) {
-          return chromeWaiting ? (
-            <Spinner />
-          ) : (
-            <Unavailable text="Chrome browser is unavailable." />
-          );
-        }
-        return (
-          <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
-            <ChromeBrowserPane
-              conversationId={conversationId}
-              readOnly={!isOwnerLevel(permissionLevel)}
-              active={active && tab.id === selectedTabId}
-              className="min-h-0 flex-1"
-              pickedTabId={chromeTabs.chrome.pickedTabId}
-              onTabsChange={chromeTabs.onTabsChange}
-              onNewTabsDropped={chromeTabs.chrome.dropOpening}
-              onNewTabSent={chromeTabs.chrome.markNewTabSent}
-              focusAddress={chromeTabs.focusAddress}
-              onFocused={chromeTabs.clearFocus}
-            />
-          </RenderErrorBoundary>
-        );
-      }
+      case "chrome":
+        return null;
       case "web": {
         if (!showBrowserTab || tab.binding?.kind !== "browser-view") {
           return <Unavailable text="Web pages open in the desktop app." />;
@@ -1876,7 +1851,7 @@ function WorkspaceTabsPanelImpl({
               : {
                   value: stripValue,
                   onValueChange: (tabId) => {
-                    if (canSelectTab(tabId)) store.select(tabId);
+                    store.select(tabId);
                   },
                   componentId: "chat.right_rail.workspace_tabs",
                   scope: conversationId,
@@ -2081,6 +2056,33 @@ function WorkspaceTabsPanelImpl({
                   </MovableTabPanel>
                 );
               })}
+              {selectedTab?.place.kind === "chrome" && (
+                <WorkspaceSidebarTabPanel tabId={selectedTab.id} selected>
+                  {!chromeAllowed ? (
+                    chromeWaiting ? (
+                      <Spinner />
+                    ) : (
+                      <Unavailable text="Chrome browser is unavailable." />
+                    )
+                  ) : (
+                    <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
+                      <ChromeBrowserPane
+                        key={conversationId}
+                        conversationId={conversationId}
+                        readOnly={!isOwnerLevel(permissionLevel)}
+                        active={open && !inert}
+                        className="min-h-0 flex-1"
+                        pickedTabId={chromeTabs.chrome.pickedTabId}
+                        onTabsChange={chromeTabs.onTabsChange}
+                        onNewTabsDropped={chromeTabs.chrome.dropOpening}
+                        onNewTabSent={chromeTabs.chrome.markNewTabSent}
+                        focusAddress={chromeTabs.focusAddress}
+                        onFocused={chromeTabs.clearFocus}
+                      />
+                    </RenderErrorBoundary>
+                  )}
+                </WorkspaceSidebarTabPanel>
+              )}
               {shownShellKeys.length > 0 && (
                 <div
                   data-workspace-terminal-host=""

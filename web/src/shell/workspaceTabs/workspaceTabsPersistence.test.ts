@@ -59,25 +59,6 @@ afterEach(() => {
 });
 
 describe("workspace tab storage", () => {
-  it("restores Chrome host bindings and safe page addresses", () => {
-    const place = { kind: "chrome" as const, tab: "host-1", url: "https://example.com/page" };
-    const tab = {
-      id: "chrome",
-      place,
-      binding: { kind: "chrome" as const, tab: "host-1" },
-      openedBy: "user" as const,
-    };
-    const saved = {
-      tabs: [tab],
-      selectedTabId: tab.id,
-      timeline: [{ tabId: tab.id, place }],
-      cursor: 0,
-      closed: [],
-    };
-    expect(saveWorkspaceTabsSession("chrome-session", saved)).toBe("saved");
-    expect(readWorkspaceTabsSession("chrome-session")).toEqual({ status: "saved", state: saved });
-  });
-
   it("saves Chrome tabs without credential-bearing addresses, including history and closed tabs", () => {
     const place = {
       kind: "chrome" as const,
@@ -88,6 +69,7 @@ describe("workspace tab storage", () => {
       id: "chrome",
       place,
       binding: { kind: "chrome" as const, tab: "host-1" },
+      attention: { place },
       openedBy: "user" as const,
     };
     const saved = {
@@ -102,16 +84,35 @@ describe("workspace tab storage", () => {
     expect(readWorkspaceTabsSession("chrome-session")).toMatchObject({
       status: "saved",
       state: {
-        tabs: [{ place: { kind: "chrome", tab: "host-1" } }],
+        tabs: [
+          {
+            place: { kind: "chrome", tab: "host-1" },
+            attention: { place: { kind: "chrome", tab: "host-1" } },
+          },
+        ],
         timeline: [{ place: { kind: "chrome", tab: "host-1" } }],
-        closed: [{ tab: { place: { kind: "chrome", tab: "host-1" } } }],
+        closed: [
+          {
+            tab: {
+              place: { kind: "chrome", tab: "host-1" },
+              attention: { place: { kind: "chrome", tab: "host-1" } },
+            },
+          },
+        ],
       },
     });
   });
 
   it("restores what it saved", () => {
-    expect(saveWorkspaceTabsSession("s1", state)).toBe("saved");
-    expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state });
+    const chrome: WorkspaceTabsSessionState["tabs"][number] = {
+      id: "chrome",
+      place: { kind: "chrome", tab: "host-1", url: "https://example.com/page" },
+      binding: { kind: "chrome", tab: "host-1" },
+      openedBy: "user",
+    };
+    const saved = { ...state, tabs: [...state.tabs, chrome] };
+    expect(saveWorkspaceTabsSession("s1", saved)).toBe("saved");
+    expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state: saved });
     expect(readWorkspaceTabsSession("s2")).toEqual({ status: "missing" });
   });
 

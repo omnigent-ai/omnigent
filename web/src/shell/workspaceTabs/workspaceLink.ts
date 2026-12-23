@@ -248,7 +248,7 @@ function parsePlace(kind: string, id: string | undefined, params: Params): Works
       return id === undefined || id === "" ? { kind } : { kind, id };
     case "chrome": {
       const url = params.get("url");
-      return { kind, ...(id ? { tab: id } : {}), ...(url ? { url } : {}) };
+      return { kind, ...(id ? { tab: id } : {}), ...(url ? { url: parseWebUrl(url) } : {}) };
     }
     case "search": {
       noId(kind, id);

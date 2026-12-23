@@ -102,12 +102,6 @@ const shellList = () => screen.queryByRole("combobox", { name: "Choose a shell" 
 afterEach(cleanup);
 
 describe("NewTabPage", () => {
-  it("opens Chrome from its app row when offered", async () => {
-    const { onRunCommand } = renderPage({ facts: { ...baseFacts, chromeBrowser: true } });
-    await userEvent.click(screen.getByRole("option", { name: /^Chrome browser/ }));
-    expect(onRunCommand).toHaveBeenCalledWith(expect.objectContaining({ kind: "chrome-browser" }));
-  });
-
   it("focuses the filter and starts the default shell on Enter", async () => {
     const { onRunCommand } = renderPage();
     expect(appList()).toHaveFocus();

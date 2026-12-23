@@ -30,8 +30,10 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 
 ## How to get to it (user POV)
 
-- Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
-- Session grid: a grid cell's workspace has the same **+** > **Chrome browser** entry.
+- Classic workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
+- Tabbed workspace (`workspace_sidebar_v2`): **+** opens a New tab page with **Chrome browser**; ⌘K offers **Open a new Chrome browser tab**. Each host Chrome tab has its own workspace tab.
+- Browser shortcut / desktop **New Browser Tab** opens Chrome when it is the default or the embedded browser is unavailable. Chrome-default links and an agent's Chrome reveal also open the tabbed workspace's Chrome browser.
+- Session grid: a grid cell's workspace offers the same Chrome entry for its sidebar design.
 - Add sign-ins: the tab's toolbar **⋯** > **Add sign-ins…** > **Sign in in a Chrome window** > **Open sign-in window**, for the owner of a host that can open the window. The tab then shows the setting-up card with the close-the-window steps; a window closed without an account shows the reason with **Try again** at the same start page.
 - Import: **Import** in the tab's toolbar, on a host that can copy sign-ins from the user's Chrome, opens **Add sign-ins** on **Import from Chrome** with **All sites** chosen.
 - Sign in: on an Okta page that refuses this Chrome profile, or wants Okta Verify on another machine, the tab's card offers **Sign in**, which opens the sign-in window.
@@ -70,7 +72,7 @@ Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a h
 
 - The picture is a canvas, so page text is not in the DOM; assert on what the runner received or on the page itself, not on the pane's text.
 - The desktop app's Browser tab is a different surface. The agent's `browser_*` tools drive this Chrome only when the host owns it; with a Chrome the operator brings, they still drive the desktop app's Browser tab.
-- Only the classic workspace rail has the entry; the tabbed workspace sidebar (`workspace_sidebar_v2`) does not yet.
+- In the tabbed workspace, Chrome tabs stay in the sidebar rather than moving to split panes.
 - A Chrome on the host's own display is driven by the pane and by anyone at that machine at once.
 - The Mac's Chrome is never reached over the server: a pane only shows it in the desktop app on the Mac it runs on. Another device gets the card, never frames.
 - The Mac's Chrome grants Chrome's `loopback-network` permission browser-wide, so the user's own pages in it may reach the Mac's loopback too, not only the agent's.

@@ -219,6 +219,14 @@ function withoutUnseen(tab: WorkspaceTab): WorkspaceTab {
   return rest;
 }
 
+/** A tab selection, including a new tab that has no ID yet. */
+export interface WorkspaceSelectionTarget {
+  tabId: TabId | null;
+  place: WorkspacePlace;
+}
+
+export const HELD_SELECTION_REASON = "That tab can't be selected right now.";
+
 export type WorkspaceTabsStore = ReturnType<typeof createWorkspaceTabsStore>;
 
 /** A tab's landing on a visit; its view marks it `settled` once it showed what the visit asks. */
@@ -285,6 +293,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   // Tabs hosts show elsewhere, such as panes beside the chat, one check per host: the sidebar's
   // own placeholder rules count only the others.
   const shownElsewhere = new Set<(tabId: TabId) => boolean>();
+  const selectionHolds = new Set<(target: WorkspaceSelectionTarget) => boolean>();
+  const selectionHeld = (tabId: TabId | null, place: WorkspacePlace) => {
+    for (const hold of selectionHolds) if (hold({ tabId, place })) return true;
+    return false;
+  };
+  const heldSelection = { ok: false, reason: HELD_SELECTION_REASON } as const;
   const isShownElsewhere = (tabId: TabId) => [...shownElsewhere].some((shown) => shown(tabId));
   const sidebarTabs = () => tabs.filter((tab) => !isShownElsewhere(tab.id));
   // Inside a transaction, commits wait for its end, so a step and its landing publish once.
@@ -569,7 +583,15 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (!planned.ok) return planned;
     const { plan } = planned;
     if (plan.action === "other-session") return { ok: false, otherSession: plan };
+    const target =
+      plan.action === "navigate" && plan.select
+        ? { tabId: plan.tabId, place: plan.place }
+        : plan.action === "create" && plan.select
+          ? { tabId: null, place: plan.place }
+          : null;
+    if (target && selectionHeld(target.tabId, target.place)) return heldSelection;
     const run = () => {
+      if (target && selectionHeld(target.tabId, target.place)) return heldSelection;
       const result = transact(() => {
         const applied = applyPlan(plan, openOptions.opener, { draftKey });
         commit();
@@ -591,6 +613,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       (tab) => tab.binding?.kind === "browser-view" && tab.binding.viewKey === viewKey,
     );
     if (existing) {
+      if (openOptions.select && selectionHeld(existing.id, existing.place)) return null;
       if (openOptions.select && existing.id !== selectedTabId) {
         markSelected(existing.id);
         replaceTab(withoutUnseen(existing));
@@ -600,6 +623,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       return existing.id;
     }
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
+    if (openOptions.select && selectionHeld(null, { kind: "web" })) return null;
     const tab: WorkspaceTab = {
       id: newTabId(),
       place: { kind: "web" },
@@ -632,12 +656,14 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const tab = findTab(tabId);
     if (!tab) return { ok: false, reason: MISSING_TAB_REASON };
     if (!canShow(planTab(tab), place)) return { ok: false, reason: refusalForTab(tab) };
+    if (tabId === selectedTabId && selectionHeld(tabId, place)) return heldSelection;
     if (samePlace(tab.place, place)) return { ok: true };
     const guard = isPositionOnlyMove(tab.place, place) ? [] : [tabId];
     return guardThen(guard, "navigate", () =>
       transact(() => {
         const current = findTab(tabId);
         if (!current) return { ok: false as const, stale: true as const };
+        if (tabId === selectedTabId && selectionHeld(tabId, place)) return heldSelection;
         replaceTab(withPlace(current, place));
         land(tabId);
         if (current.id === selectedTabId) {
@@ -675,10 +701,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (!target) return { ok: false, reason: "There's nowhere to go." };
     const tab = findTab(target.tabId);
     if (!tab) return { ok: false, reason: MISSING_TAB_REASON };
+    if (selectionHeld(tab.id, target.place)) return heldSelection;
     const browser = tab.binding?.kind === "browser-view";
     const moves = !browser && !samePlace(tab.place, target.place);
     return guardThen(moves ? [tab.id] : [], "navigate", () =>
       transact(() => {
+        if (selectionHeld(tab.id, target.place)) return heldSelection;
         const landed =
           direction === "back" ? history.back(stepOptions) : history.forward(stepOptions);
         const current = landed ? findTab(landed.tabId) : undefined;
@@ -697,8 +725,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function select(tabId: TabId): boolean {
     if (tabId === selectedTabId) return true;
     if (!tabs.some((tab) => tab.id === tabId)) return false;
-    markSelected(tabId);
     const tab = findTab(tabId);
+    if (tab && selectionHeld(tabId, tab.place)) return false;
+    markSelected(tabId);
     if (tab) {
       if (tab.unseen) replaceTab(withoutUnseen(tab));
       history.recordStep(visitOf(tab));
@@ -717,7 +746,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (selectedTabId === null || !together.includes(selectedTabId) || !together.includes(tabId))
       return false;
     const tab = findTab(tabId);
-    if (!tab) return false;
+    if (!tab || selectionHeld(tabId, tab.place)) return false;
     const onSelected = history.state.visits[history.state.cursor]?.tabId === selectedTabId;
     markSelected(tabId);
     const shown = tab.unseen ? withoutUnseen(tab) : tab;
@@ -965,12 +994,16 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     spare: (tabId: TabId) => boolean = () => false,
   ): Promise<GuardedResult> {
     if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, reason: MISSING_TAB_REASON };
+    const selectedTarget = findTab(keepTabId);
+    if (selectedTarget && selectionHeld(keepTabId, selectedTarget.place)) return heldSelection;
     const targetIds = tabs
       .filter((tab) => tab.id !== keepTabId && !spare(tab.id) && isBatchClosable(tab))
       .map((tab) => tab.id);
     const guarded = await guardThen(targetIds, "close", () => ({ ok: true as const }));
     if (!guarded.ok) return guarded;
     if (!tabs.some((tab) => tab.id === keepTabId)) return { ok: false, stale: true };
+    const currentTarget = findTab(keepTabId);
+    if (currentTarget && selectionHeld(keepTabId, currentTarget.place)) return heldSelection;
     removeBatch(targetIds, releaseFor, () => {
       if (selectedTabId !== keepTabId) {
         markSelected(keepTabId);
@@ -1046,7 +1079,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function reopenClosed(isLive: (binding: TabBinding) => boolean = sessionIsLive): TabId | null {
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
     for (let index = closed.length - 1; index >= 0; index -= 1) {
-      if (closedEntryRefusal(closed[index], isLive) === null) return reopenClosedEntry(index);
+      if (closedEntryRefusal(closed[index], isLive) !== null) continue;
+      if (selectionHeld(null, closed[index].tab.place)) return null;
+      return reopenClosedEntry(index);
     }
     return null;
   }
@@ -1105,6 +1140,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       (entry) => placeIdentity(entry.tab.place) === identity,
     );
     if (openTab) {
+      if (selectionHeld(openTab.id, openTab.place)) return heldSelection;
       const shown = transact(() => {
         // Selected as any tab is (marked seen, a history step) before the page goes, so the
         // page isn't selected when it's removed and nothing else lands.
@@ -1122,6 +1158,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (closedIndex === -1) return { ok: false, reason: RECENT_GONE_REASON };
     const refusal = closedEntryRefusal(closed[closedIndex]);
     if (refusal !== null) return { ok: false, reason: refusal };
+    if (selectionHeld(null, closed[closedIndex].tab.place)) return heldSelection;
     // No tab limit to check: the new-tab page gives way, so the count never grows.
     const reopened = transact(() => {
       const tabId = reopenClosedEntry(closedIndex);
@@ -1403,10 +1440,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
             candidate.place.tab === undefined &&
             (requested
               ? candidate.id === requested.tabId
-              : !openings.some((opening) => opening.tabId === candidate.id)),
+              : candidate.place.url === undefined &&
+                !openings.some((opening) => opening.tabId === candidate.id)),
         );
         if (!tab) {
-          // shortcut: extra host tabs stay hidden at the workspace tab limit; raise it if needed.
+          // Host tabs beyond the workspace tab limit are not shown.
           if (tabs.length >= MAX_WORKSPACE_TABS) continue;
           const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
           const added: WorkspaceTab = {
@@ -1461,11 +1499,13 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const tab = findTab(tabId);
     if (!tab?.attention) return { ok: false, reason: MISSING_TAB_REASON };
     const place = tab.attention.place;
+    if (selectionHeld(tabId, place)) return heldSelection;
     const guard = isPositionOnlyMove(tab.place, place) ? [] : [tabId];
     return guardThen(guard, "navigate", () =>
       transact(() => {
         const current = findTab(tabId);
         if (!current?.attention) return { ok: false as const, stale: true as const };
+        if (selectionHeld(tabId, current.attention.place)) return heldSelection;
         const wasSelected = current.id === selectedTabId;
         const shown = withPlace(withoutMarks(current), place);
         replaceTab(shown);
@@ -1498,6 +1538,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function fillNewTab(tabId: TabId, place: WorkspacePlace, viewKey?: string): TabId | null {
     const tab = findTab(tabId);
     if (!tab || tab.place.kind !== "new") return null;
+    if (selectedTabId === tabId && selectionHeld(null, place)) return null;
     const binding = newBinding(place, viewKey);
     const identity = binding ? null : placeIdentity(place);
     const existing = knownTabs().find((candidate) => {
@@ -1575,6 +1616,14 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       shownElsewhere.add(check);
       return () => {
         shownElsewhere.delete(check);
+      };
+    },
+    /** Hold a selection until the returned call, such as while a drawing tool is open. */
+    holdSelection(predicate: (target: WorkspaceSelectionTarget) => boolean): () => void {
+      const check = (target: WorkspaceSelectionTarget) => predicate(target);
+      selectionHolds.add(check);
+      return () => {
+        selectionHolds.delete(check);
       };
     },
     select,

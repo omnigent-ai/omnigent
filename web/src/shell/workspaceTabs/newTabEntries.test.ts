@@ -40,21 +40,6 @@ function entries(overrides: Partial<WorkspaceCommandFacts> = {}, textSearch = tr
 }
 
 describe("newTabEntries", () => {
-  it("offers Chrome only when the workspace can open it", () => {
-    expect(entries().find((entry) => entry.id === "chrome-browser")).toBeUndefined();
-    expect(
-      entries({ chromeBrowser: true }).find((entry) => entry.id === "chrome-browser"),
-    ).toMatchObject({
-      label: "Chrome browser",
-      action: { kind: "command", command: { kind: "chrome-browser" } },
-    });
-    expect(
-      entries({ chromeBrowser: true, chromeBrowserDrawing: true }).find(
-        (entry) => entry.id === "chrome-browser",
-      )?.disabledReason,
-    ).toMatch(/drawing/i);
-  });
-
   it("lists every app in a fixed order whatever order the commands come in", () => {
     expect(entries().map((entry) => entry.id)).toEqual([
       "terminal",
@@ -70,13 +55,19 @@ describe("newTabEntries", () => {
   });
 
   it("maps apps to the places they show and the shell to its command", () => {
-    const byId = Object.fromEntries(entries().map((entry) => [entry.id, entry]));
+    const byId = Object.fromEntries(
+      entries({ chromeBrowser: true }).map((entry) => [entry.id, entry]),
+    );
     expect(byId.files.action).toEqual({ kind: "place", place: { kind: "files" } });
     expect(byId.changes.action).toEqual({ kind: "place", place: { kind: "changes" } });
     expect(byId.pulls.action).toEqual({ kind: "place", place: { kind: "pulls" } });
     expect(byId.agents.action).toEqual({ kind: "place", place: { kind: "agents" } });
     expect(byId["side-chat"].action).toEqual({ kind: "place", place: { kind: "chat" } });
     expect(byId.browser.action).toEqual({ kind: "place", place: { kind: "web" } });
+    expect(byId["chrome-browser"]).toMatchObject({
+      label: "Chrome browser",
+      action: { kind: "command", command: { kind: "chrome-browser" } },
+    });
     expect(byId.search).toMatchObject({
       label: "Search text",
       shortcut: "palette.text",
@@ -112,9 +103,12 @@ describe("newTabEntries", () => {
           },
         ],
         shells: { ...shells, connect: "offline" },
+        chromeBrowser: true,
+        chromeBrowserDrawing: true,
       }).map((entry) => [entry.id, entry]),
     );
     expect(byId.pulls.disabledReason).toBe("No pull requests are linked to this session.");
+    expect(byId["chrome-browser"].disabledReason).toMatch(/drawing/i);
     expect(byId.terminal.disabledReason).toBe(
       "This session is offline. Reconnect it to open a shell.",
     );
@@ -149,6 +143,7 @@ describe("newTabEntries", () => {
       (entry) => entry.id,
     );
     expect(ids).toEqual(["changes", "files", "pulls", "agents"]);
+    expect(ids).not.toContain("chrome-browser");
   });
 
   it("says when the default shell is reconnecting and drops chords that don't reach this workspace", () => {

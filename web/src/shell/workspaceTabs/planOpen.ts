@@ -157,6 +157,7 @@ function refusalFor(place: WorkspacePlace, tab: PlanTab): string {
     case "terminal":
       return "That tab shows a shell.";
     case "browser-view":
+    case "chrome":
       return "That tab shows a web page.";
     case "chat":
       return "That tab shows a side chat.";

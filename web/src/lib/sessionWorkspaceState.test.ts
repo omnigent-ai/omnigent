@@ -82,6 +82,11 @@ describe("sessionWorkspaceState", () => {
       shownChromeBrowserTab: "t2",
       closingChromeBrowserTabs: ["t3"],
     });
+    const closing = Array.from({ length: 205 }, (_, index) => `t${index}`);
+    writeSessionWorkspaceState("conv_chrome", { closingChromeBrowserTabs: closing });
+    expect(readSessionWorkspaceState("conv_chrome").closingChromeBrowserTabs).toEqual(
+      closing.slice(-200),
+    );
   });
 
   it("keeps no Chrome tab address that may carry a credential, on write as on read", () => {

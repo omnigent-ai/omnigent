@@ -22,7 +22,7 @@ export function useChromeBrowserDrawing(conversationId: string | null): boolean 
     [conversationId],
   );
   const snapshot = useCallback(
-    () => conversationId !== null && isChromeBrowserDrawing(conversationId),
+    () => !!conversationId && isChromeBrowserDrawing(conversationId),
     [conversationId],
   );
   return useSyncExternalStore(subscribe, snapshot, () => false);

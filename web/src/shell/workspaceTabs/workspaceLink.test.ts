@@ -114,6 +114,10 @@ describe("parseWorkspaceLink / formatWorkspaceLink", () => {
     ["omnigent://search", { place: { kind: "search" } }],
     ["omnigent://search?q=hello%20world", { place: { kind: "search", query: "hello world" } }],
     ["omnigent://web", { place: { kind: "web" } }],
+    [
+      "omnigent://chrome/host-1?url=https%3A%2F%2Fexample.com%2Fpage",
+      { place: { kind: "chrome", tab: "host-1", url: "https://example.com/page" } },
+    ],
     ["https://example.com/a?b=1", { place: { kind: "web", url: "https://example.com/a?b=1" } }],
     [
       "omnigent://files?path=a.ts&session=s1&tab=t2",
@@ -216,6 +220,8 @@ describe("parseWorkspaceLink / formatWorkspaceLink", () => {
     ["omnigent://files/abc", "doesn't take an ID"],
     ["omnigent://new?app=files", "no app"],
     ["omnigent://web?url=file%3A%2F%2F%2Fetc%2Fpasswd", "Only http and https"],
+    ["omnigent://chrome?url=javascript%3Aalert%281%29", "Only http and https"],
+    ["omnigent://chrome?url=file%3A%2F%2F%2Fetc%2Fpasswd", "Only http and https"],
     ["omnigent://teleport", "no workspace place"],
     ["omnigent://agent/a/b", "at most one ID"],
     ["omnigent://terminal/%E0%A4%A", "percent-encoding"],

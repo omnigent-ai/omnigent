@@ -75,6 +75,8 @@ export type SavedChromeBrowserTab = ChromeBrowserTab;
 
 // Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
 const MAX_SAVED_CHROME_TABS = 100;
+// The tabbed workspace can close up to 200 tabs while Chrome is unavailable.
+const MAX_SAVED_CHROME_CLOSES = 200;
 
 /** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
 function savedChromeTabTitle(title: string): string {
@@ -373,7 +375,7 @@ export function saveSessionWorkspaceState(
   }
   if (patch.closingChromeBrowserTabs) {
     next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(
-      -MAX_SAVED_CHROME_TABS,
+      -MAX_SAVED_CHROME_CLOSES,
     );
   }
   // Keep only the most-recent open-file tabs (tabs are appended in open order).
