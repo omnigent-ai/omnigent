@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, Project
 from omnigent.factory.assignees import Roles, project_roles
 from omnigent.factory.background import OwnedProjects, ResolveProjects, background_scope
@@ -362,11 +363,16 @@ class BoardScan:
                         project_id,
                         type(exc).__name__,
                         exc_info=self._delivery is None,
+                        extra=debug_event("factory_stall_scan_deferred", project_id=project_id),
                     )
             if len(keys) <= 4:
                 self._project_after = None
         except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
-            _logger.warning("Board stall scan unavailable", exc_info=True)
+            _logger.warning(
+                "Board stall scan unavailable",
+                exc_info=True,
+                extra=debug_event("factory_stall_scan_unavailable"),
+            )
 
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget

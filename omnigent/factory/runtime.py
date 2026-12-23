@@ -36,6 +36,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
@@ -411,6 +412,38 @@ def _live_for(project_id: str, identity_id: str, session: Conversation, now: int
     return not _session_ended(project_id, identity_id, session) and not _start_lapsed(session, now)
 
 
+def role_session_event(
+    event_name: str,
+    *,
+    project_id: str,
+    identity_id: str,
+    session_id: str | None = None,
+    trigger: str,
+    error: Exception | None = None,
+    **attributes: str,
+) -> dict[str, object]:
+    """Name a role lifecycle event using only ids and bounded categories."""
+    if error is not None:
+        attributes["error_class"] = (
+            str(error.code)
+            if isinstance(error, OmnigentError)
+            else "timeout"
+            if isinstance(error, TimeoutError)
+            else "unexpected"
+        )
+    normalized_identity_id = identity_key(identity_id)
+    if normalized_identity_id is not None:
+        attributes["identity_id"] = normalized_identity_id
+    return debug_event(
+        event_name,
+        session_id=session_id,
+        project_id=project_id,
+        role_kind="lead" if normalized_identity_id == LEAD_IDENTITY_UUID else "role",
+        trigger=trigger,
+        **attributes,
+    )
+
+
 class FactoryRuntime:
     """Factory's gates and stores for one server.
 
@@ -574,8 +607,40 @@ class FactoryRuntime:
             else None
         )
 
+    def record_identity_session_started(
+        self,
+        *,
+        project_id: str,
+        user_id: str | None,
+        identity_id: str,
+        session_id: str,
+        created: bool,
+        trigger: str,
+    ) -> None:
+        _logger.info(
+            "Factory role session started",
+            extra=role_session_event(
+                "factory_role_session_started" if created else "factory_role_session_resumed",
+                project_id=project_id,
+                identity_id=identity_id,
+                session_id=session_id,
+                trigger=trigger,
+            ),
+        )
+        self.queue_usage(
+            "session.started",
+            project_id=project_id,
+            user_id=user_id,
+            session_id=session_id,
+            subject_id=identity_key(identity_id) or identity_id,
+        )
+
     def finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        trigger: str = "automatic",
     ) -> bool:
         """Own one late adoption per scoped start key for at most the join window."""
         with self._lock:
@@ -583,7 +648,7 @@ class FactoryRuntime:
                 return False
             if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
                 self._role_finishers[key] = asyncio.create_task(
-                    self._finish_role_start(key, finish)
+                    self._finish_role_start(key, finish, trigger=trigger)
                 )
                 return True
         _record_kept_role_session()
@@ -591,16 +656,41 @@ class FactoryRuntime:
         return False
 
     async def _finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        trigger: str = "automatic",
     ) -> None:
         try:
             async with asyncio.timeout(_ROLE_FINISH_TTL):
                 await finish()
-        except TimeoutError:
+        except TimeoutError as exc:
             _record_kept_role_session()
-            _logger.warning("Role-start finisher expired for %s", key[-1])
-        except Exception:
-            _logger.warning("Late role start failed for %s", key[-1], exc_info=True)
+            _logger.warning(
+                "Role-start finisher expired for %s",
+                key[-1],
+                extra=role_session_event(
+                    "factory_role_session_start_failed",
+                    project_id=key[1],
+                    identity_id=key[2],
+                    trigger=trigger,
+                    error=exc,
+                ),
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Late role start failed for %s",
+                key[-1],
+                exc_info=True,
+                extra=role_session_event(
+                    "factory_role_session_start_failed",
+                    project_id=key[1],
+                    identity_id=key[2],
+                    trigger=trigger,
+                    error=exc,
+                ),
+            )
         finally:
             with self._lock:
                 self._role_finishers.pop(key, None)

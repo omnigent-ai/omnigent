@@ -1135,11 +1135,20 @@ async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_l
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock
+
     # Backoff keeps an unavailable plane to a few late creates across the whole join window.
     client = client_for("factory")
     app = client._transport.app
     plane = _use_unavailable_role_plane(client, refused_requests=None)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    private_prompt = "Private automatic start instructions"
+    app.state.factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions=private_prompt
+    )
+    queue_usage = Mock()
+    monkeypatch.setattr(app.state.factory, "queue_usage", queue_usage)
+    caplog.clear()
     delays = _virtual_late_start_clock(monkeypatch, app.state.factory)
     response = await _start(client, project_id, identity_id)
     assert response.status_code == 503, response.text
@@ -1161,17 +1170,66 @@ async def test_a_plane_down_for_the_whole_join_window_gets_a_bounded_number_of_l
         is None
     )
 
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_start_failed"
+    assert record.levelname == "WARNING"
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        # A person's Start keeps its trigger when the late finisher reports it.
+        "trigger": "manual",
+        "error_class": "timeout",
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    queue_usage.assert_not_called()
+
+    async def fail_adoption() -> None:
+        raise RuntimeError(private_prompt)
+
+    caplog.clear()
+    await app.state.factory._finish_role_start(
+        (current_workspace_id(), project_id, identity_id, ALICE, None, "start-key"), fail_adoption
+    )
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_start_failed"
+    assert record.levelname == "WARNING" and record.exc_info is not None
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        "trigger": "automatic",
+        "error_class": "unexpected",
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    queue_usage.assert_not_called()
+
 
 async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from unittest.mock import Mock
+
     # A plane that refuses a few creates and then answers adopts the one session it creates.
     client = client_for("factory")
     app = client._transport.app
     _use_unavailable_role_plane(client, refused_requests=4)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    queue_usage = Mock()
+    monkeypatch.setattr(app.state.factory, "queue_usage", queue_usage)
+    caplog.set_level("INFO")
+    caplog.clear()
     _virtual_late_start_clock(monkeypatch, app.state.factory)
     response = await _start(client, project_id, identity_id)
     assert response.status_code == 503, response.text
@@ -1182,6 +1240,22 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
     assert identity.active_session_id == session.id
     assert session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
     assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
+    # The late adoption reports the person's Start once, as a start.
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_started"
+    assert record.session_id == session.id
+    assert record.attributes["trigger"] == "manual"
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session.id,
+        subject_id=identity_id,
+    )
 
 
 @pytest.mark.parametrize(
@@ -2843,6 +2917,130 @@ async def test_the_owner_starts_an_identity_session_in_person_and_later_starts_r
     for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         assert (await _start(client, project_id, identity_id, headers)).status_code == 403
     assert (await _start(client, project_id, "0" * 31 + "2")).status_code == 404
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_factory_start_telemetry(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    succeeds: bool,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    factory = client._transport.app.state.factory
+    private_prompt = "Private ticket instructions for the role"
+    factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, instructions=private_prompt
+    )
+    queue_usage = Mock()
+    monkeypatch.setattr(factory, "queue_usage", queue_usage)
+    if not succeeds:
+        monkeypatch.setattr(
+            client._transport.app.state.role_sessions,
+            "create",
+            AsyncMock(side_effect=OmnigentError(private_prompt, code=ErrorCode.CONFLICT)),
+        )
+    caplog.set_level("INFO")
+    caplog.clear()
+    response = await _start(client, project_id, identity_id)
+    assert response.status_code == (200 if succeeds else 409), response.text
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == (
+        "factory_role_session_started" if succeeds else "factory_role_session_start_failed"
+    )
+    assert record.levelname == ("INFO" if succeeds else "WARNING")
+    assert record.attributes == {
+        "project_id": project_id,
+        "identity_id": identity_id,
+        "role_kind": "role",
+        "trigger": "manual",
+        **({} if succeeds else {"error_class": ErrorCode.CONFLICT}),
+    }
+    assert all(private_prompt not in str(value) for value in record.attributes.values())
+    if not succeeds:
+        queue_usage.assert_not_called()
+        return
+    session_id = response.json()["session_id"]
+    assert record.session_id == session_id
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session_id,
+        subject_id=identity_id,
+    )
+
+    queue_usage.reset_mock()
+    caplog.clear()
+    resumed = await _start(client, project_id, identity_id)
+    assert resumed.status_code == 200 and resumed.json()["created"] is False
+    [record] = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", "").startswith("factory_role_session_")
+    ]
+    assert record.event_name == "factory_role_session_resumed"
+    assert record.session_id == session_id
+    queue_usage.assert_called_once_with(
+        "session.started",
+        project_id=project_id,
+        user_id=ALICE,
+        session_id=session_id,
+        subject_id=identity_id,
+    )
+
+
+async def test_factory_stop_telemetry(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    response = await _start(client, project_id, "orchestrator")
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    private_prompt = "Private stop ticket text"
+
+    async def fail_stop(*args: Any, **kwargs: Any) -> None:
+        await kwargs["before_stop"]()
+        raise OmnigentError(private_prompt, code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    caplog.set_level("INFO")
+    for succeeds in (True, False):
+        if not succeeds:
+            monkeypatch.setattr(client._transport.app.state, "role_session_stop", fail_stop)
+        caplog.clear()
+        stopped = await client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+        assert stopped.status_code == (200 if succeeds else 503), stopped.text
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+        assert record.event_name == "factory_role_session_stopped"
+        assert record.levelname == ("INFO" if succeeds else "WARNING")
+        assert record.session_id == session_id
+        assert record.attributes == {
+            "project_id": project_id,
+            "identity_id": LEAD_IDENTITY_UUID,
+            "role_kind": "lead",
+            "trigger": "manual",
+            "outcome": "succeeded" if succeeds else "failed",
+            **({} if succeeds else {"error_class": ErrorCode.RUNNER_UNAVAILABLE}),
+        }
+        assert all(private_prompt not in str(value) for value in record.attributes.values())
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
