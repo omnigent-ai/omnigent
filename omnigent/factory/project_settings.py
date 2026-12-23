@@ -519,10 +519,13 @@ class SqlAlchemyFactorySettingsStore:
         storage_location: str,
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        on_committed: Callable[[str], None] | None = None,
         uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
         self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
+        # Called with the project id after a settings write commits.
+        self._on_committed = on_committed
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
         )
@@ -535,6 +538,12 @@ class SqlAlchemyFactorySettingsStore:
             get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
         )
+
+    def _committed(self, project: Project | str | None) -> None:
+        """Hint a committed settings write to *project* (or its id); runs no query."""
+        if project is None or self._on_committed is None:
+            return
+        self._on_committed(project if isinstance(project, str) else project.id)
 
     def approver_levels(
         self, project_id: str, members: set[str], session: Session | None
@@ -809,7 +818,9 @@ class SqlAlchemyFactorySettingsStore:
             flush_envelope_rows(session)
             return project_entity(row)
 
-        return run_write_transaction(self._session, "update_factory_settings", write)
+        project = run_write_transaction(self._session, "update_factory_settings", write)
+        self._committed(project)
+        return project
 
     def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
         """Disable an owned project even when partial deletion already removed its Lead."""
@@ -831,7 +842,9 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             return project_entity(row)
 
-        return run_write_transaction(self._session, "disable_factory_for_cleanup", write)
+        project = run_write_transaction(self._session, "disable_factory_for_cleanup", write)
+        self._committed(project)
+        return project
 
     def set_retired(
         self,
@@ -908,7 +921,9 @@ class SqlAlchemyFactorySettingsStore:
                     row.updated_at = now_epoch()
             return project_entity(row)
 
-        return run_write_transaction(self._session, "set_factory_identity_retired", write)
+        project = run_write_transaction(self._session, "set_factory_identity_retired", write)
+        self._committed(project)
+        return project
 
     def update_stages(
         self,
@@ -1031,6 +1046,8 @@ class SqlAlchemyFactorySettingsStore:
 
         committed_events: list[TicketEvent] = []
         stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if stages is not None:
+            self._committed(project_id)
         if recorded is not None:
             recorded.extend(committed_events)
         if stages is not None:
