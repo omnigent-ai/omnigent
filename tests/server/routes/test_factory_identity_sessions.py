@@ -1282,6 +1282,8 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
             "deadline-retry",
             "deadline-retry-joins-first",
             "deadline-retry-joins-last",
+            "deadline-retry-joins-fail-first",
+            "deadline-retry-joins-fail-last",
             "deadline-retry-outlives-finisher",
             "deadline-expired",
             "deadline-limit",
@@ -1698,6 +1700,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     adopt = identity_sessions._adopt_role_session
                     finisher_turn, retry_turn = asyncio.Event(), asyncio.Event()
                     retry_adopting = asyncio.Event()
+                    failing = "-fail-" in state
 
                     async def adopt_in_turn(*args: Any, **kwargs: Any) -> Any:
                         late = asyncio.current_task() in set(
@@ -1706,6 +1709,11 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         if not late:
                             retry_adopting.set()
                         await (finisher_turn if late else retry_turn).wait()
+                        if failing:
+                            # The bind is lost with no winner, as adoption reports it.
+                            raise OmnigentError(
+                                "The role start changed; retry", code=ErrorCode.CONFLICT
+                            )
                         return await adopt(*args, **kwargs)
 
                     monkeypatch.setattr(identity_sessions, "_adopt_role_session", adopt_in_turn)
@@ -1724,6 +1732,24 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         retry_turn.set()
                         joined = await joining
                     finisher_turn.set()
+                    if failing:
+                        # The retry and the finisher it joined report one failure.
+                        assert joined.status_code == 409, joined.text
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                *app.state.factory._role_finishers.values(),
+                                return_exceptions=True,
+                            ),
+                            10,
+                        )
+                        assert [
+                            record.event_name
+                            for record in caplog.records
+                            if getattr(record, "event_name", "").startswith(
+                                "factory_role_session_"
+                            )
+                        ] == ["factory_role_session_start_failed"]
+                        return
                     assert joined.status_code == 200, joined.text
                 if state == "deadline-retry-outlives-finisher":
                     # A retry still creating when the finisher fails reports its own success.

@@ -357,14 +357,18 @@ def _identity_session_attempt(
     stop: bool = False,
     session_id: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    # "_trigger" and "_resumed" are for telemetry only; they never reach the reply.
+    # "_trigger", "_resumed" and "_report" are for telemetry only; they never reach the reply.
     result: dict[str, Any] = {"session_id": session_id, "_trigger": trigger}
     try:
         yield result
     except Exception as exc:
         result.pop("_trigger", None)
         result.pop("_resumed", None)
-        if result.pop("deferred", False):
+        # A retry that joined a late start shares its one failure report with the finisher.
+        report = result.pop("_report", None)
+        if result.pop("deferred", False) or not factory.claim_role_start_report(
+            report, succeeded=False
+        ):
             raise
         _logger.warning(
             "Factory role session stop failed" if stop else "Factory role session start failed",
@@ -380,6 +384,7 @@ def _identity_session_attempt(
         )
         raise
     result.pop("_trigger", None)
+    result.pop("_report", None)
     resumed = result.pop("_resumed", False)
     if stop:
         _logger.info(
@@ -1192,7 +1197,7 @@ async def _start_identity_session(
             create_request.start_key,
         )
         # A retry joining an earlier attempt's late start shares that start's one report.
-        joining = factory.role_start_report(key)
+        joining = attempt["_report"] = factory.role_start_report(key)
         pending = asyncio.create_task(role_sessions.create(create_request))
 
         async def finish_pending() -> None:
