@@ -1095,13 +1095,18 @@ describe("ProjectSettingsDialog", () => {
     });
   const ladder = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
 
-  it.each([undefined, "auto"])(
-    "resets defaults when replacing a stored harness %s",
-    async (harness) => {
+  // A null catalog harness is a native agent whose spec failed to load; its name still identifies it.
+  it.each<[string | undefined, string | null]>([
+    [undefined, "claude-native"],
+    [undefined, null],
+    ["auto", "claude-native"],
+  ])(
+    "resets defaults when replacing a stored harness %s (catalog harness %s)",
+    async (harness, catalogHarness) => {
       factoryEnabledMock.value = true;
       availableAgentsMock.mockReturnValue({
         data: [
-          claudeAgent(),
+          { ...claudeAgent(), harness: catalogHarness },
           codexAgent(),
           pickerAgent({
             id: "ag_custom",

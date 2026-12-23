@@ -1294,11 +1294,23 @@ describe("a role's session settings", () => {
     { projectConfig: {}, from: "ag_claude", label: "Cursor", mode: "ask" },
     { projectConfig: {}, from: "ag_claude", label: "Devin", mode: "accept-edits" },
     { projectConfig: {}, from: "ag_claude", label: "Codex", mode: undefined },
+    {
+      projectConfig: {
+        agent_id: "ag_cursor",
+        harness: "cursor-native",
+        permission_mode: "auto-review",
+      },
+      from: "ag_codex",
+      overrides: { harness: "codex-native" },
+      label: "Project default (Cursor)",
+      mode: undefined,
+    },
   ])(
     "resets or preserves dependent settings when picking $label ($projectConfig)",
-    async ({ projectConfig, from, label, mode }) => {
+    async ({ projectConfig, from, overrides, label, mode }) => {
       serve({ owned: true, projectConfig });
       const dialog = renderSettings(from, {
+        ...overrides,
         model: "saved-model",
         effort: "high",
         permission_mode: "plan",

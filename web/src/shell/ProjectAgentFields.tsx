@@ -126,10 +126,11 @@ export function ProjectAgentFields({
     // Keep only the shown level, and only if the new model's ladder can run it.
     if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
   };
+  const agentHarness = (agent: AvailableAgent | null) =>
+    nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
   const selectAgent = (agent: AvailableAgent | null) => {
-    const nextHarness =
-      nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
-    const currentHarness = permissionHarness || selectedAgent?.harness || "";
+    const nextHarness = agentHarness(agent);
+    const currentHarness = permissionHarness || agentHarness(selectedAgent) || "";
     if (canonicalNativeHarness(nextHarness ?? "") !== canonicalNativeHarness(currentHarness)) {
       setModel(NONE);
       setEffort(NONE);
