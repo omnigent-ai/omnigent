@@ -816,7 +816,10 @@ describe("a role's session settings", () => {
     const dialog = await openTeam({ unfold: false });
     pick(dialog, "Designer");
     expect(dialog).not.toHaveTextContent("Harness:");
-    expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
+    expect(await optionsOf(dialog, "Permission mode")).toEqual([
+      "Project default (Approve for me)",
+      ...codexModes.slice(1),
+    ]);
     expect(within(dialog).getByText(/workspace: "\/work\/design"/)).toBeInTheDocument();
 
     await pickOption(dialog, "Permission mode", "Read Only");
@@ -855,7 +858,7 @@ describe("a role's session settings", () => {
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Agent" })).toBeEnabled(),
     );
-    await pickOption(dialog, "Agent", "Project default");
+    await pickOption(dialog, "Agent", "Project default (Codex)");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(2));
     expect(JSON.parse(writes(recorded)[1].body!)).toMatchObject({ agent_id: null });
@@ -3492,6 +3495,36 @@ describe("the Team's layout", () => {
     },
   );
 
+  it.each([{}, { harness: "codex-native", permission_mode: "read-only" }])(
+    "shows resolved role defaults in closed triggers with project config %j",
+    async (projectConfig) => {
+      serve({
+        owned: true,
+        projectConfig,
+        identities: [
+          {
+            ...DESIGNER,
+            effective_harness: "claude-native",
+            effective_permission_mode: "plan",
+            available_permission_modes: ["default", "plan", "acceptEdits", "auto"],
+          },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      const agent = await enabledSelect(dialog, "Agent");
+      const mode = await enabledSelect(dialog, "Permission mode");
+      for (const [trigger, text] of [
+        [agent, "Project default (Claude Code)"],
+        [mode, "Project default (Plan)"],
+      ] as const) {
+        expect(trigger).toHaveAttribute("aria-expanded", "false");
+        expect(trigger.textContent).toBe(text);
+      }
+    },
+  );
+
   it.each([
     { owner: false, explicit: false },
     { owner: false, explicit: true },
@@ -3532,8 +3565,8 @@ describe("the Team's layout", () => {
         expect(dialog).not.toHaveTextContent("Set for this role");
         expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default (Codex)");
         if (explicit) {
-          await pickOption(dialog, "Permission mode", "Project default (Read Only)");
-          expect(mode).toHaveTextContent("Project default (Read Only)");
+          await pickOption(dialog, "Permission mode", "Project default (Approve for me)");
+          expect(mode).toHaveTextContent("Project default (Approve for me)");
         }
       } else {
         expect(dialog).toHaveTextContent("Available modes: Read Only, Approve for me");

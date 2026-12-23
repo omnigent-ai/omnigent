@@ -538,7 +538,9 @@ function OwnerSettings({
   const defaultLabel = projectDefaultLabel(
     permissionModeLabel(
       harness,
-      (!ownAgent && projectMode ? projectMode.value : undefined) ?? roleModes?.[harness],
+      permission?.effective_permission_mode ??
+        (!ownAgent && projectMode ? projectMode.value : undefined) ??
+        roleModes?.[harness],
     ),
   );
   const needsExplicitMode = (target: string, roleAgent: string) =>
@@ -555,7 +557,10 @@ function OwnerSettings({
       : resolved && Boolean(harness) && !modes.some((option) => option.value === displayedMode));
   const defaultAgent = agentFor(projectConfig?.agent_id || "");
   const defaultHarness = canonicalNativeHarness(
-    projectConfig?.harness || harnessOf(projectConfig?.agent_id || "") || "",
+    permission?.effective_harness ||
+      projectConfig?.harness ||
+      harnessOf(projectConfig?.agent_id || "") ||
+      "",
   );
   const agentOptions = [
     {
