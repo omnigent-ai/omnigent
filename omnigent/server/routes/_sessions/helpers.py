@@ -348,6 +348,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     set_server_runner_router,
     user_session_stream,
 )
+from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -398,8 +399,9 @@ from omnigent.server.schemas import (
     ToolOutputDeltaEvent,
 )
 from omnigent.server.session_instructions import (
+    SessionInstructionsRead,
     current_session_skills,
-    session_init_payload_with_window,
+    read_session_init_payload,
 )
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.session_provenance import with_execution_source
@@ -13326,6 +13328,7 @@ async def _notify_runner_of_bundled_child(
         "sub_agent_name": None,
     }
     enveloped = False
+    instructions_read = SessionInstructionsRead()
     if conversation is not None or conversation_store is not None:
         try:
             if conversation is None and conversation_store is not None:
@@ -13335,17 +13338,16 @@ async def _notify_runner_of_bundled_child(
             if conversation is not None:
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
-                body = await with_execution_source(
-                    await session_init_payload_with_window(
-                        build_runner_session_init_payload(
-                            conversation,
-                            server_version=VERSION,
-                            suppress_recovery_turn=True,
-                        ),
+                body, instructions_read = await read_session_init_payload(
+                    build_runner_session_init_payload(
                         conversation,
+                        server_version=VERSION,
+                        suppress_recovery_turn=True,
                     ),
                     conversation,
-                    conversations=conversation_store,
+                )
+                body = await with_execution_source(
+                    body, conversation, conversations=conversation_store
                 )
                 enveloped = True
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
@@ -13360,7 +13362,9 @@ async def _notify_runner_of_bundled_child(
         send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
         # An id-only fallback isn't a full setup, so it isn't recorded.
         if initializer is not None and conversation is not None and enveloped:
-            send = initializer.record(conversation, runner_client, send)
+            send = initializer.record(conversation, runner_client, send, read=instructions_read)
+        else:
+            send = complete_session_init(session_id, send, instructions_read, initializer)
         # A tunnel-backed runner client ignores httpx timeouts, so the deadline is
         # enforced here, as on the JSON path. A slow init goes on in the runner.
         await asyncio.wait_for(send, 10.0)
