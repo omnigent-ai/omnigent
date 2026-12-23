@@ -1429,6 +1429,83 @@ def test_run_turn_stays_open_while_a_steer_is_typed(
         assert 6 <= agy_status.reads < 60
 
 
+def test_run_turn_stays_open_when_steer_queues_during_initial_delivery(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A steer queued before observation must be recorded before the turn can finish."""
+    _seed_state(tmp_path)
+    clock = [_TYPED_AT]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return clock[0]
+
+    monkeypatch.setattr(executor_mod, "datetime", _Clock)
+    initial_typing = threading.Event()
+    release_initial = threading.Event()
+    before_acknowledgement = threading.Event()
+    release_acknowledgement = threading.Event()
+    steer_delivered = asyncio.Event()
+    steer_input_at = (_TYPED_AT + timedelta(seconds=1, milliseconds=1)).isoformat()
+    agy_status.entries = [_summary("IDLE")] * 3 + [_summary("IDLE", steer_input_at)]
+
+    def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        if content == "initial input":
+            initial_typing.set()
+            assert release_initial.wait(timeout=10)
+
+    def _before_read(index: int) -> None:
+        if index == 3:
+            before_acknowledgement.set()
+            assert release_acknowledgement.wait(timeout=10)
+
+    agy_status.before_read = _before_read
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+    observe = executor._await_turn_end
+
+    async def _observe_after_steer(*args: Any, **kwargs: Any) -> ExecutorError | None:
+        await steer_delivered.wait()
+        return await observe(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "_await_turn_end", _observe_after_steer)
+
+    async def _drive() -> list[ExecutorEvent]:
+        turn = asyncio.create_task(_run(executor, "initial input"))
+        steer: asyncio.Task[bool] | None = None
+        try:
+            assert await asyncio.to_thread(initial_typing.wait, 10)
+            steer = asyncio.create_task(executor.enqueue_session_message("main", "steer"))
+            await asyncio.sleep(0)
+            assert executor._send_lock.locked() and not steer.done()
+            clock[0] = _TYPED_AT + timedelta(seconds=1)
+            release_initial.set()
+            assert await asyncio.wait_for(steer, timeout=10)
+            steer_delivered.set()
+            await poll_until_async(
+                lambda: before_acknowledgement.is_set() or turn.done(), timeout_s=10
+            )
+            assert not turn.done(), "turn completed before agy recorded the queued steer"
+            release_acknowledgement.set()
+            return await asyncio.wait_for(turn, timeout=10)
+        finally:
+            release_initial.set()
+            release_acknowledgement.set()
+            steer_delivered.set()
+            if steer is not None and not steer.done():
+                steer.cancel()
+            if not turn.done():
+                turn.cancel()
+            await asyncio.gather(*(task for task in (turn, steer) if task), return_exceptions=True)
+
+    events = asyncio.run(_drive())
+    assert len(events) == 1 and isinstance(events[0], TurnComplete)
+    assert agy_status.reads >= 5
+
+
 def test_run_turn_ignores_the_pre_steer_completion_while_status_is_unreadable(
     tmp_path: Path,
     agy_status: _AgyStatusScript,

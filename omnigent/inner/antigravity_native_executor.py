@@ -291,7 +291,7 @@ class AntigravityNativeExecutor(Executor):
         text = _content_to_text(content, self._bridge_dir)
         if not text:
             return False
-        failure = await self._deliver(text, records_input=not agy_no_turn_command(text))
+        failure, _ = await self._deliver(text, records_input=not agy_no_turn_command(text))
         if failure is None:
             return True
         if failure.undelivered:
@@ -407,7 +407,7 @@ class AntigravityNativeExecutor(Executor):
                 yield ExecutorError(message="Antigravity native turn had no user text to send")
                 return
             typed_at = datetime.now(UTC)
-            outcome = await self._deliver(text)
+            outcome, delivery = await self._deliver(text)
             if outcome is not None:
                 yield outcome
                 return
@@ -415,7 +415,11 @@ class AntigravityNativeExecutor(Executor):
                 yield TurnCancelled()
                 return
             yield await self._await_turn_end_unless_stopped(
-                interrupt, typed_at, turn_began=turn_began, agy_command=agy_no_turn_command(text)
+                interrupt,
+                typed_at,
+                delivery=delivery,
+                turn_began=turn_began,
+                agy_command=agy_no_turn_command(text),
             )
         finally:
             if self._turn_interrupt is interrupt:
@@ -426,6 +430,7 @@ class AntigravityNativeExecutor(Executor):
         interrupt: asyncio.Event,
         typed_at: datetime,
         *,
+        delivery: int,
         turn_began: float,
         agy_command: bool,
     ) -> ExecutorEvent:
@@ -434,12 +439,15 @@ class AntigravityNativeExecutor(Executor):
 
         :param interrupt: Set when the turn is stopped.
         :param typed_at: When delivery began typing the turn into agy's TUI.
+        :param delivery: Generation of the initiating delivery.
         :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
         :param agy_command: Whether the message is one of agy's own commands.
         :returns: The turn's terminal event; :class:`TurnCancelled` once stopped.
         """
         observer = asyncio.ensure_future(
-            self._await_turn_end(typed_at, turn_began=turn_began, agy_command=agy_command)
+            self._await_turn_end(
+                typed_at, delivery=delivery, turn_began=turn_began, agy_command=agy_command
+            )
         )
         stopped = asyncio.ensure_future(interrupt.wait())
         try:
@@ -455,7 +463,7 @@ class AntigravityNativeExecutor(Executor):
         return failure if failure is not None else TurnComplete(response=None)
 
     async def _await_turn_end(
-        self, typed_at: datetime, *, turn_began: float, agy_command: bool
+        self, typed_at: datetime, *, delivery: int, turn_began: float, agy_command: bool
     ) -> ExecutorError | None:
         """
         Wait until agy's own run status shows the delivered turn has finished.
@@ -485,13 +493,13 @@ class AntigravityNativeExecutor(Executor):
         replace the input box. Any other message keeps the start timeout.
 
         :param typed_at: When delivery began typing the turn into agy's TUI.
+        :param delivery: Generation of the initiating delivery.
         :param turn_began: When ``run_turn`` began, on :func:`time.monotonic`.
         :param agy_command: Whether the message is one of agy's own commands.
         :returns: ``None`` once agy finished the turn, or the error to report. It
             keeps the session, because agy may still be working or can continue.
         """
         began = time.monotonic()
-        deliveries = self._deliveries
         budget_s = _turn_wait_budget_s()
         last_read = began
         started = False
@@ -537,7 +545,7 @@ class AntigravityNativeExecutor(Executor):
                         cascade_id = state.conversation_id if state is not None else None
                     # Check delivery after all reads so a steer that began meanwhile counts.
                     steered_at = (
-                        self._last_delivery_typed_at if self._deliveries != deliveries else None
+                        self._last_delivery_typed_at if self._deliveries != delivery else None
                     )
                     if completed_turn is not None and not self._send_lock.locked():
                         completed_input_at = _parse_activity_timestamp(completed_turn[1])
@@ -578,7 +586,7 @@ class AntigravityNativeExecutor(Executor):
                     # A delivered steer agy has not recorded yet would be lost to an
                     # idle read of the input before it, so it holds the turn open.
                     steer_unseen = (
-                        self._deliveries != deliveries
+                        self._deliveries != delivery
                         and self._last_delivery_typed_at is not None
                         and (
                             status.user_input_at is None
@@ -699,7 +707,9 @@ class AntigravityNativeExecutor(Executor):
         except (httpx.HTTPError, ValueError):
             return None
 
-    async def _deliver(self, text: str, *, records_input: bool = True) -> ExecutorError | None:
+    async def _deliver(
+        self, text: str, *, records_input: bool = True
+    ) -> tuple[ExecutorError | None, int]:
         """
         Deliver one message to agy by typing it into the agy TUI.
 
@@ -732,13 +742,12 @@ class AntigravityNativeExecutor(Executor):
         :param records_input: Whether agy records the message as user input; one of
             agy's own commands, such as ``/clear``, does not, so a turn's wait does not
             expect agy to record it.
-        :returns: ``None`` on success, or the error when the turn could not be
-            delivered to the TUI (e.g. the agy pane exited). It is ``undelivered``
-            when nothing was submitted, so the server settles the message now.
+        :returns: The delivery error, if any, and its generation. The error is
+            ``undelivered`` when nothing was submitted, so the server settles it now.
         """
         async with self._send_lock:
             if not records_input:
-                return await self._type_into_agy(text)
+                return await self._type_into_agy(text), self._deliveries
             previous = (self._deliveries, self._last_delivery_typed_at, self._last_delivery_began)
             self._deliveries += 1
             self._last_delivery_typed_at = datetime.now(UTC)
@@ -749,7 +758,7 @@ class AntigravityNativeExecutor(Executor):
                 self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
                     previous
                 )
-            return failure
+            return failure, self._deliveries
 
     async def _type_into_agy(self, text: str) -> ExecutorError | None:
         """
