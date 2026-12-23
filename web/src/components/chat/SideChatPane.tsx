@@ -136,6 +136,7 @@ import { FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
+  isCodexSideChatChild,
   isSideChatCommand,
   sideChatHasAnswer,
   sideChatSendToMainPrompt,
@@ -1128,7 +1129,7 @@ function SideChatComposer({
     if (queues && queuedMessages.length > 0 && !settingsSaving) maybeFlushQueuedHead(childId);
   }, [queues, queuedMessages, busy, agentId, childId, maybeFlushQueuedHead, settingsSaving]);
   // Codex side chats reach the model as text only, so attachments are never sent.
-  const textOnly = usesNativeSideChatFork(harness);
+  const textOnly = isCodexSideChatChild(session);
   useEffect(() => {
     if (textOnly && files.length > 0)
       updateComposer(composerKey, (draft) => ({ ...draft, files: [] }));

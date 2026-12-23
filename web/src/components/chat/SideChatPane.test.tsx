@@ -933,7 +933,6 @@ describe("side-chat selection reply", () => {
   afterEach(() => window.getSelection()?.removeAllRanges());
 
   it("cancels dictation without reverting other reply edits, quotes, or attachments", () => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
     useChatStore.setState({
       sideChatComposers: {
@@ -1175,7 +1174,6 @@ describe("side-chat selection reply", () => {
     { fullSession: true, between: false },
     { fullSession: true, between: true },
   ])("attaches a clipboard image from either reply input: %o", ({ fullSession, between }) => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
     if (between)
       useChatStore.setState({
@@ -1215,7 +1213,6 @@ describe("side-chat selection reply", () => {
   });
 
   it.each([false, true])("rechecks pasted files after policy loads (remounted: %s)", (remount) => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     const view = renderPane(
       <CapabilitiesProvider info="loading">
         <SideChatPane childId={childId} />
@@ -1276,6 +1273,11 @@ describe("side-chat selection reply", () => {
 
   it("refuses attachments in a Codex side chat and keeps Send disabled without text", () => {
     conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    mockSession.labels = {
+      "omnigent.wrapper": "codex-native-ui-subagent",
+      "omnigent.codex_native.subagent_thread_id": "thread_side",
+    };
+    mockSession.snapshot = { kind: "sub_agent", parentSessionId: "conv_main" };
     useChatStore.setState({
       sideChatComposers: {
         [childId]: { text: "", files: [new File(["x"], "stale.png", { type: "image/png" })] },
@@ -1841,7 +1843,6 @@ describe("unsent composer state survives the pane moving", () => {
   }
 
   it("keeps text and attachments across the mobile/desktop breakpoint", () => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     const view = renderPane(<Host mobile />);
     fireEvent.change(screen.getByTestId("side-chat-input"), {
       target: { value: "half-typed question" },
@@ -1993,7 +1994,6 @@ describe("grid cell composer shares its session's draft", () => {
   });
 
   it("sends a pasted chip's file with the cell's message, directly", () => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     const shot = new File(["a"], "shot.png", { type: "image/png" });
     const text = "Look at @shot.png";
     // A chip leaves the main composer as a tray file, so the shared draft carries its file.
@@ -2009,7 +2009,6 @@ describe("grid cell composer shares its session's draft", () => {
   });
 
   it("queues a pasted chip's file with the cell's message while its session runs", () => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     writeAlwaysSteer(false);
     const shot = new File(["a"], "shot.png", { type: "image/png" });
     conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
@@ -2022,7 +2021,6 @@ describe("grid cell composer shares its session's draft", () => {
   });
 
   it("keeps an ordinary side chat's tray file name when the text refers to it", () => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
     renderPane(<SideChatPane childId={childId} />);
     const notes = new File(["n"], "notes.txt", { type: "text/plain" });
@@ -2038,7 +2036,6 @@ describe("grid cell composer shares its session's draft", () => {
   });
 
   it("keeps a grid cell's text and file names, including a file pasted into it", () => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     const notes = new File(["n"], "notes.txt", { type: "text/plain" });
     const shot = new File(["c"], "image.png", { type: "image/png" });
     const pasted = new File(["t"], "image.png", { type: "image/png" });
@@ -3262,7 +3259,6 @@ describe("side-chat slash commands", () => {
 it.each([false, true])(
   "recovers grid failures without changing ordinary side chats (grid: %s)",
   async (fullSession) => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     const entry = conversationRegistry.acquire(childId);
     const file = new File(["notes"], "notes.txt", { type: "text/plain" });
     const replyDraft: StoredReplyDraft = {
@@ -3310,7 +3306,6 @@ it.each([false, true])(
 it.each(["none", "text", "files", "quote", "rejected-file"] as const)(
   "retracts a delivered grid draft only while unchanged: %s",
   (edit) => {
-    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     const entry = conversationRegistry.acquire(childId);
     const file = new File(["notes"], "notes.txt", { type: "text/plain" });
     entry.setState({
@@ -4150,7 +4145,6 @@ it.each([
 );
 
 it("reopens a project Home's Reply popover for its own failed upload, not the session panel's", async () => {
-  conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
   onTestFinished(resetSpaceComposerDock);
   const entry = conversationRegistry.acquire(childId);
   entry.setState({ sessionStatus: "idle", abortController: new AbortController() });
