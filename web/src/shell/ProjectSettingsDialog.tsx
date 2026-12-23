@@ -55,6 +55,7 @@ import {
 } from "@/lib/sandboxRepositories";
 import {
   clearProjectLaunchDefaults,
+  onProjectLaunchDefaultsCleared,
   projectConfigWithLaunch,
   readProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
@@ -126,13 +127,14 @@ export function ProjectSettingsDialog({
   const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until
   // the stored settings are edited after it; saving makes it the stored settings.
-  const launch = useMemo(
-    () =>
-      open && projectId !== null && stored !== undefined
-        ? readProjectLaunchDefaults(projectId, stored)
-        : null,
-    [open, projectId, stored],
-  );
+  const [launchClears, setLaunchClears] = useState(0);
+  useEffect(() => onProjectLaunchDefaultsCleared(() => setLaunchClears((count) => count + 1)), []);
+  const launch = useMemo(() => {
+    void launchClears;
+    return open && projectId !== null && stored !== undefined
+      ? readProjectLaunchDefaults(projectId, stored)
+      : null;
+  }, [open, projectId, stored, launchClears]);
   const queryClient = useQueryClient();
   const updateConfig = useUpdateProjectConfig();
   const hosts = useHosts();
@@ -277,7 +279,11 @@ export function ProjectSettingsDialog({
 
   const closeForLead = useStableCallback(() => {
     // Keep edits made while Factory was saving or starting the Lead.
-    const seeded = projectConfigWithLaunch(stored ?? {}, launch);
+    // The launch override may have been cleared before the next render.
+    const seeded = projectConfigWithLaunch(
+      stored ?? {},
+      readProjectLaunchDefaults(projectId, stored ?? {}),
+    );
     if (
       !open ||
       placementChanged ||
@@ -395,9 +401,10 @@ export function ProjectSettingsDialog({
     setRuntimeIssue(issue);
     if (issue) return;
 
-    if (enablingFactory && stored && replaceEqualDeep(stored, config) === stored) return stored;
-
-    const project = await updateConfig.mutateAsync({ id: projectId, name: projectName, config });
+    const unchanged = enablingFactory && stored && replaceEqualDeep(stored, config) === stored;
+    const project = unchanged
+      ? { id: projectId, config: stored }
+      : await updateConfig.mutateAsync({ id: projectId, name: projectName, config });
     if (modeEdited)
       void queryClient.invalidateQueries({ queryKey: factoryKeys.identities(project.id) });
     // Saved settings replace the last start, even when they match its original settings.

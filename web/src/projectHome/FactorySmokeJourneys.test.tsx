@@ -35,7 +35,12 @@ import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
+import {
+  readProjectLaunchDefaults,
+  writeProjectLaunchDefaults,
+} from "@/lib/projectLaunchPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   decodeTriggerPrompt,
   triggerServiceName,
@@ -170,6 +175,7 @@ function serve({
   let projectConfig = config;
   const state = {
     enabled,
+    agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }],
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
@@ -282,7 +288,7 @@ function serve({
         : json({ scheduled_tasks: state.taskRows });
     if (path === "/v1/agents")
       return json({
-        data: [{ id: "intake-agent", name: "intake", harness: null, skills: [] }],
+        data: state.agents,
         has_more: false,
       });
     if (path === "/v1/hosts")
@@ -921,6 +927,72 @@ it("enables Factory without rewriting unchanged Project settings", async () => {
   expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
     expect.objectContaining({ path: `${PROJECT}/factory`, body: { enabled: true } }),
   ]);
+});
+
+it("clears the last-start override and opens the Lead when enabling Factory with restored settings", async () => {
+  const config = {
+    host_id: "intake-host",
+    workspace: "/work/repo",
+    agent_id: "intake-agent",
+    factory: { enabled: false },
+  };
+  const server = serve({ enabled: false, config });
+  server.roles.splice(1);
+  server.agents[0].harness = "test-harness";
+  server.agents.push({
+    id: "last-start-agent",
+    name: "last start",
+    harness: "test-harness",
+    skills: [],
+  });
+  writeProjectLaunchDefaults(
+    PROJECT_ID,
+    { agentId: "last-start-agent", hostId: "intake-host", workspace: "/work/repo" },
+    config,
+  );
+  const onOpenChange = vi.fn();
+  await resolveIdentity();
+  const { client } = mount(
+    <Routes>
+      <Route path="/c/conv_lead" element={<p>Lead chat opened</p>} />
+      <Route
+        path="*"
+        element={
+          <SidebarDataProvider identityReady={false}>
+            <ProjectSettingsDialog
+              open
+              onOpenChange={onOpenChange}
+              projectId={PROJECT_ID}
+              projectName="Payments"
+            />
+          </SidebarDataProvider>
+        }
+      />
+    </Routes>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.getByTestId("project-settings-agent")).toHaveTextContent(/last start/i);
+  await client.fetchQuery(factoryIdentitiesOptions(PROJECT_ID));
+  expect(readProjectLaunchDefaults(PROJECT_ID, config)?.agentId).toBe("last-start-agent");
+
+  fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+  fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+  fireEvent.click(screen.getByTestId("new-chat-landing-agent-intake-agent"));
+  expect(screen.getByTestId("project-settings-agent")).toHaveTextContent(/intake/i);
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(server.enabled).toBe(true));
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(readProjectLaunchDefaults(PROJECT_ID, config)).toBeNull();
+  expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toEqual(
+    expect.objectContaining({ data: [expect.objectContaining({ is_lead: true })] }),
+  );
+  expect(onOpenChange).toHaveBeenCalledWith(false);
+  expect(await screen.findByText("Lead chat opened")).toBeVisible();
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.enabled).toBe(true);
+  expect(server.requests).toContain(`POST ${PROJECT}/identities/orchestrator/session`);
 });
 
 it("disables Factory in Project settings when its config fails to load", async () => {
