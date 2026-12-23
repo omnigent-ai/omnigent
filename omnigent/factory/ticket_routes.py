@@ -150,6 +150,13 @@ class TicketEdit(BaseModel):
             "Meanwhile: review the tests."
         ],
     )
+    ask_options: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without @ or control or invisible characters."
+        ),
+    )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
     outputs: list[Output] = Field(

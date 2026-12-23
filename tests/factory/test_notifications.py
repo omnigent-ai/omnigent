@@ -1316,10 +1316,11 @@ async def test_a_closed_first_session_waits_out_its_backoff_before_the_next_read
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["digest", "review"])
-async def test_a_closed_first_session_without_the_hook_adds_no_backoff(
+async def test_a_closed_first_session_without_the_hook_backs_off_only_a_missing_router(
     board: _Board, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    # Without the hook the event is retried on each pass as before, and no backoff is recorded.
+    # Without the hook a closed first reviewer is retried on each pass as before. A digest whose
+    # router is closed waits out its backoff, since the router may stay stopped until a Start.
     clock = [1_800_000_001.0]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
     _closed_first_session_event(board, path)
@@ -1329,7 +1330,7 @@ async def test_a_closed_first_session_without_the_hook_adds_no_backoff(
     for _ in range(2):
         await board.worker.run_pass()
         assert board.sent.turns == []
-        assert not board.worker._retry_at
+        assert bool(board.worker._retry_at) is (path == "digest")
 
 
 async def test_a_pass_without_the_hook_reads_the_roles_as_before(
@@ -6030,6 +6031,53 @@ async def test_skipped_agent_activity_is_not_carried_into_a_persons_wake(
 
 
 @pytest.mark.asyncio
+async def test_digest_backs_off_a_stopped_router_without_a_resolve_hook(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stopped router isn't re-resolved every digest pass, and gets the digest once started."""
+
+    def role_reads(statements: list[str]) -> int:
+        # Resolving the router starts by listing the project's roles.
+        return sum(
+            "FROM project_identities" in statement
+            and "ORDER BY project_identities.created_at" in statement
+            for statement in statements
+        )
+
+    project = board.project()
+    lead = board.lead(project)
+    assert board.worker._resolve_sessions is None
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = board.ticket(project)
+    board.conversations.update_conversation(lead, archived=True)
+    tickets.update_ticket(board.factory, board.person(project), ticket, title="Owner's edit")
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    with recorded_statements(board.db_uri, own_work_only=True) as first:
+        await board.worker.run_pass()
+    assert role_reads(first) > 0
+    assert board.sent.turns == []
+
+    # Digest passes before the backoff is due don't look the router up again.
+    with recorded_statements(board.db_uri, own_work_only=True) as backed_off:
+        for _ in range(3):
+            clock[0] += notifications.DIGEST_POLL_SECONDS
+            await board.worker.run_pass()
+    assert backed_off
+    assert role_reads(backed_off) == 0
+
+    # Once started, the router gets the digest at the next due pass.
+    board.conversations.update_conversation(lead, archived=False)
+    clock[0] += notifications.RETRY_SECONDS
+    with recorded_statements(board.db_uri, own_work_only=True) as resumed:
+        await board.worker.run_pass()
+    assert role_reads(resumed) > 0
+    assert board.sent.to() == [lead]
+    assert "Owner's edit" in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [False, True], ids=["lead", "configured-router"])
 async def test_digest_does_not_send_the_router_its_own_edits(
     board: _Board, monkeypatch: pytest.MonkeyPatch, configured: bool
@@ -6190,6 +6238,9 @@ async def test_digest_waits_for_an_owner_started_session_then_expires_without_on
         clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS + 1
         board.comment(project, first["id"], "@Lead a fresh comment must still arrive")
     lead = board.lead(project)
+    if not mention:
+        # The digest found no router, so it waits out its backoff before reading it again.
+        clock[0] += notifications.RETRY_SECONDS
     board.worker._next_lane = first_lane
     await board.worker.run_pass()
     await board.worker.run_pass()
