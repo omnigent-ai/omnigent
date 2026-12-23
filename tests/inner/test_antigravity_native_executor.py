@@ -3719,3 +3719,91 @@ def test_interrupt_cancels_latest_input_before_stop(
     assert stopped
     assert cancels == [_CONVERSATION_ID]
     assert isinstance(events[0], TurnCancelled)
+
+
+@pytest.mark.parametrize("same_executor", [True, False], ids=["same-executor", "other-executor"])
+def test_timed_out_cancel_fences_later_delivery(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    same_executor: bool,
+) -> None:
+    """A cancel stalled in transport must settle before another message is typed."""
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING")]
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 10.0)
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+    entered = threading.Event()
+    release = threading.Event()
+    typed: list[str] = []
+    monkeypatch.setattr(
+        executor_mod,
+        "inject_user_message_via_tui",
+        lambda _bridge_dir, *, content, **_kw: typed.append(content),
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            entered.set()
+            assert release.wait(5)
+            return httpx.Response(200, json={})
+        return httpx.Response(
+            200, json={"trajectorySummaries": {_CONVERSATION_ID: _summary("RUNNING")}}
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    executor = _executor(tmp_path)
+    next_executor = executor if same_executor else _executor(tmp_path)
+
+    async def drive() -> None:
+        turn = asyncio.create_task(_run(executor, "first"))
+        later: asyncio.Task[tuple[ExecutorError | None, int]] | None = None
+        try:
+            await poll_until_async(
+                lambda: (
+                    executor._turn_interrupt is not None
+                    and executor._turn_interrupt.running_cascade_id is not None
+                ),
+                timeout_s=5,
+            )
+            stopping = asyncio.create_task(executor.interrupt_session("main"))
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert not await asyncio.wait_for(stopping, 2)
+            later = asyncio.create_task(next_executor._deliver("later", stop=threading.Event()))
+            await asyncio.sleep(0.1)
+            assert typed == ["first"]
+            assert not later.done()
+        finally:
+            release.set()
+            await asyncio.wait_for(turn, 5)
+            if later is not None:
+                await asyncio.wait_for(later, 5)
+        assert typed == ["first", "later"]
+
+    asyncio.run(drive())
+
+
+def test_delivery_fails_undelivered_when_cancel_fence_stays_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stuck cross-process fence must never permit typing."""
+    from filelock import FileLock
+
+    _seed_state(tmp_path)
+    typed: list[str] = []
+    monkeypatch.setattr(executor_mod, "_CANCEL_FENCE_TIMEOUT_S", 0.1, raising=False)
+    monkeypatch.setattr(
+        executor_mod,
+        "inject_user_message_via_tui",
+        lambda _bridge_dir, *, content, **_kw: typed.append(content),
+    )
+    executor = _executor(tmp_path)
+    with FileLock(str(tmp_path / "interrupt.lock")):
+        error, _ = asyncio.run(executor._deliver("later", stop=threading.Event()))
+    assert isinstance(error, ExecutorError)
+    assert error.undelivered
+    assert not typed

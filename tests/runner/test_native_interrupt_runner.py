@@ -1130,3 +1130,70 @@ async def test_confirm_native_stop_confirms_an_idle_agy_without_cancelling(
     assert response.status_code == 200
     assert time.monotonic() - began < 1.0
     assert "CancelCascadeInvocation" not in methods
+
+
+@pytest.mark.asyncio
+async def test_timed_out_runner_cancel_fences_executor_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner cancellation and executor delivery share the same bridge fence."""
+    import threading
+
+    import omnigent.inner.antigravity_native_executor as executor_mod
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("conv_agy")
+    _seed_agy_bridge(bridge_dir)
+    monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", 0.2)
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: 52548)
+    entered = threading.Event()
+    release = threading.Event()
+    typed: list[str] = []
+    monkeypatch.setattr(
+        executor_mod,
+        "inject_user_message_via_tui",
+        lambda _bridge_dir, *, content, **_kw: typed.append(content),
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            entered.set()
+            assert release.wait(5)
+            return httpx.Response(200, json={})
+        return httpx.Response(
+            200,
+            json={
+                "trajectorySummaries": {
+                    "cascade-1": {
+                        "status": "CASCADE_RUN_STATUS_RUNNING",
+                        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                        "lastUserInputTime": "2026-06-01T12:00:00Z",
+                    }
+                }
+            },
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    runner, _ = _make_runner(
+        server_client=SimpleNamespace(),
+        has_live_turn=lambda _id: False,
+        cached_bridge_dir=lambda _id: bridge_dir,
+    )
+    executor = executor_mod.AntigravityNativeExecutor(bridge_dir=bridge_dir)
+    later: asyncio.Task[Any] | None = None
+    try:
+        stopping = asyncio.create_task(runner.interrupt("antigravity-native", "conv_agy"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        response = await asyncio.wait_for(stopping, 2)
+        assert response is not None and response.status_code == 503
+        later = asyncio.create_task(executor._deliver("later", stop=threading.Event()))
+        await asyncio.sleep(0.1)
+        assert not typed
+        assert not later.done()
+    finally:
+        release.set()
+        if later is not None:
+            await asyncio.wait_for(later, 5)
+    assert typed == ["later"]

@@ -1050,15 +1050,30 @@ class NativeInterruptRunner:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 # No in-process turn holds the session here (checked above), so nothing this
                 # runner submitted is still waiting to start; an idle agy can confirm at once.
-                stopped = await asyncio.to_thread(
-                    stop_running_agy_turn,
-                    bridge_dir,
-                    deadline=deadline,
-                    should_cancel=_should_send,
-                    interrupted_at=interrupted_at,
-                    wait_for_running=False,
-                    idle_stop_confirmed=True,
+                worker = asyncio.create_task(
+                    asyncio.to_thread(
+                        stop_running_agy_turn,
+                        bridge_dir,
+                        deadline=deadline,
+                        should_cancel=_should_send,
+                        interrupted_at=interrupted_at,
+                        wait_for_running=False,
+                        idle_stop_confirmed=True,
+                    )
                 )
+
+                def _observe_worker(task: asyncio.Task[str | None]) -> None:
+                    if not task.cancelled():
+                        error = task.exception()
+                        if error is not None:
+                            self._logger.warning(
+                                "antigravity-native stop worker failed: %s", error
+                            )
+
+                worker.add_done_callback(_observe_worker)
+                # The worker retains the bridge fence after the response deadline; executor
+                # delivery uses the same fence, even when it lives in another process.
+                stopped = await asyncio.shield(worker)
         except TimeoutError:
             stopped = None
         if declined:

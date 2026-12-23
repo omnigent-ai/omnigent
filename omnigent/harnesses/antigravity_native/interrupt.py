@@ -33,6 +33,11 @@ _CASCADE_RUN_STATUS_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
 _STOP_POLL_INTERVAL_S = 0.1
 
 
+def agy_interrupt_lock(bridge_dir: Path, *, timeout: float) -> FileLock:
+    """Serialize cancellation and programmatic delivery across processes."""
+    return FileLock(str(bridge_dir / "interrupt.lock"), mode=0o600, timeout=timeout)
+
+
 def stop_running_agy_turn(
     bridge_dir: Path,
     *,
@@ -71,7 +76,7 @@ def stop_running_agy_turn(
     if expected_cascade_id is not None and not expected_cascade_id.strip():
         return None
     try:
-        with FileLock(str(bridge_dir / "interrupt.lock"), mode=0o600, timeout=0):
+        with agy_interrupt_lock(bridge_dir, timeout=0):
             return _stop_with_lock(
                 bridge_dir,
                 conversation_id=state.conversation_id,

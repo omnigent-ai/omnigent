@@ -72,6 +72,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import httpx
+from filelock import Timeout
 
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
@@ -89,7 +90,10 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_bridge_state,
     read_completed_agy_turn,
 )
-from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
+from omnigent.harnesses.antigravity_native.interrupt import (
+    agy_interrupt_lock,
+    stop_running_agy_turn,
+)
 from omnigent.harnesses.antigravity_native.reader import (
     _QUIESCENT_TICKS_TO_CLOSE,
     _cascade_is_idle,
@@ -102,6 +106,7 @@ from omnigent.harnesses.antigravity_native.reader import (
     _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
+    _RPC_CALL_TIMEOUT_S,
     get_all_cascade_trajectories,
     get_trajectory_steps,
     resolve_language_server_port,
@@ -150,6 +155,7 @@ _IDLE_WATCHDOG_MARGIN_FRACTION = 0.25
 _TURN_READ_GRACE_S = 0.5
 _INTERRUPT_CONFIRM_TIMEOUT_S = 2.5
 _STOP_STATUS_READ_TIMEOUT_S = 0.5
+_CANCEL_FENCE_TIMEOUT_S = _RPC_CALL_TIMEOUT_S + 1.0
 
 
 @dataclass
@@ -433,20 +439,27 @@ class AntigravityNativeExecutor(Executor):
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 async with self._send_lock:
-                    stopped = await asyncio.to_thread(
-                        stop_running_agy_turn,
-                        self._bridge_dir,
-                        deadline=deadline,
-                        expected_session_id=self._request_session_id,
-                        expected_cascade_id=turn.running_cascade_id,
-                        expected_input_at=turn.running_input_at,
-                        not_before=turn.typed_at,
-                        should_cancel=lambda: (
-                            self._turn_interrupt is turn and not turn.outcome.done()
-                        ),
-                        wait_for_running=turn.running_cascade_id is None,
-                        interrupted_at=turn.interrupted_at,
+                    worker = asyncio.ensure_future(
+                        asyncio.to_thread(
+                            stop_running_agy_turn,
+                            self._bridge_dir,
+                            deadline=deadline,
+                            expected_session_id=self._request_session_id,
+                            expected_cascade_id=turn.running_cascade_id,
+                            expected_input_at=turn.running_input_at,
+                            not_before=turn.typed_at,
+                            should_cancel=lambda: (
+                                self._turn_interrupt is turn and not turn.outcome.done()
+                            ),
+                            wait_for_running=turn.running_cascade_id is None,
+                            interrupted_at=turn.interrupted_at,
+                        )
                     )
+                    try:
+                        stopped = await asyncio.shield(worker)
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await await_cleanup_task(worker)
         except TimeoutError:
             return None
         return stopped
@@ -1014,9 +1027,7 @@ class AntigravityNativeExecutor(Executor):
         if stop.is_set():
             raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
         typing = asyncio.ensure_future(
-            asyncio.to_thread(
-                inject_user_message_via_tui, self._bridge_dir, content=text, stop=stop
-            )
+            asyncio.to_thread(_inject_with_cancel_fence, self._bridge_dir, content=text, stop=stop)
         )
         typing.add_done_callback(_settle_typing_outcome)
         try:
@@ -1045,6 +1056,21 @@ class AntigravityNativeExecutor(Executor):
             state.session_id,
         )
         return None
+
+
+def _inject_with_cancel_fence(bridge_dir: Path, *, content: str, stop: threading.Event) -> None:
+    """Keep late cancellation RPCs from reaching a newly submitted input."""
+    lock = agy_interrupt_lock(bridge_dir, timeout=_CANCEL_FENCE_TIMEOUT_S)
+    try:
+        lock.acquire()
+    except (OSError, Timeout) as exc:
+        raise AgyMessageNotSentError("agy cancellation is still pending") from exc
+    try:
+        if stop.is_set():
+            raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
+        inject_user_message_via_tui(bridge_dir, content=content, stop=stop)
+    finally:
+        lock.release()
 
 
 def _settle_typing_outcome(typing: asyncio.Future[None]) -> None:
