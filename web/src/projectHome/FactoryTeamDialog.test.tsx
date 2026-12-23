@@ -4023,6 +4023,64 @@ describe("the Team's layout", () => {
     },
   );
 
+  it.each([
+    { overrides: {}, shown: "Project default (sonnet)" },
+    { overrides: { harness: "codex-native" }, shown: "Project default" },
+  ])(
+    "names the project's model only for a role on the project's harness: %j",
+    async ({ overrides, shown }) => {
+      serve({
+        owned: true,
+        level: MANAGER,
+        projectConfig: { harness: "claude-native", model: "sonnet" },
+        identities: [{ ...DESIGNER, agent_id: null, session_overrides: overrides }],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      const model = await within(dialog).findByTestId("factory-identity-model");
+      await waitFor(() => expect(model).toHaveTextContent(shown));
+      if (shown === "Project default") expect(model).not.toHaveTextContent("sonnet");
+    },
+  );
+
+  it.each([
+    {
+      harness: "codex-native",
+      saved: "approve-for-me",
+      effective: "approve-for-me",
+      shown: "Set for this role",
+    },
+    { harness: "cursor-native", saved: null, effective: null, shown: "Not set" },
+    { harness: "devin-native", saved: null, effective: null, shown: "Not set" },
+  ])(
+    "shows a Manager whether a role's permission mode is its own or inherited: $harness",
+    async ({ harness, saved, effective, shown }) => {
+      serve({
+        owned: false,
+        level: MANAGER,
+        identities: [
+          {
+            ...DESIGNER,
+            agent_id: null,
+            saved_permission_mode: saved,
+            effective_harness: harness,
+            effective_permission_mode: effective,
+            available_permission_modes: [],
+            session_overrides: {},
+          },
+        ],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      const mode = await within(dialog).findByTestId("factory-identity-permission-mode");
+      expect(mode).toHaveTextContent(shown);
+      expect(mode).not.toHaveTextContent("Project default");
+      expect(mode).toBeDisabled();
+    },
+  );
+
   it.each([null, "auto", "codex-native"])(
     "explains an empty permission vocabulary for harness %s",
     async (harness) => {

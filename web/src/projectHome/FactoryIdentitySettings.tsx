@@ -126,6 +126,29 @@ function effectiveHint(
   return projectDefaultLabel(details);
 }
 
+/** What a Manager's read-only Permission mode shows: the inherited default, or that the role sets its own. */
+function managerPermissionLabel(
+  permission: IdentityPermissionView | undefined,
+  configuredByOwner: readonly string[],
+) {
+  const inherited =
+    permission?.saved_permission_mode == null &&
+    !configuredByOwner.some((key) => ["agent_id", "harness", "permission_mode"].includes(key));
+  const harness = canonicalNativeHarness(permission?.effective_harness ?? "");
+  // Cursor and Devin roles have no project default to fall back on.
+  if (
+    inherited &&
+    !permission?.effective_permission_mode &&
+    (harness === "cursor-native" || harness === "devin-native")
+  )
+    return "Not set";
+  return effectiveHint(
+    permission?.effective_harness,
+    permission?.effective_permission_mode,
+    inherited,
+  );
+}
+
 /** Managers edit open settings; hidden owner settings pass through unchanged. */
 export function IdentitySessionSettings({
   projectId,
@@ -253,13 +276,7 @@ export function IdentitySessionSettings({
             permissionModeOptions={[
               {
                 value: INHERIT,
-                label: effectiveHint(
-                  permission?.effective_harness,
-                  permission?.effective_permission_mode,
-                  !configuredByOwner.some((key) =>
-                    ["agent_id", "harness", "permission_mode"].includes(key),
-                  ),
-                ),
+                label: managerPermissionLabel(permission, configuredByOwner),
               },
             ]}
             inheritLabels={{
@@ -517,9 +534,14 @@ function OwnerSettings({
           permissionMode={unsupportedMode ? "" : displayedMode || INHERIT}
           inheritLabels={{
             agent: agentInheritLabel,
-            model: projectDefaultLabel(projectConfig?.model ?? undefined),
+            // The project's model and effort only apply to a role on the project's harness.
+            model: projectDefaultLabel(
+              inheritsAgent ? (projectConfig?.model ?? undefined) : undefined,
+            ),
             effort: projectDefaultLabel(
-              typeof projectConfig?.effort === "string" ? projectConfig.effort : undefined,
+              inheritsAgent && typeof projectConfig?.effort === "string"
+                ? projectConfig.effort
+                : undefined,
             ),
             permissionMode: defaultLabel,
           }}
