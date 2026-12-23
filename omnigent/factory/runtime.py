@@ -316,11 +316,13 @@ class IdentityStart:
     :param fields: The create fields its overrides set.
     :param active_session_id: Its active session when this was read, so binding the
         new session can check that no other start bound one meanwhile.
+    :param project_agent_harness: Project harness resolved during unlocked preflight.
     """
 
     identity_id: str
     fields: dict[str, Any]
     active_session_id: str | None
+    project_agent_harness: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1778,6 +1780,7 @@ class FactoryRuntime:
         check_live: bool = True,
         project_checked: bool = False,
         validate_own_agent: bool = False,
+        prepared: IdentityStart | None = None,
     ) -> tuple[IdentityStart, Agent | None]:
         """Read agent rows and merge launch fields using cached specs outside preflight.
 
@@ -1799,6 +1802,7 @@ class FactoryRuntime:
             checks it while holding its own lock.
         :param validate_own_agent: Run the start's approval check before merging an own
             agent's launch defaults. Locked revalidation uses only the warmed cache.
+        :param prepared: Reuse the project harness resolved before the role lock.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, or the overrides can't apply;
             ``FORBIDDEN`` for a start the
@@ -1845,10 +1849,13 @@ class FactoryRuntime:
             if agent is not None and self.agent_cache is not None
             else None
         )
-        role_agents = _RoleAgents(self, project, None)
-        if agent is not None:
-            role_agents.agents[agent.id] = agent
-        project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
+        if prepared is not None:
+            project_agent_harness = prepared.project_agent_harness
+        else:
+            role_agents = _RoleAgents(self, project, None)
+            if agent is not None:
+                role_agents.agents[agent.id] = agent
+            project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
         launch_settings = identity_launch_settings(
             project,
             identity,
@@ -1866,7 +1873,9 @@ class FactoryRuntime:
         )
         if agent is not None and identity.agent_id == agent.id:
             fields["agent_id"] = agent.id
-        return IdentityStart(identity.id, fields, identity.active_session_id), agent
+        return IdentityStart(
+            identity.id, fields, identity.active_session_id, project_agent_harness
+        ), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""

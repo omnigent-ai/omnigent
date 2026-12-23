@@ -168,7 +168,7 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
 @pytest.mark.parametrize("selection", ["own", "default", "default-copy"])
 @pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
 @pytest.mark.parametrize(
-    "saved_project_harness", [True, False], ids=["saved-harness", "agent-harness"]
+    "saved_project_harness", [True, False, "auto"], ids=["saved-harness", "agent-harness", "auto"]
 )
 @pytest.mark.parametrize(
     "role_overrides",
@@ -187,7 +187,7 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     db_uri: str,
     selection: str,
     project_harness: str,
-    saved_project_harness: bool,
+    saved_project_harness: bool | str,
     role_overrides: dict[str, str],
 ) -> None:
     """Roles inherit model and effort defaults only for the project's harness."""
@@ -234,7 +234,11 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
         user_id=OWNER,
         config={
             **initial.config,
-            **({"harness": project_harness} if saved_project_harness else {}),
+            **(
+                {"harness": "auto" if saved_project_harness == "auto" else project_harness}
+                if saved_project_harness
+                else {}
+            ),
             "model": "project-model",
             "effort": "high",
             "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
@@ -252,14 +256,22 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     if identity.agent_id is not None:
         factory.agent_cache.evict(identity.agent_id)
     start = factory.identity_session_fields(project, identity.id, explicit=set())
-    settings, agent = factory.identity_session_settings(project, identity.id, explicit=set())
+    if selection == "own" and saved_project_harness is False:
+        factory.agent_cache.evict(project_agent_id)
+    settings, agent = factory.identity_session_settings(
+        project, identity.id, explicit=set(), prepared=start
+    )
     assert start.fields == settings.fields
     assert agent is not None
     spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
     expected_harness = canonicalize_harness(role_overrides.get("harness")) or (
-        "claude-native" if selection == "own" else project_harness
+        "auto"
+        if saved_project_harness == "auto"
+        else "claude-native"
+        if selection == "own"
+        else project_harness
     )
-    different = expected_harness != project_harness
+    different = saved_project_harness != "auto" and expected_harness != project_harness
     assert (
         resolve_launch_harness(agent, start.fields.get("harness_override"), spec)
         == expected_harness
@@ -272,7 +284,7 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     )
     assert start.fields.get("permission_mode") == (
         None
-        if selection == "own" or "harness" in role_overrides or not saved_project_harness
+        if selection == "own" or "harness" in role_overrides or saved_project_harness is not True
         else project.config["permission_mode"]
     )
     stored = factory.identities.get_identity(project_id, identity.id)

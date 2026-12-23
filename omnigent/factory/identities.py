@@ -233,7 +233,7 @@ class _RoleAgents:
     def project_harness(self, *, memory_only: bool = True) -> str | None:
         """Resolve the named project agent without loading a cold spec on reads."""
         saved = self.project.config.get("harness")
-        if isinstance(saved, str) and saved and saved != AUTO_HARNESS_SENTINEL:
+        if isinstance(saved, str) and saved:
             return saved
         configured = self.project.config.get("agent_id")
         if not isinstance(configured, str):

@@ -792,7 +792,10 @@ async def _start_identity_session(
         return agent
 
     def settings_for(
-        identity: ProjectIdentity, *, validate_own_agent: bool = False
+        identity: ProjectIdentity,
+        *,
+        validate_own_agent: bool = False,
+        prepared: IdentityStart | None = None,
     ) -> _RoleSettings:
         # A role in a sandbox project gets its own sandbox, as a person's session there does.
         managed = bool(sandbox_providers) and uses_sandbox_placement(
@@ -807,6 +810,7 @@ async def _start_identity_session(
             identity=identity,
             check_live=False,
             validate_own_agent=validate_own_agent,
+            prepared=prepared,
         )
         fields = dict(start.fields)
         if managed:
@@ -869,9 +873,7 @@ async def _start_identity_session(
                 f"Choose an agent for the {identity.name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-        return _RoleSettings(
-            IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
-        )
+        return _RoleSettings(replace(start, fields=fields), agent, claim)
 
     from omnigent.planes.inprocess import InProcessRoleSessions, LocalManagedRoleSessionRequest
 
@@ -975,7 +977,7 @@ async def _start_identity_session(
             current = factory._project_store.get(project.id, user_id=project.user_id)
             if current is None or current.config != project.config:
                 raise OmnigentError("The project settings changed; retry", code=ErrorCode.CONFLICT)
-        agent = settings_for(identity).agent
+        agent = settings_for(identity, prepared=validated.start if validated else None).agent
         if (
             validated is None
             or identity.agent_id != snapshot.agent_id

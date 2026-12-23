@@ -82,7 +82,7 @@ def with_project_defaults(
     project_harness = (
         canonicalize_harness(saved_harness) if isinstance(saved_harness, str) else None
     )
-    if not project_harness or project_harness == AUTO_HARNESS_SENTINEL:
+    if not project_harness:
         project_harness = canonicalize_harness(project_agent_harness)
     native = native_coding_agent_for_harness(agent_harness)
     if (
