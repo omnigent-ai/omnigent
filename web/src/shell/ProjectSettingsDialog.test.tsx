@@ -1201,21 +1201,23 @@ describe("ProjectSettingsDialog", () => {
   it.each([
     ["Factory is off", false, true],
     ["server support is absent", true, undefined],
-  ])("preserves opaque mode settings when %s", async (_, factory, capability) => {
+  ])("drops a hidden mode with its old harness when %s", async (_, factory, capability) => {
     factoryEnabledMock.value = factory;
     serverInfoMock.value.factory_project_permission_modes = capability;
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
     const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
     projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
     renderDialog();
-    const clear = await screen.findByRole("button", { name: "Clear" });
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
-    fireEvent.click(clear);
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
       expect(projectPatch).toHaveBeenCalledWith("p_1", {
-        permission_mode: "plan",
+        agent_id: "ag_codex",
+        harness: "codex-native",
       }),
     );
   });

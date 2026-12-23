@@ -358,6 +358,8 @@ export function ProjectSettingsDialog({
     if (permissionHarness !== (seeded.harness ?? null)) {
       if (permissionHarness) config.harness = permissionHarness;
       else delete config.harness;
+      // A saved mode belongs to its harness, so a hidden one leaves with the old harness.
+      if (!modeEdited) delete config.permission_mode;
     }
     if (modeEdited) {
       if (permissionMode === NONE) delete config.permission_mode;

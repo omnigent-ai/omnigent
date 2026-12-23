@@ -339,8 +339,8 @@ the header menu), and each place is a separate entry point.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. While Factory is on, it reuses Project settings' Agent picker and
   supported Model, Effort and Default permission mode fields. Lead eligibility
-  waits for the role-mode catalog; an incompatible explicit mode blocks Create
-  until the user picks a supported mode. The owner can also enable or disable
+  waits for the role-mode catalog; picking an agent with another harness resets
+  Model, Effort and Default permission mode. The owner can also enable or disable
   the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
