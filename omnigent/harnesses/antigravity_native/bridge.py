@@ -38,6 +38,7 @@ ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR"
 ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID"
 
 _STATE_FILE = "state.json"
+_TURN_COMPLETION_FILE = "turn_completion.json"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
 # the tmux/TUI section at the end of this module). Written by the runner after
@@ -1615,7 +1616,13 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE, _LAUNCH_ID_FILE):
+        for runtime_file in (
+            _STATE_FILE,
+            _TURN_COMPLETION_FILE,
+            _TMUX_FILE,
+            _TRUST_PENDING_FILE,
+            _LAUNCH_ID_FILE,
+        ):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1660,6 +1667,42 @@ def read_bridge_state(bridge_dir: Path) -> AntigravityNativeBridgeState | None:
         conversation_id=conversation_id,
         active_turn_id=parsed_active_turn_id,
     )
+
+
+def record_completed_agy_turn(
+    bridge_dir: Path, *, cascade_id: str, last_user_input_time: str
+) -> None:
+    """Record the reader's completed cascade input for the web-turn observer."""
+    if not cascade_id or not last_user_input_time:
+        return
+    with _STATE_UPDATE_LOCK:
+        try:
+            _write_private_json(
+                bridge_dir / _TURN_COMPLETION_FILE,
+                {"cascade_id": cascade_id, "last_user_input_time": last_user_input_time},
+            )
+        except OSError:
+            _logger.warning(
+                "Could not record agy turn completion for %s", bridge_dir, exc_info=True
+            )
+
+
+def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
+    """Read the last completed cascade id and its user-input timestamp."""
+    path = bridge_dir / _TURN_COMPLETION_FILE
+    try:
+        data = _read_owned_json_object(path)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    cascade_id = data.get("cascade_id")
+    last_user_input_time = data.get("last_user_input_time")
+    if not isinstance(cascade_id, str) or not cascade_id:
+        return None
+    if not isinstance(last_user_input_time, str) or not last_user_input_time:
+        return None
+    return cascade_id, last_user_input_time
 
 
 def update_conversation_id(
@@ -1824,6 +1867,60 @@ _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
+# agy's own commands that open a panel or picker, change a setting, or switch the
+# conversation, without running the agent (from agy 1.5.31). Skills also resolve as
+# ``/name`` but run a turn.
+_AGY_NO_TURN_COMMANDS = frozenset(
+    {
+        "add-dir",
+        "agent",
+        "agents",
+        "artifact",
+        "changelog",
+        "clear",
+        "codesearch",
+        "config",
+        "context",
+        "copy",
+        "credentials",
+        "credits",
+        "cs",
+        "diff",
+        "effort",
+        "feedback",
+        "fork",
+        "help",
+        "hooks",
+        "keybindings",
+        "logout",
+        "memory",
+        "model",
+        "open",
+        "permissions",
+        "plugins",
+        "projects",
+        "remote-control",
+        "resume",
+        "rewind",
+        "search",
+        "settings",
+        "skills",
+        "statusline",
+        "tasks",
+        "thinking",
+        "threads",
+        "title",
+        "upgrade",
+        "usage",
+        "voice",
+    }
+)
+# ``/plugin``'s own subcommands; other text after ``/plugin`` runs agy's plugin skill.
+_AGY_PLUGIN_SUBCOMMANDS = frozenset(
+    {"disable", "disconnect", "enable", "install", "list", "uninstall"}
+)
+# ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
+_AGY_SIDE_QUESTION_COMMAND = "btw"
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -2294,6 +2391,51 @@ def _session_alive(socket_path: str, tmux_target: str) -> bool:
     except (subprocess.TimeoutExpired, OSError):
         return False
     return proc.returncode == 0
+
+
+def agy_terminal_alive(bridge_dir: Path) -> bool:
+    """
+    Return whether the advertised agy terminal is still running.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``False`` when no terminal is advertised or its tmux pane is gone.
+    """
+    info = read_tmux_info(bridge_dir)
+    return info is not None and _session_alive(info["socket_path"], info["tmux_target"])
+
+
+def agy_no_turn_command(text: str) -> bool:
+    """
+    Return whether *text* is one of agy's own commands, which run no agent turn.
+
+    :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/btw why?"``.
+    :returns: ``False`` for anything else, including a skill or a path such as
+        ``"/path/to/file is broken"``, or ``"/theme make it blue"``, which runs agy's
+        theme skill. ``/theme <scheme>`` takes one word.
+    """
+    words = text.split()
+    if not words or not words[0].startswith("/"):
+        return False
+    name = words[0][1:]
+    if name == "plugin":
+        return len(words) == 1 or words[1] in _AGY_PLUGIN_SUBCOMMANDS
+    if name == "theme":
+        return len(words) <= 2
+    return name in _AGY_NO_TURN_COMMANDS or name == _AGY_SIDE_QUESTION_COMMAND
+
+
+def agy_turn_on_screen(bridge_dir: Path) -> bool | None:
+    """
+    Return whether agy's pane shows a running turn.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``None`` when no terminal is advertised or its pane cannot be read.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return None
+    pane = _capture_pane(info["socket_path"], info["tmux_target"])
+    return None if pane is None else _agy_turn_running(pane)
 
 
 def _paste_payload_bytes(text: str) -> bytes:
