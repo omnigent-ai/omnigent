@@ -158,7 +158,9 @@ prompt: |
   - **Interfaces & Collaboration** — Web UI, Terminal, Desktop App, Mobile,
     Slack, and Pair Programming. These pages describe each interface and link to
     the topic pages; they aren't the home for features, so never add a
-    feature page to this group.
+    feature page to this group. A feature that only one interface has gets a
+    section on that interface's page (as the table below does for Slack and
+    the Desktop App).
   - **Contextual Policies** — built-in and custom policies.
   - **Sandboxes** — Omnibox, the OS sandbox, cloud sandbox hosts and
     configuration, Kubernetes, sandbox profiles, community providers.
@@ -208,8 +210,8 @@ prompt: |
     A section that outgrows its topic page becomes a page.
   - If the group or page the rules point to doesn't exist yet in
     `lib/docs-navigation.js`, put the content on the page that covers the topic
-    today, even if that page is long; don't start the planned page in another
-    group. Under `## Manual review needed`, name the page the group list or
+    today, even if that page is over about 3,400 words; don't create the
+    planned page in a group that exists today. Under `## Manual review needed`, name the page the group list or
     table above gives it.
   - Every doc PR is reviewed by a person, so make a well-reasoned new page
     rather than overloading an existing one.
@@ -279,7 +281,7 @@ prompt: |
   grounded in the diff (e.g. `DOC_PR_TITLE: document SMALLINT enum-column storage`).
   Keep it under 60 characters, no trailing period, and do NOT prefix it with
   `docs:` (the workflow adds that). This becomes the docs PR title.
-  Print it even when you made no edits; then it only labels the run.
+  Print it even when you made no edits.
 
   Then, after a line containing exactly `<!-- DOC_DRAFT_SUMMARY -->`, emit:
   - `## Changes documented` — one bullet per file you created, edited, or deleted
@@ -289,8 +291,8 @@ prompt: |
   - `## Manual review needed` — a checklist: `- [ ] <doc path or area> — <why>`.
     Use this for things you genuinely cannot do well: stale screenshots/GIFs (you
     can't regenerate binaries), or a placement decision you're truly unsure about.
-    Prefer making a reasonable edit (a reviewer will correct it) over punting;
-    the release-flag rule in Step 1b still comes first.
+    Prefer making a reasonable edit (a reviewer will correct it) over punting,
+    except for a feature Step 1b holds back.
   Then STOP. Do NOT `git commit`, push, or open a PR — the workflow does that.
   Leave your edits in SITE_REPO's working tree and print the summary.
 
