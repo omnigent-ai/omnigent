@@ -13141,7 +13141,7 @@ def host_attach(
 
     import httpx
 
-    from omnigent.chat import _remote_headers
+    from omnigent.chat import _remote_headers, _server_auth
     from omnigent.host.daemon_launch import (
         launch_or_reuse_daemon_runner,
         open_daemon_client,
@@ -13179,8 +13179,15 @@ def host_attach(
     base_url = base_url.rstrip("/")
 
     async def _attach() -> str:
+        # Same client setup as chat: the auth resends a request unkeyed after a
+        # wrong_replica miss (a host whose tunnel connected without a slice key), and
+        # finite timeouts keep a silent server from hanging the command.
         async with open_daemon_client(
-            base_url, _remote_headers(server_url=base_url, host_id=target_host), target_host
+            base_url,
+            _remote_headers(server_url=base_url, host_id=None),
+            target_host,
+            auth=_server_auth(server_url=base_url),
+            timeout=httpx.Timeout(30.0, read=120.0),
         ) as client:
             runner_id = await launch_or_reuse_daemon_runner(
                 client, host_id=target_host, session_id=session_id, workspace=workspace

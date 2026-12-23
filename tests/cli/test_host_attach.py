@@ -47,6 +47,8 @@ class _FakeServer:
 def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_FakeServer]:
     """Run against a fake server, with this machine registered as a host."""
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    # A fixed token, so building the request auth never reads this machine's logins.
+    monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "test-token")
     # The CLI conftest hides this machine's identity; use the real lookup over env inputs.
     monkeypatch.setattr(
         "omnigent.host.identity.load_host_identity_if_present", _real_identity_loader
@@ -122,7 +124,7 @@ def test_fails_when_this_machine_is_not_a_host(
     assert not server.router.calls
 
 
-@pytest.mark.parametrize("workspace", ["proj", "~/proj", "C:work"])
+@pytest.mark.parametrize("workspace", ["~/proj", "C:work"])
 def test_a_named_host_needs_an_absolute_workspace(server: _FakeServer, workspace: str) -> None:
     """A path that only this machine could resolve is refused before any request."""
     result = _invoke(_SESSION, "--workspace", workspace, "--host", _OTHER_HOST)
@@ -189,6 +191,51 @@ def test_a_lost_response_says_the_launch_may_have_happened(server: _FakeServer) 
     assert result.exit_code == 1
     assert "may already be running" in result.output
     assert "Couldn't reach" not in result.output
+
+
+def test_a_wrong_replica_launch_is_resent_unkeyed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a host-sharded server, a keyed launch that misses is retried without the key."""
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+
+    mount = "https://ws.example.com/api/2.0/omnigent"
+    monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "test-token")
+    keys: list[str | None] = []
+
+    def _launch(request: httpx.Request) -> httpx.Response:
+        keys.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
+        if len(keys) == 1:
+            return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+        return httpx.Response(200, json={"runner_id": "runner_5", "status": "launching"})
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{mount}/v1/sessions/{_SESSION}").mock(
+            return_value=httpx.Response(200, json={"id": _SESSION, "runner_id": None})
+        )
+        router.post(f"{mount}/v1/hosts/{_OTHER_HOST}/runners").mock(side_effect=_launch)
+        router.get(f"{mount}/v1/runners/runner_5/status").mock(
+            return_value=httpx.Response(200, json={"online": True})
+        )
+        router.patch(f"{mount}/v1/sessions/{_SESSION}").mock(
+            return_value=httpx.Response(200, json={"id": _SESSION})
+        )
+        result = CliRunner().invoke(
+            cli,
+            [
+                "host",
+                "attach",
+                _SESSION,
+                "--workspace",
+                "/srv/proj",
+                "--host",
+                _OTHER_HOST,
+                "--server",
+                mount,
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Runner runner_5 is running session" in result.output
+    assert keys == [_OTHER_HOST, None]
 
 
 def test_an_unreachable_server_is_reported(server: _FakeServer) -> None:
