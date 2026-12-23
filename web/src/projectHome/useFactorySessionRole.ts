@@ -18,7 +18,6 @@ import {
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
-import { WatchedSessionIdsContext } from "@/hooks/watchedSessionIds";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
@@ -160,8 +159,6 @@ const sidebarObserver = {
   retryOnMount: false,
 };
 
-const SIDEBAR_WATCHED_SUMMARY_LIMIT = 100;
-
 function useSidebarRosterSessionUpdates(
   rosters: { projectId: string; roles: ProjectIdentity[] }[],
 ) {
@@ -177,7 +174,7 @@ function useSidebarRosterSessionUpdates(
       ...new Set(
         rosters.flatMap(({ roles }) =>
           roles
-            .slice(0, SIDEBAR_WATCHED_SUMMARY_LIMIT)
+            .slice(0, 100)
             .flatMap((role) =>
               !role.retired && role.active_session ? [role.active_session.id] : [],
             ),
@@ -272,67 +269,6 @@ function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | nul
     missingHeads,
     loaded,
   };
-}
-
-/** Project activity includes roles hidden from the sidebar, without fetching more rows. */
-export function useSidebarProjectRunning(
-  projectId: string | null,
-  rows: Conversation[],
-  sharedExpanded?: boolean,
-) {
-  const info = useServerInfo();
-  const available = useFactoryFeature();
-  const enabled = available && isFeatureEnabled(info, "factory") && !!projectId;
-  const projects = useMemo(() => (enabled && projectId ? [projectId] : []), [enabled, projectId]);
-  const refused = useRefusedTeams(projects);
-  const settings = useQuery({ ...roleSettings(projectId ?? ""), enabled: false });
-  const roster = useQuery({ ...roleIdentities(projectId ?? ""), enabled: false });
-  const watchedIds = useContext(WatchedSessionIdsContext);
-  const sessions = useMemo(() => {
-    if (!enabled || !projectId || refused.has(projectId) || settings.data?.enabled === false)
-      return [];
-    const loaded = new Map(
-      rows.filter((row) => !isFactorySessionSummary(row)).map((row) => [row.id, row]),
-    );
-    const byId = new Map<string, Conversation>();
-    for (const row of loaded.values()) {
-      if (row.project_id === projectId && !row.archived && isFactoryRoleSession(row))
-        byId.set(row.id, row);
-    }
-    for (const role of roster.data?.data ?? []) {
-      const sessionId = role.active_session_id;
-      if (!sessionId) continue;
-      // A retired role's loaded session must not keep the project busy.
-      byId.delete(sessionId);
-      if (role.retired) continue;
-      const row = loaded.get(sessionId);
-      const session: Conversation | null =
-        row ??
-        (sharedExpanded !== false &&
-        !roster.isError &&
-        watchedIds.has(sessionId) &&
-        role.active_session?.id === sessionId
-          ? identitySessionRow(role.active_session, projectId, null)
-          : null);
-      if (session && session.project_id === projectId && !session.archived)
-        byId.set(sessionId, session);
-    }
-    return [...byId.values()];
-  }, [
-    enabled,
-    projectId,
-    rows,
-    refused,
-    settings.data,
-    roster.data,
-    roster.isError,
-    sharedExpanded,
-    watchedIds,
-  ]);
-  return sessions.some((session) => {
-    const state = rowSessionState(session);
-    return state?.kind === "running" && !state.background;
-  });
 }
 
 /** List pinned and attention roles once per session, with the Lead pinned by default.

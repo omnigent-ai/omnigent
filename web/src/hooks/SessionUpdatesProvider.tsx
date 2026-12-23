@@ -1,5 +1,4 @@
 import { SidebarDataContext } from "./useSidebarData";
-import { WatchedSessionIdsContext } from "./watchedSessionIds";
 import {
   ARCHIVED_PROJECT_NAMES_KEY,
   type Conversation,
@@ -397,7 +396,6 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   reducedPollingRef.current = reducedPolling;
   const queryClient = useQueryClient();
   const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
-  const [admittedSessionIds, setAdmittedSessionIds] = useState<ReadonlySet<string>>(new Set());
   // Retain card-only exclusions until a local list, route or child list names the id.
   const ticketOnlyIdsRef = useRef(new Set<string>());
   const sidebarData = useContext(SidebarDataContext);
@@ -513,13 +511,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     const prioritized = [
       ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
     ];
-    const admittedIds = prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED);
-    setAdmittedSessionIds((previous) =>
-      previous.size === admittedIds.length && admittedIds.every((id) => previous.has(id))
-        ? previous
-        : new Set(admittedIds),
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
     );
-    sessionUpdatesSocket.setWatched(admittedIds);
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -867,9 +861,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
 
   return (
     <StreamedSessionIdsContext.Provider value={streamedIds}>
-      <WatchedSessionIdsContext.Provider value={admittedSessionIds}>
-        {children}
-      </WatchedSessionIdsContext.Provider>
+      {children}
     </StreamedSessionIdsContext.Provider>
   );
 }
