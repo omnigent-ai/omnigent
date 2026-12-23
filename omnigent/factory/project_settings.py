@@ -381,24 +381,23 @@ def _check_approvers(
     config: dict[str, Any],
     settings: dict[str, Any],
     previous: dict[str, Any],
-    enabled: Callable[[], bool],
+    uses_sql_sharing: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
 
-    def selections(config: dict[str, Any]) -> dict[str, set[str]]:
-        work = project_work_rules(config)
-        if not isinstance(work, WorkRules):
-            return {}
+    def selections(work: WorkRules) -> dict[str, set[str]]:
         return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
 
-    selected = selections(settings)
+    work = project_work_rules(settings)
+    selected = selections(work) if isinstance(work, WorkRules) else {}
+    if selected and not uses_sql_sharing():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
-    if not enabled():
-        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
-    old = selections(previous)
+    before = project_work_rules(previous)
+    old = selections(before) if isinstance(before, WorkRules) else {}
     revision = config.get(APPROVAL_MEMBERSHIP)
     if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
         config[APPROVAL_MEMBERSHIP] = uuid4().hex
@@ -520,9 +519,9 @@ class SqlAlchemyFactorySettingsStore:
         storage_location: str,
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
-        approval_delegation_enabled: Callable[[], bool] | None = None,
+        uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
-        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
+        self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
@@ -635,6 +634,7 @@ class SqlAlchemyFactorySettingsStore:
         changes: Mapping[str, Any],
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | str | None = None,
+        expected_home_space_id: str | None = None,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -650,6 +650,7 @@ class SqlAlchemyFactorySettingsStore:
 
         :param expected_config: The full project config for opt-in, or the quoted work rules
             ETag for a registry edit. Both are checked under the project lock.
+        :param expected_home_space_id: If given, unlink only this Home space under the lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -669,6 +670,12 @@ class SqlAlchemyFactorySettingsStore:
             key: None if value is None else _checked(key, value, project_id)
             for key, value in changes.items()
         }
+        if expected_home_space_id is not None and (
+            home_space_id_or_none(expected_home_space_id) is None
+            or HOME_SPACE_SETTING not in checked
+            or checked[HOME_SPACE_SETTING] is not None
+        ):
+            raise _invalid("expected_home_space_id requires unlinking a valid Home space id")
         enabled = checked.get("enabled")
 
         def write(session: Session) -> Project | None:
@@ -688,6 +695,14 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            if expected_home_space_id is not None:
+                current = home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
+                if current != expected_home_space_id:
+                    raise OmnigentError(
+                        "The Home space changed.",
+                        code=ErrorCode.CONFLICT,
+                        details={"home_space_id": current},
+                    )
             if (
                 isinstance(expected_config, str)
                 and f'"{work_rules_fingerprint(settings)}"' != expected_config
@@ -756,7 +771,7 @@ class SqlAlchemyFactorySettingsStore:
                             config,
                             settings,
                             unchanged,
-                            self._approval_delegation_enabled,
+                            self._uses_sql_sharing,
                         )
                     continue
                 if value is None:

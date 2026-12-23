@@ -200,6 +200,7 @@ from omnigent.server.routes._sessions.common import (
     _EXTERNAL_SUBAGENT_START_TYPE,
     _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
+    _INTERRUPT_LABEL_KEYS,
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
     _RETRY_SESSION_TYPE,
@@ -361,6 +362,7 @@ from omnigent.server.session_orchestration import (
 )
 from omnigent.server.session_wake import start_session_wake, wake_due, wake_start_failures
 from omnigent.server.startup_inputs import (
+    InterruptContext,
     StartupDispatch,
     StartupInputContext,
     failed_managed_launch_reason,
@@ -1333,6 +1335,7 @@ def register_events_routes(
         session_id: str,
         *,
         external_transcript: bool = False,
+        loaded: Conversation | None = None,
         label_keys: tuple[str, ...] | None = None,
         acting_user_id: str | None = None,
     ) -> tuple[str | None, Any]:
@@ -1387,7 +1390,7 @@ def register_events_routes(
                 if cap is not None:
                     request.factory_level_cap = min(cap, request.factory_level_cap or cap)
                 authority_id = caller.principal_id
-        conv = None
+        conv = loaded
         if external_transcript:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
@@ -1405,6 +1408,8 @@ def register_events_routes(
             permission_store,
             conversation_store,
             label_keys=label_keys,
+            loaded=loaded,
+            ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
         )
         conv = access.conversation or conv
         if conv is None:
@@ -1817,6 +1822,7 @@ def register_events_routes(
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
+        interrupt_target: Conversation | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1916,6 +1922,9 @@ def register_events_routes(
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
+        internal_interrupt = body.type == _INTERRUPT_TYPE and isinstance(
+            request, StartupInputContext
+        )
         if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
             user_id, conv = delta_authorization
             if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
@@ -1923,6 +1932,11 @@ def register_events_routes(
                     "session is not bound to this runner", code=ErrorCode.FORBIDDEN
                 )
         else:
+            label_keys: tuple[str, ...] | None = None
+            if body.type in _STREAM_DELTA_EVENT_TYPES:
+                label_keys = ()
+            elif internal_interrupt:
+                label_keys = _INTERRUPT_LABEL_KEYS
             user_id, conv = await _authorized_conversation(
                 request,
                 session_id,
@@ -1932,7 +1946,8 @@ def register_events_routes(
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
                     _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
                 ),
-                label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
+                label_keys=label_keys,
+                loaded=interrupt_target,
                 acting_user_id=acting_user_id,
             )
         if not scope_checked:
@@ -2862,7 +2877,20 @@ def register_events_routes(
         runner_client = None
         resolved_early = False
         if body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE):
-            if body.type == _INTERRUPT_TYPE and not codex_child:
+            if internal_interrupt and not codex_child:
+                # Use the loaded target now and read it fresh after cancelling inputs.
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    conversation=conv,
+                    for_control=True,
+                    label_keys=ROUTING_LABEL_KEYS,
+                    ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
+                    raise_wrong_replica=True,
+                )
+                if runner_client is None:
+                    raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+            elif body.type == _INTERRUPT_TYPE and not codex_child:
                 runner_client = await _get_runner_client(
                     session_id,
                     runner_router,
@@ -2941,38 +2969,51 @@ def register_events_routes(
                 # Captured before the forward: by the time the runner answers, a
                 # newer turn may own the session's active response id.
                 stopped_turn_id = _session_active_response_cache.get(session_id)
-            if not resolved_early:
-                runner_client = await _get_runner_client(
-                    target_session_id,
-                    runner_router,
-                    for_control=True,
+            forward_completed = False
+            try:
+                if internal_interrupt:
+                    runner_client = await _get_runner_client(
+                        target_session_id,
+                        runner_router,
+                        for_control=True,
+                        label_keys=ROUTING_LABEL_KEYS,
+                        raise_wrong_replica=True,
+                    )
+                elif not resolved_early:
+                    runner_client = await _get_runner_client(
+                        target_session_id, runner_router, for_control=True
+                    )
+                interrupt_delivered = False
+                interrupt_refused = False
+                if runner_client is not None:
+                    try:
+                        interrupt_resp = await runner_client.post(
+                            f"/v1/sessions/{target_session_id}/events",
+                            json=interrupt_payload,
+                            timeout=5.0,
+                        )
+                        interrupt_delivered = interrupt_resp.status_code < 400
+                        interrupt_refused = not interrupt_delivered
+                    except (httpx.HTTPError, ConnectionError):
+                        # WSTunnelTransport raises bare ConnectionError on tunnel close.
+                        _logger.exception(
+                            "Interrupt forward failed for %r",
+                            session_id,
+                        )
+                forward_completed = True
+            finally:
+                # A different turn active now owns the session's events: a Stop for
+                # the captured turn is stale for it. Compared by id only, so pane
+                # idle/running pairs for the same turn never suppress a real stop.
+                superseded = (
+                    not codex_child
+                    and stopped_turn_id is not None
+                    and (current_turn_id := _session_active_response_cache.get(session_id))
+                    is not None
+                    and current_turn_id != stopped_turn_id
                 )
-            interrupt_delivered = False
-            interrupt_refused = False
-            if runner_client is not None:
-                try:
-                    interrupt_resp = await runner_client.post(
-                        f"/v1/sessions/{target_session_id}/events",
-                        json=interrupt_payload,
-                        timeout=5.0,
-                    )
-                    interrupt_delivered = interrupt_resp.status_code < 400
-                    interrupt_refused = not interrupt_delivered
-                except (httpx.HTTPError, ConnectionError):
-                    # WSTunnelTransport raises bare ConnectionError on tunnel close.
-                    _logger.exception(
-                        "Interrupt forward failed for %r",
-                        session_id,
-                    )
-            # A different turn active now owns the session's events: a Stop for
-            # the captured turn is stale for it. Compared by id only, so pane
-            # idle/running pairs for the same turn never suppress a real stop.
-            superseded = (
-                not codex_child
-                and stopped_turn_id is not None
-                and (current_turn_id := _session_active_response_cache.get(session_id)) is not None
-                and current_turn_id != stopped_turn_id
-            )
+                if not forward_completed and not codex_child and not superseded:
+                    _interrupt_fenced_sessions.discard(session_id)
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(
@@ -2985,9 +3026,9 @@ def register_events_routes(
                 # running edge, so anything set now belongs to a later Stop.
                 if not superseded:
                     _interrupt_fenced_sessions.discard(session_id)
-                if interrupt_refused:
-                    # The runner answered that the turn was not stopped, so it
-                    # keeps running: report that instead of an "Interrupted".
+                if interrupt_refused or require_confirmed_stop:
+                    # Refused delivery, or a caller requiring confirmation, must
+                    # report failure instead of publishing an "Interrupted".
                     raise OmnigentError(
                         "Couldn't stop this turn. Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -5211,11 +5252,16 @@ def register_events_routes(
     if register_session_interrupt is not None:
 
         async def interrupt_session(
-            request: Request, session_id: str, *, route_only: bool = False
+            request: Request | StartupInputContext,
+            session_id: str,
+            *,
+            route_only: bool = False,
+            require_confirmed_stop: bool = False,
+            interrupt_target: Conversation | None = None,
         ) -> Any:
             if runner_router is None:
                 raise OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
-            conversation = await asyncio.to_thread(
+            conversation = interrupt_target or await asyncio.to_thread(
                 conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
             )
             if conversation is not None and not conversation.runner_id:
@@ -5228,9 +5274,18 @@ def register_events_routes(
                 session_id,
                 conversation=conversation,
                 label_keys=ROUTING_LABEL_KEYS,
+                ancestry=request.ancestry if isinstance(request, InterruptContext) else None,
             )
             if route_only:
                 return {}
+            if require_confirmed_stop or isinstance(request, StartupInputContext):
+                return await _post_event_impl(
+                    request,
+                    session_id,
+                    SessionEventInput(type=_INTERRUPT_TYPE, data={}),
+                    require_confirmed_stop=True,
+                    interrupt_target=interrupt_target,
+                )
             return await post_event(
                 request, session_id, SessionEventInput(type=_INTERRUPT_TYPE, data={})
             )

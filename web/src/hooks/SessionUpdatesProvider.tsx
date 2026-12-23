@@ -76,6 +76,7 @@ import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
+import { forgetStreamLiveness, noteStreamLiveness } from "@/lib/livenessLedger";
 import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
@@ -673,6 +674,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
+          forgetStreamLiveness(frame.ids);
           setStreamedIds(
             (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
           );
@@ -714,6 +716,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
               )
             : frame.items;
           noteStreamPendingState(items);
+          noteStreamLiveness(items);
           syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for

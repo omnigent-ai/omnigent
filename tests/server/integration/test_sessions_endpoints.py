@@ -14033,7 +14033,7 @@ async def test_patch_permission_mode_replaces_standalone_bypass_flag(
     assert resp.json()["labels"]["omnigent.claude_native.permission_mode"] == "auto"
 
 
-@pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
+@pytest.mark.parametrize("runner_status", [503], ids=["runner_rejects"])
 async def test_patch_permission_mode_requires_live_runner_before_persisting(
     client: httpx.AsyncClient,
     runner_status: int | None,
@@ -14041,10 +14041,10 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     """
     A permission-mode switch must not persist unless the pane really moved.
 
-    The mode lives only in the running TUI. If no runner is reachable, or the
-    runner could not reach the mode (e.g. ``auto`` isn't in this session's
-    shift+tab cycle), persisting the label would make the web UI claim auto
-    mode while Claude still prompts on every edit.
+    The mode lives only in the running TUI. If the runner could not reach the
+    mode (e.g. ``auto`` isn't in this session's shift+tab cycle), persisting
+    the label would make the web UI claim auto mode while Claude still prompts
+    on every edit.
     """
     from omnigent.runtime import set_runner_client
 
@@ -14092,6 +14092,38 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     assert "Could not switch to auto mode" in resp.text
     assert "omnigent.claude_native.permission_mode" not in snapshot["labels"]
     assert snapshot["terminal_launch_args"] is None
+
+
+async def test_patch_permission_mode_without_runner_pins_launch_mode(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A switch before any runner is bound (sandbox still starting) is accepted.
+
+    No pane is running yet, so there is nothing to drive; the launcher reads
+    ``--permission-mode`` from ``terminal_launch_args`` when Claude spawns.
+    """
+    from omnigent.runtime import set_runner_client
+
+    set_runner_client(None)
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={
+            "omnigent.ui": "terminal",
+            "omnigent.wrapper": "claude-code-native-ui",
+        },
+    )
+    resp = await client.patch(
+        f"/v1/sessions/{session['id']}",
+        json={"permission_mode": "auto"},
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+
+    assert resp.status_code == 200, resp.text
+    assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
 
 
 async def test_patch_permission_mode_silent_skips_the_switch_without_crashing(
