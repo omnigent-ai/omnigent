@@ -14,7 +14,7 @@ import ssl
 import time
 from builtins import ExceptionGroup
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 from urllib.parse import urlencode, urlsplit
 from weakref import WeakValueDictionary
 
@@ -26,11 +26,7 @@ from omnigent.entities import ProviderConnection
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-    from mcp import ClientSession
+from omnigent.util.lazy_import import import_off_loop
 
 _logger = logging.getLogger(__name__)
 
@@ -46,14 +42,6 @@ async def _tls_context() -> ssl.SSLContext:
     if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
         return await asyncio.to_thread(httpx.create_ssl_context)
     return _bundled_tls_context()
-
-
-def _load_mcp_client() -> tuple[type[ClientSession], Callable[..., Any]]:
-    """Import the MCP client session and streamable HTTP transport on first use."""
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamable_http_client
-
-    return ClientSession, streamable_http_client
 
 
 class McpUpstreamError(ConnectionError):
@@ -367,8 +355,11 @@ class McpRegistry:
         if tool is not None and tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
         token = await self.token(service, user_id, app_state)
-        # The MCP SDK loads on the first registry call, off the event loop, not at server boot.
-        session_class, open_transport = await asyncio.to_thread(_load_mcp_client)
+        # The MCP SDK loads on the first registry call, not at server boot.
+        session_class = (await import_off_loop("mcp")).ClientSession
+        open_transport = (
+            await import_off_loop("mcp.client.streamable_http")
+        ).streamable_http_client
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         try:
             async with asyncio.timeout(service.timeout):

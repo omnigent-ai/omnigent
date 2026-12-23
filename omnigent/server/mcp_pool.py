@@ -16,12 +16,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.tools.base import is_valid_tool_name
+from omnigent.util.lazy_import import import_off_loop
 
 if TYPE_CHECKING:
     from mcp.types import Tool as McpToolDef
@@ -31,11 +31,11 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 
-def _load_compute_spec_hash() -> Callable[[list[MCPServerConfig]], str]:
-    """Import the runner MCP manager, which loads the MCP SDK, on first use."""
-    from omnigent.runner.mcp_manager import compute_spec_hash
-
-    return compute_spec_hash
+async def _compute_spec_hash(configs: list[MCPServerConfig]) -> str:
+    """Hash *configs* with the runner MCP manager, which loads the MCP SDK on first use."""
+    manager = await import_off_loop("omnigent.runner.mcp_manager")
+    spec_hash: str = manager.compute_spec_hash(configs)
+    return spec_hash
 
 
 # Maximum number of distinct agents whose connections the pool keeps live.
@@ -291,9 +291,7 @@ class ServerMcpPool:
         :param configs: The agent's MCP server configs (pre-extracted
             from ``spec.mcp_servers``).
         """
-        # The MCP SDK loads on first pool use, off the event loop, not at server boot.
-        compute_spec_hash = await asyncio.to_thread(_load_compute_spec_hash)
-        spec_hash = compute_spec_hash(configs)
+        spec_hash = await _compute_spec_hash(configs)
         prewarm: asyncio.Task[None] | None = None
 
         async with self._lock:
@@ -362,9 +360,8 @@ class ServerMcpPool:
             sets ``connection``, ``tools``, and ``error``.
         """
         try:
-            from omnigent.tools.mcp import McpServerConnection
-
-            conn = McpServerConnection(config=server.config)
+            connection_class = (await import_off_loop("omnigent.tools.mcp")).McpServerConnection
+            conn = connection_class(config=server.config)
             tools = await conn.connect()
             server.connection = conn
             server.tools = list(tools)

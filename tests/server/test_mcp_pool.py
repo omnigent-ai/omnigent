@@ -20,6 +20,7 @@ Covers the non-trivial logic in the AP-server-side MCP connection pool:
 from __future__ import annotations
 
 import asyncio
+import importlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -177,6 +178,8 @@ def patch_mcp_connection(
             """
             return await conns[self._name].call_tool(name, arguments)
 
+    # Load the runner manager first, so its own import of the class keeps the real one.
+    importlib.import_module("omnigent.runner.mcp_manager")
     monkeypatch.setattr(
         "omnigent.tools.mcp.McpServerConnection",
         _FakeMcpServerConnection,
