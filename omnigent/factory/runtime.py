@@ -64,6 +64,7 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
+from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TicketWrites, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
@@ -274,7 +275,9 @@ class TicketActivityHint:
 
 def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
     with runtime._lock:
-        listeners = tuple(runtime._activity_listeners)
+        listeners = tuple(runtime._activity_listeners) + tuple(
+            runtime._activity_by_project.get((hint.workspace_id, hint.project_id), ())
+        )
     for listener in listeners:
         try:
             listener(hint)
@@ -366,7 +369,7 @@ def _session_ended(project_id: str, identity_id: str, session: Conversation) -> 
     """Whether *session* is archived or closed, left the project, or lost its identity label."""
     return (
         session.archived
-        or is_session_closed(session.labels, session.title)
+        or is_session_closed(session.labels, session.title, conversation_id=session.id)
         or session.project_id != project_id
         or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
     )
@@ -498,6 +501,9 @@ class FactoryRuntime:
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        from omnigent.factory.backlog import RoleBacklog
+
+        self.backlog = RoleBacklog()
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
@@ -515,6 +521,13 @@ class FactoryRuntime:
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
+        # (workspace, project) -> the project-scoped listeners watching it, in insertion order.
+        self._activity_by_project: dict[
+            tuple[int, str], dict[Callable[[TicketActivityHint], None], None]
+        ] = {}
+        self._activity_projects_of: dict[
+            Callable[[TicketActivityHint], None], frozenset[tuple[int, str]]
+        ] = {}
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -811,10 +824,14 @@ class FactoryRuntime:
 
     def session_events_open(self, project_id: str | None) -> bool:
         """Use the existing project gate at enqueue time and again before sending."""
+        return self.session_events_project(project_id) is not None
+
+    def session_events_project(self, project_id: str | None) -> Project | None:
+        """Resolve an active project once, retaining its owner for live flag checks."""
         if project_id is None or not self.may_be_enabled():
-            return False
-        project = self.project(project_id)
-        return project is not None and self.project_active(project)
+            return None
+        project = self.project(project_id, refresh_gate=False)
+        return project if self.refresh_project_gate(project_id, project) else None
 
     # ── Beta gate ───────────────────────────────────────────────────────────
 
@@ -1212,6 +1229,40 @@ class FactoryRuntime:
 
         return remove
 
+    def watch_ticket_activity(
+        self,
+        listener: Callable[[TicketActivityHint], None],
+        projects: Iterable[tuple[int, str]],
+    ) -> None:
+        """Call *listener* only for hints on these (workspace, project) keys, replacing its
+        earlier keys; no keys stops it. Unlike :meth:`on_ticket_activity`, a hint reaches
+        only the listeners indexed under its own project, so one hint costs its project's
+        watchers, not every listener."""
+        keys = frozenset(projects)
+        with self._lock:
+            old = self._activity_projects_of.pop(listener, frozenset())
+            for key in old - keys:
+                members = self._activity_by_project.get(key)
+                if members is not None:
+                    members.pop(listener, None)
+                    if not members:
+                        del self._activity_by_project[key]
+            for key in keys - old:
+                self._activity_by_project.setdefault(key, {})[listener] = None
+            if keys:
+                self._activity_projects_of[listener] = keys
+
+    def forward_ticket_activity(self, forwarder: TicketActivityForwarder) -> Callable[[], None]:
+        """Send each local activity hint through *forwarder*; remote hints never are.
+        Returns the function that stops forwarding and closes the forwarder."""
+        remove_listener = self.on_ticket_activity(forwarder.offer)
+
+        def stop() -> None:
+            remove_listener()
+            forwarder.close()
+
+        return stop
+
     def ticket_activity_hinted(
         self, project_id: str, ticket_ids: Iterable[str] | None = None
     ) -> None:
@@ -1392,7 +1443,11 @@ class FactoryRuntime:
         self, project: Project, session: Conversation | None
     ) -> Conversation | None:
         """Check a loaded destination whose labels include the closed-session marker."""
-        if session is None or session.archived or is_session_closed(session.labels, session.title):
+        if (
+            session is None
+            or session.archived
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
+        ):
             return None
         owner = self.owner_of_session(session) if self._session_owner is not None else None
         if parse_id(session.project_id) != parse_id(project.id) or (
@@ -1444,7 +1499,7 @@ class FactoryRuntime:
             if (
                 session is None
                 or session.archived
-                or is_session_closed(session.labels, session.title)
+                or is_session_closed(session.labels, session.title, conversation_id=session.id)
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1454,7 +1509,7 @@ class FactoryRuntime:
                 if (
                     session is None
                     or session.archived
-                    or is_session_closed(session.labels, session.title)
+                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 ):
                     break
                 if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1953,7 +2008,9 @@ class FactoryRuntime:
         if (
             identity_id is None
             or conversation.archived
-            or is_session_closed(conversation.labels, conversation.title)
+            or is_session_closed(
+                conversation.labels, conversation.title, conversation_id=conversation.id
+            )
         ):
             return None
         identity = self.identities.get_identity(
@@ -2055,7 +2112,9 @@ class FactoryRuntime:
         return self._store(
             "settings",
             lambda: SqlAlchemyFactorySettingsStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                uses_sql_sharing=self.uses_sql_sharing,
             ),
         )
 
@@ -2232,14 +2291,18 @@ class FactoryRuntime:
 
     def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
         """Notify external providers even when SQL cleanup is unavailable."""
+        if tables_ready or not self.uses_sql_sharing():
+            self._access_provider.on_project_deleted(project)
+
+    def uses_sql_sharing(self) -> bool:
+        """Whether membership changes participate in the project's SQL transaction."""
         from omnigent.factory.share_provider import SqlProjectShareProvider
         from omnigent.factory.sharing_policy import SharingPolicyProvider
 
         provider = self._access_provider
         while isinstance(provider, SharingPolicyProvider):
             provider = provider.inner
-        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
-            self._access_provider.on_project_deleted(project)
+        return isinstance(provider, SqlProjectShareProvider)
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""

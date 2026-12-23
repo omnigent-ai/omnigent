@@ -43,6 +43,17 @@ import {
 
 beforeEach(() => localStorage.clear());
 
+it("keeps pages a session opened when an import pins its first page in the tabs sidebar", () => {
+  const state: SessionWorkspaceState = { rightRailTab: "changes", openPanels: ["changes"] };
+  writeSessionWorkspaceState("conv", state);
+  applyImportedSettings(
+    { version: 1, settings: { [PINNED_WORKSPACE_TABS_STORAGE_KEY]: '["files"]' } },
+    "tabs",
+  );
+  expect(readPinnedWorkspaceTabs("tabs")).toEqual(["files"]);
+  expect(readSessionWorkspaceState("conv")).toEqual(state);
+});
+
 it("round-trips workspace pins and default without restoring stale selections", () => {
   writePinnedWorkspaceTabs(["changes", "subagents"]);
   writeDefaultWorkspaceTab("changes");
