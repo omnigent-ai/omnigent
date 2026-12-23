@@ -5,8 +5,8 @@ MCP servers, hooks and tool commands. They all share the host's process and thre
 limit (``ulimit -u`` or a cgroup's ``pids.max``). At the limit, every fork,
 ``posix_spawn`` and thread start fails with ``EAGAIN``: Claude Code's hooks and MCP
 servers stop starting, and Claude Code aborts once it cannot start a thread. The
-runner reported that as the generic "Required terminal exited unexpectedly; the
-session runtime is no longer available", which hides both the cause and the fix.
+runner reported that as the generic ``required_terminal_exited`` failure, which
+hides both the cause and the fix; the failure must carry ``host_process_limit``.
 
 This drives the real runner: a real ``tmux`` pane launched as the session's
 required ``claude`` terminal through ``SessionResourceRegistry``, the real idle
@@ -177,7 +177,7 @@ async def test_terminal_that_hit_the_process_limit_reports_it(work: Path) -> Non
 
     # The stand-in really was refused by the kernel, and really aborted.
     assert "Resource temporarily unavailable" in pane, pane
-    assert error["code"] == "required_terminal_exited"
+    assert error["code"] == "host_process_limit"
     assert error.get("title") == _TITLE, error["message"]
     assert "limit on processes and threads" in error["message"]
     assert "Terminal diagnostics:" in error["message"]
@@ -199,5 +199,5 @@ async def test_runner_refused_processes_before_a_silent_crash(work: Path) -> Non
         pane = terminal.last_pane_text() or ""
 
     assert "Resource temporarily unavailable" not in pane, pane
-    assert error["code"] == "required_terminal_exited"
+    assert error["code"] == "host_process_limit"
     assert error.get("title") == _TITLE, error["message"]
