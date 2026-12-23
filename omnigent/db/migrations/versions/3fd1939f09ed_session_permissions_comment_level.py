@@ -1,5 +1,8 @@
 """Allow the comment-only session permission level (5).
 
+Revision ID: 3fd1939f09ed
+Revises: 4ba762d9ce13
+
 Widens ``ck_session_permissions_level`` to admit ``5``. Downgrade rewrites
 comment grants as read grants in bounded primary-key batches, which keeps the
 grantee's access but drops commenting, then restores the old constraint.
@@ -30,8 +33,8 @@ from alembic import op
 
 from omnigent.db.keyset import keyset_after
 
-revision: str = "d8dd558fda70"
-down_revision: str | None = "c41f7a92d5b6"
+revision: str = "3fd1939f09ed"
+down_revision: str | None = "4ba762d9ce13"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
