@@ -163,6 +163,30 @@ it.each([true, false])(
   },
 );
 
+it.each([undefined, 0])(
+  "fetches one page per click when rows change without a new backend page (page version: %s)",
+  async (pageVersion) => {
+    let resolvePage: () => void = () => undefined;
+    const fetch = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePage = resolve;
+        }),
+    );
+    const { result, rerender } = renderHook(
+      ({ listRows }) =>
+        useSidebarDisplayPagination(listRows, "list", 2, true, fetch, -1, undefined, pageVersion),
+      { initialProps: { listRows: [0, 1] } },
+    );
+    act(() => void result.current.loadMore());
+    // A cache update re-memoises the rows before the requested page lands.
+    rerender({ listRows: [0, 1] });
+    rerender({ listRows: [0, 1] });
+    await act(async () => resolvePage());
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+
 it("bounds a click's page walk and allows another click to continue", async () => {
   const fetch = vi.fn();
   const { result } = renderHook(() => {

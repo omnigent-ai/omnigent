@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
  * Page the display independently of the retained cache and backend page size.
  * The window grows by whole pages to keep the row at `revealIndex` visible.
  * Pages count only rows `isListed` accepts; the others stay with the listed row before them.
+ * With `pageVersion` (a count of fetched backend pages), a click keeps fetching past pages
+ * that add no listed row; without it, a click fetches one page.
  */
 export function useSidebarDisplayPagination<T>(
   rows: T[],
@@ -13,7 +15,7 @@ export function useSidebarDisplayPagination<T>(
   fetchNextPage: () => unknown,
   revealIndex = -1,
   isListed?: (row: T) => boolean,
-  pageVersion: unknown = rows,
+  pageVersion?: number,
 ) {
   const pageSize =
     typeof configuredSize === "number" && Number.isSafeInteger(configuredSize) && configuredSize > 0
@@ -81,7 +83,7 @@ export function useSidebarDisplayPagination<T>(
     }
     // Reveal retained rows before requesting another backend page.
     if (hasCachedRows || !hasNextPage) return;
-    if (pageSize !== undefined) {
+    if (pageSize !== undefined && pageVersionRef.current !== undefined) {
       // One click walks at most twenty server pages; a later click can continue.
       setPending({
         key,
