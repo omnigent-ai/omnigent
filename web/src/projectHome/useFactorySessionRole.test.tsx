@@ -59,14 +59,36 @@ it("shares one summary-enabled roster request between the reader and board", asy
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const { result, unmount } = renderHook(
-    () => ({
-      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com"),
+  const { result, rerender, unmount } = renderHook(
+    ({ loaded }: { loaded: Conversation[] }) => ({
+      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com", loaded),
       board: useFactoryLead(projectId),
     }),
-    { wrapper },
+    { wrapper, initialProps: { loaded: [] as Conversation[] } },
   );
   await waitFor(() => expect(result.current.reader.sessions[0]?.id).toBe("lead"));
+  expect(result.current.reader.sessions[0].labels).toEqual({
+    "omnigent.project_identity_id": "orchestrator",
+  });
+  rerender({
+    loaded: [
+      {
+        id: "lead",
+        object: "conversation",
+        title: "Loaded lead",
+        created_at: 1,
+        updated_at: 1,
+        permission_level: 1,
+        project_id: projectId,
+        owner: "owner@example.com",
+        labels: { custom: "kept" },
+      },
+    ],
+  });
+  expect(result.current.reader.sessions[0].labels).toEqual({
+    custom: "kept",
+    "omnigent.project_identity_id": "orchestrator",
+  });
   expect(result.current.board.lead?.active_session_id).toBe("lead");
   const request = `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`;
   expect(requests).toEqual([request]);

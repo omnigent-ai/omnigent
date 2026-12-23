@@ -433,6 +433,7 @@ export function useSidebarSharedTeamSessions(
         continue;
       byId.set(session.id, {
         ...session,
+        labels: { ...session.labels, "omnigent.project_identity_id": role.id },
         family: undefined,
         parent_session_id: null,
       });
