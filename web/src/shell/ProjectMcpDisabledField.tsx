@@ -24,6 +24,7 @@ import {
   type ProjectMcpServerKey,
   setProjectMcpDisabled,
 } from "@/lib/projectMcpDisabledApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 
 const HARNESS_LABELS: Record<string, string> = {
   claude: "Claude",
@@ -112,8 +113,11 @@ export function ProjectMcpDisabledField({
       client.setQueryData(queryKey, next);
       toast.success("Applies the next time a session in this project starts");
     },
-    onError: (error) =>
-      toast.error(error.message || "Couldn't update this project's MCP servers. Try again."),
+    onError: (error) => {
+      // A newer change to the same server replaced this one and reports for itself.
+      if (isSupersededWrite(error)) return;
+      toast.error(error.message || "Couldn't update this project's MCP servers. Try again.");
+    },
   });
   const [harness, setHarness] = useState<ProjectMcpHarness | null>(null);
   const [server, setServer] = useState("");

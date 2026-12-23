@@ -50,6 +50,9 @@ export async function setProjectMcpDisabled(
     `/v1/projects/${encodeURIComponent(projectId)}/mcp-disabled`,
     {
       method: "PUT",
+      retryRateLimited: true,
+      // A newer change to the same server supersedes this one's rate-limited retry.
+      replaces: `project:${projectId}:mcp-disabled:${key.harness}:${key.plugin ?? ""}:${key.server}`,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         harness: key.harness,
