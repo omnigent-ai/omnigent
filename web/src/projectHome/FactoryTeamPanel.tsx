@@ -15,6 +15,7 @@ import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
@@ -226,6 +227,7 @@ function useTeamSessionRow(sessionId: string | null, listed: Conversation | null
 function teamSessionStatus(row: Conversation | null | undefined): string {
   if (row === null) return "Unknown";
   if (!row) return "";
+
   const state = rowSessionState(row);
   if (state?.kind === "awaiting") return "Needs response";
   if (state?.kind === "running") return state.background ? "Running in background" : "Running";
@@ -403,6 +405,7 @@ function TeamMemberRow({
   const sessionId = identity.active_session_id;
   const row = useTeamSessionRow(sessionId, listed);
   const status = teamSessionStatus(row);
+  const state = row ? rowSessionState(row) : null;
   const harness = factorySessionHarness(row);
   const statusId = useId();
   const harnessId = useId();
@@ -435,11 +438,16 @@ function TeamMemberRow({
         type="button"
         className={`${rowClassName} text-left`}
         aria-label={identity.name}
-        aria-describedby={statusId}
+        aria-describedby={harness ? `${statusId} ${harnessId}` : statusId}
         onClick={onOpenInTeam}
       >
         {name}
-        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
+        <span
+          id={statusId}
+          className={
+            hasPinButton ? "sr-only" : cn(statusClassName, "text-xs text-muted-foreground")
+          }
+        >
           No session
         </span>
       </button>
@@ -461,7 +469,20 @@ function TeamMemberRow({
       onClick={openBesideBoard}
     >
       {name}
-      {status === "Needs response" ? (
+      {hasPinButton && (
+        <span id={statusId} className="sr-only">
+          {status}
+        </span>
+      )}
+      {hasPinButton ? (
+        state ? (
+          <span className={statusClassName}>
+            <SessionStateBadge state={state.kind === "running" ? { kind: "running" } : state} />
+          </span>
+        ) : status === "Unknown" ? (
+          <span className={cn(statusClassName, "text-xs text-muted-foreground")}>{status}</span>
+        ) : null
+      ) : status === "Needs response" ? (
         <Badge
           id={statusId}
           className={cn(

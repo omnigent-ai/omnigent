@@ -115,7 +115,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `project-session-defaults`: Project settings store a default agent and, for
   Claude Code, Codex, and Pi, a default model and reasoning effort; the
   new-session composer opened in that project (`/?project=<name>`) starts with
-  them. A project created with a repository seeds its sandbox provider and
+  them. Picking an agent with another harness clears the saved model, effort and
+  default permission mode; another agent on the same harness keeps them. A
+  project created with a repository seeds its sandbox provider and
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model

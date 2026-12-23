@@ -566,6 +566,9 @@ describe("authenticatedFetch rate-limited writes", () => {
     const sends = new Map<string, number>();
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const request = `${init?.method ?? "GET"} ${String(input)}`;
+      if (request === "GET /v1/projects/p3") {
+        return Promise.resolve(Response.json({ id: "p3", config: { factory: { enabled: true } } }));
+      }
       const count = (sends.get(request) ?? 0) + 1;
       sends.set(request, count);
       return Promise.resolve(count === 1 ? refused() : new Response("{}", { status: 200 }));

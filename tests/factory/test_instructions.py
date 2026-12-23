@@ -10,14 +10,18 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import json
+import threading
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ErrorData
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -47,8 +51,11 @@ from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
     build_runner_session_init_payload,
 )
-from omnigent.server import session_instructions
+from omnigent.runtime import session_stream
+from omnigent.server import runner_session_init, session_instructions
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -100,7 +107,7 @@ def runtime(db_uri: str, flag: dict[str, bool]) -> Iterator[FactoryRuntime]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner_id: flag["on"],
-        may_be_enabled=lambda: flag["on"],
+        may_be_enabled=lambda: flag.get("may_be_on", flag["on"]),
         access_provider=SqlProjectShareProvider(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
     )
@@ -373,6 +380,258 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     sent = await session_instructions.with_session_instructions(sent, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+
+
+@pytest.mark.parametrize(
+    "failures,owner",
+    [
+        pytest.param(1, "on", id="recovers"),  # Retry a transient read.
+        pytest.param(None, "on", id="exhausted"),  # Recovery invalidates delayed notices.
+        pytest.param(None, "off", id="disabled-owner"),  # Off owners never write.
+        pytest.param(None, "unresolved", id="unresolved-owner"),  # Unknown owners cannot write.
+        pytest.param(None, "turns-off", id="live-owner-gate"),  # Recheck the live flag.
+    ],
+)
+async def test_launch_retries_project_text(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failures: int | None,
+    owner: str,
+    flag: dict[str, bool],
+) -> None:
+    project_id = _project(db_uri)
+    identity = runtime.identities.create_identity(
+        project_id, actor_user_id=None, name="Reviewer", instructions="Review every PR."
+    )
+    sessions = runtime.conversation_store
+    assert sessions is not None
+    agent_id = uuid.uuid4().hex
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id=agent_id, name="Reviewer", bundle_location="unused"
+    )
+    session = sessions.create_conversation(
+        agent_id=agent_id,
+        runner_id=uuid.uuid4().hex,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: identity.id},
+    )
+    read = runtime.identities.get_identity
+    calls = 0
+
+    def failing_read(project_id: str, identity_id: str) -> Any:
+        nonlocal calls
+        calls += 1
+        if failures is None or calls <= failures:
+            raise ConnectionError("The identity store is temporarily unavailable")
+        return read(project_id, identity_id)
+
+    monkeypatch.setattr(runtime.identities, "get_identity", failing_read)
+    if owner in {"off", "unresolved"}:
+        from omnigent.factory.runtime import _ProjectReader
+
+        def unavailable_project(_store: Any, _project_id: str) -> Any:
+            nonlocal calls
+            calls += 1
+            raise ConnectionError("The project store is temporarily unavailable")
+
+        monkeypatch.setattr(_ProjectReader, "get", unavailable_project)
+        flag["may_be_on"] = True
+        flag["on"] = owner != "off"
+    monkeypatch.setattr(session_instructions, "_providers", [FactoryInstructionsProvider(runtime)])
+    clock = SimpleNamespace(now=0.0)
+
+    def pause(seconds: float, _cancelled: threading.Event) -> None:
+        clock.now += seconds
+
+    monkeypatch.setattr(session_instructions, "_clock", lambda: clock.now)
+    monkeypatch.setattr(session_instructions, "_pause", pause)
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    append = sessions.append
+    writes = 0
+
+    def blocked_append(*args: Any, **kwargs: Any) -> Any:
+        nonlocal writes
+        writes += 1
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10), "The test must release the notice write"
+        try:
+            return append(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(sessions, "append", blocked_append)
+    publish = session_stream.publish
+    publish_threads = []
+
+    def observed_publish(conversation_id: str, event: dict[str, Any]) -> int:
+        if event.get("item", {}).get("code") == "project_instructions_unavailable":
+            publish_threads.append(threading.get_ident())
+        return publish(conversation_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", observed_publish)
+    bodies = []
+
+    runner_entered = asyncio.Event()
+    runner_release = asyncio.Event()
+    runner_release.set()
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        runner_entered.set()
+        await runner_release.wait()
+        if owner == "turns-off":
+            flag["on"] = False
+        return httpx.Response(201, json={"status": "initialized"})
+
+    registry = SimpleNamespace(get=lambda _runner_id: SimpleNamespace(generation=1))
+    initializer = RunnerSessionInitializer(registry, server_version="1.0")  # type: ignore[arg-type]
+
+    async def settle_notice() -> None:
+        await asyncio.gather(
+            *tuple(
+                getattr(initializer, "_notice_writes", getattr(initializer, "_notice_tasks", ()))
+            )
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(record), base_url="http://runner"
+        ) as runner:
+            response = await asyncio.wait_for(
+                initializer.initialize(session, runner, timeout=10), timeout=3
+            )
+            assert response.status_code == 201
+            if failures is None and owner == "on":
+                await asyncio.wait_for(started.wait(), timeout=3)
+                assert not release.is_set() and sessions.list_items(session.id).data == []
+                assert calls > 1 and 4 <= clock.now < 5
+            previous_calls = calls
+            assert await initializer.initialize(session, runner, timeout=10) is response
+            assert calls == previous_calls
+    finally:
+        release.set()
+        await settle_notice()
+
+    [body] = bodies
+    notices = sessions.list_items(session.id).data
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    if owner != "on":
+        assert calls > 1 and 4 <= clock.now < 5
+        assert writes == 0 and notices == [] and publish_threads == []
+        return
+    if failures == 1:
+        text = body[SESSION_INIT_PAYLOAD_KEY]["session_instructions"]
+        assert mandate_block("Ship weekly.") in text
+        assert identity_block("Reviewer", "Review every PR.") in text
+        assert calls == 2 and writes == 0 and notices == [] and warnings == []
+    else:
+        assert "session_instructions" not in body[SESSION_INIT_PAYLOAD_KEY]
+        [notice] = notices
+        assert notice.type == "error" and isinstance(notice.data, ErrorData)
+        assert notice.data.level == "info"
+        assert notice.data.code == "project_instructions_unavailable"
+        assert notice.data.message == (
+            "The project instructions couldn't be read for this launch. "
+            "They'll be retried when the runner reconnects and initializes this session. "
+            "Instruction edits may also refresh them in sessions that support live updates."
+        )
+        assert writes == 1 and len(warnings) == 1
+        assert len(publish_threads) == 1
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(record), base_url="http://runner"
+        ) as runner:
+
+            async def initialize_again() -> dict[str, Any]:
+                initializer.invalidate_session(session.id)
+                response = await initializer.initialize(session, runner, timeout=10)
+                await settle_notice()
+                assert response.status_code == 201
+                return bodies[-1]
+
+            await initialize_again()
+            assert writes == 1 and len(sessions.list_items(session.id).data) == 1
+            # A binding recovers while a failed init still waits for the runner.
+            failures = 0
+            await initialize_again()
+            failures = None
+            runner_entered.clear()
+            runner_release.clear()
+            initializer.invalidate_session(session.id)
+            delayed = asyncio.create_task(initializer.initialize(session, runner, timeout=10))
+            try:
+                await asyncio.wait_for(runner_entered.wait(), timeout=3)
+                failures = 0
+                restored = await session_instructions.session_init_payload_with_window(
+                    build_runner_session_init_payload(session, server_version="1.0"), session
+                )
+                assert (
+                    "Review every PR."
+                    in restored[SESSION_INIT_PAYLOAD_KEY]["session_instructions"]
+                )
+            finally:
+                runner_release.set()
+                await delayed
+                await settle_notice()
+            assert writes == 1 and len(sessions.list_items(session.id).data) == 1
+            failures = None
+            await initialize_again()
+            assert writes == 2 and len(sessions.list_items(session.id).data) == 2
+            assert len(publish_threads) == 2
+
+            # Retiring an unaccepted init must not consume the next launch's notice.
+            failures = 0
+            await initialize_again()
+            failures = None
+            runner_entered.clear()
+            runner_release.clear()
+            initializer.invalidate_session(session.id)
+            retired = asyncio.create_task(initializer.initialize(session, runner, timeout=10))
+            try:
+                await asyncio.wait_for(runner_entered.wait(), timeout=3)
+                initializer.invalidate_session(session.id)
+                with pytest.raises(ConnectionError):
+                    await retired
+            finally:
+                runner_release.set()
+                await asyncio.gather(retired, return_exceptions=True)
+            await initialize_again()
+            assert writes == 3 and len(sessions.list_items(session.id).data) == 3
+
+            # Shutdown joins an append already running on its worker.
+            failures = 0
+            await initialize_again()
+            failures = None
+            started.clear()
+            finished.clear()
+            release.clear()
+            initializer.invalidate_session(session.id)
+            shutdown = None
+            try:
+                await initializer.initialize(session, runner, timeout=10)
+                await asyncio.wait_for(started.wait(), timeout=3)
+                monkeypatch.setattr(runner_session_init, "_INSTRUCTIONS_NOTICE_TIMEOUT_S", 0.01)
+                await initializer.shutdown()
+                assert "Timed out joining instructions notice writes" in caplog.text
+                assert not finished.is_set()
+                monkeypatch.setattr(runner_session_init, "_INSTRUCTIONS_NOTICE_TIMEOUT_S", 10)
+                shutdown = asyncio.create_task(initializer.shutdown())
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(shutdown), timeout=0.05)
+                assert not finished.is_set()
+            finally:
+                release.set()
+                if shutdown is not None:
+                    await asyncio.wait_for(shutdown, timeout=3)
+                await asyncio.wait_for(finished.wait(), timeout=3)
+                await settle_notice()
+            assert len(sessions.list_items(session.id).data) == 4
+            assert len(publish_threads) == 4
 
 
 async def test_only_the_lead_is_offered_setup_project_and_only_while_beta_is_open(
@@ -703,7 +962,7 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     assert "Never delete it" in linked
 
 
-def test_a_shared_project_gets_no_home_space_text_from_the_lead(
+def test_a_shared_project_keeps_home_space_text_from_the_lead(
     db_uri: str, runtime: FactoryRuntime
 ) -> None:
     owner_id = "owner@example.test"
@@ -718,28 +977,11 @@ def test_a_shared_project_gets_no_home_space_text_from_the_lead(
         project, "teammate@example.test", LEVEL_EDIT, actor=owner_id
     )
     shared = provider.current_instructions(lead) or ""
-    assert HOME_SPACE_HEADING not in shared and 'overview", so you can tell it' not in shared
+    assert HOME_SPACE_HEADING in shared and 'overview", so you can tell it' in shared
     assert LEAD_SKILL in shared
 
 
-def test_a_failed_sharing_read_leaves_out_only_the_home_space_section(
-    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project_id = _project(db_uri, owner_id="owner@example.test")
-    lead = _session(project_id, LEAD_IDENTITY_UUID)
-
-    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("grant store unavailable")
-
-    monkeypatch.setattr(runtime._access_provider, "grants", unavailable)
-    text = _home_space_provider(runtime, spaces_on=True).current_instructions(lead) or ""
-
-    # The mandate and the Lead's guidance still arrive; only the Home space offer is gone.
-    assert LEAD_SKILL in text and "Ship weekly." in text
-    assert HOME_SPACE_HEADING not in text
-
-
-def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
+def test_home_space_guidance_never_scans_project_shares(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner_id = "owner@example.test"
@@ -763,7 +1005,7 @@ def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
     provider = _home_space_provider(runtime, spaces_on=True)
     for session in sessions.values():
         provider.current_instructions(session)
-    assert calls == [project_id]
+    assert calls == []
 
     calls.clear()
     _home_space_provider(runtime, spaces_on=False).current_instructions(sessions["lead"])

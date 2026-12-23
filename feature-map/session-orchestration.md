@@ -100,13 +100,14 @@ MCP independent creation.
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.
   A child (`parent_session_id`, also one created by `POST /v1/sessions`) of a
-  Claude Code parent, or of a Genie parent in a mode that asks, starts in the
-  parent's current mode, mapped to its own harness
-  (Claude Code Auto → Codex Approve for me), unless its agent spec or an automation
-  sets a mode. Approval-skipping, plan and default parent modes aren't passed on,
-  and Claude Code flags after `--` are prompt text, not options. A child of a Codex
-  or other parent keeps its agent's default, except a Genie child, which asks for
-  approval.
+  Claude Code or Codex parent, or of a Genie parent in a mode that asks, starts in
+  the parent's mode, mapped to its own harness (Claude Code Auto ↔ Codex Approve
+  for me), unless its agent spec or an automation sets a mode. Approval-skipping,
+  plan, read-only and default parent modes aren't passed on, and flags after `--`
+  are prompt text, not options. A Codex parent's reported preset counts only while
+  its launch settings agree, but can remain stale after an unrecognized runtime
+  permission change. A child of another parent keeps its agent's default, except
+  a Genie child, which asks for approval.
   A `config_path` child gets the same, except an undeclared Codex or Cursor child
   keeps its headless full-bypass default. A named sub-agent (`sub_agent_name`) keeps
   the launch settings its sub-spec declares.
@@ -216,6 +217,12 @@ MCP independent creation.
   creation, inspect existing sessions before creating another worker.
 
 ## How to get to it (user POV)
+
+- `parent-questions`: with the live default-off `child_questions_to_parent` flag,
+  Claude SDK, Claude native and Codex native children send `child_question` to
+  their direct parent for 60 seconds. The parent uses `sys_session_answer_question`
+  to answer or pass up; expiry, interrupted delivery and unsupported peers keep
+  the original human card available.
 
 - Ask an agent in Chat or its native terminal to save its working state, call
   `sys_session_compact` directly, and finish its turn. The tool takes no arguments
