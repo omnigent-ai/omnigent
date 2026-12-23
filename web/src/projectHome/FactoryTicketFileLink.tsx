@@ -13,17 +13,39 @@ export function FactoryTicketFileLink({
   fileId,
   children,
   imageLabel,
+  href,
 }: {
   projectId: string;
   fileId: string;
   children: ReactNode;
   imageLabel?: string;
+  href?: string;
 }) {
   const [open, setOpen] = useState(false);
   const level = useContext(TicketFileLevel);
   return (
     <>
-      {imageLabel ? (
+      {href ? (
+        <a
+          href={href}
+          className="wrap-anywhere font-medium text-link underline"
+          data-streamdown="link"
+          onClick={(event) => {
+            if (
+              event.button !== 0 ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              event.altKey
+            )
+              return;
+            event.preventDefault();
+            setOpen(true);
+          }}
+        >
+          {children}
+        </a>
+      ) : imageLabel ? (
         <button
           type="button"
           aria-label={`Open ${imageLabel}`}

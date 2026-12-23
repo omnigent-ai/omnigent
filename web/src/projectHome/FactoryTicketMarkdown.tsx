@@ -168,13 +168,18 @@ function TicketMarkdownLink({
   }
   // File-path links park their href and keep the path on the marked attribute.
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const fileHref = typeof marked === "string" ? marked : props.href;
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
-    typeof marked === "string" ? marked : (props.href ?? ""),
+    fileHref ?? "",
   );
   return projectId &&
     match?.[1] === projectId &&
     (props.title === TEXT_ATTACHMENT_TITLE || openProjectFiles) ? (
-    <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
+    <FactoryTicketFileLink
+      projectId={projectId}
+      fileId={match[2]}
+      href={props.title === TEXT_ATTACHMENT_TITLE ? undefined : fileHref}
+    >
       {props.children}
     </FactoryTicketFileLink>
   ) : (
@@ -184,19 +189,22 @@ function TicketMarkdownLink({
     />
   );
 }
-function containsMarkdownImage(node: ElementContent): boolean {
+function containsMarkdownMedia(node: ElementContent): boolean {
   return (
-    node.type === "element" && (node.tagName === "img" || node.children.some(containsMarkdownImage))
+    node.type === "element" &&
+    (node.tagName === "img" ||
+      node.tagName === "video" ||
+      node.children.some(containsMarkdownMedia))
   );
 }
-// A linked preview already has an action supplied by its author.
+// Linked previews keep their author's link; other same-project file links in activity open the viewer.
 function TicketMediaLink(props: ComponentProps<"a"> & { node?: Element }) {
   const opensViewer = useContext(ActivityMediaOpensViewer);
   return (
     <ActivityMediaOpensViewer.Provider value={false}>
       <TicketMarkdownLink
         {...props}
-        openProjectFiles={opensViewer && !props.node?.children.some(containsMarkdownImage)}
+        openProjectFiles={opensViewer && !props.node?.children.some(containsMarkdownMedia)}
       />
     </ActivityMediaOpensViewer.Provider>
   );
