@@ -1147,7 +1147,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           {factoryAvailable && factoryEnabled && (
             <ProjectAgentFields
               testIdPrefix="new-project"
-              modelCatalogEmptyHint="No model catalog available — choose a connected host under Run on to choose from its models"
+              modelCatalogEmptyHint="No model catalog available — connect a host to choose from its models"
               agentId={agentId}
               setAgentId={setAgentId}
               model={model}

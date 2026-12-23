@@ -385,7 +385,9 @@ describe("Factory project shared agent defaults", () => {
     expect(screen.getByTestId("new-project-agent-icon")).toBeInTheDocument();
     if (model && agent !== "claude") {
       expect(screen.getByTestId("new-project-model")).toBeDisabled();
-      expect(screen.getByText(/No model catalog available.*Run on/)).toBeInTheDocument();
+      expect(
+        screen.getByText(/No model catalog available — connect a host to choose from its models/),
+      ).toBeInTheDocument();
       expect(screen.queryByText(/pick a Host default/)).toBeNull();
     }
   });
