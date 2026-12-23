@@ -80,6 +80,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
+from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -132,6 +133,7 @@ from .model_signing import SIGNING_REJECTED_ERROR_CODE
 from .native_attachments import (
     TEXT_INLINE_BUDGET_BYTES,
     WORKSPACE_ATTACHMENT_DIR,
+    framework_context_ids,
     framework_notices,
     materialize_workspace_attachment,
     unresolved_attachment_marker,
@@ -1648,9 +1650,6 @@ def _ensure_sdk() -> ModuleType:
 # ``_stable_tool_executor``. Every other tool (Claude Code's ``Skill`` and
 # ``ToolSearch``, or a user-configured MCP server) runs inside the CLI.
 _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
-# Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
-# CLI asks no consent for them.
-_OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
 
 
 class _RelayConsents:
@@ -2531,6 +2530,7 @@ def prepare_claude_cli_path(
                     allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
                     require_auth=True,
                     credential_rewrites=credential_runtime.rewrites,
+                    mtls_identities=credential_runtime.mtls_identities,
                     request_body_transform=request_body_transform,
                     model_access=model_access,
                 )
@@ -2774,6 +2774,13 @@ def _resolve_skills_option(
     return None
 
 
+@dataclass
+class _FrameworkContextReceipt:
+    text: str
+    attempt_ids: tuple[str, ...]
+    injected: bool = False
+
+
 class ClaudeSDKExecutor(Executor):
     """Execute agent turns using the Claude Agent SDK.
 
@@ -2955,7 +2962,7 @@ class ClaudeSDKExecutor(Executor):
         self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
-        self._pending_framework_context: dict[str, str] = {}
+        self._pending_framework_context: dict[str, _FrameworkContextReceipt] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
         # Force-close tasks for clients evicted on turn cancellation and
@@ -3365,7 +3372,7 @@ class ClaudeSDKExecutor(Executor):
         from claude_agent_sdk import PermissionResultAllow
 
         async def dispatch(name: str, arguments: ToolArgs) -> ToolResult:
-            if self._permission_mode not in _OMNIGENT_TOOLS_PREAPPROVED_MODES and not (
+            if self._permission_mode not in CLAUDE_PREAPPROVED_MODES and not (
                 consents.consume(name, arguments)
             ):
                 verdict = await self._can_use_tool_gate(
@@ -3935,13 +3942,14 @@ class ClaudeSDKExecutor(Executor):
         async def add_context(
             _payload: object, _tool_use_id: str | None, _context: object
         ) -> _JsonObject:
-            text = self._pending_framework_context.pop(session_key, "")
-            if not text:
+            receipt = self._pending_framework_context.pop(session_key, None)
+            if receipt is None or not receipt.text:
                 return {}
+            receipt.injected = True
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
-                    "additionalContext": text,
+                    "additionalContext": receipt.text,
                 }
             }
 
@@ -4743,7 +4751,7 @@ class ClaudeSDKExecutor(Executor):
         # When ``allowed_tools`` is empty the SDK omits ``--allowedTools``
         # entirely, letting Claude's normal permission flow apply.
         allowed_tools: list[str] = []
-        if self._permission_mode in _OMNIGENT_TOOLS_PREAPPROVED_MODES:
+        if self._permission_mode in CLAUDE_PREAPPROVED_MODES:
             # Allow all Omnigent MCP tools (no per-call human gate needed)
             for schema in tools:
                 raw_tname = schema.get("name")
@@ -5092,7 +5100,8 @@ class ClaudeSDKExecutor(Executor):
         transcript = client_state.transcript
         compaction_generation = transcript.generation
 
-        self._pending_framework_context[session_key] = _current_turn_notices(messages)
+        framework_context = _current_turn_framework_context(messages)
+        self._pending_framework_context[session_key] = framework_context
         if client_state is not None:
             client_state.interrupted = False
             client_state.interrupt_requested.clear()
@@ -5724,7 +5733,13 @@ class ClaudeSDKExecutor(Executor):
 
         logger.info("ClaudeSDKExecutor: turn complete")
         yield TurnComplete(
-            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+            response=response_text,
+            usage=turn_usage,
+            runtime_connection=runtime_connection,
+            framework_context_injected=framework_context.injected or None,
+            framework_context_ids=list(framework_context.attempt_ids)
+            if framework_context.injected
+            else None,
         )
 
     async def _spec_or_default_model(self) -> str | None:
@@ -6068,7 +6083,7 @@ class ClaudeSDKExecutor(Executor):
         return "\n\n".join(texts)
 
 
-def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
+def _current_turn_framework_context(messages: list[dict[str, Any]]) -> _FrameworkContextReceipt:
     """Framework context for this turn: only the trailing user messages' notices.
 
     Earlier turns' notices, such as who sent them, would misattribute this turn,
@@ -6082,8 +6097,15 @@ def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
         turn.insert(0, message)
         if is_interruption_marker(message):
             break
-    return "\n\n".join(
-        notice for message in turn for notice in framework_notices(message.get("content"))
+    return _FrameworkContextReceipt(
+        "\n\n".join(
+            notice for message in turn for notice in framework_notices(message.get("content"))
+        ),
+        tuple(
+            attempt_id
+            for message in turn
+            for attempt_id in framework_context_ids(message.get("content"))
+        ),
     )
 
 

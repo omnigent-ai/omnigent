@@ -81,6 +81,14 @@ describe("a space's link", () => {
     expect(getSpaceContent).toHaveBeenCalledWith("board", expect.anything());
   });
 
+  it("titles the tab with the space's name while it opens", async () => {
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(() => neverAnswers());
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    await waitFor(() => expect(document.title).toBe("Launch board · Spaces"));
+  });
+
   it("opens the space full screen on a fresh tab when nothing is remembered", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
@@ -92,9 +100,11 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board"),
     );
-    expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
-      fullScreen: true,
-    });
+    expect(openSpaceFullScreen).toHaveBeenCalledWith(
+      BOARD,
+      expect.any(Function),
+      expect.objectContaining({ fullScreen: true }),
+    );
   });
 
   it("opens the space docked on a fresh tab when the viewer last viewed it docked, leaving the memory as it is", async () => {
@@ -140,9 +150,11 @@ describe("a space's link", () => {
         "/?space_start=board&space=board",
       ),
     );
-    expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
-      fullScreen: true,
-    });
+    expect(openSpaceFullScreen).toHaveBeenCalledWith(
+      BOARD,
+      expect.any(Function),
+      expect.objectContaining({ fullScreen: true }),
+    );
     // Opening on a phone does not overwrite the desktop docked preference.
     expect(spaceOpensFullScreen("board")).toBe(false);
   });
@@ -161,9 +173,11 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_7$/),
     );
-    expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
-      fullScreen: false,
-    });
+    expect(openSpaceFullScreen).toHaveBeenCalledWith(
+      BOARD,
+      expect.any(Function),
+      expect.objectContaining({ fullScreen: false }),
+    );
   });
 
   // The sessions the sidebar has loaded, read as the page mounts.
@@ -339,9 +353,11 @@ describe("a space's link", () => {
 
     fireEvent.click(screen.getByRole("link", { name: "Board" }));
     await waitFor(() =>
-      expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
-        fullScreen: true,
-      }),
+      expect(openSpaceFullScreen).toHaveBeenCalledWith(
+        BOARD,
+        expect.any(Function),
+        expect.objectContaining({ fullScreen: true }),
+      ),
     );
     act(() => navigate!("/c/conv_7"));
     expect(useSpaceRailRequest.getState().opening).toBeNull();
@@ -375,9 +391,11 @@ describe("a space's link", () => {
       route: "/space/:spaceId",
     });
     await waitFor(() =>
-      expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
-        fullScreen: true,
-      }),
+      expect(openSpaceFullScreen).toHaveBeenCalledWith(
+        BOARD,
+        expect.any(Function),
+        expect.objectContaining({ fullScreen: true }),
+      ),
     );
   });
 

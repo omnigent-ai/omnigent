@@ -48,7 +48,7 @@ const continuation = "Please continue from where you left off.";
 
 // A transcript journey guards compact counts, live ask ownership and lossless raw fallback.
 async function ticketUpdateJourney(
-  mode: "default" | "loading" | "history" | "polling" = "default",
+  mode: "default" | "loading" | "history" | "polling" | "digest" = "default",
 ) {
   const projectId = "a".repeat(32);
   const ticketIds = ["b", "c", "d"].map((letter) => letter.repeat(32));
@@ -201,6 +201,56 @@ async function ticketUpdateJourney(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
+  if (mode === "digest") {
+    const ids = Array.from({ length: 20 }, (_, index) => index.toString(16).padStart(32, "0"));
+    const asking = ids.at(-1)!;
+    const question = "Ship today?";
+    const updates = heading + ids.map((id) => event(id, "updated", {})).join("");
+    const digest = updates + event(asking, "ask", { question });
+    const reads: string[] = [];
+    let finishDetails!: () => void;
+    const detailsReady = new Promise<void>((resolve) => {
+      finishDetails = resolve;
+    });
+    fetchMock.mockImplementation(async (input) => {
+      const id = ids.find((candidate) => String(input).endsWith(`/tickets/${candidate}`));
+      if (!id) throw new Error(`Unexpected request: ${String(input)}`);
+      reads.push(id);
+      if (id !== asking) await detailsReady;
+      return jsonResponse({
+        id,
+        title: id === asking ? "Release" : "Routine change",
+        stage_id: "building",
+        ask: id === asking ? { question, responders: [viewer], raised_at: 100 } : null,
+      });
+    });
+    const view = render(renderMessages(digest));
+    const toggle = await screen.findByRole("button", { name: /21 background updates.*20 tickets/ });
+    expect(await screen.findByRole("link", { name: /Release\. Needs your answer/ })).toBeVisible();
+    expect(reads).toEqual([asking]);
+    const refresh = () => client.invalidateQueries({ queryKey: factoryKeys.tickets(projectId) });
+    await act(refresh);
+    expect(reads).toEqual([asking, asking]);
+
+    // Closing and reopening during the detail reads must keep the same queries and row identities.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(reads).toHaveLength(21));
+    fireEvent.click(toggle);
+    expect(screen.getByRole("link", { name: /Release\. Needs your answer/ })).toBeVisible();
+    fireEvent.click(toggle);
+    await act(async () => finishDetails());
+    await waitFor(() => expect(screen.getAllByText("Routine change")).toHaveLength(19));
+    expect(reads.slice(2).sort()).toEqual(ids.slice(0, -1));
+    fireEvent.click(toggle);
+    await act(refresh);
+    expect(reads.slice(21)).toEqual([asking]);
+    view.rerender(renderMessages(updates));
+    await act(refresh);
+    expect(reads).toHaveLength(22);
+    view.unmount();
+    client.clear();
+    return;
+  }
   if (mode === "loading") {
     // Disabled observers can inherit a sibling's fetch; ordinary chats must keep their fallback.
     client.removeQueries({ queryKey: ["projects"], exact: true });
@@ -888,6 +938,9 @@ describe("UserBubble messages from another session", () => {
     const origin = screen.getByTestId("message-origin");
     expect(origin.textContent).toBe("From@Casual greeting");
     expect(screen.getByTestId("mention-pill")).toHaveAttribute("href", "/c/s_src");
+    // A long sender title truncates inside the bubble instead of widening the transcript.
+    expect(screen.getByTestId("mention-pill")).toHaveClass("min-w-0");
+    expect(screen.getByText("@Casual greeting")).toHaveClass("truncate");
     expect(screen.queryByText(/Message from session/)).not.toBeInTheDocument();
     expect(screen.getByText("hi there")).toBeInTheDocument();
     // Served from cache: no session fetch.
@@ -1001,12 +1054,17 @@ describe("UserBubble messages from another session", () => {
     renderOriginBubble(client, "[Message from session s_src]\n\nVerdict: approve\nDetails follow");
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
     expect(screen.getByTestId("message-origin").textContent).toBe("From@Reviewer");
+    // Beside the preview the sender keeps its width up to a cap, like the collapsed To row.
+    expect(screen.getByTestId("message-origin")).toHaveClass("min-w-0", "max-w-64", "shrink-0");
+    expect(screen.getByTestId("message-origin")).not.toHaveClass("shrink");
     expect(screen.getByTestId("expand-session-message").textContent).toBe("Verdict: approve");
     expect(screen.queryByTestId("user-message-content")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("expand-session-message"));
     expect(screen.queryByTestId("collapsed-session-message")).not.toBeInTheDocument();
     expect(screen.getByTestId("user-message-content").textContent).toContain("Details follow");
+    expect(screen.getByTestId("message-origin")).toHaveClass("min-w-0", "shrink");
+    expect(screen.getByTestId("message-origin")).not.toHaveClass("max-w-64");
 
     fireEvent.click(screen.getByTestId("collapse-session-message"));
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
@@ -2267,6 +2325,7 @@ describe("withUncommittedUserBubbles with failed uploads", () => {
 
 it("shows Factory activity as untrusted cards without inventing current asks", () =>
   ticketUpdateJourney());
+it("only reads possible asks in a collapsed ticket digest", () => ticketUpdateJourney("digest"));
 it.each(["loading", "history", "polling"] as const)(
   "keeps ticket activity bounded during %s",
   (mode) => ticketUpdateJourney(mode),

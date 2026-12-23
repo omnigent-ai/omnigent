@@ -71,7 +71,11 @@ from omnigent.factory.role_launch import (
     role_permission_args,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_overlay import uses_sandbox_placement, with_project_defaults
+from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -145,11 +149,11 @@ class _RoleAgents:
             self.hosts = self.host_store.get_hosts(host_ids)
 
     def _launch_settings(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
-        return with_project_defaults(
-            overrides,
-            self.project.config,
-            managed=uses_sandbox_placement(overrides, self.project.config),
-        )
+        managed = uses_sandbox_placement(overrides, self.project.config)
+        settings = with_project_defaults(overrides, self.project.config, managed=managed)
+        if managed or overrides.get("host_id") == SANDBOX_HOST_CHOICE:
+            settings["host_id"] = SANDBOX_HOST_CHOICE
+        return settings
 
     def get(self, agent_id: str) -> Agent | None:
         if agent_id not in self.agents:
@@ -200,7 +204,7 @@ class _RoleAgents:
             return None
         if host_id not in self.defaults:
             host = None
-            if self.host_store is not None and host_id:
+            if self.host_store is not None and host_id and host_id != SANDBOX_HOST_CHOICE:
                 from omnigent.server.routes._host_launch import require_host_owner
 
                 try:
@@ -217,6 +221,7 @@ class _RoleAgents:
                 self.request,
                 self.factory,
                 host_id,
+                project=self.project,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
             )
@@ -375,7 +380,7 @@ class _RoleAgents:
         }
         unknown = view.copy()
         try:
-            settings = with_project_defaults(identity.session_overrides, self.project.config)
+            settings = identity_launch_settings(self.project, identity)
             explicit, automatic = split_agent_reference(
                 self.project, identity.id, identity.agent_id
             )
@@ -515,6 +520,18 @@ def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
         return False
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured
+    )
+
+
+def identity_launch_settings(
+    project: Project, identity: ProjectIdentity, *, managed: bool = False
+) -> dict[str, Any]:
+    """Merge stored settings for both the permission display and session creation."""
+    return with_project_defaults(
+        identity.session_overrides,
+        project.config,
+        managed=managed,
+        has_own_agent=identity.agent_id is not None and not agent_is_role_copy(project, identity),
     )
 
 
