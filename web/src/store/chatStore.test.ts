@@ -45,7 +45,7 @@ import {
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
-  ACK_SETTLE_MS,
+  SUBMIT_TIMEOUT_MS,
   getLocalElicitationResolutions,
   observeSessionPendingCounts,
 } from "@/lib/localElicitationResolutions";
@@ -2651,6 +2651,17 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().claudePermissionMode).toBe("auto");
     });
 
+    it("hides the picker when the live mode is reported unknown", () => {
+      // The unreadable-footer debounce maps to the state a reload shows.
+      useChatStore.setState({ conversationId: "conv_abc", claudePermissionMode: "auto" });
+      handleSessionEvent({
+        type: "session_permission_mode",
+        conversationId: "conv_abc",
+        permissionMode: "unknown",
+      });
+      expect(useChatStore.getState().claudePermissionMode).toBe("");
+    });
+
     it("ignores a permission-mode event from a different session", () => {
       // A late frame from an aborted stream must not retarget the open chat.
       useChatStore.setState({ conversationId: "conv_open", claudePermissionMode: "default" });
@@ -4073,6 +4084,67 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
       expect(useChatStore.getState().activeResponse).toBeNull();
     });
+
+    it("ignores a stop that names an older turn while a newer turn is active", () => {
+      // Stop A's ack arrived after turn B started: it must not cancel B.
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_a",
+      });
+
+      expect(useChatStore.getState().activeResponse).toEqual({
+        responseId: "resp_b",
+        state: "streaming",
+        error: null,
+      });
+      expect(useChatStore.getState().interruptedResponseIds).toEqual(["resp_a"]);
+    });
+
+    it("cancels the active turn when the stop names it", () => {
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_b",
+      });
+
+      expect(useChatStore.getState().activeResponse?.state).toBe("cancelled");
+    });
+
+    it.each([
+      {
+        case: "names no turn",
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null } as const,
+        responseId: undefined,
+        expectedResponseId: "resp_b",
+      },
+      {
+        case: "finds no active turn",
+        activeResponse: null,
+        responseId: "resp_a",
+        expectedResponseId: "resp_a",
+      },
+    ])(
+      "keeps the event's meaning when the stop $case",
+      ({ activeResponse, responseId, expectedResponseId }) => {
+        useChatStore.setState({ activeResponse });
+
+        handleSessionEvent({ type: "session_interrupted", requestedAt: 0, responseId });
+
+        expect(useChatStore.getState().activeResponse).toMatchObject({
+          responseId: expectedResponseId,
+          state: "cancelled",
+        });
+      },
+    );
   });
 
   describe("response.completed / response.failed (context ring)", () => {
@@ -18972,9 +19044,11 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     const retry = useChatStore.getState().submitApproval("elic_retry", "accept");
     finishes[0]?.(mockResponse({ queued: false }, init));
     await earlier;
-    vi.advanceTimersByTime(ACK_SETTLE_MS);
-
+    vi.advanceTimersByTime(SUBMIT_TIMEOUT_MS - 1);
     expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(false);
+
     finishes[1]?.(mockResponse({ queued: false }, { ok: true, status: 202 }));
     await retry;
   });

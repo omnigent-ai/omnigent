@@ -989,6 +989,9 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
 
     // ── Interrupt (Stop) ─────────────────────────────
     case "session_interrupted": {
+      // A stop for an earlier turn arriving after this stream moved on: the
+      // live blocks belong to the newer turn, so leave them open.
+      if (event.responseId && state.responseId && event.responseId !== state.responseId) return;
       // Stop fences the turn (no response.cancelled), so seal the partial
       // HERE in stream order — deferring to the next response_created lets
       // a followup user message land first and split the stopped bubble.

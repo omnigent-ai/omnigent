@@ -4,6 +4,7 @@
  * workflow is shared with sees it read-only, with Run and Clone, and their own runs.
  */
 
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronDownIcon,
@@ -84,7 +85,10 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const automationsEnabled = useAutomationsEnabled();
   const now = useNow();
   const { data: workflow, isLoading, isError, error, refetch } = useWorkflow(workflowId);
-  const runs = useWorkflowRuns(workflowId);
+  useDocumentTitle(joinTitle(workflow?.name, "Workflows"));
+  const isDraft = workflow?.is_draft ?? workflow?.steps.length === 0;
+  // Load runs in parallel on a cold open, but stop polling when the page can't show them.
+  const runs = useWorkflowRuns(isDraft || isError ? "" : workflowId);
   const [deleteOpen, setDeleteOpen] = useState(false);
   // The request stays set while its dialog closes, as on the Workflows page.
   const [sessionRequest, setSessionRequest] = useState<WorkflowSessionRequest | null>(null);
@@ -197,7 +201,6 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const hasChanges =
     !!proposedSteps?.length &&
     (stepSignature(proposedSteps) !== stepSignature(workflow.steps) || newDescription !== null);
-  const isDraft = workflow.is_draft ?? workflow.steps.length === 0;
   const canRun = !isDraft && !hasChanges;
   const canShare = !isViewer && workflowSharingAvailable(info);
   const shareDisabledReason = isSharingOff(info)

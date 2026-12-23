@@ -52,6 +52,7 @@ from omnigent.server.routes._sessions.helpers import (
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
 )
+from omnigent.server.schemas import PaginatedList
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.session_recovery import SessionRecovery
 from omnigent.spec.types import SkillSpec
@@ -156,6 +157,7 @@ def _route_to_runner(monkeypatch: pytest.MonkeyPatch, runner: httpx.AsyncClient)
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient:
         assert conversation is None or conversation.id == session_id
         return runner
@@ -1728,13 +1730,14 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
     client: httpx.AsyncClient,
 ) -> None:
     """
-    A Claude turn waiting on its background agent reads ``running`` and names the agent.
+    A waiting turn reads ``running`` and says it waits; a Claude hold also names its agent.
 
     Released headless ``-p`` clients stop polling on any status but ``running`` /
-    ``launching``, so the hold keeps the collapsed status and signals itself only
-    through the additive ``background_agents`` field. Any other ``waiting`` (an
-    SDK orchestrator parked on sub-agents) names no agents. The list row reads
-    ``running`` for both.
+    ``launching``, so a waiting turn keeps the collapsed status and signals itself
+    through additive fields: ``waiting`` for every wait, and ``background_agents``
+    for a claude-native hold. Any other ``waiting`` (a parent parked on sub-agents
+    it started with ``sys_session_send``) names no agents. The list row reads
+    ``running`` for both, and a finished wait clears ``waiting``.
     """
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.schemas import BackgroundTaskInfo
@@ -1752,13 +1755,20 @@ async def test_snapshot_names_the_agents_of_a_background_agent_hold(
         sessions_module._publish_status(sid, "waiting")
         parked = (await client.get(f"/v1/sessions/{sid}")).json()
 
+        sessions_module._publish_status(sid, "idle")
+        settled = (await client.get(f"/v1/sessions/{sid}")).json()
+
         assert held["status"] == "running"
+        assert held["waiting"] is True
         assert [(a["id"], a["description"]) for a in held["background_agents"]] == [
             ("a1", "Audit")
         ]
         assert row["status"] == "running"
         assert parked["status"] == "running"
+        assert parked["waiting"] is True
         assert parked.get("background_agents") is None
+        assert settled["status"] == "idle"
+        assert settled["waiting"] is False
     finally:
         sessions_module._session_status_cache.pop(sid, None)
         sessions_module._session_background_agents_cache.pop(sid, None)
@@ -1892,6 +1902,49 @@ async def test_external_session_superseded_publishes_redirect_event(
     assert event["conversation_id"] == session["id"]
     assert event["target_conversation_id"] == "2d1b1a96e3e08f2cd43c0cc4b695ac5d"
     assert event["reason"] == "clear"
+
+
+async def test_external_session_superseded_carries_the_reason(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native ``/rewind`` reports its reason so clients can tell it from ``/clear``."""
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {
+                "target_conversation_id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d",
+                "reason": "rewind",
+            },
+        },
+    )
+    assert resp.status_code in (200, 202)
+
+    superseded = [ev for _sid, ev in published if ev.get("type") == "session.superseded"]
+    assert [event["reason"] for event in superseded] == ["rewind"]
+
+
+async def test_external_session_superseded_rejects_unknown_reason(
+    client: httpx.AsyncClient,
+) -> None:
+    """A reason outside the supersession vocabulary is rejected, not published."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {"target_conversation_id": "conv_new", "reason": "teleport"},
+        },
+    )
+    assert resp.status_code == 400
 
 
 async def test_external_session_superseded_requires_target(
@@ -3229,8 +3282,9 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             # The advanced browser tools switch was off at creation.
             "browser_agent_tools": False,
             "browser_trusted_input": False,
-            # The server's live host-Chrome answer, off here.
+            # The server's live host-Chrome and chrome_browser answers, off here.
             "chrome_browser_agent_tools": False,
+            "chrome_browser": False,
             # The forwarded message is the meta item; its store id lets the
             # runner dedup it on a cold-cache history reload.
             "persisted_item_id": meta["id"],
@@ -5429,11 +5483,17 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
     )
     assert posted.status_code in (200, 201, 202), posted.text
 
-    resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
+    # One wide character can widen a whole page if it passes through a Python string.
+    with patch.object(
+        PaginatedList, "model_dump_json", autospec=True, side_effect=PaginatedList.model_dump_json
+    ) as dump_text:
+        resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
 
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/json"
+    dump_text.assert_not_called()
     page = resp.json()
+    assert resp.content == PaginatedList(**page).model_dump_json(by_alias=True).encode()
     item = next(i for i in page["data"] if i.get("content") == content)
     assert item["model"] == "worker"
     assert "agent" not in item
@@ -7009,6 +7069,11 @@ _CONTENT_POLICY_REFUSAL_DETAIL = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup"
 )
+# The start of a gateway-served OpenAI model's cybersecurity refusal, as Claude Code reports it.
+_CYBER_SAFEGUARD_REFUSAL_DETAIL = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request."
+)
 _CONTENT_POLICY_REFUSAL_CARD = {
     "title": "The model's safeguards blocked this message",
     "cause": (
@@ -7169,6 +7234,14 @@ _CODEX_PROVIDER_DISK_FULL_CARD = {
         ),
         (
             _CONTENT_POLICY_REFUSAL_DETAIL,
+            "content_policy_refusal",
+            _CONTENT_POLICY_REFUSAL_CARD,
+            "claude-code-native-ui",
+            False,
+            {},
+        ),
+        (
+            _CYBER_SAFEGUARD_REFUSAL_DETAIL,
             "content_policy_refusal",
             _CONTENT_POLICY_REFUSAL_CARD,
             "claude-code-native-ui",
@@ -9603,71 +9676,209 @@ async def test_relay_tool_call_ask_decline_does_not_record_checkpoint(
     assert (await _evaluate_tool(client, sid)).get("verdict") == "pending"
 
 
+@pytest.mark.parametrize(
+    ("actor_access_revoked", "has_turn_actor", "different_caller"),
+    [(False, True, False), (False, True, True), (True, True, True), (False, False, False)],
+    ids=["actor-authorized", "different-actor", "actor-revoked", "no-turn-actor"],
+)
 async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
-    client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    actor_access_revoked: bool,
+    has_turn_actor: bool,
+    different_caller: bool,
 ) -> None:
-    """Approving an MCP relay ``tools/call`` ASK records the checkpoint (no re-prompt).
-
-    The MCP proxy gate parks a soft-threshold ASK as an ``input_required``
-    result; the client re-sends (retry) carrying the approval. The deciding
-    policy's ``state_updates`` (the cost checkpoint) must be applied on that
-    approved retry — otherwise it is dropped and re-prompts every call. This
-    is the path openai-agents / MCP-relay sessions actually use (distinct from
-    the native ``/policies/evaluate`` and the ``function_call`` query paths).
-    The retry's tool execution fails here (no runner bound), but the policy
-    write is applied before execution, which is what we assert.
-    """
+    """A shared-session approval retains its stored actor and executes only once."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import (
+        _TURN_ACTOR_LABEL,
+        _pending_policy_ask_writes,
+    )
+    from omnigent.spec.types import Phase
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.integration.test_session_agent_owner import _share_editor
+    from tests.server.test_factory_turn_actor import _forward_user_input
 
-    agent = await create_test_agent(client, guardrails=_COST_GUARD_SOFT_GUARDRAILS)
-    session = await _create_session(client, agent["id"])
-    sid = session["id"]
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+    alice, bob = "alice@example.test", "bob@example.test"
+    stored_actor = alice if has_turn_actor else None
+    if not has_turn_actor:
+        monkeypatch.setattr("omnigent.server.mcp_identity.mcp_policy_actor", lambda *_args: None)
+    credential_user = bob if different_caller else alice
+    auth_client.headers["X-Forwarded-Email"] = alice
+    agent = await create_test_agent(
+        auth_client, user=alice, guardrails=_COST_GUARD_SOFT_GUARDRAILS
+    )
+    parent_session_id = agent["_session_id"]
+    await _share_editor(auth_client, parent_session_id, alice, bob)
+    other_session = await _create_session(auth_client, agent["id"])
+    await _share_editor(auth_client, other_session["id"], alice, bob)
     store = SqlAlchemyConversationStore(db_uri)
+    sid = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent_session_id, agent_id=agent["id"]
+    ).id
+    binding = "test-approval-turn-runner"
+    store.set_runner_id(sid, token_bound_runner_id(binding))
+    executions: list[dict[str, Any]] = []
+    evaluations = []
+    actor_access_checks = []
+    conversation_reads = []
+    actor_access_parent_reads = []
+    evaluate = orchestration._evaluate_policy_with_fresh_engine
+    check_access = orchestration.check_session_access
+    get_conversation = SqlAlchemyConversationStore.get_conversation
 
-    resp = await client.post(
-        f"/v1/sessions/{sid}/events",
-        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
-    )
-    assert resp.status_code == 202, resp.text
+    def capture_conversation_read(self, conversation_id, *args, **kwargs):
+        conversation_reads.append(conversation_id)
+        return get_conversation(self, conversation_id, *args, **kwargs)
 
-    # First tools/call → over the $0.05 checkpoint → ASK (input_required).
-    resp = await client.post(
-        f"/v1/sessions/{sid}/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "mcp__test__echo", "arguments": {}},
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    result = resp.json()["result"]
-    assert result["resultType"] == "input_required", result
-    request_state = result["requestState"]
-    eid = next(iter(result["inputRequests"]))
+    def capture_actor_access(user_id, session_id, required_level, *args, **kwargs):
+        actor_access_checks.append((user_id, session_id, required_level))
+        reads_before = len(conversation_reads)
+        allowed = check_access(user_id, session_id, required_level, *args, **kwargs)
+        actor_access_parent_reads.extend(
+            conversation_id
+            for conversation_id in conversation_reads[reads_before:]
+            if conversation_id == parent_session_id
+        )
+        return allowed
 
-    # Not recorded until approve.
-    assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
+    async def capture_evaluation(session_id, spec, conversation_store, conv, context):
+        evaluations.append(context)
+        return await evaluate(session_id, spec, conversation_store, conv, context)
 
-    # Retry carrying the approval → the deferred checkpoint must persist
-    # (the subsequent tool exec errors for lack of a runner, after the write).
-    await client.post(
-        f"/v1/sessions/{sid}/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
+    def runner_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/mcp/execute"):
+            executions.append(json.loads(request.content))
+            return httpx.Response(200, json={"result": {"output": "executed"}})
+        return httpx.Response(202, json={"queued": True})
+
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", capture_evaluation)
+    monkeypatch.setattr(orchestration, "check_session_access", capture_actor_access)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", capture_conversation_read)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner_response), base_url="http://runner.test"
+    ) as runner:
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", AsyncMock(return_value=runner))
+        response = await auth_client.post(
+            f"/v1/sessions/{sid}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.1}},
+        )
+        assert response.status_code == 202, response.text
+        await _forward_user_input(store, sid, created_by=alice)
+        headers = {RUNNER_TUNNEL_TOKEN_HEADER: binding}
+
+        async def call(params, session_id=sid, *, caller=credential_user):
+            response = await auth_client.post(
+                f"/v1/sessions/{session_id}/mcp",
+                headers={**headers, "X-Forwarded-Email": caller},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        elicitation_id = None
+        try:
+            initial = await call({"name": "mcp__test__echo", "arguments": {}})
+            result = initial["result"]
+            assert result["resultType"] == "input_required", result
+            elicitation_id = next(iter(result["inputRequests"]))
+            pending = _pending_policy_ask_writes[elicitation_id]
+            assert pending.mcp_call_identity == (
+                sid,
+                "mcp__test__echo",
+                stored_actor,
+                credential_user,
+            )
+            assert not executions
+            assert not actor_access_checks
+            assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                _ASK_APPROVED_KEY
+            ) is None
+
+            await _forward_user_input(store, sid, created_by=bob)
+            assert store.get_conversation(sid).labels[_TURN_ACTOR_LABEL] == bob
+            if actor_access_revoked:
+                SqlAlchemyPermissionStore(db_uri).revoke(alice, parent_session_id)
+            approval = await auth_client.post(
+                f"/v1/sessions/{sid}/events",
+                headers={"X-Forwarded-Email": credential_user},
+                json={
+                    "type": "approval",
+                    "data": {"elicitation_id": elicitation_id, "action": "accept"},
+                },
+            )
+            assert approval.status_code == 202, approval.text
+            retry = {
                 "name": "mcp__test__echo",
                 "arguments": {},
-                "requestState": request_state,
-                "inputResponses": {eid: {"action": "accept"}},
-            },
-        },
-    )
-    recorded = (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY)
-    assert recorded == 0.05, f"checkpoint not recorded on MCP approve: {recorded!r}"
+                "requestState": result["requestState"],
+                "inputResponses": {elicitation_id: {"action": "accept"}},
+            }
+            if actor_access_revoked:
+                refused = await call(retry)
+                assert "error" in refused, refused
+                assert refused["error"]["code"] == -32000, refused
+                assert not executions
+                assert _pending_policy_ask_writes.get(elicitation_id) is pending
+                assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                    _ASK_APPROVED_KEY
+                ) is None
+                assert actor_access_checks == [(alice, sid, LEVEL_EDIT)]
+                assert not actor_access_parent_reads, actor_access_parent_reads
+                assert len(evaluations) == 1
+                return
+            for params, target in [
+                (retry, other_session["id"]),
+                ({**retry, "name": "mcp__test__different"}, sid),
+                ({**retry, "arguments": {"changed": True}}, sid),
+            ]:
+                refused = await call(params, target)
+                assert "error" in refused, refused
+                assert _pending_policy_ask_writes.get(elicitation_id) is pending
+                assert not executions
+
+            refused = await call(retry, caller=alice if different_caller else bob)
+            assert refused["error"]["message"] == "Approval does not match this call"
+            assert _pending_policy_ask_writes.get(elicitation_id) is pending
+            assert not executions
+
+            approved = await call(retry)
+            assert "result" in approved, approved
+            assert approved["result"]["content"][0]["text"] == "executed"
+            # A call with a turn actor names it, so deferred work the call starts is theirs.
+            assert executions == [
+                {
+                    "method": "tools/call",
+                    "params": {"name": "mcp__test__echo", "arguments": {}},
+                    **({"caller_user_id": alice} if has_turn_actor else {}),
+                }
+            ]
+            assert (store.get_conversation(parent_session_id).session_state or {}).get(
+                _ASK_APPROVED_KEY
+            ) == 0.05
+            assert [context.phase for context in evaluations] == [
+                Phase.TOOL_CALL,
+                Phase.TOOL_CALL,
+                Phase.TOOL_RESULT,
+            ]
+            expected_actor = {"run_as": stored_actor} if has_turn_actor else None
+            assert all(context.actor == expected_actor for context in evaluations)
+            replay = await call(retry)
+            assert replay["error"]["message"] == "Elicitation not found or already resolved"
+            assert len(executions) == 1
+            assert actor_access_checks == (
+                [(alice, sid, LEVEL_EDIT)] if has_turn_actor and different_caller else []
+            )
+            assert not actor_access_parent_reads, actor_access_parent_reads
+        finally:
+            if elicitation_id is not None:
+                _pending_policy_ask_writes.pop(elicitation_id, None)
 
 
 async def test_post_external_model_change_publishes_session_model(
@@ -10204,11 +10415,11 @@ async def test_post_external_permission_mode_transition_persists_for_relaunch(
             # The initial observation leaves the settings default unpinned.
             assert snapshot["terminal_launch_args"] == initial_args
             continue
-        assert snapshot["terminal_launch_args"] == [
-            *(initial_args or []),
-            "--permission-mode",
-            mode,
-        ]
+        assert snapshot["terminal_launch_args"] == (
+            [*(initial_args or []), "--permission-mode", "default"]
+            if mode == "default"
+            else initial_args
+        )
 
 
 @pytest.mark.parametrize(
@@ -10225,12 +10436,12 @@ async def test_post_external_permission_mode_change_rewrites_launch_arg(
     mode_args: list[str],
 ) -> None:
     """
-    A pane switch replaces the create-time ``--permission-mode`` launch arg.
+    A pane switch never rewrites the create-time ``--permission-mode`` launch arg.
 
     A session created in one mode keeps that mode in ``terminal_launch_args``;
-    when the user cycles to another mode with shift+tab, the stored launch args
-    must carry the NEW mode (other args untouched) so a cold resume reopens in
-    it rather than the create-time mode.
+    a pane-observed elevated mode is honored for the live session only,
+    so the stored args keep the owner's explicit selection and a
+    relaunch reopens in it.
     """
     agent = await create_test_agent(client)
     session = await _create_session(
@@ -10249,12 +10460,7 @@ async def test_post_external_permission_mode_change_rewrites_launch_arg(
 
     assert resp.status_code == 202, resp.text
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
-    assert snapshot["terminal_launch_args"] == [
-        "--model",
-        "opus",
-        "--permission-mode",
-        "acceptEdits",
-    ]
+    assert snapshot["terminal_launch_args"] == [*mode_args, "--model", "opus"]
 
 
 @pytest.mark.parametrize("previous_mode", [None, "auto", "default"])
@@ -10280,9 +10486,7 @@ async def test_permission_mode_persistence_uses_provenance_not_saved_label(
     assert response.status_code == 202, response.text
     snapshot = (await client.get(endpoint)).json()
     assert snapshot["labels"][label_key] == "auto"
-    assert snapshot["terminal_launch_args"] == (
-        ["--permission-mode", "auto"] if initial_observation is False else None
-    )
+    assert snapshot["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("initial_observation", [None, "false", 0])
@@ -10402,12 +10606,12 @@ async def test_post_external_permission_mode_change_accepts_launch_only_read_bac
     mode: str,
 ) -> None:
     """
-    A pane reporting a launch-only mode lands on the label and rewrites the launch arg.
+    A pane reporting a launch-only mode lands on the label, not the launch args.
 
-    Bypass and don't-ask stay rejected as PATCH targets, but a session launched
-    into either must read back as that mode, or the picker shows a stale mode
-    and a relaunch reopens in the mode last recorded instead of the one the
-    pane is in.
+    Bypass and don't-ask stay rejected as PATCH targets, and a pane-observed
+    report of either never pins the relaunch flag either: the
+    footer the forwarder read is pane text, so the stored launch args keep the
+    owner's explicit selection and the observation moves the picker only.
     """
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
@@ -10429,7 +10633,7 @@ async def test_post_external_permission_mode_change_accepts_launch_only_read_bac
     assert published[0][1]["permission_mode"] == mode
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
     assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == mode
-    assert snapshot["terminal_launch_args"] == ["--model", "opus", "--permission-mode", mode]
+    assert snapshot["terminal_launch_args"] == ["--model", "opus", "--permission-mode", "auto"]
 
 
 async def test_in_pane_permission_mode_switch_reaches_the_sse_wire_end_to_end(
@@ -10497,7 +10701,7 @@ async def test_in_pane_permission_mode_switch_reaches_the_sse_wire_end_to_end(
     # And it is durable: a reloading client restores the mode from the label.
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
-    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
+    assert snapshot["terminal_launch_args"] is None
 
 
 @pytest.mark.parametrize("initial_args", [None, [], ["--model", "opus"]])
@@ -10534,11 +10738,15 @@ async def test_permission_mode_restart_keeps_settings_defaults_unpinned(
         snapshot = await poll(pane_mode, fwd._ForwardDedupeState())
         assert snapshot["terminal_launch_args"] == initial_args
 
-    # Explicit in-pane selections, including Manual, survive subsequent launches.
+    # In-pane selections survive relaunch only when they are safe modes.
     dedupe = fwd._ForwardDedupeState()
     assert (await poll("default", dedupe))["terminal_launch_args"] == initial_args
     for pane_mode in ("auto", "default"):
-        expected_args = [*(initial_args or []), "--permission-mode", pane_mode]
+        expected_args = (
+            [*(initial_args or []), "--permission-mode", pane_mode]
+            if pane_mode == "default"
+            else initial_args
+        )
         assert (await poll(pane_mode, dedupe))["terminal_launch_args"] == expected_args
         dedupe = fwd._ForwardDedupeState()
         assert (await poll(pane_mode, dedupe))["terminal_launch_args"] == expected_args
@@ -11991,50 +12199,66 @@ async def test_retry_session_keeps_error_actionable_when_runner_is_unavailable(
     assert snapshot.json()["items"] == []
 
 
-@pytest.mark.parametrize(
-    "failure_mode",
-    [
-        # Runner unreachable: the 5s POST raises (the swallowed-HTTPError leg).
-        "transport_error",
-        # WS tunnel closed mid-POST: a BARE ConnectionError, not an httpx.HTTPError.
-        "bare_connection_error",
-        # Runner reachable but the cancel didn't land (claude-native 503 leg).
-        "runner_503",
-        # No runner client resolves at all: nothing was forwarded anywhere.
-        "no_runner_client",
-    ],
-)
-async def test_interrupt_forward_failure_lifts_stop_fence(
+def _record_interrupted_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str | None]]:
+    """
+    Record ``(session id, response id)`` for each ``session.interrupted`` published.
+
+    Wraps the real publisher instead of replacing it, so the live stream still
+    behaves normally. The response id is ``None`` when the event names no turn.
+    """
+    from omnigent.runtime import session_stream
+
+    interrupted: list[tuple[str, str | None]] = []
+    real_publish = session_stream.publish
+
+    def _publish(conversation_id: str, event: dict[str, Any]) -> int:
+        if event.get("type") == "session.interrupted":
+            interrupted.append((conversation_id, event["data"].get("response_id")))
+        return real_publish(conversation_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", _publish)
+    return interrupted
+
+
+def _forget_turn_state(session_id: str) -> None:
+    """Clear the per-session state the interrupt turn tests leave behind."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import (
+        _interrupt_fenced_sessions,
+        _session_active_response_cache,
+    )
+
+    pending_inputs.reset_for_tests()
+    _session_active_response_cache.pop(session_id, None)
+    _interrupt_fenced_sessions.discard(session_id)
+
+
+async def _post_interrupt_with_runner(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    failure_mode: str,
-) -> None:
+    handler: Callable[[httpx.Request], httpx.Response] | None,
+    *,
+    stopped_turn_id: str | None = None,
+) -> tuple[str, httpx.Response]:
     """
-    A failed interrupt forward removes the fence it just installed.
+    Create a session and POST an interrupt that is forwarded to a fake runner.
 
-    The fence is installed BEFORE forwarding the interrupt to the runner.
-    If the forward fails the turn keeps running — but the fence used to
-    stay set, so the relay dropped the WHOLE remainder of the turn (text,
-    items, completed) both live and durably, with nothing left to lift it
-    until the next turn. The route must lift the fence when the interrupt
-    demonstrably did not land.
+    :param handler: Answers the runner's ``/events`` POST, or ``None`` when no
+        runner client resolves at all.
+    :param stopped_turn_id: Response id of the turn running when Stop is pressed,
+        e.g. ``"resp_turn_a"``, or ``None`` when no turn has been named.
+    :returns: The session id and the server's response.
     """
     from omnigent.server.routes import sessions as sessions_module
-    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+    from omnigent.server.routes._sessions.helpers import _publish_status
 
-    def _handler(request: httpx.Request) -> httpx.Response:
-        """Fail the interrupt POST; let everything else pass through."""
-        if request.method == "POST" and request.url.path.endswith("/events"):
-            if failure_mode == "transport_error":
-                raise httpx.ConnectError("runner unreachable")
-            if failure_mode == "bare_connection_error":
-                # What WSTunnelTransport raises when the tunnel closes mid-request.
-                raise ConnectionError("tunnel closed mid-request")
-            return httpx.Response(503, json={"error": "claude_native_interrupt_failed"})
+    def _default(request: httpx.Request) -> httpx.Response:
         return httpx.Response(204)
 
     fake_runner = httpx.AsyncClient(
-        transport=httpx.MockTransport(_handler),
+        transport=httpx.MockTransport(handler or _default),
         base_url="http://runner",
     )
 
@@ -12044,34 +12268,357 @@ async def test_interrupt_forward_failure_lifts_stop_fence(
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient | None:
-        """Resolve every session to the failing fake runner (or to none)."""
+        """Resolve every session to the fake runner (or to none)."""
         assert conversation is None or conversation.id == session_id
         del session_id, runner_router
-        return None if failure_mode == "no_runner_client" else fake_runner
+        return None if handler is None else fake_runner
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
-    session_id: str | None = None
     try:
         agent = await create_test_agent(client)
         session = await _create_session(client, agent["id"])
-        session_id = session["id"]
-
+        _publish_status(session["id"], "running", response_id=stopped_turn_id)
         resp = await client.post(
-            f"/v1/sessions/{session_id}/events",
+            f"/v1/sessions/{session['id']}/events",
             json={"type": "interrupt", "data": {}},
         )
-        # Interrupt is best-effort and still ACKs (the UI already marked the
-        # bubble interrupted); the fence removal below is the fix under test.
+        return session["id"], resp
+    finally:
+        await fake_runner.aclose()
+
+
+async def test_interrupt_confirmed_by_runner_publishes_interrupted(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A runner that accepts the interrupt gets ``session.interrupted`` naming the stopped turn.
+
+    The event carries the turn id captured when Stop arrived, so a client
+    that has moved on to a newer turn can tell it is not for that turn.
+    """
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    interrupted = _record_interrupted_events(monkeypatch)
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        forwarded.append(json.loads(request.content))
+        if request.content and json.loads(request.content).get("type") == "interrupt":
+            # Nothing is announced until the runner has accepted the interrupt.
+            assert interrupted == []
+        return httpx.Response(204)
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client, monkeypatch, _handler, stopped_turn_id="resp_turn_a"
+    )
+    try:
         assert resp.status_code == 202, resp.text
+        assert [body for body in forwarded if body.get("type") == "interrupt"] == [
+            {"type": "interrupt"}
+        ]
+        assert interrupted == [(session_id, "resp_turn_a")]
+        # The fence stays up to drop the cancelled turn's remaining output.
+        assert session_id in _interrupt_fenced_sessions
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_interrupt_without_a_named_turn_publishes_without_response_id(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stopped turn that never got an id publishes the legacy, id-less event."""
+    interrupted = _record_interrupted_events(monkeypatch)
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client, monkeypatch, None, stopped_turn_id=None
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == [(session_id, None)]
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_interrupt_refused_by_runner_reports_error_without_interrupted(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A runner that answers it could not stop the turn is not reported as interrupted.
+
+    The turn keeps running, so the chat must not show ``session.interrupted``
+    and the fence must be lifted or the rest of the turn would be dropped.
+    """
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    interrupted = _record_interrupted_events(monkeypatch)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "native_interrupt_failed"})
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client, monkeypatch, _handler, stopped_turn_id="resp_turn_a"
+    )
+    try:
+        assert resp.status_code == 503, resp.text
+        assert resp.json()["error"]["code"] == "runner_unavailable"
+        assert "Couldn't stop this turn" in resp.text
+        assert interrupted == []
+        assert session_id not in _interrupt_fenced_sessions
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def _interrupt_with_turn_events(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stopped_turn_id: str | None,
+    during_forward: Callable[[str], None],
+    forward_error: Exception | None = None,
+) -> tuple[str, httpx.Response, list[tuple[str, str | None]], str]:
+    """
+    POST an interrupt while the runner's reply is held and session edges arrive.
+
+    :param stopped_turn_id: Response id turn A is running under when Stop is
+        pressed, or ``None`` for a turn that has not been named yet.
+    :param during_forward: Called with the session id while the runner holds the
+        reply, to apply status edges or a later Stop.
+    :param forward_error: Raised instead of answering, to model a runner that
+        dies after the edges arrived.
+    :returns: The session id, the response, the ``session.interrupted`` targets,
+        and the pending input queued at Stop.
+    """
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    interrupted = _record_interrupted_events(monkeypatch)
+    pending_inputs.reset_for_tests()
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    _publish_status(session_id, "idle")
+    _publish_status(session_id, "running", response_id=stopped_turn_id)
+    queued = pending_inputs.record(session_id, [{"type": "input_text", "text": "queued"}])
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        del request
+        during_forward(session_id)
+        if forward_error is not None:
+            raise forward_error
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://runner"
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
+        )
+    return session_id, resp, interrupted, queued
+
+
+def _start_turn(session_id: str, response_id: str | None) -> None:
+    """Open a turn the way the runner's idle-then-running edges do."""
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    _publish_status(session_id, "idle")
+    _publish_status(session_id, "running", response_id=response_id)
+
+
+@pytest.mark.parametrize("same_turn_response_id", ["resp_turn_a", None])
+async def test_same_turn_idle_running_pair_during_stop_still_publishes_and_settles(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    same_turn_response_id: str | None,
+) -> None:
+    """
+    An idle/running pair for the stopped turn itself must not suppress its stop.
+
+    Pane relays can report one turn as idle then running again while the runner
+    holds the ack. The event still names turn A, and the queued input is settled.
+    """
+    from omnigent.runtime import pending_inputs
+
+    session_id, resp, interrupted, _ = await _interrupt_with_turn_events(
+        client,
+        monkeypatch,
+        stopped_turn_id="resp_turn_a",
+        during_forward=lambda sid: _start_turn(sid, same_turn_response_id),
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == [(session_id, "resp_turn_a")]
+        # Settled: flagged as cancelled, so it is no longer a pending input.
+        assert pending_inputs.snapshot_for(session_id) == []
+        assert not pending_inputs.has_pending(session_id)
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_late_interrupt_ack_is_omitted_when_a_newer_turn_started(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A runner ack for turn A's stop, arriving after B started, publishes nothing.
+
+    ``session.interrupted`` is session-wide, and clients from before response
+    ids were scoped finalize whatever turn is active. Turn A is no longer the
+    active turn, so the event is omitted and the input Stop captured is left for
+    the newer turn, which may own it.
+    """
+    from omnigent.runtime import pending_inputs
+
+    session_id, resp, interrupted, queued = await _interrupt_with_turn_events(
+        client,
+        monkeypatch,
+        stopped_turn_id="resp_turn_a",
+        during_forward=lambda sid: _start_turn(sid, "resp_turn_b"),
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == []
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_interrupt_ack_for_a_turn_with_no_id_at_stop_publishes_without_response_id(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stop that captured no turn id still publishes, id-less, as before.
+
+    This is the residual case: a client cannot scope an id-less event, so it
+    keeps the legacy behavior. The stop itself is not suppressed.
+    """
+    session_id, resp, interrupted, _ = await _interrupt_with_turn_events(
+        client,
+        monkeypatch,
+        stopped_turn_id=None,
+        during_forward=lambda sid: _start_turn(sid, "resp_turn_a"),
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == [(session_id, None)]
+    finally:
+        _forget_turn_state(session_id)
+
+
+async def test_late_interrupt_ack_omitted_and_keeps_a_later_stops_fence(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Stop A's late ack publishes nothing and leaves the fence Stop B installed.
+
+    Interrupts are not serialized: B's running edge clears A's fence, Stop B
+    installs its own, then A's ack arrives. Neither publishing nor discarding
+    may touch B's fence, or B's trailing output would get through.
+    """
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    def _turn_b_starts_and_is_stopped(session_id: str) -> None:
+        _start_turn(session_id, "resp_turn_b")
+        _interrupt_fenced_sessions.add(session_id)
+
+    session_id, resp, interrupted, _ = await _interrupt_with_turn_events(
+        client,
+        monkeypatch,
+        stopped_turn_id="resp_turn_a",
+        during_forward=_turn_b_starts_and_is_stopped,
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == []
+        assert session_id in _interrupt_fenced_sessions
+    finally:
+        _forget_turn_state(session_id)
+
+
+@pytest.mark.parametrize(
+    "failure_mode",
+    [
+        # Runner unreachable: the 5s POST raises (the swallowed-HTTPError leg).
+        "transport_error",
+        # WS tunnel closed mid-POST: a BARE ConnectionError, not an httpx.HTTPError.
+        "bare_connection_error",
+        # No runner client resolves at all: nothing was forwarded anywhere.
+        "no_runner_client",
+    ],
+)
+async def test_interrupt_unreachable_runner_still_interrupts_and_lifts_stop_fence(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    """
+    With no reachable runner the interrupt still ACKs, publishes, and unfences.
+
+    The runner may be gone for good, so showing ``session.interrupted`` is what
+    clears a stuck UI. The fence is installed BEFORE forwarding; nothing else
+    lifts it when the forward fails, so the route must or the relay would drop
+    the rest of the turn. The event names turn A, which is what the client scopes by.
+    """
+    from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+
+    interrupted = _record_interrupted_events(monkeypatch)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if failure_mode == "transport_error":
+            raise httpx.ConnectError("runner unreachable")
+        # What WSTunnelTransport raises when the tunnel closes mid-request.
+        raise ConnectionError("tunnel closed mid-request")
+
+    session_id, resp = await _post_interrupt_with_runner(
+        client,
+        monkeypatch,
+        None if failure_mode == "no_runner_client" else _handler,
+        stopped_turn_id="resp_turn_a",
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == [(session_id, "resp_turn_a")]
         assert session_id not in _interrupt_fenced_sessions, (
             "a failed interrupt forward must remove the fence it installed — "
             "leaving it set drops the rest of the still-running turn"
         )
     finally:
-        if session_id is not None:
-            _interrupt_fenced_sessions.discard(session_id)
-        await fake_runner.aclose()
+        _forget_turn_state(session_id)
+
+
+async def test_interrupt_unreachable_runner_after_a_newer_turn_started_publishes_nothing(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A transport failure that surfaces after turn B started publishes nothing.
+
+    The fallback is the one path that publishes without a runner answer, so it
+    must not reach the active turn either. Nothing was accepted, so the queued
+    input is not settled.
+    """
+    from omnigent.runtime import pending_inputs
+
+    session_id, resp, interrupted, queued = await _interrupt_with_turn_events(
+        client,
+        monkeypatch,
+        stopped_turn_id="resp_turn_a",
+        during_forward=lambda sid: _start_turn(sid, "resp_turn_b"),
+        forward_error=httpx.ConnectError("runner unreachable"),
+    )
+    try:
+        assert resp.status_code == 202, resp.text
+        assert interrupted == []
+        assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
+    finally:
+        _forget_turn_state(session_id)
 
 
 @pytest.mark.parametrize(
@@ -12391,6 +12938,7 @@ async def test_interrupt_forward_failure_keeps_queued_native_messages_pending(
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> httpx.AsyncClient | None:
         """Resolve every session to the failing fake runner (or to none)."""
         del session_id, runner_router, conversation
@@ -12410,7 +12958,8 @@ async def test_interrupt_forward_failure_keeps_queued_native_messages_pending(
             json={"type": "interrupt", "data": {}},
         )
 
-        assert resp.status_code == 202, resp.text
+        # A refusing runner is reported to the client; an unreachable one still ACKs.
+        assert resp.status_code == (503 if failure_mode == "runner_503" else 202), resp.text
         assert [e["pending_id"] for e in pending_inputs.snapshot_for(session_id)] == [queued]
         assert pending_inputs.has_pending(session_id)
     finally:
@@ -12533,12 +13082,14 @@ def _queue_web_message(session_id: str, text: str) -> str:
     return pending_inputs.record(session_id, [{"type": "input_text", "text": text}])
 
 
-async def _press_stop(client: httpx.AsyncClient, session_id: str) -> None:
+async def _press_stop(
+    client: httpx.AsyncClient, session_id: str, *, expected_status: int = 202
+) -> None:
     """POST an interrupt, as the web client's Stop button does."""
     response = await client.post(
         f"/v1/sessions/{session_id}/events", json={"type": "interrupt", "data": {}}
     )
-    assert response.status_code == 202, response.text
+    assert response.status_code == expected_status, response.text
 
 
 async def _mirror_user_message(
@@ -12613,7 +13164,7 @@ async def test_interrupted_native_message_is_not_reported_undelivered_by_a_later
         client, monkeypatch, interrupt_status=202 if delivered else 503
     ) as (session_id, published):
         cancelled = _queue_web_message(session_id, "cancel me")
-        await _press_stop(client, session_id)
+        await _press_stop(client, session_id, expected_status=202 if delivered else 503)
         # The person's next message, sent after Stop, which the agent records.
         kept = _queue_web_message(session_id, "go on")
         await _mirror_user_message(client, session_id, "go on", "codex:go-on:0")
@@ -13021,6 +13572,33 @@ async def test_session_snapshot_reports_its_permission_mode(
 
     assert snapshot.status_code == 200, snapshot.text
     assert snapshot.json()["permission_mode"] == expected
+
+
+async def test_unreadable_claude_pane_reports_no_mode_over_saved_args(
+    client: httpx.AsyncClient,
+) -> None:
+    """A debounced unknown pane report shows no mode, while the saved launch args stay."""
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    session = await _create_session(
+        client, agent["id"], terminal_launch_args=["--permission-mode", "auto"]
+    )
+    endpoint = f"/v1/sessions/{session['id']}"
+    assert (await client.get(endpoint)).json()["permission_mode"] == "auto"
+
+    resp = await client.post(
+        f"{endpoint}/events",
+        json={
+            "type": "external_permission_mode_change",
+            "data": {"permission_mode": "unknown", "initial_observation": False},
+        },
+    )
+
+    assert resp.status_code == 202, resp.text
+    snapshot = (await client.get(endpoint)).json()
+    assert snapshot["permission_mode"] is None
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
 
 
 _CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
@@ -13498,7 +14076,7 @@ async def test_patch_permission_mode_replaces_standalone_bypass_flag(
     assert resp.json()["labels"]["omnigent.claude_native.permission_mode"] == "auto"
 
 
-@pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
+@pytest.mark.parametrize("runner_status", [503], ids=["runner_rejects"])
 async def test_patch_permission_mode_requires_live_runner_before_persisting(
     client: httpx.AsyncClient,
     runner_status: int | None,
@@ -13506,10 +14084,10 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     """
     A permission-mode switch must not persist unless the pane really moved.
 
-    The mode lives only in the running TUI. If no runner is reachable, or the
-    runner could not reach the mode (e.g. ``auto`` isn't in this session's
-    shift+tab cycle), persisting the label would make the web UI claim auto
-    mode while Claude still prompts on every edit.
+    The mode lives only in the running TUI. If the runner could not reach the
+    mode (e.g. ``auto`` isn't in this session's shift+tab cycle), persisting
+    the label would make the web UI claim auto mode while Claude still prompts
+    on every edit.
     """
     from omnigent.runtime import set_runner_client
 
@@ -13557,6 +14135,38 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     assert "Could not switch to auto mode" in resp.text
     assert "omnigent.claude_native.permission_mode" not in snapshot["labels"]
     assert snapshot["terminal_launch_args"] is None
+
+
+async def test_patch_permission_mode_without_runner_pins_launch_mode(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A switch before any runner is bound (sandbox still starting) is accepted.
+
+    No pane is running yet, so there is nothing to drive; the launcher reads
+    ``--permission-mode`` from ``terminal_launch_args`` when Claude spawns.
+    """
+    from omnigent.runtime import set_runner_client
+
+    set_runner_client(None)
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={
+            "omnigent.ui": "terminal",
+            "omnigent.wrapper": "claude-code-native-ui",
+        },
+    )
+    resp = await client.patch(
+        f"/v1/sessions/{session['id']}",
+        json={"permission_mode": "auto"},
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+
+    assert resp.status_code == 200, resp.text
+    assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
 
 
 async def test_patch_permission_mode_silent_skips_the_switch_without_crashing(
@@ -15228,4 +15838,151 @@ async def test_session_items_empty_cursor_behaves_like_omitted(
 
     assert omitted.status_code == 200, omitted.text
     assert with_empty.status_code == 200, with_empty.text
+    assert omitted.content == PaginatedList().model_dump_json(by_alias=True).encode()
     assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_message_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A Genie turn carries the session's mode, read from its launch args on every turn.
+
+    The runner spawns the harness with the mode it was given, so a session that was
+    created on Ask for approval keeps asking after the runner restarts, and one whose
+    owner clears the flag runs with full access on the warm runner, as it would after.
+    """
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-forward-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        async def send(text: str) -> None:
+            resp = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                },
+            )
+            assert resp.status_code == 202, resp.text
+
+        await send("hello")
+        assert forwarded, "the message reached no runner"
+        assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+        cleared = await client.patch(
+            f"/v1/sessions/{session['id']}", json={"terminal_launch_args": []}
+        )
+        assert cleared.status_code == 200, cleared.text
+        await send("again")
+
+    assert forwarded[-1]["genie_permission_mode"] == "full-access"
+
+
+async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A skill-command turn carries the mode too, so a respawned harness keeps asking."""
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/skills/resolve"):
+            payload = json.loads(request.content)
+            skill = SkillSpec(
+                name="grill-me",
+                description="Stress-test a plan.",
+                content="Ask sharp questions one at a time.",
+            )
+            return httpx.Response(
+                200,
+                json={"meta_text": format_skill_meta_text(skill, payload.get("arguments", ""))},
+            )
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-skill-launch-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+            skills=[
+                {
+                    "name": "grill-me",
+                    "description": "Stress-test a plan.",
+                    "content": "Ask sharp questions one at a time.",
+                }
+            ],
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "slash_command",
+                "data": {"kind": "skill", "name": "grill-me", "arguments": "next turn"},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+
+    assert forwarded, "the skill command reached no runner"
+    assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
