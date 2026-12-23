@@ -48,6 +48,7 @@ from omnigent.factory.role_agents import (
     native_copy_id,
     native_role_copy_source,
     role_agent_id,
+    split_agent_reference,
 )
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import (
@@ -590,10 +591,14 @@ async def replace_identity_session(
         launch_settings = identity_launch_settings(current_project, current_target_identity)
         model_override = launch_settings.get("model")
         if model_override is not None:
+            explicit, automatic = split_agent_reference(
+                current_project, current_target_identity.id, current_target_identity.agent_id
+            )
             role_agent = await asyncio.to_thread(
                 _RoleAgents(factory, current_project, request).resolve,
-                current_target_identity.agent_id,
+                explicit,
                 launch_settings,
+                role_copy=(current_target_identity.id, automatic) if automatic else None,
             )
             role_harness = await asyncio.to_thread(
                 resolve_session_harness,

@@ -24,6 +24,7 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_agents import native_copy_id
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools, _Call, _set_stages, parse_tool_arguments
 from omnigent.harnesses.claude_native.bridge import (
@@ -37,7 +38,9 @@ from omnigent.harnesses.pi_native.bridge import (
     write_extension_files,
 )
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.planes.routes import iter_effective_routes
+from omnigent.planes.session_harness import resolve_session_harness
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -63,6 +66,7 @@ from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, create_test_agent, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
+    AGENT_SPECS,
     ALICE,
     HEADERS,
     IDENTITY_AGENT_ID,
@@ -70,7 +74,9 @@ from tests.server.routes.test_factory_identity_sessions import (
     PROJECT_AGENT_ID,
     _agent_in,
     _message,
+    _online_host,
     _project_with_identity,
+    _project_without_agents,
     _start,
     _use_role_form,
     client_for,  # noqa: F401
@@ -1254,7 +1260,7 @@ async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
 
 
 @pytest.fixture
-def restart_case(client_for: Any, db_uri: str):  # noqa: F811
+def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     """Real Factory stores/lifecycle; only runner HTTP and host frames are simulated."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -1274,13 +1280,17 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         unconfirmed_runner_status: str | None = None,
         model: str | None = None,
         harness: str | None = None,
+        automatic_copy: bool = False,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
             client.headers["Authorization"] = f"Bearer {token}"
         _with_tools(client, db_uri)
         app = client._transport.app
-        project, role = await _project_with_identity(client, db_uri, factory_on=True)
+        if automatic_copy:
+            project, role = await _project_without_agents(client, db_uri)
+        else:
+            project, role = await _project_with_identity(client, db_uri, factory_on=True)
         if model is not None or harness is not None:
             identity = app.state.factory.identities.get_identity(project, role)
             response = await client.patch(
@@ -1303,7 +1313,10 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         assert identities.set_active_session(
             project, LEAD_IDENTITY_UUID, source_lead, expected=None
         )
-        failed, started = await _call(client, lead, "identity_session", identity_id=role)
+        with monkeypatch.context() as launch_patches:
+            if automatic_copy:
+                _online_host(app, launch_patches)
+            failed, started = await _call(client, lead, "identity_session", identity_id=role)
         assert not failed, started
         source = started["session_id"]
         _share(db_uri, project, LEVEL_MANAGE)
@@ -1387,7 +1400,11 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
             register_test_runner(
                 app,
                 _RUNNER_ID,
-                harnesses=["claude-sdk", *([harness] if harness else [])],
+                harnesses=[
+                    "claude-sdk",
+                    *([harness] if harness else []),
+                    *(["claude-native"] if automatic_copy else []),
+                ],
                 owner=ALICE,
             )
             app.state.runner_router._clients[_RUNNER_ID] = runner
@@ -1503,14 +1520,23 @@ async def test_restart_preserves_work_and_owner_before_archiving(
 
 
 @pytest.mark.parametrize(
-    "model_source", ["role", "role-null", "project", "inherit", "harness-change"]
+    "model_source",
+    ["role", "role-null", "project", "inherit", "harness-change", "automatic-copy"],
 )
 async def test_restart_uses_current_model(
     restart_case, model_source: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if model_source == "automatic-copy":
+        codex_agent_id = uuid.uuid4().hex
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            codex_agent_id,
+            ("example-codex-agent", "harness: codex-native\n    permission_mode: read-only"),
+        )
     async with restart_case(
         model="example-model-b" if model_source.startswith("role") else None,
         harness="claude-native" if model_source == "harness-change" else None,
+        automatic_copy=model_source == "automatic-copy",
     ) as case:
         if model_source.startswith("role"):
             assert case.store.get_conversation(case.source).model_override == "example-model-b"
@@ -1519,7 +1545,20 @@ async def test_restart_uses_current_model(
             model_override="example-model-b" if model_source != "role-null" else None,
             _unset_model_override=model_source == "role-null",
         )
-        if model_source == "harness-change":
+        if model_source == "automatic-copy":
+            source = case.store.get_conversation(case.source)
+            assert source.agent_id == native_copy_id(
+                case.project, case.role, CLAUDE_NATIVE_AGENT_NAME
+            )
+            assert source.harness_override is None
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={"config": {**project.config, "agent_id": codex_agent_id}},
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
+        if model_source in {"harness-change", "automatic-copy"}:
             identities = case.app.state.factory.identities
             identity = identities.get_identity(case.project, case.role)
             identities.update_identity(
@@ -1528,7 +1567,7 @@ async def test_restart_uses_current_model(
                 actor_user_id=ALICE,
                 session_overrides={
                     **identity.session_overrides,
-                    "harness": "codex",
+                    **({"harness": "codex"} if model_source == "harness-change" else {}),
                     "model": "example-codex-model",
                 },
             )
@@ -1580,8 +1619,26 @@ async def test_restart_uses_current_model(
         with recorded_statements(db_uri, own_work_only=True) as statements:
             failed, result = await case.replace()
         assert not failed, result
-        if model_source == "role":
-            # Start at Factory's project-aware role lookup, after Lead authentication.
+        successor = case.store.get_conversation(result["session_id"])
+        expected_model = (
+            "example-model-b"
+            if model_source in {"inherit", "harness-change", "automatic-copy"}
+            else "example-model-c"
+        )
+        assert successor.model_override == expected_model
+        if model_source in {"harness-change", "automatic-copy"}:
+            source = case.store.get_conversation(case.source)
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override == source.harness_override
+            assert (
+                resolve_session_harness(
+                    successor,
+                    agent_store=case.app.state.factory.agent_store,
+                    agent_cache=case.app.state.factory.agent_cache,
+                )
+                == "claude-native"
+            )
+        if model_source in {"role", "automatic-copy"}:
             role_lookup = next(
                 index
                 for index, sql in enumerate(preparation_statements)
@@ -1590,18 +1647,8 @@ async def test_restart_uses_current_model(
             agent_reads = [
                 sql for sql in preparation_statements[role_lookup:] if "FROM agents" in sql
             ]
-            assert len(agent_reads) == 1, agent_reads
-        successor = case.store.get_conversation(result["session_id"])
-        expected_model = (
-            "example-model-b"
-            if model_source in {"inherit", "harness-change"}
-            else "example-model-c"
-        )
-        assert successor.model_override == expected_model
-        if model_source == "harness-change":
-            source = case.store.get_conversation(case.source)
-            assert successor.agent_id == source.agent_id
-            assert successor.harness_override == source.harness_override == "claude-native"
+            expected_reads = 2 if model_source == "automatic-copy" else 1
+            assert len(agent_reads) == expected_reads, agent_reads
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:

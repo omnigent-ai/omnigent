@@ -8976,6 +8976,7 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
     [prompt] = fake_sdk.created_clients[0].prompts
+    assert fake_sdk.created_clients[0].options.model == (model_override or "claude-sonnet-4-5")
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt
     assert "turn-2" in prompt
