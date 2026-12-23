@@ -1118,6 +1118,9 @@ class _ForwardDedupeState:
     posted_btw_keys: dict[str, None] = field(default_factory=dict)
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
+    # Whether input was sent since the last Stop. Unknown history after a restart
+    # counts as prompted, so only a turn seen starting on its own reports False.
+    turn_prompted: bool = True
     # The visible API retry already reported as failed / interrupted, and its prompt;
     # they clear once the retry row leaves the pane or a newer prompt is submitted.
     api_retry_reported: bool = False
@@ -5028,6 +5031,8 @@ async def _forward_available_status_events(
                 record, parent_claude_session_ids=parent_claude_session_ids
             ):
                 dedupe.prompt_submit_cursor = record.event_cursor
+                if not record.prompt_is_task_notification:
+                    dedupe.turn_prompted = True
                 with contextlib.suppress(Exception):
                     # This proves Claude saw a submit; later hooks can still block the turn.
                     _logger.info(
@@ -5405,6 +5410,7 @@ async def _forward_available_status_events(
                 # never on an interrupt, so its ``idle`` edge is a confirmed
                 # turn completion, unlike quiescence-derived idles.
                 turn_completed=True if status == "idle" else None,
+                turn_prompted=dedupe.turn_prompted if status == "idle" else None,
                 # Only the ``Stop`` (idle) edge carries an authoritative
                 # background-shell count — ``0`` clears the tally, ``N`` sets it.
                 # This is the one thing the status file cannot report: its
@@ -5455,6 +5461,8 @@ async def _forward_available_status_events(
                         http_error=exc,
                         response_id=status_response_id,
                     )
+                if status == "idle":
+                    dedupe.turn_prompted = False
                 durable = next_durable
                 await _write_hook_state_async(bridge_dir, durable)
                 continue
@@ -5484,6 +5492,8 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
         retry_tracker.clear(retry_key)
+        if status == "idle":
+            dedupe.turn_prompted = False
         if status_response_id is not None and not _is_blocked_stop_edge(record, dedupe):
             # The turn ended — record its id as a pending settle so a later
             # assistant entry still inheriting it is marked as a scheduled

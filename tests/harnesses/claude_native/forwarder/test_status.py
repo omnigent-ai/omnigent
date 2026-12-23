@@ -221,7 +221,12 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
     # no background tasks) so a finished shell clears the indicator.
     assert request["body"] == {
         "type": "external_session_status",
-        "data": {"status": "idle", "background_task_count": 0, "turn_completed": True},
+        "data": {
+            "status": "idle",
+            "background_task_count": 0,
+            "turn_completed": True,
+            "turn_prompted": True,
+        },
     }
 
     submitted = [
@@ -544,6 +549,7 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
         "data": {
             "status": "idle",
             "turn_completed": True,
+            "turn_prompted": True,
             "background_task_count": 1,
             # Per-shell detail rides alongside the count so the UI can name the
             # running shells (see BackgroundTaskInfo / _normalize_background_task).
@@ -657,11 +663,61 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
             "data": {
                 "status": "idle",
                 "turn_completed": True,
+                "turn_prompted": True,
                 "background_task_count": 0,
                 "response_id": "resp_turn_1",
             },
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_forward_status_events_reports_whether_input_started_each_turn(
+    tmp_path: Path,
+) -> None:
+    """A turn Claude resumes on its own or for its own task notification is unprompted."""
+    bridge_dir = tmp_path / "bridge"
+    notification = (
+        "<task-notification>\n<task-id>bg-agent</task-id>\n"
+        "<status>completed</status>\n</task-notification>"
+    )
+    for prompt in [
+        "Review the branch.",
+        None,
+        notification,
+        "[Message from session conv_peer]\nAre you done?",
+    ]:
+        if prompt is not None:
+            record_hook_event(
+                bridge_dir,
+                {"hook_event_name": "UserPromptSubmit", "session_id": "claude", "prompt": prompt},
+            )
+        record_hook_event(bridge_dir, {"hook_event_name": "Stop", "session_id": "claude"})
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://ap"
+    ) as client:
+        await forwarder._forward_available_status_events(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            state=await forwarder._ensure_hook_state(
+                bridge_dir, start_at_end=False, session_id="conv_abc"
+            ),
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=forwarder._ForwardDedupeState(),
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+            response_id="resp_turn",
+        )
+
+    assert [body["data"]["turn_prompted"] for body in bodies] == [True, False, False, True]
 
 
 @pytest.mark.asyncio

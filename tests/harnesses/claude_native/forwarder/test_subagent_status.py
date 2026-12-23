@@ -414,7 +414,12 @@ async def test_forwarder_ignores_subagent_stop_failure_without_subagents_path(
     # ``failed``; only the parent's ``idle`` should arrive.
     assert first["body"] == {
         "type": "external_session_status",
-        "data": {"status": "idle", "background_task_count": 0, "turn_completed": True},
+        "data": {
+            "status": "idle",
+            "background_task_count": 0,
+            "turn_completed": True,
+            "turn_prompted": True,
+        },
     }
 
 
@@ -620,7 +625,12 @@ async def test_forwarder_ignores_subagent_stop_hook(
 
     assert first["body"] == {
         "type": "external_session_status",
-        "data": {"status": "idle", "background_task_count": 0, "turn_completed": True},
+        "data": {
+            "status": "idle",
+            "background_task_count": 0,
+            "turn_completed": True,
+            "turn_prompted": True,
+        },
     }
 
 

@@ -59,6 +59,7 @@ def _clean_subagent_registry() -> Iterator[None]:
         dict(subagent_work._children_reporting_start),
         dict(subagent_work._children_accepted_turns),
         {k: set(v) for k, v in subagent_work._pending_child_acceptances.items()},
+        dict(subagent_work._drained_completed_subagent_work),
     )
     subagent_work._subagent_work_by_child.clear()
     subagent_work._subagent_work_by_parent.clear()
@@ -69,6 +70,7 @@ def _clean_subagent_registry() -> Iterator[None]:
     subagent_work._children_reporting_start.clear()
     subagent_work._children_accepted_turns.clear()
     subagent_work._pending_child_acceptances.clear()
+    subagent_work._drained_completed_subagent_work.clear()
     try:
         yield
     finally:
@@ -90,6 +92,8 @@ def _clean_subagent_registry() -> Iterator[None]:
         subagent_work._children_accepted_turns.update(saved[7])
         subagent_work._pending_child_acceptances.clear()
         subagent_work._pending_child_acceptances.update(saved[8])
+        subagent_work._drained_completed_subagent_work.clear()
+        subagent_work._drained_completed_subagent_work.update(saved[9])
 
 
 class _SnapshotServerClient(NullServerClient):
@@ -676,6 +680,239 @@ async def test_replayed_idle_after_drain_does_not_redeliver(
 
     assert replay.status_code == 204
     assert inbox.qsize() == 0, "replayed idle re-delivered a duplicate to the parent inbox"
+
+
+@pytest.mark.asyncio
+async def test_self_resumed_native_turn_after_drain_reaches_parent(
+    _clean_subagent_registry: None,
+) -> None:
+    """A worker turn Claude resumes on its own after the parent drained a result still delivers."""
+    from omnigent.runner.tool_dispatch import _cleanup_drained_subagent_work
+
+    child_body = _child_snapshot(sub_agent_name="claude_code", parent_session_id=PARENT_SESSION_ID)
+
+    class WakeClient(_SnapshotServerClient):
+        def __init__(self) -> None:
+            super().__init__(child_body)
+            self.wakes: list[dict[str, Any]] = []
+
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                self.wakes.append(kwargs["json"])
+            return await super().post(url, **kwargs)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del session_id
+        harness = "claude-sdk" if agent_id == "ag_orchestrator" else "claude-native"
+        return AgentSpec(
+            spec_version=1,
+            name=agent_id,
+            executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        )
+
+    server = WakeClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": PARENT_SESSION_ID, "agent_id": "ag_orchestrator"}
+        )
+        assert created.status_code == 201, created.text
+        subagent_work.register_subagent_work(
+            parent_session_id=PARENT_SESSION_ID,
+            child_session_id=CHILD_SESSION_ID,
+            agent="claude_code",
+            title="critique-loop",
+        )
+        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+
+        async def post_stop(response_id: str, output: str) -> None:
+            response = await client.post(
+                f"/v1/sessions/{CHILD_SESSION_ID}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {
+                        "status": "idle",
+                        "output": output,
+                        "response_id": response_id,
+                        "turn_completed": True,
+                    },
+                },
+            )
+            assert response.status_code == 204, response.text
+            await asyncio.sleep(0)
+
+        await post_stop("resp_round_one", "ROUND ONE: a background critique is still running.")
+        assert len(server.wakes) == 1
+        first = inbox.get_nowait()
+        assert first["output"] == "ROUND ONE: a background critique is still running."
+        await _cleanup_drained_subagent_work(first, server_client=None)
+
+        await post_stop("resp_round_two", "ROUND TWO: open the PR at ba891ef?")
+
+    delivered = [inbox.get_nowait() for _ in range(inbox.qsize())]
+    assert [item.get("output") for item in delivered] == ["ROUND TWO: open the PR at ba891ef?"], (
+        f"the worker's self-resumed turn never reached the parent inbox; inbox={delivered!r}"
+    )
+    assert len(server.wakes) == 2, f"parent was not woken for the resumed turn: {server.wakes!r}"
+
+
+class _WakeRecordingClient(_SnapshotServerClient):
+    """Snapshot client that records the parent wake POSTs."""
+
+    def __init__(self, child_body: dict[str, Any]) -> None:
+        super().__init__(child_body)
+        self.wakes: list[dict[str, Any]] = []
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+            self.wakes.append(kwargs["json"])
+        return await super().post(url, **kwargs)
+
+
+async def _drive_child_stops(
+    stops: list[dict[str, Any]],
+    *,
+    drain_after_first: bool = True,
+    child_harness: str | None = None,
+) -> tuple[list[str | None], list[dict[str, Any]]]:
+    """Post confirmed child turn ends and return the parent's undrained outputs and wakes.
+
+    ``stops`` are ``external_session_status`` data overrides; the first ends the
+    dispatched turn. ``child_harness`` creates the child on the runner with that harness.
+    """
+    from omnigent.runner.tool_dispatch import _cleanup_drained_subagent_work
+
+    server = _WakeRecordingClient(
+        _child_snapshot(sub_agent_name="claude_code", parent_session_id=PARENT_SESSION_ID)
+    )
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del session_id
+        harness = "claude-sdk" if agent_id == "ag_orchestrator" else child_harness
+        return AgentSpec(
+            spec_version=1,
+            name=agent_id,
+            executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        )
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        for session_id, agent_id in [(PARENT_SESSION_ID, "ag_orchestrator")] + (
+            [(CHILD_SESSION_ID, "ag_worker")] if child_harness else []
+        ):
+            created = await client.post(
+                "/v1/sessions", json={"session_id": session_id, "agent_id": agent_id}
+            )
+            assert created.status_code == 201, created.text
+        subagent_work.register_subagent_work(
+            parent_session_id=PARENT_SESSION_ID,
+            child_session_id=CHILD_SESSION_ID,
+            agent="claude_code",
+            title="critique-loop",
+        )
+        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+        for index, stop in enumerate(stops):
+            response = await client.post(
+                f"/v1/sessions/{CHILD_SESSION_ID}/events",
+                json={
+                    "type": "external_session_status",
+                    "data": {"status": "idle", "turn_completed": True, **stop},
+                },
+            )
+            assert response.status_code == 204, response.text
+            await asyncio.sleep(0)
+            if index == 0 and drain_after_first:
+                await _cleanup_drained_subagent_work(inbox.get_nowait(), server_client=None)
+    outputs = [inbox.get_nowait().get("output") for _ in range(inbox.qsize())]
+    return outputs, server.wakes
+
+
+_ROUND_ONE = {"response_id": "resp_round_one", "output": "ONE", "turn_prompted": True}
+
+
+@pytest.mark.asyncio
+async def test_unprompted_turn_after_drain_wakes_parent_with_new_identity(
+    _clean_subagent_registry: None,
+) -> None:
+    """Each resumed turn is delivered with a wake the server cannot dedupe as the first one."""
+    outputs, wakes = await _drive_child_stops(
+        [
+            _ROUND_ONE,
+            {"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False},
+        ]
+    )
+
+    assert outputs == ["TWO"]
+    assert len({wake["data"]["stable_id"] for wake in wakes}) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("later_stops", "drain_after_first", "child_harness", "expected_outputs"),
+    [
+        pytest.param(
+            [
+                {"response_id": "resp_round_two", "output": "TWO", "turn_prompted": True},
+                {"response_id": "resp_round_three", "output": "THREE", "turn_prompted": False},
+            ],
+            True,
+            None,
+            [],
+            id="prompted-turn-ends-the-dispatch",
+        ),
+        pytest.param(
+            [{"response_id": "resp_round_one", "output": "ONE", "turn_prompted": False}],
+            True,
+            None,
+            [],
+            id="replayed-turn-end",
+        ),
+        pytest.param(
+            [{"output": "TWO", "turn_prompted": False}],
+            True,
+            None,
+            [],
+            id="turn-without-response-id",
+        ),
+        pytest.param(
+            [{"response_id": "resp_round_two", "output": "TWO"}],
+            True,
+            "qwen-native",
+            [],
+            id="harness-without-prompt-signal",
+        ),
+        pytest.param(
+            [{"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False}],
+            False,
+            "claude-native",
+            ["ONE", "TWO"],
+            id="undrained-result",
+        ),
+    ],
+)
+async def test_later_child_turn_delivery(
+    _clean_subagent_registry: None,
+    later_stops: list[dict[str, Any]],
+    drain_after_first: bool,
+    child_harness: str | None,
+    expected_outputs: list[str],
+) -> None:
+    """Only a turn the child resumed on its own reports a newer result for the dispatch."""
+    outputs, _wakes = await _drive_child_stops(
+        [_ROUND_ONE, *later_stops],
+        drain_after_first=drain_after_first,
+        child_harness=child_harness,
+    )
+
+    assert outputs == expected_outputs
 
 
 @pytest.mark.asyncio
