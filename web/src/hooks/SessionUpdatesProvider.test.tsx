@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   clearSessionTombstones,
+  keepStreamedLiveness,
   useArchiveConversation,
   useConversations,
   useMoveToProject,
@@ -21,6 +22,7 @@ import {
   type Conversation,
   type ConversationsPage,
 } from "@/hooks/useConversations";
+import { resetLivenessLedgerForTests, streamLiveness } from "@/lib/livenessLedger";
 import { clearRecentlyCreated, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import {
   beginMuteSave,
@@ -188,6 +190,7 @@ afterEach(() => {
   cleanup();
   clearSessionTombstones();
   clearRecentlyCreated();
+  resetLivenessLedgerForTests();
   vi.unstubAllGlobals();
 });
 
@@ -2353,5 +2356,68 @@ describe("SessionUpdatesProvider sub-agent list refetches that must keep working
     }
     // Two windows: one re-read at 5 min, one at 10 min, not one per snapshot.
     expect(fetchChildren.mock.calls.length - before).toBe(2);
+  });
+});
+
+describe("SessionUpdatesProvider liveness ledger", () => {
+  it("records streamed liveness before null-stripping and forgets removed sessions", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_asleep", "conv_local"]);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+
+    act(() =>
+      handler({
+        type: "snapshot",
+        items: [
+          {
+            ...conv("conv_asleep"),
+            runner_online: false,
+            host_online: true,
+            runner_id: "runner_1",
+            host_id: "host_1",
+          },
+          {
+            ...conv("conv_local"),
+            runner_online: true,
+            host_online: null,
+            runner_id: "runner_2",
+            host_id: null,
+          },
+        ],
+      }),
+    );
+
+    expect(streamLiveness("conv_asleep")).toMatchObject({
+      runnerOnline: false,
+      hasHostOnline: true,
+      hostOnline: true,
+      runnerId: "runner_1",
+      hostId: "host_1",
+    });
+    expect(streamLiveness("conv_local")).toMatchObject({
+      runnerOnline: true,
+      hasHostOnline: true,
+      hostOnline: null,
+      runnerId: "runner_2",
+      hostId: null,
+    });
+
+    act(() => handler({ type: "removed", ids: ["conv_asleep"] }));
+    expect(streamLiveness("conv_asleep")).toBeUndefined();
+    expect(streamLiveness("conv_local")).toBeDefined();
+    const reconciled = keepStreamedLiveness(
+      {
+        data: [conv("conv_asleep"), conv("conv_local")],
+        first_id: "conv_asleep",
+        last_id: "conv_local",
+        has_more: false,
+      },
+      0,
+    );
+    expect(reconciled.data[0]?.runner_online).toBeUndefined();
+    expect(reconciled.data[0]?.host_online).toBeUndefined();
+    expect(reconciled.data[1]?.runner_online).toBe(true);
+    expect(reconciled.data[1]?.host_online).toBeNull();
   });
 });

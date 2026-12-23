@@ -35,6 +35,7 @@ import {
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  CircleAlertIcon,
   HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
@@ -42,6 +43,7 @@ import {
 import { toast } from "sonner";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -83,6 +85,7 @@ import {
   type TicketReadPages,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
+import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
@@ -104,7 +107,9 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
@@ -447,6 +452,7 @@ function FactoryProjectHome({
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   if (
     homeSpaceDialogOpen &&
     (!owner || !spacesEnabled || settings.data?.beta_available === false)
@@ -461,8 +467,9 @@ function FactoryProjectHome({
     };
   }, [projectId]);
   const unlinkHomeSpace = useMutation({
-    mutationFn: () => setHomeSpace(projectId, null),
+    mutationFn: (expectedHomeSpaceId: string) => setHomeSpace(projectId, null, expectedHomeSpaceId),
     onSuccess: (updated) => {
+      setRemoveHomeSpaceFor(null);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       if (activeHomeProject.current !== projectId) return;
@@ -474,14 +481,24 @@ function FactoryProjectHome({
     },
     onError: (error) => {
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
+      if (error instanceof ApiError && error.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
     },
   });
+  if (
+    removeHomeSpaceFor !== null &&
+    removeHomeSpaceFor !== homeSpaceId &&
+    !unlinkHomeSpace.isPending
+  ) {
+    setRemoveHomeSpaceFor(null);
+  }
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
   if (
     rulesDialog !== null &&
-    (settings.data?.beta_available === false ||
+    ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||
       (rulesDialog === "settings" && !owner) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
@@ -749,11 +766,23 @@ function FactoryProjectHome({
     owner,
     hasReviewWorkflow(settings.data?.review_stage),
   );
-  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
-  const setupEligible =
-    settings.data?.beta_available === true &&
-    teamAccess(owner, settings.data.permission_level).canManage;
+  const canManageMandate =
+    settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
+  const mandateProposals = usePendingMandateProposalsState(
+    projectId,
+    canManageMandate,
+    settings.data?.beta_available === true,
+  );
+  // Team setup needs beta; writing a mandate does not.
+  const setupEligible = settings.data?.beta_available === true && canManageMandate;
   const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const mandateEmpty =
+    typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
+  const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
+  const mandateNotice =
+    canManageMandate &&
+    mandateProposals.known &&
+    (proposalWaiting || (setupVisible === false && mandateEmpty));
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
@@ -885,7 +914,27 @@ function FactoryProjectHome({
               projectName={projectName}
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
-                setupVisible && !sessionPanelIdentity?.is_lead ? (
+                mandateNotice ? (
+                  <div className="mx-4 mb-3">
+                    <Alert
+                      role="note"
+                      aria-label="Project mandate"
+                      className="flex flex-wrap items-center gap-3 border-warning/50 bg-warning/10 *:[svg]:translate-y-0 *:[svg]:text-[#8f5c0a] dark:*:[svg]:text-warning"
+                    >
+                      <CircleAlertIcon aria-hidden className="size-4 shrink-0" />
+                      <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
+                        {proposalWaiting
+                          ? mandateProposals.count === 1
+                            ? "A mandate proposal is waiting."
+                            : `${mandateProposals.count} mandate proposals are waiting.`
+                          : "No mandate yet. The team has no instructions."}
+                      </AlertDescription>
+                      <Button size="sm" onClick={() => setRulesDialog("mandate")}>
+                        {proposalWaiting ? "Review" : "Write a mandate"}
+                      </Button>
+                    </Alert>
+                  </div>
+                ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
                 ) : null
               }
@@ -953,7 +1002,7 @@ function FactoryProjectHome({
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
-                    onUnlink={() => unlinkHomeSpace.mutate()}
+                    onUnlink={() => setRemoveHomeSpaceFor(homeSpaceId)}
                   />
                 ) : null
               }
@@ -1113,16 +1162,14 @@ function FactoryProjectHome({
           onClose={() => setTeamDialogMember(null)}
         />
       )}
-      {rulesDialog === "mandate" &&
-        settings.data.beta_available === true &&
-        teamAccess(owner, level).canManage && (
-          <FactoryMandateDialog
-            projectId={projectId}
-            projectName={projectName}
-            owner={owner}
-            onClose={() => setRulesDialog(null)}
-          />
-        )}
+      {rulesDialog === "mandate" && teamAccess(owner, level).canManage && (
+        <FactoryMandateDialog
+          projectId={projectId}
+          projectName={projectName}
+          owner={owner}
+          onClose={() => setRulesDialog(null)}
+        />
+      )}
       {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
         <FactoryStagesDialog
           projectId={projectId}
@@ -1140,6 +1187,14 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {removeHomeSpaceFor !== null && (
+        <FactoryRemoveHomeSpaceDialog
+          projectName={projectName}
+          pending={unlinkHomeSpace.isPending}
+          onClose={() => setRemoveHomeSpaceFor(null)}
+          onConfirm={() => unlinkHomeSpace.mutate(removeHomeSpaceFor)}
+        />
+      )}
       {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
         <FactoryHomeSpaceDialog
           projectId={projectId}
