@@ -71,6 +71,10 @@ export interface WorkspaceSidebarTabActionsOptions {
   closeRefusalFor?: (tabId: TabId) => string | undefined;
   /** Whether this user may close `tab` at all, such as a shell without edit access. */
   canClose?: (tab: WorkspaceTab) => boolean;
+  /** Whether a tab may be selected by the strip shortcut. */
+  canSelect?: (tabId: TabId) => boolean;
+  /** Called after a closed tab comes back. */
+  onReopen?: (tabId: TabId) => void;
   /** How closing `tab` treats its resource, such as a shell ending first. */
   closeStepsFor?: (tab: WorkspaceTab) => TabCloseSteps;
   /** Releases what closing others leaves behind, such as a browser view. */
@@ -142,6 +146,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     selectedLabel,
     closeRefusalFor,
     canClose = () => true,
+    canSelect = () => true,
+    onReopen,
     closeStepsFor,
     releaseFor,
     closeEntry,
@@ -195,7 +201,10 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   const closeOtherTabs = (keepTabId: TabId) => {
     if (isHidden(keepTabId)) return;
     // Only the tabs this sidebar shows: one shown as a pane stays with its pane.
-    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), isHidden);
+    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), (tabId) => {
+      const tab = store.findTab(tabId);
+      return isHidden(tabId) || (tab !== undefined && !canClose(tab));
+    });
   };
   // Past its neighbour in the strip, stepping over tabs the sidebar doesn't show.
   const moveTab = (tabId: TabId, delta: -1 | 1) => {
@@ -244,7 +253,11 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     void store.close(tabId, { ...steps, newTabInPlace: true });
   };
   const reopenClosedTab = () => {
-    if (store.reopenClosed() !== null) onReveal?.();
+    const tabId = store.reopenClosed();
+    if (tabId !== null) {
+      onReopen?.(tabId);
+      onReveal?.();
+    }
   };
   // What each group close takes: the tabs shown here that this user may close and that close
   // as a group, so pinned tabs and shells stay.
@@ -364,6 +377,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     entryIds,
     selectedId: selectedEntryId,
     onSelect: (tabId) => {
+      if (!canSelect(tabId)) return;
       store.select(tabId);
       onReveal?.();
     },

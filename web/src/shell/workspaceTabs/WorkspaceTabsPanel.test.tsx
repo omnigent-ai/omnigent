@@ -22,6 +22,28 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
+import type * as UsePermissionsModule from "@/hooks/usePermissions";
+import type * as CapabilitiesModule from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import type { ChromeBrowserPaneProps } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import {
+  onChromeBrowserRailRequest,
+  takeChromeBrowserCloses,
+  takeChromeBrowserNewTabs,
+} from "@/lib/chromeBrowserCommands";
+import {
+  openLinkInChromeBrowser,
+  revealChromeBrowser,
+  takeChromeBrowserLink,
+} from "@/lib/chromeBrowserLinks";
+import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
+import {
+  openTool,
+  resetDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
+import { chromeBrowserDesignTabId } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
+import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
 import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
@@ -88,6 +110,7 @@ import { OWNER_RECONNECT_HINT, VIEWER_RESUME_HINT } from "./TerminalTabStatus";
 import type * as UseRecentPullRequestFacts from "./useRecentPullRequestFacts";
 import { resetSessionResumes } from "./useTerminalTabConnection";
 import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
+import { resetWorkspaceChromeTabsForTests } from "./useWorkspaceChromeTabs";
 import {
   openWorkspaceFile,
   openWorkspaceNewTab,
@@ -96,6 +119,33 @@ import {
 } from "./workspaceTabsSessions";
 import { MAX_WORKSPACE_TABS, saveWorkspaceTabsSession } from "./workspaceTabsPersistence";
 import { placeIdentity } from "./workspacePlace";
+
+const chromeOwner = vi.hoisted(() => ({
+  value: true as boolean | null,
+  asked: [] as (string | null | undefined)[],
+}));
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof UsePermissionsModule>()),
+  useIsSessionOwner: (sessionId: string | null | undefined) => {
+    chromeOwner.asked.push(sessionId);
+    return sessionId ? chromeOwner.value : null;
+  },
+}));
+const chromePane = vi.hoisted(() => ({ props: null as ChromeBrowserPaneProps | null }));
+vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", () => ({
+  ChromeBrowserPane: (props: ChromeBrowserPaneProps) => {
+    chromePane.props = props;
+    return <div data-testid="chrome-pane-stub" data-active={String(props.active)} />;
+  },
+}));
+const cachedChromeInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
+vi.mock("@/lib/capabilities", async (importOriginal) => {
+  const actual = await importOriginal<typeof CapabilitiesModule>();
+  return {
+    ...actual,
+    getCachedServerInfo: () => cachedChromeInfo.value ?? actual.getCachedServerInfo(),
+  };
+});
 
 // The tabs' content has its own suites; these tests cover which panel owns the keyboard, and
 // what the panel hands each place view.
@@ -331,12 +381,20 @@ beforeEach(() => {
   placeViews.owns.clear();
   wideStrip.wide = true;
   wideStrip.layout = true;
+  chromeOwner.value = true;
+  chromeOwner.asked = [];
+  chromePane.props = null;
+  cachedChromeInfo.value = null;
 });
 
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   resetWorkspaceTabsSessionsForTests();
+  resetChromeBrowserTabsForTests();
+  resetWorkspaceChromeTabsForTests();
+  resetDesignTools();
+  takeChromeBrowserLink("chrome-test");
   usePaletteCommandsStore.setState({ groups: {} });
   usePullRequestListCounts.setState({ counts: {} });
   queryClient.clear();
@@ -2782,6 +2840,24 @@ describe("a tab shown as a pane", () => {
     for (const host of hosts.splice(0)) host.remove();
   });
 
+  it("does not offer Chrome in a New tab that is shown as a pane", async () => {
+    const conversationId = "s-pane-new-chrome";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, showChromeBrowser: true }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+      await store.open({ place: { kind: "new" } }, { opener: "user", disposition: "new" });
+    });
+    const tabId = store.selectedTabId()!;
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, tabId, host);
+    });
+    expect(within(host).getByRole("option", { name: /^Browser/ })).toBeInTheDocument();
+    expect(within(host).queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
+  });
+
   it("leaves the strip's width to the tabs it shows, so closing the pane doesn't widen them", async () => {
     const conversationId = "s-app-pane-width";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
@@ -3675,5 +3751,448 @@ describe("a draft side chat on a native fork", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Close .*side chat$/i }));
 
     await waitFor(() => expect(useChatStore.getState().awaitingSideChatDrafts).toEqual([]));
+  });
+});
+
+describe("Chrome browser tabs", () => {
+  const sessionId = "chrome-test";
+  const pages = () =>
+    workspaceTabsSession(sessionId)
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "chrome");
+  const report = (
+    tabs: { id: string; title: string; url: string }[],
+    opened: Record<string, string> = {},
+    shown: string | null = tabs[0]?.id ?? null,
+  ) => {
+    act(() =>
+      chromePane.props?.onTabsChange?.({
+        tabs,
+        shownTabId: shown,
+        tabControls: true,
+        firstOfConnection: false,
+        requests: { opened, failed: [] },
+      }),
+    );
+  };
+  const openChrome = async () => {
+    await userEvent.click(await screen.findByRole("option", { name: /^Chrome browser/ }));
+    expect(await screen.findByTestId("chrome-pane-stub")).toHaveAttribute("data-active", "true");
+  };
+
+  it.each([false, null])("hides the entry while ownership is %s", (owner) => {
+    chromeOwner.value = owner;
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true, permissionLevel: 4 }]);
+    expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
+    expect(screen.queryByTestId("chrome-pane-stub")).toBeNull();
+  });
+
+  it("doesn't fetch ownership or offer Chrome when its flag is off", () => {
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: false }]);
+    expect(screen.queryByRole("option", { name: /^Chrome browser/ })).toBeNull();
+    expect(chromeOwner.asked.every((id) => id == null)).toBe(true);
+  });
+
+  it("opens and binds multiple Chrome tabs, and disconnects when the flag turns off", async () => {
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    expect(pages()).toHaveLength(1);
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() =>
+      expect(pages()[0]).toMatchObject({ place: { kind: "chrome", tab: "one" } }),
+    );
+
+    await act(async () => {
+      await openWorkspaceNewTab(sessionId);
+    });
+    await openChrome();
+    const [request] = takeChromeBrowserNewTabs(sessionId);
+    expect(request).toBeDefined();
+    report(
+      [
+        { id: "one", title: "First page", url: "https://one.example/" },
+        { id: "two", title: "Second page", url: "https://two.example/" },
+      ],
+      { [request.requestId]: "two" },
+    );
+    await waitFor(() => expect(pages()).toHaveLength(2));
+    expect(
+      pages().map((tab) => ("place" in tab && tab.place.kind === "chrome" ? tab.place.tab : null)),
+    ).toEqual(["one", "two"]);
+    expect(screen.getByRole("tab", { name: "Second page" })).toBeInTheDocument();
+
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    expect(screen.queryByTestId("chrome-pane-stub")).toBeNull();
+    expect(pages()).toHaveLength(2);
+  });
+
+  it("cancels a pending host tab closed while the feature is off", async () => {
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() => expect(pages()[0]).toMatchObject({ place: { tab: "one" } }));
+    await act(async () => {
+      await openWorkspaceNewTab(sessionId);
+    });
+    await openChrome();
+    const [request] = takeChromeBrowserNewTabs(sessionId);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: false }]);
+    const selected = screen
+      .getAllByRole("tab", { name: "Chrome browser" })
+      .find((tab) => tab.getAttribute("aria-selected") === "true");
+    await userEvent.click(
+      within(selected!.parentElement!).getByRole("button", { name: "Close Chrome browser" }),
+    );
+    await waitFor(() => expect(pages()).toHaveLength(1));
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await screen.findByTestId("chrome-pane-stub");
+    report(
+      [
+        { id: "one", title: "First page", url: "https://one.example/" },
+        { id: "two", title: "New tab", url: "about:blank" },
+      ],
+      { [request.requestId]: "two" },
+    );
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["two"]);
+    expect(pages()).toHaveLength(1);
+  });
+
+  it("keeps a pending host request attached to its tab across a session switch", async () => {
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() => expect(pages()[0]).toMatchObject({ place: { tab: "one" } }));
+    await act(async () => {
+      await openWorkspaceNewTab(sessionId);
+    });
+    await openChrome();
+    const pending = workspaceTabsSession(sessionId).store.selectedTabId();
+    const [request] = takeChromeBrowserNewTabs(sessionId);
+    view.rerender([{ conversationId: "other-session", showChromeBrowser: true }]);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await screen.findByTestId("chrome-pane-stub");
+    report(
+      [
+        { id: "one", title: "First page", url: "https://one.example/" },
+        { id: "agent", title: "Agent page", url: "https://agent.example/" },
+        { id: "two", title: "Second page", url: "https://two.example/" },
+      ],
+      { [request.requestId]: "two" },
+      "two",
+    );
+    await waitFor(() =>
+      expect(workspaceTabsSession(sessionId).store.findTab(pending!)?.place).toMatchObject({
+        kind: "chrome",
+        tab: "two",
+      }),
+    );
+  });
+
+  it("joins repeated blank requests and reports a host failure only once", async () => {
+    const reportError = vi.spyOn(toast, "error").mockReturnValue("error");
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() => expect(pages()[0]).toMatchObject({ place: { tab: "one" } }));
+    await act(async () => {
+      await openWorkspaceNewTab(sessionId);
+    });
+    await openChrome();
+    await act(async () => {
+      await openWorkspaceNewTab(sessionId);
+    });
+    await openChrome();
+    expect(pages()).toHaveLength(2);
+    expect(takeChromeBrowserNewTabs(sessionId)).toHaveLength(1);
+    act(() => chromePane.props?.onNewTabsDropped?.());
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(pages()).toHaveLength(1);
+  });
+
+  it("keeps the single Chrome entry when an older host cannot open tabs", async () => {
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    act(() =>
+      chromePane.props?.onTabsChange?.({
+        tabs: [{ id: "one", title: "First page", url: "https://one.example/" }],
+        shownTabId: "one",
+        tabControls: false,
+        firstOfConnection: true,
+        requests: { opened: {}, failed: [] },
+      }),
+    );
+    expect(pages()).toHaveLength(1);
+    await act(async () => {
+      await openWorkspaceNewTab(sessionId);
+    });
+    await openChrome();
+    expect(pages()).toHaveLength(2);
+    act(() => chromePane.props?.onNewTabsDropped?.());
+    await waitFor(() => expect(pages()).toHaveLength(1));
+    expect(workspaceTabsSession(sessionId).store.snapshot().canReopen).toBe(true);
+  });
+
+  it("honors the Chrome default for the new-browser shortcut", async () => {
+    cachedChromeInfo.value = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+    };
+    writeDefaultBrowser("chrome");
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    act(pressNewBrowser);
+    await waitFor(() => expect(pages()).toHaveLength(1));
+    expect(await screen.findByTestId("chrome-pane-stub")).toBeInTheDocument();
+    expect(browserTabCount(sessionId)).toBe(0);
+  });
+
+  it("does not open an unavailable embedded browser for the browser shortcut", () => {
+    writeDefaultBrowser("system");
+    renderPanels([{ conversationId: sessionId, showBrowserTab: false, showChromeBrowser: true }]);
+    act(pressNewBrowser);
+    expect(browserTabCount(sessionId)).toBe(0);
+    expect(pages()).toHaveLength(0);
+  });
+
+  it("honors the Chrome default for the desktop New Browser Tab command", async () => {
+    let send: (event: { command: string; browserViewId: string | null }) => void = () => {};
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: typeof send) => {
+          send = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+      },
+    });
+    try {
+      cachedChromeInfo.value = {
+        ...FALLBACK_SERVER_INFO,
+        features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+      };
+      writeDefaultBrowser("chrome");
+      renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+      act(() => send({ command: "new-browser-tab", browserViewId: null }));
+      await waitFor(() => expect(pages()).toHaveLength(1));
+      expect(browserTabCount(sessionId)).toBe(0);
+    } finally {
+      resetDesktopCommandsForTests();
+      Reflect.deleteProperty(window, "omnigentDesktop");
+    }
+  });
+
+  it("holds Chrome selection and closing while drawing", async () => {
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    report([
+      { id: "one", title: "First page", url: "https://one.example/" },
+      { id: "two", title: "Second page", url: "https://two.example/" },
+    ]);
+    await waitFor(() => expect(pages()).toHaveLength(2));
+    await userEvent.click(screen.getByRole("tab", { name: "Second page" }));
+    expect(screen.getByRole("tab", { name: "Second page" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    act(() => openTool(chromeBrowserDesignTabId(sessionId), "draw"));
+    await userEvent.click(screen.getByRole("tab", { name: "First page" }));
+    expect(screen.getByRole("tab", { name: "Second page" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.queryByRole("button", { name: "Close Second page" })).toBeNull();
+  });
+
+  it("queues Chrome host closes from Close other tabs", async () => {
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() => expect(pages()[0]).toMatchObject({ place: { tab: "one" } }));
+    const { store } = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    fireEvent.contextMenu(
+      screen.getByRole("tab", { name: "Files" }).closest("[data-tab-strip-entry]")!,
+    );
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
+    await waitFor(() => expect(pages()).toHaveLength(0));
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["one"]);
+  });
+
+  it("sends a close while its pane is mounted and reopens the saved page in a new host tab", async () => {
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    await openChrome();
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    await waitFor(() => expect(pages()[0]).toMatchObject({ place: { tab: "one" } }));
+    let paneWasMounted = false;
+    const unsubscribe = onChromeBrowserRailRequest(sessionId, () => {
+      paneWasMounted = screen.queryByTestId("chrome-pane-stub") !== null;
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Close First page" }));
+    await waitFor(() => expect(pages()).toHaveLength(0));
+    expect(paneWasMounted).toBe(true);
+    expect(takeChromeBrowserCloses(sessionId)).toEqual(["one"]);
+    unsubscribe();
+
+    act(() =>
+      fireEvent.keyDown(window, {
+        code: "KeyT",
+        key: "t",
+        metaKey: true,
+        altKey: true,
+        shiftKey: true,
+      }),
+    );
+    await waitFor(() => expect(pages()).toHaveLength(1));
+    const [request] = takeChromeBrowserNewTabs(sessionId);
+    expect(request).toMatchObject({ url: "https://one.example/" });
+    report([{ id: "two", title: "First page", url: "https://one.example/" }], {
+      [request.requestId]: "two",
+    });
+    await waitFor(() =>
+      expect(pages()[0]).toMatchObject({ place: { kind: "chrome", tab: "two" } }),
+    );
+  });
+
+  it("keeps restored tabs while ownership is unknown and never connects when access is denied", () => {
+    const place = { kind: "chrome" as const, tab: "one", url: "https://one.example/" };
+    const tab = {
+      id: "saved",
+      place,
+      binding: { kind: "chrome" as const, tab: "one" },
+      openedBy: "restore" as const,
+    };
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: [tab],
+      selectedTabId: tab.id,
+      timeline: [{ tabId: tab.id, place }],
+      cursor: 0,
+      closed: [],
+    });
+    chromeOwner.value = null;
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(screen.queryByTestId("chrome-pane-stub")).toBeNull();
+    expect(screen.queryByText("one.example")).toBeNull();
+    expect(pages()).toHaveLength(1);
+    chromeOwner.value = false;
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    expect(screen.queryByTestId("chrome-pane-stub")).toBeNull();
+    expect(pages()).toHaveLength(1);
+  });
+
+  it("clears a queued link and reports a refused Chrome open", async () => {
+    cachedChromeInfo.value = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+    };
+    const error = vi.spyOn(toast, "error").mockReturnValue("error");
+    const tabs = Array.from({ length: MAX_WORKSPACE_TABS }, (_, index) => ({
+      id: `tab-${index}`,
+      place: { kind: "files" as const, path: `file-${index}.txt` },
+      openedBy: "restore" as const,
+    }));
+    saveWorkspaceTabsSession(sessionId, {
+      tabs,
+      selectedTabId: tabs[0].id,
+      timeline: [{ tabId: tabs[0].id, place: tabs[0].place }],
+      cursor: 0,
+      closed: [],
+    });
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    let handled = false;
+    act(() => {
+      handled = openLinkInChromeBrowser(sessionId, "https://example.com/next");
+    });
+    expect(handled).toBe(true);
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Close some workspace tabs to open more."),
+    );
+    expect(takeChromeBrowserLink(sessionId)).toBeNull();
+  });
+
+  it("opens Chrome for a default-browser link and routes later links to it", async () => {
+    cachedChromeInfo.value = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+    };
+    writeDefaultBrowser("chrome");
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    let routed = false;
+    act(() => {
+      routed = maybeOpenLinkInApp(sessionId, "https://example.com/first");
+    });
+    expect(routed).toBe(true);
+    expect(takeChromeBrowserLink(sessionId)).toBe("https://example.com/first");
+    expect(await screen.findByTestId("chrome-pane-stub")).toBeInTheDocument();
+    expect(pages()).toHaveLength(1);
+    report([{ id: "one", title: "First page", url: "https://one.example/" }]);
+    act(() => {
+      routed = maybeOpenLinkInApp(sessionId, "https://example.com/next");
+    });
+    expect(routed).toBe(true);
+    expect(takeChromeBrowserLink(sessionId)).toBe("https://example.com/next");
+    report(
+      [
+        { id: "one", title: "First page", url: "https://one.example/" },
+        { id: "linked", title: "Linked page", url: "https://example.com/next" },
+      ],
+      {},
+      "linked",
+    );
+    await waitFor(() =>
+      expect(workspaceTabsSession(sessionId).store.selectedTab()?.place).toMatchObject({
+        kind: "chrome",
+        tab: "linked",
+      }),
+    );
+  });
+
+  it("opens the Chrome workspace tab when an agent reveals it", async () => {
+    cachedChromeInfo.value = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+    };
+    const onReveal = vi.fn();
+    renderPanels([{ conversationId: sessionId, showChromeBrowser: true, onReveal }]);
+    let handled = false;
+    act(() => {
+      handled = revealChromeBrowser(sessionId);
+    });
+    expect(handled).toBe(true);
+    expect(onReveal).toHaveBeenCalled();
+    expect(await screen.findByTestId("chrome-pane-stub")).toBeInTheDocument();
+    expect(pages()).toHaveLength(1);
+    expect(takeChromeBrowserLink(sessionId)).toBeNull();
+  });
+
+  it("does not discard a newer link when an earlier Chrome open is refused after a session switch", async () => {
+    cachedChromeInfo.value = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: true },
+    };
+    const view = renderPanels([{ conversationId: sessionId, showChromeBrowser: true }]);
+    const { store } = workspaceTabsSession(sessionId);
+    let refuse!: (result: Awaited<ReturnType<typeof store.open>>) => void;
+    vi.spyOn(store, "open").mockReturnValueOnce(
+      new Promise((resolve) => {
+        refuse = resolve;
+      }),
+    );
+    act(() => {
+      expect(openLinkInChromeBrowser(sessionId, "https://example.com/first")).toBe(true);
+    });
+    view.rerender([{ conversationId: "other-session", showChromeBrowser: true }]);
+    view.rerender([{ conversationId: sessionId, showChromeBrowser: true }]);
+    act(() => {
+      store.reconcileChromeTabs([{ id: "one", url: "https://one.example/" }]);
+    });
+    act(() => {
+      expect(openLinkInChromeBrowser(sessionId, "https://example.com/next")).toBe(true);
+    });
+    await act(async () => {
+      refuse({ ok: false, reason: "No room." });
+    });
+    expect(takeChromeBrowserLink(sessionId)).toBe("https://example.com/next");
   });
 });

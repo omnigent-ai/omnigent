@@ -1023,6 +1023,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       ...(binding?.kind === "browser-view"
         ? { binding: { kind: "browser-view" as const, viewKey: newViewKey() } }
         : {}),
+      ...(binding?.kind === "chrome" && entry.tab.place.kind === "chrome"
+        ? {
+            binding: { kind: "chrome" as const },
+            place: { kind: "chrome" as const, url: entry.tab.place.url ?? "about:blank" },
+          }
+        : {}),
     };
     // Reopening after the last tab closed puts the strip back as it was.
     takeEmptyNewTabsPlace();
@@ -1063,6 +1069,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const recents: RecentPlace[] = [];
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       const entry = closed[index];
+      if (entry.tab.place.kind === "chrome") continue;
       const identity = placeIdentity(entry.tab.place);
       if (identity === null || seen.has(identity) || closedEntryRefusal(entry) !== null) continue;
       seen.add(identity);
@@ -1261,7 +1268,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function resourceState(tabId: TabId): ResourceState {
     const tab = findTab(tabId);
     const binding = tab?.binding;
-    if (!binding || binding.kind === "browser-view") return "live";
+    if (!binding || binding.kind === "browser-view" || binding.kind === "chrome") return "live";
     if (binding.kind === "terminal")
       return resourceStateOfPlace({ kind: "terminal", key: binding.key });
     if (binding.kind === "chat" && binding.id === undefined) return "live";
@@ -1368,6 +1375,70 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const othersChanged = shellStates(closingTerminals) !== othersBefore;
     if (removed && !removedOther && !othersChanged && closingTerminals.size > 0)
       excusedChanges += 1;
+  }
+
+  /** Match the host's current Chrome tabs to the workspace, once its list is known. */
+  function reconcileChromeTabs(
+    pages: readonly { id: string; url: string }[] | undefined,
+    openings: readonly { tabId: TabId; hostId?: string }[] = [],
+  ) {
+    if (pages === undefined) return;
+    let changed = false;
+    const listed = new Set(pages.map((page) => page.id));
+    for (const tab of knownTabs()) {
+      if (tab.place.kind === "chrome" && tab.place.tab && !listed.has(tab.place.tab)) {
+        removeTab(tab.id, false);
+        changed = true;
+      }
+    }
+    for (const page of pages) {
+      let tab = knownTabs().find(
+        (candidate) => candidate.place.kind === "chrome" && candidate.place.tab === page.id,
+      );
+      if (!tab) {
+        const requested = openings.find((opening) => opening.hostId === page.id);
+        tab = knownTabs().find(
+          (candidate) =>
+            candidate.place.kind === "chrome" &&
+            candidate.place.tab === undefined &&
+            (requested
+              ? candidate.id === requested.tabId
+              : !openings.some((opening) => opening.tabId === candidate.id)),
+        );
+        if (!tab) {
+          // shortcut: extra host tabs stay hidden at the workspace tab limit; raise it if needed.
+          if (tabs.length >= MAX_WORKSPACE_TABS) continue;
+          const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
+          const added: WorkspaceTab = {
+            id: newTabId(),
+            place,
+            binding: { kind: "chrome", tab: page.id },
+            openedBy: "restore",
+          };
+          takeEmptyNewTabsPlace();
+          insertAfter(added, null);
+          changed = true;
+          continue;
+        }
+      }
+      if (tab.place.kind !== "chrome") continue;
+      if (tab.place.tab !== page.id || tab.place.url !== page.url) {
+        const place: WorkspacePlace = { kind: "chrome", tab: page.id, url: page.url };
+        replaceTab({ ...tab, place, binding: { kind: "chrome", tab: page.id } });
+        if (history.serialize().visits.some((visit) => visit.tabId === tab.id)) {
+          history.replaceNewTab(tab.id, { tabId: tab.id, place });
+        }
+        changed = true;
+      }
+    }
+    if (changed) commit();
+  }
+
+  /** Remove a pending Chrome request, retaining it for Reopen when it failed. */
+  function removeChromeTab(tabId: TabId, reopenable = false) {
+    if (findTab(tabId)?.place.kind !== "chrome") return;
+    removeTab(tabId, reopenable);
+    commit();
   }
 
   /** The first send created the side chat: fill in its ID, once. */
@@ -1534,6 +1605,12 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     setTerminalInventory: (inventory: TerminalInventory) =>
       transact(() => setTerminalInventory(inventory)),
     completeDraftChat,
+    reconcileChromeTabs: (
+      pages: readonly { id: string; url: string }[] | undefined,
+      openings?: readonly { tabId: TabId; hostId?: string }[],
+    ) => transact(() => reconcileChromeTabs(pages, openings)),
+    removeChromeTab: (tabId: TabId, reopenable = false) =>
+      transact(() => removeChromeTab(tabId, reopenable)),
     showAttention,
     dismissAttention,
     fillNewTab: (tabId: TabId, place: WorkspacePlace, viewKey?: string) =>

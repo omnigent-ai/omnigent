@@ -4,10 +4,7 @@
 import type { Opener, TabBinding as PlanBinding } from "./planOpen";
 import type { BrowserEntry, TabId, WorkspacePlace } from "./workspacePlace";
 
-/**
- * The live resource a bound tab shows; it never changes for the tab's life. A side
- * chat's `draftKey` names its composer until the first send creates `id`.
- */
+/** A tab's resource; draft chats and opening Chrome tabs gain their IDs later. */
 export type TabBinding =
   Exclude<PlanBinding, { kind: "chat" }> | { kind: "chat"; id?: string; draftKey: string };
 
@@ -58,6 +55,7 @@ export function refusalForTab(tab: WorkspaceTab): string {
     case "terminal":
       return "That tab shows a shell.";
     case "browser-view":
+    case "chrome":
       return "That tab shows a web page.";
     case "chat":
       return "That tab shows a side chat.";

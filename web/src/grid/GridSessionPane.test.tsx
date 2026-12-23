@@ -31,6 +31,8 @@ import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/ses
 import { RearrangeableGrid } from "./GridWorkspace";
 import { splitGrid } from "./gridLayout";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { retrySession, updateSession } from "@/lib/sessionsApi";
 import { toast } from "sonner";
@@ -268,6 +270,8 @@ const tabsRouting = vi.hoisted(() => ({
     conversationId: string;
     bindsHistory?: boolean;
     open?: boolean;
+    showChromeBrowser?: boolean;
+    chromeBrowserPending?: boolean;
     openTerminalTab?: (key: string) => void;
   }[],
 }));
@@ -277,6 +281,8 @@ vi.mock("@/shell/workspaceTabsRouting", () => ({
     conversationId: string;
     bindsHistory?: boolean;
     open?: boolean;
+    showChromeBrowser?: boolean;
+    chromeBrowserPending?: boolean;
     openTerminalTab?: (key: string) => void;
   }) => {
     tabsRouting.hosts.push(props);
@@ -1231,6 +1237,26 @@ it("keeps a Claude Code sub-agent child's picker disabled, with no PATCH, even w
   expect(screen.queryByTestId("composer-agent-edit")).not.toBeInTheDocument();
   expect(updateSession).not.toHaveBeenCalled();
   view.unmount();
+});
+
+it.each([false, true])("passes the Chrome flag to each grid tabs host (%s)", (enabled) => {
+  tabsRouting.enabled = true;
+  tabsRouting.hosts = [];
+  onTestFinished(() => {
+    tabsRouting.enabled = false;
+  });
+  const info = {
+    ...FALLBACK_SERVER_INFO,
+    features: { ...FALLBACK_SERVER_INFO.features, chrome_browser: enabled },
+  };
+  render(<CapabilitiesProvider info={info}>{twoCellGrid()}</CapabilitiesProvider>);
+  expect(tabsRouting.hosts.filter((host) => host.conversationId === "first").at(-1)).toMatchObject({
+    showChromeBrowser: enabled,
+    chromeBrowserPending: false,
+  });
+  expect(tabsRouting.hosts.filter((host) => host.conversationId === "second").at(-1)).toMatchObject(
+    { showChromeBrowser: enabled, chromeBrowserPending: false },
+  );
 });
 
 it("shows each cell's sidebar as tabs with the flag on, routing its links there", async () => {

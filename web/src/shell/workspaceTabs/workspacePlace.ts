@@ -72,6 +72,8 @@ export type WorkspacePlace =
   | { kind: "search"; query?: string }
   /** An embedded browser page; no `url` is a blank page. */
   | { kind: "web"; url?: string }
+  /** A host Chrome tab, or one waiting for the host to open it. */
+  | { kind: "chrome"; tab?: string; url?: string }
   /** A space shown beside the session; no `id` is the session's New space draft. */
   | { kind: "space"; id?: string };
 
@@ -106,6 +108,8 @@ export function placeIdentity(place: WorkspacePlace): string | null {
     case "new":
     case "web":
       return null;
+    case "chrome":
+      return place.tab === undefined ? null : `chrome:${place.tab}`;
     case "files":
       return place.path === undefined ? "files" : `files:${place.path}`;
     case "changes": {

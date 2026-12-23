@@ -246,6 +246,10 @@ function parsePlace(kind: string, id: string | undefined, params: Params): Works
     case "chat":
     case "space":
       return id === undefined || id === "" ? { kind } : { kind, id };
+    case "chrome": {
+      const url = params.get("url");
+      return { kind, ...(id ? { tab: id } : {}), ...(url ? { url } : {}) };
+    }
     case "search": {
       noId(kind, id);
       const query = params.get("q");
@@ -363,6 +367,7 @@ function placeParams(place: WorkspacePlace): [string, string][] {
     case "search":
       return place.query !== undefined ? [["q", place.query]] : [];
     case "web":
+    case "chrome":
       return place.url !== undefined ? [["url", place.url]] : [];
     default:
       return [];
@@ -398,6 +403,8 @@ function placeId(place: WorkspacePlace): string | undefined {
       return place.key;
     case "agent":
       return place.id;
+    case "chrome":
+      return place.tab;
     case "chat":
     case "space":
       return place.id;

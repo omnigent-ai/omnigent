@@ -4,6 +4,7 @@
 // overwritten.
 
 import { type ComparisonChoice, isWorkingCopyBaseIntent } from "@/lib/comparisonChoice";
+import { isPersistableBrowserUrl } from "@/lib/sessionWorkspaceState";
 
 import type {
   ExplicitRange,
@@ -173,6 +174,15 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    case "chrome":
+      return {
+        kind: "chrome",
+        ...optional("tab", nonEmptyString(value.tab) ? value.tab : undefined),
+        ...optional(
+          "url",
+          value.url === "about:blank" || isPersistableBrowserUrl(value.url) ? value.url : undefined,
+        ),
+      };
     case "space":
       return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
@@ -183,6 +193,8 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
 function parseBinding(value: unknown): TabBinding | null | "unknown" {
   if (!isRecord(value) || typeof value.kind !== "string") return null;
   switch (value.kind) {
+    case "chrome":
+      return nonEmptyString(value.tab) ? { kind: "chrome", tab: value.tab } : { kind: "chrome" };
     case "browser-view":
       return nonEmptyString(value.viewKey)
         ? { kind: "browser-view", viewKey: value.viewKey }
@@ -216,6 +228,11 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
   if (
     (place.kind === "space" || binding?.kind === "space") &&
     !(place.kind === "space" && binding?.kind === "space" && binding.id === place.id)
+  )
+    return null;
+  if (
+    (place.kind === "chrome" || binding?.kind === "chrome") &&
+    !(place.kind === "chrome" && binding?.kind === "chrome" && binding.tab === place.tab)
   )
     return null;
   const tab: WorkspaceTab = {
@@ -340,15 +357,35 @@ export function readWorkspaceTabsSession(sessionId: string): ReadSessionResult {
   return entry ? { status: "saved", state: entry.state } : { status: "missing" };
 }
 
+function savedChromePlace(place: WorkspacePlace): WorkspacePlace {
+  if (
+    place.kind !== "chrome" ||
+    place.url === undefined ||
+    place.url === "about:blank" ||
+    isPersistableBrowserUrl(place.url)
+  )
+    return place;
+  const { url: _url, ...safe } = place;
+  return safe;
+}
+
+function savedTab(tab: WorkspaceTab): WorkspaceTab {
+  return {
+    ...tab,
+    place: savedChromePlace(tab.place),
+    ...(tab.attention ? { attention: { place: savedChromePlace(tab.attention.place) } } : {}),
+  };
+}
+
 /** One sidebar's state as it is saved; `parseSessionState` reads it back. */
 export function serializeSessionState(state: WorkspaceTabsSessionState): Record<string, unknown> {
   return {
     // An opaque tab is saved exactly as it was read.
-    tabs: state.tabs.map((tab) => ("unknown" in tab ? tab.unknown : tab)),
+    tabs: state.tabs.map((tab) => ("unknown" in tab ? tab.unknown : savedTab(tab))),
     selectedTabId: state.selectedTabId,
-    timeline: state.timeline,
+    timeline: state.timeline.map((visit) => ({ ...visit, place: savedChromePlace(visit.place) })),
     cursor: state.cursor,
-    closed: state.closed,
+    closed: state.closed.map((entry) => ({ ...entry, tab: savedTab(entry.tab) })),
     ...(state.tabSettings ? { tabSettings: state.tabSettings } : {}),
   };
 }

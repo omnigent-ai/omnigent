@@ -2,7 +2,11 @@
 // this viewer sends Chrome no input or navigation, tab switches included: the tool works on the
 // page it opened on. The stream itself still runs (frames, resizes, Annotate's questions about
 // the page and its wheel turns), and agents can still act on the browser.
-import { tabTools, useTabTools } from "@/components/BrowserPane/designTools/core/designToolsStore";
+import { useCallback, useSyncExternalStore } from "react";
+import {
+  tabTools,
+  useDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
 import { browserViewId } from "@/lib/browserTabs";
 import type { ChromeBrowserClientMessage } from "./chromeBrowserProtocol";
 
@@ -12,8 +16,16 @@ export function chromeBrowserDesignTabId(conversationId: string): string {
 }
 
 /** Whether a design tool is open on the session's Chrome browser, kept up to date. */
-export function useChromeBrowserDrawing(conversationId: string): boolean {
-  return useTabTools(chromeBrowserDesignTabId(conversationId)).tool !== null;
+export function useChromeBrowserDrawing(conversationId: string | null): boolean {
+  const subscribe = useCallback(
+    (listener: () => void) => (conversationId ? useDesignTools.subscribe(listener) : () => {}),
+    [conversationId],
+  );
+  const snapshot = useCallback(
+    () => conversationId !== null && isChromeBrowserDrawing(conversationId),
+    [conversationId],
+  );
+  return useSyncExternalStore(subscribe, snapshot, () => false);
 }
 
 /** Whether a design tool is open on the session's Chrome browser now, for code outside a render. */

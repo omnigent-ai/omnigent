@@ -68,6 +68,8 @@ export interface WorkspaceCommandFacts {
     availability?: CommandAvailability;
   }[];
   browser: boolean;
+  chromeBrowser?: boolean;
+  chromeBrowserDrawing?: boolean;
   sideChat: boolean;
   /** `null` when the agent declares no terminals. */
   shells: ShellFacts | null;
@@ -80,7 +82,7 @@ export interface WorkspaceCommandFacts {
 
 export type WorkspaceCommand =
   | (WorkspaceCommandBase & { kind: "panel"; tab: DefaultWorkspaceTab })
-  | (WorkspaceCommandBase & { kind: "browser" | "side-chat" })
+  | (WorkspaceCommandBase & { kind: "browser" | "chrome-browser" | "side-chat" })
   | (WorkspaceCommandBase & {
       kind: "shell";
       shell: string;
@@ -212,6 +214,20 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
             keywords: ["workspace", "browser", "web", "preview"],
             shortcut: facts.boundChords.browser ? "browser.new" : undefined,
             availability: AVAILABLE,
+          } satisfies WorkspaceCommand,
+        ]
+      : []),
+    ...(facts.chromeBrowser
+      ? [
+          {
+            kind: "chrome-browser",
+            id: "chrome-browser",
+            label: "Open a new Chrome browser tab",
+            menuLabel: "Chrome browser",
+            keywords: ["workspace", "chrome", "browser", "web"],
+            availability: facts.chromeBrowserDrawing
+              ? unavailableBecause("Finish drawing before opening a Chrome browser tab.")
+              : AVAILABLE,
           } satisfies WorkspaceCommand,
         ]
       : []),

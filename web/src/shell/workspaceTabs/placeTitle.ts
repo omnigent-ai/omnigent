@@ -247,6 +247,16 @@ export function placeTitle(place: WorkspacePlace, facts: PlaceTitleFacts = {}): 
         tooltip: url,
       });
     }
+    case "chrome": {
+      const url = facts.page?.url;
+      return title(
+        url
+          ? browserPageLabel({ url, title: facts.page?.title }, "Chrome browser")
+          : "Chrome browser",
+        "web",
+        { tooltip: url || "Chrome browser" },
+      );
+    }
     case "space":
       if (place.id === undefined) return title("New space", "space");
       return title(facts.spaceName?.trim() || "Space", "space");

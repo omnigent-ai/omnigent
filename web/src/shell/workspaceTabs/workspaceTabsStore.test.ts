@@ -2017,3 +2017,87 @@ describe("the Pull Requests app on the session's only pull request", () => {
     },
   );
 });
+
+describe("Chrome tab reconciliation", () => {
+  it("waits for a host list, binds pending tabs, adds host tabs and forgets vanished ones", async () => {
+    const pending: WorkspaceTab = {
+      id: "C",
+      place: { kind: "chrome" },
+      binding: { kind: "chrome" },
+      openedBy: "user",
+    };
+    const { store } = makeStore({ initial: initial([files, pending], "C") });
+    store.reconcileChromeTabs(undefined);
+    expect(store.findTab("C")?.place).toEqual({ kind: "chrome" });
+
+    store.reconcileChromeTabs([
+      { id: "host-1", url: "https://one.example/" },
+      { id: "host-2", url: "https://two.example/" },
+    ]);
+    expect(store.findTab("C")).toMatchObject({
+      place: { kind: "chrome", tab: "host-1", url: "https://one.example/" },
+      binding: { kind: "chrome", tab: "host-1" },
+    });
+    const added = store
+      .tabs()
+      .find((tab) => "place" in tab && tab.place.kind === "chrome" && tab.place.tab === "host-2");
+    expect(added).toBeDefined();
+    expect(store.selectedTabId()).toBe("C");
+    expectInvariant(store);
+
+    store.reconcileChromeTabs([{ id: "host-2", url: "https://two.example/next" }]);
+    expect(store.findTab("C")).toBeUndefined();
+    expect(store.findTab(added!.id)?.place).toEqual({
+      kind: "chrome",
+      tab: "host-2",
+      url: "https://two.example/next",
+    });
+    expect(store.snapshot().canReopen).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("does not bind a pending request to an unrelated host tab", () => {
+    const pending: WorkspaceTab = {
+      id: "C",
+      place: { kind: "chrome" },
+      binding: { kind: "chrome" },
+      openedBy: "user",
+    };
+    const { store } = makeStore({ initial: initial([files, pending], "C") });
+    store.reconcileChromeTabs(
+      [{ id: "agent-tab", url: "https://agent.example/" }],
+      [{ tabId: "C" }],
+    );
+    expect(store.findTab("C")?.place).toEqual({ kind: "chrome" });
+    expect(store.tabs()).toHaveLength(3);
+    store.reconcileChromeTabs(
+      [
+        { id: "agent-tab", url: "https://agent.example/" },
+        { id: "opened-tab", url: "https://opened.example/" },
+      ],
+      [{ tabId: "C", hostId: "opened-tab" }],
+    );
+    expect(store.findTab("C")?.place).toEqual({
+      kind: "chrome",
+      tab: "opened-tab",
+      url: "https://opened.example/",
+    });
+    expectInvariant(store);
+  });
+
+  it("reopens a closed Chrome tab as a pending request at its last URL", async () => {
+    const chrome: WorkspaceTab = {
+      id: "C",
+      place: { kind: "chrome", tab: "host-1", url: "https://one.example/" },
+      binding: { kind: "chrome", tab: "host-1" },
+      openedBy: "user",
+    };
+    const { store } = makeStore({ initial: initial([files, chrome], "C") });
+    expect(await store.close("C")).toEqual({ ok: true });
+    const reopened = store.reopenClosed();
+    expect(store.findTab(reopened!)).toMatchObject({
+      place: { kind: "chrome", url: "https://one.example/" },
+      binding: { kind: "chrome" },
+    });
+  });
+});

@@ -472,6 +472,14 @@ afterEach(() => {
 });
 
 describe("workspace_sidebar_v2", () => {
+  it.each([false, true])("passes the Chrome flag to the tabs host (%s)", async (enabled) => {
+    setViewport(DESKTOP);
+    const info = withFlag(true);
+    renderShell({ ...info, features: { ...info.features, chrome_browser: enabled } });
+    expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
+    expect(tabs.host).toMatchObject({ showChromeBrowser: enabled, chromeBrowserPending: false });
+  });
+
   it("shows the tabs sidebar in a desktop window when the flag is on", async () => {
     setViewport(DESKTOP);
     renderShell(withFlag(true));

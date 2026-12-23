@@ -75,7 +75,7 @@ export function resetChromeBrowserTabsForTests(): void {
 }
 
 function readRailState(conversationId: string): RailState {
-  const saved = readSessionWorkspaceState(conversationId);
+  const saved = conversationId ? readSessionWorkspaceState(conversationId) : {};
   return {
     conversationId,
     open: saved.chromeBrowserOpen === true,
@@ -234,10 +234,12 @@ export function useChromeBrowserTab(conversationId: string) {
       let key = "";
       let queued = false;
       const requestId = randomUUID();
+      let openingRequestId = requestId;
       update((previous) => {
         const joined =
           options.url === undefined && previous.opening.find((tab) => tab.blank && !tab.cancelled);
         key = joined ? joined.key : `opening-${++lastOpeningKey}`;
+        openingRequestId = joined ? joined.requestId : requestId;
         queued = !joined;
         const opening = previous.opening.map((tab) => ({ ...tab, show: tab.key === key }));
         return {
@@ -266,6 +268,7 @@ export function useChromeBrowserTab(conversationId: string) {
       });
       if (onResult) newTabWaiters.set(key, [...(newTabWaiters.get(key) ?? []), onResult]);
       if (queued) queueChromeBrowserNewTab(conversationId, options.url, requestId);
+      return { key, requestId: openingRequestId };
     },
     [conversationId, update],
   );

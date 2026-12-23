@@ -40,6 +40,21 @@ function entries(overrides: Partial<WorkspaceCommandFacts> = {}, textSearch = tr
 }
 
 describe("newTabEntries", () => {
+  it("offers Chrome only when the workspace can open it", () => {
+    expect(entries().find((entry) => entry.id === "chrome-browser")).toBeUndefined();
+    expect(
+      entries({ chromeBrowser: true }).find((entry) => entry.id === "chrome-browser"),
+    ).toMatchObject({
+      label: "Chrome browser",
+      action: { kind: "command", command: { kind: "chrome-browser" } },
+    });
+    expect(
+      entries({ chromeBrowser: true, chromeBrowserDrawing: true }).find(
+        (entry) => entry.id === "chrome-browser",
+      )?.disabledReason,
+    ).toMatch(/drawing/i);
+  });
+
   it("lists every app in a fixed order whatever order the commands come in", () => {
     expect(entries().map((entry) => entry.id)).toEqual([
       "terminal",

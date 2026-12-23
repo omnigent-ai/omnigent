@@ -40,9 +40,10 @@ export interface OpenOptions {
   reuse?: "identity" | "same-place";
 }
 
-/** The resource a bound tab owns for its whole life. */
+/** The resource a bound tab owns; a Chrome tab gains its host ID after opening. */
 export type TabBinding =
   | { kind: "browser-view"; viewKey: string }
+  | { kind: "chrome"; tab?: string }
   | { kind: "terminal"; key: string }
   | { kind: "chat"; id?: string }
   | { kind: "agent"; id: string }
@@ -121,6 +122,8 @@ export function bindingForPlace(place: WorkspacePlace): TabBinding | undefined {
       return place.id === undefined ? { kind: "chat" } : { kind: "chat", id: place.id };
     case "web":
       return { kind: "browser-view", viewKey: "" };
+    case "chrome":
+      return place.tab === undefined ? { kind: "chrome" } : { kind: "chrome", tab: place.tab };
     case "space":
       return place.id === undefined ? { kind: "space" } : { kind: "space", id: place.id };
     default:
@@ -136,6 +139,8 @@ export function canShow(tab: PlanTab, place: WorkspacePlace): boolean {
   switch (tab.binding.kind) {
     case "browser-view":
       return true;
+    case "chrome":
+      return needed.kind === "chrome" && needed.tab !== undefined && needed.tab === tab.binding.tab;
     case "terminal":
       return needed.kind === "terminal" && needed.key === tab.binding.key;
     case "agent":

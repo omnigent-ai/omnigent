@@ -1,7 +1,37 @@
 // Guards which messages the Chrome browser tab still sends while Draw is open.
-import { describe, expect, it } from "vitest";
-import { actsOnPage } from "./chromeBrowserDrawing";
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  openTool,
+  resetDesignTools,
+  useDesignTools,
+} from "@/components/BrowserPane/designTools/core/designToolsStore";
+import {
+  actsOnPage,
+  chromeBrowserDesignTabId,
+  useChromeBrowserDrawing,
+} from "./chromeBrowserDrawing";
 import type { ChromeBrowserClientMessage } from "./chromeBrowserProtocol";
+
+afterEach(() => {
+  resetDesignTools();
+  vi.restoreAllMocks();
+});
+
+it("subscribes to drawing only while the Chrome feature is enabled", () => {
+  const subscribe = vi.spyOn(useDesignTools, "subscribe");
+  const { result, rerender } = renderHook(({ session }) => useChromeBrowserDrawing(session), {
+    initialProps: { session: null as string | null },
+  });
+  expect(result.current).toBe(false);
+  expect(subscribe).not.toHaveBeenCalled();
+  rerender({ session: "session" });
+  expect(subscribe).toHaveBeenCalled();
+  act(() => openTool(chromeBrowserDesignTabId("session"), "draw"));
+  expect(result.current).toBe(true);
+  rerender({ session: null });
+  expect(result.current).toBe(false);
+});
 
 const POINT = { x: 1, y: 2, button: "left", buttons: 1, modifiers: 0 } as const;
 const KEY = { key: "a", code: "KeyA", key_code: 65, modifiers: 0 } as const;
