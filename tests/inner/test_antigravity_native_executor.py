@@ -2093,6 +2093,51 @@ def test_interrupt_after_natural_completion_before_turn_finalization(
     assert 0 < agy_status.read_timeouts[-1] <= executor_mod._STOP_STATUS_READ_TIMEOUT_S
 
 
+@pytest.mark.parametrize("planner_status", ["DONE", "ERROR"])
+def test_interrupt_between_idle_reads_after_natural_completion(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    cancel_key: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    planner_status: str,
+) -> None:
+    """A completed observed turn stays successful while its second idle read is pending."""
+    from omnigent.harnesses.antigravity_native import interrupt
+    from omnigent.harnesses.antigravity_native.bridge import read_confirmed_agy_interrupt
+
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING"), _summary("IDLE")]
+    agy_status.steps = [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE", planner_status)]
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
+    stop_reads: list[bool] = []
+
+    def read_for_stop(_port: int, **_kwargs: object) -> dict[str, object]:
+        stop_reads.append(True)
+        return {"trajectorySummaries": {_CONVERSATION_ID: _summary("IDLE")}}
+
+    monkeypatch.setattr(interrupt, "get_all_cascade_trajectories", read_for_stop)
+    executor = _executor(tmp_path)
+
+    async def drive() -> tuple[list[ExecutorEvent], InterruptOutcome]:
+        turn = asyncio.create_task(_run(executor, "count"))
+        await poll_until_async(lambda: agy_status.reads >= 2 or turn.done(), timeout_s=5)
+        assert agy_status.reads == 2 and not turn.done()
+        outcome = await executor.interrupt_session_outcome("main")
+        return await asyncio.wait_for(turn, 5), outcome
+
+    events, outcome = asyncio.run(drive())
+    assert outcome is (
+        InterruptOutcome.ALREADY_FINISHED if planner_status == "DONE" else InterruptOutcome.FAILED
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete if planner_status == "DONE" else ExecutorError)
+    assert agy_status.step_reads == [_CONVERSATION_ID]
+    assert stop_reads == [True]
+    assert cancel_key == []
+    assert read_confirmed_agy_interrupt(tmp_path) is None
+
+
 @pytest.mark.parametrize("status", ["idle", "running", "unreadable"])
 def test_interrupt_after_turn_registration_cleared_checks_rpc(
     tmp_path: Path,
@@ -2550,6 +2595,8 @@ def test_interrupt_waits_for_agy_to_show_the_turn_before_pressing(
     async def _drive() -> tuple[list[ExecutorEvent], bool]:
         turn = asyncio.create_task(_run(executor, "long task"))
         await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
+        assert executor._turn_interrupt is not None
+        assert executor._turn_interrupt.running_cascade_id is None
         stopped = await executor.interrupt_session("main")
         return await asyncio.wait_for(turn, timeout=5), stopped
 

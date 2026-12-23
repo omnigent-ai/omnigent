@@ -309,6 +309,64 @@ def test_rpc_response_after_deadline_never_sends_cancel(
     assert "CancelCascadeInvocation" not in calls
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("same-input", ""),
+        ("new-input", None),
+        ("different-root", None),
+        ("running-root", None),
+        ("missing-status", None),
+        ("unobserved", None),
+        ("new-owner", None),
+        ("bridge-changed", None),
+    ],
+)
+def test_previously_observed_idle_requires_same_input_and_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str | None
+) -> None:
+    """Only the observed input's idle root can finish without a cancellation."""
+    _bridge(tmp_path)
+    input_time = "2026-06-01T12:00:00Z"
+    summary = _summary("IDLE", input_time if case != "new-input" else "2026-06-01T12:00:01Z")
+    if case == "missing-status":
+        del summary["status"]
+    summaries = {_RUNNING_CASCADE_ID: summary}
+    if case == "different-root":
+        summaries[_NEXT_CASCADE_ID] = _summary("IDLE", "2026-06-01T12:00:01Z")
+    elif case == "running-root":
+        summaries[_NEXT_CASCADE_ID] = _summary("RUNNING", "2026-06-01T12:00:01Z")
+    requests = _install_transport(monkeypatch, [{"trajectorySummaries": summaries}])
+    read_summaries = interrupt_module.get_all_cascade_trajectories
+
+    def read_and_change_bridge(port: int, *, timeout_s: float) -> dict[str, object]:
+        body = read_summaries(port, timeout_s=timeout_s)
+        if case == "bridge-changed":
+            write_bridge_state(
+                tmp_path,
+                AntigravityNativeBridgeState(
+                    session_id="other-session", conversation_id=_NEXT_CASCADE_ID
+                ),
+            )
+        return body
+
+    monkeypatch.setattr(interrupt_module, "get_all_cascade_trajectories", read_and_change_bridge)
+
+    def still_owned() -> bool:
+        return case != "new-owner"
+
+    stopped = interrupt_module.stop_running_agy_turn(
+        tmp_path,
+        deadline=time.monotonic() + 0.1,
+        expected_cascade_id=_RUNNING_CASCADE_ID,
+        expected_input_at=None if case == "unobserved" else datetime(2026, 6, 1, 12, tzinfo=UTC),
+        should_cancel=still_owned,
+    )
+    assert stopped == expected
+    assert not any(request.url.path.endswith("/CancelCascadeInvocation") for request in requests)
+    assert read_confirmed_agy_interrupt(tmp_path) is None
+
+
 def test_new_user_turn_is_not_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _bridge(tmp_path)
     requests = _install_transport(

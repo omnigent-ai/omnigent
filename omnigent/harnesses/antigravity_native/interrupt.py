@@ -20,6 +20,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 from omnigent.harnesses.antigravity_native.reader import (
     _parse_activity_timestamp,
     _running_root_cascade_id,
+    _typed_root_cascade,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
     cancel_cascade_invocation,
@@ -149,6 +150,29 @@ def _stop_with_lock(
                 return ""
             summary = summaries.get(target_cascade_id) if target_cascade_id is not None else None
             status = summary.get("status") if isinstance(summary, dict) else None
+            if (
+                status == _CASCADE_RUN_STATUS_IDLE
+                and isinstance(summary, dict)
+                and not cancel_sent
+                and not wait_for_running
+                and expected_cascade_id is not None
+                and expected_input_at is not None
+            ):
+                observed_input = _parse_activity_timestamp(summary.get("lastUserInputTime"))
+                current = read_bridge_state(bridge_dir)
+                if (
+                    observed_input == expected_input_at
+                    and (not_before is None or expected_input_at >= not_before)
+                    and _typed_root_cascade(summaries) == expected_cascade_id
+                    and _running_root_cascade_id(summaries) is None
+                    and time.monotonic() < deadline
+                    and current is not None
+                    and current.session_id == session_id
+                    and current.conversation_id == conversation_id
+                    and (should_cancel is None or should_cancel())
+                ):
+                    return ""
+                return None
             if status == _CASCADE_RUN_STATUS_IDLE and cancel_sent:
                 observed_input = (
                     summary.get("lastUserInputTime") if isinstance(summary, dict) else None

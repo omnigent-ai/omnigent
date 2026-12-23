@@ -423,11 +423,11 @@ class AntigravityNativeExecutor(Executor):
             return InterruptOutcome.FAILED
         return InterruptOutcome.ALREADY_FINISHED
 
-    async def _stop_agy_turn(self, turn: _TurnInterrupt) -> bool:
-        """Cancel the running root and require an explicit IDLE confirmation."""
+    async def _stop_agy_turn(self, turn: _TurnInterrupt) -> str | None:
+        """Return the cancelled root, an empty string for natural idle, or None."""
         deadline = turn.deadline
         if deadline is None or time.monotonic() >= deadline:
-            return False
+            return None
         try:
             async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
                 async with self._send_lock:
@@ -446,8 +446,8 @@ class AntigravityNativeExecutor(Executor):
                         interrupted_at=turn.interrupted_at,
                     )
         except TimeoutError:
-            return False
-        return bool(stopped)
+            return None
+        return stopped
 
     async def run_turn(
         self,
@@ -588,7 +588,22 @@ class AntigravityNativeExecutor(Executor):
                 await asyncio.wait(
                     {observer}, timeout=min(_STOP_STATUS_READ_TIMEOUT_S, remaining / 4)
                 )
-            if observer.done():
+            check_completion = observer.done()
+            if not check_completion:
+                confirmed = await self._stop_agy_turn(interrupt)
+                if confirmed == "":
+                    # Let the observer verify the normal completion and its planner outcome.
+                    remaining = max(
+                        0.0, (interrupt.deadline or time.monotonic()) - time.monotonic()
+                    )
+                    await asyncio.wait({observer}, timeout=remaining)
+                    check_completion = True
+                elif confirmed:
+                    if not interrupt.outcome.done():
+                        interrupt.outcome.set_result(InterruptOutcome.INTERRUPTED)
+                    if interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
+                        return TurnCancelled()
+            if check_completion and observer.done() and not observer.cancelled():
                 failure = observer.result()
                 if not interrupt.outcome.done():
                     interrupt.outcome.set_result(
@@ -597,14 +612,8 @@ class AntigravityNativeExecutor(Executor):
                         else InterruptOutcome.ALREADY_FINISHED
                     )
                 return failure if failure is not None else TurnComplete(response=None)
-            observer.cancel()
-            confirmed = await self._stop_agy_turn(interrupt)
             if not interrupt.outcome.done():
-                interrupt.outcome.set_result(
-                    InterruptOutcome.INTERRUPTED if confirmed else InterruptOutcome.FAILED
-                )
-            if confirmed and interrupt.outcome.result() is InterruptOutcome.INTERRUPTED:
-                return TurnCancelled()
+                interrupt.outcome.set_result(InterruptOutcome.FAILED)
             return ExecutorError(
                 message=(
                     "Antigravity native turn did not finish: "
