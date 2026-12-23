@@ -45,9 +45,10 @@ from omnigent.entities import (
     SessionPermission,
     StoredFile,
 )
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
@@ -70,6 +71,7 @@ from omnigent.server.scheduled.source_session import (
     run_copy_dropped_label_keys,
     run_prompt_text,
 )
+from omnigent.server.scheduled.task_policies import task_policy_id
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.workflows import open_store as open_workflow_store
@@ -82,6 +84,8 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_POLICIES_CLEARED,
+    SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     SessionActivity,
@@ -90,6 +94,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.policy_store import SessionPolicyNameConflict
 from tests.server.helpers import build_agent_bundle
 
 # The trigger form's saved state; see encodeTriggerPrompt in web/.../triggerTemplates.ts.
@@ -345,6 +350,7 @@ class FakeStartupInputs:
         headers: Headers,
         first: bool = True,
         factory_level_cap: int | None = None,
+        user_authored: bool = False,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
@@ -379,6 +385,8 @@ class FakeConversationStore:
         self._seq = 0
         self.fail_create = fail_create
         self.label_writes: dict[str, dict[str, str]] = {}
+        # Every value written to a session's policies label, in order.
+        self.policy_marks: list[str] = []
         self.deleted: list[str] = []
         self.forked: list[dict[str, Any]] = []
         self.host_bindings: list[tuple[str, str, str | None, str | None]] = []
@@ -410,6 +418,17 @@ class FakeConversationStore:
 
     def set_labels(self, conversation_id: str, labels: dict[str, str]) -> None:
         self.label_writes[conversation_id] = dict(labels)
+        if SCHEDULED_TASK_POLICIES_LABEL_KEY in labels:
+            self.policy_marks.append(labels[SCHEDULED_TASK_POLICIES_LABEL_KEY])
+
+    def replace_label_if(
+        self, conversation_id: str, key: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        current = getattr(self, "existing", {}).get(conversation_id)
+        if current is None or current.labels.get(key) != expected:
+            return False
+        self.set_labels(conversation_id, {} if value is None else {key: value})
+        return True
 
     def swap_label(self, conversation_id: str, key: str, value: str) -> str | None:
         self.set_labels(conversation_id, {key: value})
@@ -641,10 +660,19 @@ class FakePolicyStore:
         self.deleted: list[str] = []
         self.fail_create = fail_create
         self.session_reads = 0
+        # How many of the next syncs fail, and what each later one changed.
+        self.sync_failures = 0
+        self.sync_changes: list[int] = []
 
     def _live(self, session_id: str) -> list[Any]:
         return [
-            SimpleNamespace(id=p["policy_id"], name=p["name"])
+            SimpleNamespace(
+                id=p["policy_id"],
+                name=p["name"],
+                handler=p["handler"],
+                factory_params=p["factory_params"],
+                enabled=p["enabled"],
+            )
             for p in self.created
             if p["session_id"] == session_id and p["policy_id"] not in self.deleted
         ]
@@ -684,6 +712,38 @@ class FakePolicyStore:
     def delete(self, policy_id: str, session_id: str) -> bool:
         self.deleted.append(policy_id)
         return True
+
+    def sync_managed(self, session_id: str, policies: list[Any], *, manages: Any) -> int:
+        """All or nothing, like the real store: a failure leaves every row as it was."""
+        self.sync_failures -= 1
+        if self.fail_create or self.sync_failures >= 0:
+            raise RuntimeError("policy sync failed")
+        live = {row.id: row for row in self._live(session_id)}
+        wanted = {policy.policy_id: policy for policy in policies}
+        for policy_id, policy in wanted.items():
+            if any(row.name == policy.name and row.id != policy_id for row in live.values()):
+                raise SessionPolicyNameConflict(policy.name)
+        changed = 0
+        for row in live.values():
+            if row.id not in wanted and manages(row.id, row.name):
+                self.created = [p for p in self.created if p["policy_id"] != row.id]
+                changed += 1
+        for policy_id, policy in wanted.items():
+            if policy_id not in live:
+                self.created.append(
+                    {
+                        "policy_id": policy_id,
+                        "session_id": session_id,
+                        "name": policy.name,
+                        "type": "python",
+                        "handler": policy.handler,
+                        "factory_params": policy.factory_params,
+                        "enabled": True,
+                    }
+                )
+                changed += 1
+        self.sync_changes.append(changed)
+        return changed
 
     def create(
         self,
@@ -1164,13 +1224,15 @@ async def test_a_task_saved_on_another_users_agent_moves_to_its_owners_copy(
     store = FakeScheduledTaskStore(rows={"task_1": task})
     deps = _deps(store, agent_store=agents, artifact_store=artifacts)
 
-    moved = await fire_mod._own_task_agent(deps, task)
+    moved, bound = await fire_mod._own_task_agent(deps, task)
 
     copy = agents.get(moved.agent_id)
     assert copy is not None and copy.id != agent_id
     assert (copy.name, copy.created_by) == ("orion", "bob@example.com")
     assert store.updates == [{"id": "task_1", "agent_id": copy.id}]
-    assert (await fire_mod._own_task_agent(deps, moved)).agent_id == copy.id
+    assert bound is not None and bound.id == copy.id
+    again, _ = await fire_mod._own_task_agent(deps, moved)
+    assert again.agent_id == copy.id
     assert len(store.updates) == 1, "the owner's own copy is never copied again"
 
 
@@ -1341,18 +1403,22 @@ def _claude_agent_deps(
         ("devin-native", "accept-edits", ["--permission-mode", "accept-edits"], False),
         ("devin-native", "smart", ["--permission-mode", "smart"], False),
         ("devin-native", "dangerous", ["--permission-mode", "dangerous"], False),
+        # No saved mode: the harness default, except that nobody watches an automation's
+        # runs, so a Genie one lets Genie's reviewer approve rather than run with full access.
+        ("claude-native", None, None, False),
+        ("genie", None, ["--genie-permission-mode", "approve-for-me"], False),
     ],
 )
 async def test_permission_mode_launch_options(
-    harness: str, mode: str, args: list[str] | None, bypass: bool
+    harness: str, mode: str | None, args: list[str] | None, bypass: bool
 ) -> None:
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
 
     agent = deps.agent_store.get(task.agent_id)
-    selected = await fire_mod.scheduled_agent_harness(agent, deps.agent_cache)
+    selected, executor = await fire_mod._scheduled_agent_executor(agent, deps.agent_cache)
     launch_args, labels = await fire_mod._permission_mode_launch_options(
-        deps, task, agent=agent, harness=selected
+        deps, task, agent=agent, harness=selected, executor=executor
     )
 
     assert launch_args == args
@@ -1472,23 +1538,68 @@ async def test_permission_mode_becomes_terminal_launch_args(
 
 
 @pytest.mark.asyncio
-async def test_unset_permission_mode_sends_no_launch_args() -> None:
-    """No permission_mode → no terminal_launch_args (agent default applies)."""
+@pytest.mark.parametrize(
+    ("kind", "mode", "expected"),
+    [
+        ("off", None, None),
+        ("task", None, "auto"),
+        ("task", "default", "default"),
+        ("manager", None, "auto"),
+        ("role-copy", None, "auto"),
+        ("role-plan", None, "default"),
+        ("source-plan", None, None),
+    ],
+)
+async def test_fresh_factory_run_permission_mode(
+    kind: str, mode: str | None, expected: str | None
+) -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    project_id = "1" * 32
+    task = _task(project_id=project_id, permission_mode=mode)
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
-
-    async def _launch(conv: Any, task: Any) -> None:
-        return None
-
-    on_fire = build_on_fire(
-        _claude_agent_deps(store, conv_store, harness="claude-native"),
-        launch_dispatch=_launch,
+    if kind == "manager":
+        task = _task(**manager_configuration(project_id, "2" * 32, "C0FORWARD"))
+    elif kind in ("role-copy", "role-plan", "source-plan"):
+        task = replace(task, source_session_id="conv_source")
+        conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+            id=conversation_id,
+            agent_id="ag_1",
+            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
+            terminal_launch_args=["--permission-mode", "plan"] if kind != "role-copy" else None,
+        )
+    store = FakeScheduledTaskStore(rows={task.id: task})
+    deps = _claude_agent_deps(store, conv_store, harness="claude-native")
+    deps.project_store = FakeProjectStore({(project_id, RESERVED_USER_LOCAL)})
+    project = SimpleNamespace(
+        id=project_id, user_id=RESERVED_USER_LOCAL, config={"factory": {"enabled": True}}
     )
-    await on_fire(0, "task_1")
-    await _drain()
-
-    assert len(conv_store.created) == 1
-    assert conv_store.created[0]["terminal_launch_args"] is None
+    factory = SimpleNamespace(
+        may_be_enabled=lambda: True,
+        enabled_for=lambda owner: kind != "off",
+        project_active=Mock(return_value=True),
+        project=Mock(return_value=project),
+        slack_manager_preflight=lambda *args, **kwargs: None,
+        slack_manager_clear_checkpoint=None,
+        slack_manager_first_start=None,
+    )
+    deps.app_state = SimpleNamespace(factory=factory)
+    assert len(await _fire_once(deps)) == 1
+    assert factory.project_active.call_count == int(mode is None and kind != "off")
+    if kind == "manager":
+        factory.project.assert_called_once_with(project_id, refresh_gate=False)
+        factory.project_active.assert_called_once_with(project)
+        assert conv_store.created[0]["project_id"] is None
+    else:
+        factory.project.assert_not_called()
+        assert len(deps.project_store.lookups) == 1
+    args = (
+        conv_store.forked[0]["override_terminal_launch_args"]
+        if task.source_session_id is not None
+        else conv_store.created[0]["terminal_launch_args"]
+    )
+    assert args == (["--permission-mode", expected] if expected else None)
 
 
 @pytest.mark.asyncio
@@ -2994,6 +3105,203 @@ async def test_run_now_skips_when_already_in_flight() -> None:
 # ── Cost budget policy attachment ─────────────────────────────────────────
 
 
+# A server with the automation policies feature on.
+_POLICIES_ON = SimpleNamespace(
+    feature_flags=FeatureFlags(frozenset({Feature.AUTOMATION_POLICIES}))
+)
+_TASK_POLICIES = (
+    ScheduledTaskPolicy("ask", "omnigent.policies.builtins.safety.ask_on_os_tools"),
+    ScheduledTaskPolicy(
+        "no_deploy", "omnigent.policies.builtins.safety.block_skills", {"blocked": ["deploy"]}
+    ),
+)
+
+
+def _task_policy_ids(session_id: str) -> set[str]:
+    return {task_policy_id("task_1", session_id, policy.name) for policy in _TASK_POLICIES}
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_has_the_tasks_policies_before_it_is_launched() -> None:
+    policy_store = FakePolicyStore()
+    conv_store = FakeConversationStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _task(policies=_TASK_POLICIES)})
+    seen_at_launch: list[list[str]] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        seen_at_launch.append([policy.name for policy in policy_store.list_for_session(conv.id)])
+
+    on_fire = build_on_fire(
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        ),
+        launch_dispatch=_launch,
+    )
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert seen_at_launch == [["ask", "no_deploy"]]
+    assert [(p["type"], p["handler"], p["factory_params"]) for p in policy_store.created] == [
+        ("python", policy.handler, policy.factory_params) for policy in _TASK_POLICIES
+    ]
+    assert conv_store.created[0]["labels"][SCHEDULED_TASK_POLICIES_LABEL_KEY] == "task_1"
+    assert store.runs[0]["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_store", [None, FakePolicyStore(fail_create=True)])
+async def test_a_new_session_that_cannot_get_the_tasks_policies_never_runs(
+    policy_store: FakePolicyStore | None,
+) -> None:
+    conv_store = FakeConversationStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _task(policies=_TASK_POLICIES)})
+
+    launched = await _fire_once(
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        )
+    )
+
+    assert launched == []
+    assert conv_store.deleted == ["conv_1"]
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "session_policies_failed")
+    assert run["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_continued_session_gets_the_tasks_policies_on_each_run() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(policies=_TASK_POLICIES)})
+    deps = _deps(
+        store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+    )
+
+    assert len(await _fire_once(deps)) == 1
+    assert len(await _fire_once(deps)) == 1
+
+    # The second run found what the first set and wrote nothing.
+    assert policy_store.sync_changes == [2, 0]
+    assert {p["policy_id"] for p in policy_store.created} == _task_policy_ids("conv_prev")
+    # Marked before the policies went on, so a later run can take them off again.
+    assert conv_store.policy_marks[0] == "task_1"
+
+
+@pytest.mark.asyncio
+async def test_a_continued_session_with_its_own_policy_of_that_name_fails_the_run() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    policy_store.create(
+        policy_id="pol_owner",
+        session_id="conv_prev",
+        name="ask",
+        type="python",
+        handler="omnigent.policies.builtins.safety.block_skills",
+    )
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(policies=_TASK_POLICIES)})
+
+    launched = await _fire_once(
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        )
+    )
+
+    assert launched == []
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "continued_session_policy_conflict")
+    assert "'ask'" in run["error"]
+    # The owner's policy stays, and none of the task's went on beside it.
+    assert [p["policy_id"] for p in policy_store.created] == ["pol_owner"]
+
+
+@pytest.mark.asyncio
+async def test_a_task_without_policies_takes_its_earlier_ones_off_its_session() -> None:
+    marked = _continued_session(labels={SCHEDULED_TASK_POLICIES_LABEL_KEY: "task_1"})
+    conv_store = _ExistingConversationStore(marked)
+    policy_store = FakePolicyStore()
+    for policy in _TASK_POLICIES:
+        policy_store.create(
+            policy_id=task_policy_id("task_1", "conv_prev", policy.name),
+            session_id="conv_prev",
+            name=policy.name,
+            type="python",
+            handler=policy.handler,
+        )
+    policy_store.create(
+        policy_id="pol_owner", session_id="conv_prev", name="mine", type="python", handler="h"
+    )
+    # The update that dropped them could not reach the session; the first run cannot either.
+    policy_store.sync_failures = 1
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+    deps = _deps(
+        store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+    )
+
+    # A policy too many only restricts, so the run goes on, and stays marked.
+    assert len(await _fire_once(deps)) == 1
+    assert len(policy_store.created) == 3
+    assert conv_store.policy_marks == []
+
+    assert len(await _fire_once(deps)) == 1
+    assert [p["policy_id"] for p in policy_store.created] == ["pol_owner"]
+    assert conv_store.policy_marks == [SCHEDULED_TASK_POLICIES_CLEARED]
+
+
+@pytest.mark.asyncio
+async def test_a_continued_session_no_task_set_policies_on_is_not_read() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    await _fire_once(
+        _deps(
+            store, conversation_store=conv_store, policy_store=policy_store, app_state=_POLICIES_ON
+        )
+    )
+
+    assert policy_store.sync_changes == []
+    assert policy_store.session_reads == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continued", [False, True], ids=["new_session", "continued_session"])
+async def test_an_automation_with_policies_does_not_run_while_the_feature_is_off(
+    continued: bool,
+) -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    task = (_continuing_task if continued else _task)(policies=_TASK_POLICIES)
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
+
+    # Refused before a session exists or a policy is read, not started without them.
+    assert launched == []
+    assert conv_store.created == []
+    assert (policy_store.sync_changes, policy_store.session_reads) == ([], 0)
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "automation_policies_disabled")
+
+
+@pytest.mark.asyncio
+async def test_an_automation_that_dropped_its_policies_runs_while_the_feature_is_off() -> None:
+    marked = _continued_session(labels={SCHEDULED_TASK_POLICIES_LABEL_KEY: "task_1"})
+    conv_store = _ExistingConversationStore(marked)
+    policy_store = FakePolicyStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
+
+    # Its earlier policies stay on the session, unread, until the feature is back on.
+    assert [conv.id for conv in launched] == ["conv_prev"]
+    assert (policy_store.sync_changes, conv_store.policy_marks) == ([], [])
+
+
 @pytest.mark.asyncio
 async def test_max_cost_usd_attaches_cost_budget_policy() -> None:
     """When a task has max_cost_usd set, a cost_budget policy is attached to the
@@ -3200,7 +3508,7 @@ class _ExistingConversationStore(FakeConversationStore):
         super().__init__()
         self.existing = {conv.id: conv for conv in conversations}
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(self, conversation_id: str, **_: Any) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
     def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
@@ -6765,6 +7073,7 @@ async def test_sandbox_reuse_checks_ownership_before_waking(
 async def test_sandbox_start_checks_ownership_before_launching(
     monkeypatch: pytest.MonkeyPatch, host_case: str
 ) -> None:
+    from omnigent.factory import slack_manager_fire
     from omnigent.server.managed_hosts import ManagedLaunchTracker
     from omnigent.server.routes import sessions
 
@@ -6783,6 +7092,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
 
     run_launch = AsyncMock(side_effect=launch)
     fail_run = AsyncMock()
+    clear_marker = AsyncMock()
     monkeypatch.setattr(sessions, "_run_managed_launch", run_launch)
     monkeypatch.setattr(sessions, "_publish_sandbox_status", Mock())
     monkeypatch.setattr(
@@ -6791,7 +7101,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
         lambda _session_id, coro, **_kwargs: asyncio.create_task(coro),
     )
     monkeypatch.setattr(fire_mod, "_end_failed_first_start", fail_run)
-    monkeypatch.setattr(fire_mod, "clear_manager_initializing", AsyncMock())
+    monkeypatch.setattr(slack_manager_fire, "clear_manager_initializing", clear_marker)
     deps = _deps(
         FakeScheduledTaskStore(),
         host_store=FakeHostStore({host_id: host}),
@@ -6816,6 +7126,7 @@ async def test_sandbox_start_checks_ownership_before_launching(
         run_launch.assert_not_awaited()
         assert fail_run.await_args.args[4] == "host_not_owned"
         assert tracker.get("conv_prev").settled.is_set()
+    clear_marker.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -6884,3 +7195,62 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     assert [run["error_code"] for run in store.runs] == ["host_not_found"]
     assert store.released == []
     wake.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"), [("genie", "full-access"), ("codex-native", None), (None, None)]
+)
+def test_a_harness_the_caller_resolved_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, harness: str | None, expected: str | None
+) -> None:
+    """An unflagged session's mode depends on its harness; a caller that has it skips the read."""
+    agent_store = Mock()
+    agent_store.get.side_effect = AssertionError("the session's agent was read again")
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", agent_store)
+    conv = _FakeConversation(id="conv-1", agent_id="ag_1", terminal_launch_args=None)
+
+    assert fire_mod.session_approval_skipping_mode(conv, harness=harness) == expected
+    agent_store.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "harness_override", "refused"),
+    [
+        # An unflagged Genie session runs with full access, so an asking automation is refused.
+        (None, "genie", True),
+        (["--genie-permission-mode", "full-access"], "genie", True),
+        # Genie's flag names Genie even when the session's harness can't be resolved.
+        (["--genie-permission-mode", "full-access"], None, True),
+        (
+            [
+                "--genie-permission-mode",
+                "full-access",
+                "--genie-permission-mode",
+                "approve-for-me",
+            ],
+            "genie",
+            False,
+        ),
+        (["--genie-permission-mode", "ask-for-approval"], "genie", False),
+    ],
+)
+def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
+    launch_args: list[str] | None, harness_override: str | None, refused: bool
+) -> None:
+    task = _task(permission_mode="ask-for-approval")
+    # Where the automation pins it, so only the mode can refuse it.
+    conv = _FakeConversation(
+        id="conv-genie",
+        agent_id="ag_1",
+        terminal_launch_args=launch_args,
+        harness_override=harness_override,
+        host_id=task.host_id,
+        workspace=task.workspace,
+    )
+
+    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
+
+    if refused:
+        assert problem is not None and problem[1] == "permission_mode_not_allowed"
+    else:
+        assert problem is None

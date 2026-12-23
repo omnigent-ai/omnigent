@@ -77,16 +77,19 @@ def runner_workspace_scope_enforced() -> bool:
     return os.environ.get("OMNIGENT_RUNNER_WORKSPACE_SCOPE") == "1"
 
 
-# Mismatches already logged while enforcement is off, so each logs once per key.
-_reported_workspace_mismatches: set[tuple[str, str, int, int]] = set()
+# Mismatches already logged, so each message logs once per key.
+_reported_workspace_mismatches: set[tuple[str, str, int | None, int | None]] = set()
 _reported_workspace_mismatches_lock = threading.Lock()
 _MAX_REPORTED_WORKSPACE_MISMATCHES = 10_000
 
 
-def warn_unenforced_workspace_mismatch(
-    message: str, runner_id: str, runner_workspace: int, caller_workspace: int
+def warn_workspace_mismatch(
+    message: str,
+    runner_id: str,
+    runner_workspace: int | None,
+    caller_workspace: int | None,
 ) -> None:
-    """Log a cross-workspace access that enforcement would refuse, once per key.
+    """Log a cross-workspace access once per key, whether it is allowed or refused.
 
     *message* takes the runner id, the runner's workspace and the caller's workspace.
     """
@@ -100,12 +103,21 @@ def warn_unenforced_workspace_mismatch(
     _logger.warning(message, runner_id, runner_workspace, caller_workspace)
 
 
+def tenant_scope_workspace_id(workspace_id: int | None) -> int | None:
+    """Map a workspace to its tenant scope: the default workspace is no tenant scope.
+
+    Records and callers both use this, so a workspace compares equal wherever it is stored.
+    """
+    from omnigent.db.db_models import DEFAULT_WORKSPACE_ID
+
+    return None if workspace_id == DEFAULT_WORKSPACE_ID else workspace_id
+
+
 def caller_workspace_id() -> int | None:
     """The workspace bound to the current request, or ``None`` outside a tenant scope."""
-    from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
+    from omnigent.db.db_models import current_workspace_id
 
-    workspace_id = current_workspace_id()
-    return None if workspace_id == DEFAULT_WORKSPACE_ID else workspace_id
+    return tenant_scope_workspace_id(current_workspace_id())
 
 
 class WebSocketLike(Protocol):
@@ -691,7 +703,7 @@ class TunnelRegistry:
         if runner_workspace_scope_enforced():
             return FOREIGN_WORKSPACE_OWNER
         if session.owner is not None and (caller or current_user_id()) == session.owner:
-            warn_unenforced_workspace_mismatch(
+            warn_workspace_mismatch(
                 "Runner %s registered in workspace %s is visible to workspace %s; "
                 "OMNIGENT_RUNNER_WORKSPACE_SCOPE is not enforced",
                 session.runner_id,

@@ -24,22 +24,23 @@ SHARED_ROUTES = {"omnigent.server.app:create_app.health": "Process health probe"
 # session plane serves every other factory route read-only or not at all).
 FACTORY_SETTINGS_ROUTE = "omnigent.factory.module:create_factory_router.get_factory_settings"
 
-# Phase 0 serves only this read on project. Phase 2 moves targets here one at a time.
-# Ticket writes move here so that their notifications are planned right after commit.
-PROJECT_SERVED_NOW = frozenset(
-    {
-        FACTORY_SETTINGS_ROUTE,
-        "omnigent.factory.ticket_routes:create_ticket_router.delete_all_tickets",
-        "omnigent.factory.ticket_routes:create_ticket_router.create_ticket",
-        "omnigent.factory.ticket_routes:create_ticket_router.reassign_ticket_owner",
-        "omnigent.factory.ticket_routes:create_ticket_router.update_ticket",
-        "omnigent.factory.ticket_routes:create_ticket_router.comment_on_ticket",
-        "omnigent.factory.ticket_routes:create_ticket_router.approve_sign_off",
-        "omnigent.factory.ticket_routes:create_ticket_router.link_session",
-        "omnigent.factory.ticket_routes:create_ticket_router.unlink_session",
-        "omnigent.factory.ticket_routes:create_ticket_router.mark_seen",
-    }
-)
+# Keep the client method and path beside the handler identity used by the server.
+_TICKETS = "/v1/projects/{project_id}/tickets"
+_TICKET = _TICKETS + "/{ticket_id}"
+_TICKET_ROUTER = "omnigent.factory.ticket_routes:create_ticket_router."
+PROJECT_ROUTE_HANDLERS = {
+    ("GET", "/v1/projects/{project_id}/factory"): FACTORY_SETTINGS_ROUTE,
+    ("POST", _TICKETS + ":delete-all"): _TICKET_ROUTER + "delete_all_tickets",
+    ("POST", _TICKETS): _TICKET_ROUTER + "create_ticket",
+    ("POST", _TICKET + "/owner"): _TICKET_ROUTER + "reassign_ticket_owner",
+    ("PATCH", _TICKET): _TICKET_ROUTER + "update_ticket",
+    ("POST", _TICKET + "/comments"): _TICKET_ROUTER + "comment_on_ticket",
+    ("POST", _TICKET + "/sign-offs"): _TICKET_ROUTER + "approve_sign_off",
+    ("PUT", _TICKET + "/sessions/{session_id}"): _TICKET_ROUTER + "link_session",
+    ("DELETE", _TICKET + "/sessions/{session_id}"): _TICKET_ROUTER + "unlink_session",
+    ("POST", _TICKET + "/seen"): _TICKET_ROUTER + "mark_seen",
+}
+PROJECT_SERVED_NOW = frozenset(PROJECT_ROUTE_HANDLERS.values())
 
 # Match complete path segments. All other URLs, including docs and the SPA, use session.
 TARGET_ROUTE_RULES: tuple[tuple[str, Plane], ...] = (

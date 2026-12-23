@@ -1,7 +1,9 @@
 """Bounded HTTP requests between the planes without access to their storage."""
 
 import asyncio
+import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Self
@@ -20,17 +22,32 @@ from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    TICKET_WRITE_HEADER,
+    TICKET_WRITE_PATH,
+    CommentReceipt,
+    IntakeReceipt,
     PlaneError,
     RoleSessionAuthority,
     RoleSessionReply,
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    TicketActivityProjectUnavailable,
+    TicketActivityRequest,
+    TicketActivityUnsupported,
+    TicketCommentRequest,
+    TicketCreateRequest,
+    TicketIntakeRequest,
+    TicketReceipt,
+    TicketUpdateReceipt,
+    TicketUpdateRequest,
+    TicketWriteError,
     TurnDeliveryReply,
     TurnDeliveryRequest,
     WithdrawForwardsReply,
     WithdrawForwardsRequest,
 )
+from omnigent.planes.ticket_writes import TicketWriteNotSent, WriteRequest
 from omnigent.runtime.telemetry import telemetry_guarded
 
 _logger = logging.getLogger(__name__)
@@ -81,6 +98,142 @@ class _HttpPlaneClient:
         await self.aclose()
 
 
+@telemetry_guarded
+def _record_ticket_write_fallback(operation: str, code_class: str) -> None:
+    """Count only writes whose remote request provably did not run."""
+    otel_metrics.get_meter("omnigent.planes").create_counter(
+        "omnigent.planes.ticket_writes.fallback",
+        unit="{write}",
+        description="Ticket writes dispatched locally because the remote route did not run.",
+    ).add(1, {"op": operation, "code_class": code_class})
+
+
+class HttpTicketWrites(_HttpPlaneClient):
+    """Send once; signal proven refusals so callers can run their original local action."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str = "http://project-plane",
+        transport: httpx.AsyncBaseTransport | Callable[[], httpx.AsyncBaseTransport] | None = None,
+    ) -> None:
+        if not token:
+            raise ValueError("A nonempty plane token is required")
+        self._token = token
+        self._base_url = base_url
+        self._transport = transport
+        self._client_ready = False
+        self._init_task: asyncio.Task[None] | None = None
+
+    def _build_client(self) -> None:
+        transport = self._transport() if callable(self._transport) else self._transport
+        super().__init__(token=self._token, base_url=self._base_url, transport=transport)
+        self._client_ready = True
+
+    async def _initialize(self) -> None:
+        try:
+            await asyncio.to_thread(self._build_client)
+        except BaseException:
+            # Clear the shared build so the next write retries it.
+            self._init_task = None
+            raise
+
+    async def _http(self) -> httpx.AsyncClient:
+        # SSL setup reads certificate files, so the build runs off the event loop.
+        if not self._client_ready:
+            if self._init_task is None:
+                self._init_task = asyncio.create_task(self._initialize())
+            await asyncio.shield(self._init_task)
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._init_task is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._init_task)
+        if self._client_ready:
+            await super().aclose()
+
+    async def create(self, request: TicketCreateRequest) -> TicketReceipt | TicketWriteError:
+        return await self._write("create", request, TicketReceipt)
+
+    async def update(self, request: TicketUpdateRequest) -> TicketUpdateReceipt | TicketWriteError:
+        return await self._write("update", request, TicketUpdateReceipt)
+
+    async def comment(self, request: TicketCommentRequest) -> CommentReceipt | TicketWriteError:
+        return await self._write("comment", request, CommentReceipt)
+
+    async def intake(self, request: TicketIntakeRequest) -> IntakeReceipt | TicketWriteError:
+        return await self._write("intake", request, IntakeReceipt)
+
+    @staticmethod
+    def _unknown() -> TicketWriteError:
+        return TicketWriteError(
+            code="outcome_unknown",
+            message="The write outcome is unknown; re-read the ticket before retrying. "
+            "For a new ticket, check the target board before filing again.",
+        )
+
+    @staticmethod
+    def _fallback_code(response: httpx.Response) -> str | None:
+        # A handler marker always wins, including a future version's error response.
+        if TICKET_WRITE_HEADER in response.headers:
+            return None
+        if response.status_code == 404:
+            return "404"
+        if response.status_code in (405, 501):
+            return str(response.status_code)
+        if response.status_code == 503 and (
+            response.text.strip().lower() in {"no route", "no healthy upstream"}
+            or response.headers.get("x-envoy-response-flags") in {"NR", "UH"}
+        ):
+            return "503_no_route"
+        return None
+
+    async def _write[Receipt: (TicketReceipt, TicketUpdateReceipt, CommentReceipt, IntakeReceipt)](
+        self, operation: str, request: WriteRequest, receipt: type[Receipt]
+    ) -> Receipt | TicketWriteError:
+        try:
+            async with asyncio.timeout(self._timeout):
+                client = await self._http()
+        except Exception as exc:
+            raise self._not_sent(operation, type(exc).__name__) from exc
+        try:
+            async with asyncio.timeout(self._timeout):
+                response = await client.post(
+                    f"{TICKET_WRITE_PATH}/{operation}", json=request.model_dump(mode="json")
+                )
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # These phases finish before any HTTP request bytes are sent.
+            code_class = type(exc).__name__
+        except (httpx.RequestError, TimeoutError):
+            return self._unknown()
+        else:
+            code_class = self._fallback_code(response)
+            if code_class is None:
+                try:
+                    if response.status_code == 200:
+                        return receipt.model_validate(response.json())
+                    if TICKET_WRITE_HEADER in response.headers:
+                        error = TicketWriteError.model_validate(response.json())
+                        if error.status_code == response.status_code:
+                            return self._unknown() if error.code == "outcome_unknown" else error
+                except (ValueError, ValidationError):
+                    pass
+                if response.status_code in (401, 403):
+                    return TicketWriteError(code="refused", message="Plane authentication failed")
+                if response.status_code == 422 and TICKET_WRITE_HEADER not in response.headers:
+                    return TicketWriteError(code="invalid", message="Invalid ticket write")
+                return self._unknown()
+        raise self._not_sent(operation, code_class)
+
+    @staticmethod
+    def _not_sent(operation: str, code_class: str) -> TicketWriteNotSent:
+        _logger.warning("Ticket write fallback op=%s code=%s", operation, code_class)
+        _record_ticket_write_fallback(operation, code_class)
+        return TicketWriteNotSent()
+
+
 class HttpTurnDelivery(_HttpPlaneClient):
     """Accept a turn through the private API, keeping ambiguous outcomes pending."""
 
@@ -112,7 +265,7 @@ class HttpTurnDelivery(_HttpPlaneClient):
                             _logger.error("Invalid turn-delivery acknowledgement")
                             return None
                         return True
-                    if response.status_code in (404, 409, 422):
+                    if response.status_code in (404, 409, 422, 429):
                         major, separator, minor = response.headers.get(
                             PLANE_API_HEADER, ""
                         ).partition(".")
@@ -126,14 +279,31 @@ class HttpTurnDelivery(_HttpPlaneClient):
                             error = PlaneError.model_validate(response.json())
                         except (ValueError, ValidationError):
                             return None
-                        expected = {404: "gone", 409: "conflict", 422: "invalid"}[
+                        expected = {404: "gone", 409: "conflict", 422: "invalid", 429: "capacity"}[
                             response.status_code
                         ]
                         if error.code != expected:
                             return None
+                        if response.status_code == 429:
+                            from omnigent.stores.factory_delivery import (
+                                RECEIPT_MAX_AGE,
+                                FactoryDeliveryDeferred,
+                            )
+
+                            if error.retry_after is not None:
+                                raise FactoryDeliveryDeferred(
+                                    max(0, min(error.retry_after, RECEIPT_MAX_AGE))
+                                )
+                            return None
+                        if response.status_code == 409:
+                            return True
                         if response.status_code == 422:
                             _logger.error("Turn delivery request was refused as invalid")
-                        return response.status_code == 409
+                        return (
+                            False
+                            if response.status_code == 404 or error.delivery_refused
+                            else None
+                        )
                     if response.status_code == 503 and attempt == 0:
                         continue
                     return None
@@ -246,6 +416,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                                         "browser_agent_tools",
                                         "started_by",
                                         "starter_authority",
+                                        "stopped_session_id",
                                     )
                                     if getattr(request, field) is None
                                 }
@@ -473,3 +644,61 @@ class HttpSessionEvents:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
+
+
+class HttpTicketActivity:
+    """Post ticket activity hints to the plane that holds a project's open sockets.
+
+    The caller's client carries the base URL and plane token, so tests can aim it at an
+    in-process plane app.
+    """
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._client = client
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        response = self._client.post(
+            f"/internal/v1/projects/{quote(project_id, safe='')}/ticket-activity",
+            json=request.model_dump(mode="json"),
+            headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+            timeout=2.0,
+        )
+        if response.status_code == 404:
+            raise TicketActivityUnsupported("The peer has no ticket activity route")
+        if response.status_code == 409:
+            raise TicketActivityProjectUnavailable("The peer does not serve this project")
+        if response.status_code != 200:
+            raise RuntimeError(f"Ticket activity was refused ({response.status_code})")
+
+
+class LazyHttpTicketActivity:
+    """Build the HTTP client on the first send, so its transport loads off the event loop.
+
+    Nothing is built until a hint is sent. :meth:`close` closes only a client that was built,
+    and a send after close builds nothing.
+    """
+
+    def __init__(self, build_client: Callable[[], httpx.Client]) -> None:
+        self._build_client = build_client
+        self._lock = threading.Lock()
+        self._peer: HttpTicketActivity | None = None
+        self._client: httpx.Client | None = None
+        self._closed = False
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._peer is None:
+                self._client = self._build_client()
+                self._peer = HttpTicketActivity(self._client)
+            peer = self._peer
+        peer.send(project_id, request)
+
+    def close(self) -> None:
+        with self._lock:
+            client, self._client = self._client, None
+            self._peer = None
+            self._closed = True
+        if client is not None:
+            client.close()
