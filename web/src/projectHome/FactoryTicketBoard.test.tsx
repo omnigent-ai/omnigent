@@ -13098,7 +13098,9 @@ it("shows card status waits and session activity only with beta enabled", async 
   expect(activity("Idle")).toBeNull();
   expect(activity("Older server")).toBeNull();
   expect(board.queryByText(/Linked session running|Possibly stalled/)).toBeNull();
-  expect(card("Hidden").getByText("500+ agents")).toBeVisible();
+  expect(card("Hidden").getByTestId("factory-session-placeholder")).toBeVisible();
+  expect(card("Hidden").getByTestId("factory-card-agents-more")).toHaveTextContent("99+");
+  expect(card("Hidden").getByText(/500\+ agents\./)).toHaveClass("sr-only");
   expect(card("Hidden").queryByText("Builder")).toBeNull();
   // Only the corner mark reads a working session; the agents' text keeps the rest.
   expect(card("Running").queryByText(/Builder: running/)).toBeNull();
