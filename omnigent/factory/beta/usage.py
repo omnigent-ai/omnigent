@@ -57,7 +57,8 @@ TELEMETRY_MAX_PAGES = 20
 #: Pending usage events per runtime; further submissions are dropped.
 USAGE_QUEUE_MAX = 1_000
 
-#: Usage events dropped before delivery, by the bounded collection failure.
+#: Events this server process couldn't queue since startup: busy lock or full queue.
+#: Other collection and storage losses are excluded.
 DROPPED: Counter[str] = Counter()
 _drop_lock = threading.Lock()
 
@@ -228,7 +229,11 @@ def record_turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
 def telemetry(
     store: SqlAlchemyBetaFactoryStore, project_id: str, days: int = 7, *, now: float | None = None
 ) -> dict[str, Any]:
-    """Count surviving records; drops are approximate server-wide counts since startup."""
+    """Count surviving records; ``dropped`` counts events this process couldn't queue.
+
+    It counts busy locks and full queues since startup, excluding refused, throttled,
+    expired or duplicate writes, storage errors and shutdown losses.
+    """
     if type(days) is not int or not 1 <= days <= USAGE_DAYS_MAX:
         raise BetaStoreError(f"days must be between 1 and {USAGE_DAYS_MAX}")
     today = day_of(time.time() if now is None else now)
