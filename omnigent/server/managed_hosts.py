@@ -86,20 +86,21 @@ stores into ``create_app``):
            cloud: {endpoint: https://boxlite.example.com:8100}  # CLOUD; key: BOXLITE_API_KEY env
            # local: {home_dir: /data/boxlite, registry: {...}}  # LOCAL (default if omitted)
          daytona:                 # optional block (provider: daytona)
-           # snapshot: host-release  # supplies the image, cpu, memory, and disk
+           # snapshot: omnigent-host  # a registered Daytona image name instead of image
            image: docker.io/me/omnigent-host:latest  # default: official image
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES whose
                                              # values are injected as
                                              # sandbox env
-           cpu: 4                 # optional; default: 2
+           cpu: 4                 # optional; CPU cores, default: 2
            memory: 8              # optional; GiB, default: 4
            disk: 20               # optional; GiB, default: Daytona's
-           auto_stop_minutes: 60  # optional; idle minutes before Daytona
-                                  # stops a sandbox (default: never)
+           auto_stop_minutes: 60  # optional; minutes without a keepalive
+                                  # before Daytona stops a sandbox
+                                  # (default: 24 hours)
            auto_delete_interval: 60  # optional; minutes a STOPPED sandbox
                                      # lingers before Daytona deletes it
                                      # (default: never)
-           secrets: {ENV_VAR_NAME: daytona-secret-name}  # optional; pre-created Daytona secret
+           secrets: {MY_API_KEY: MY_API_KEY}  # optional; pre-created project secret
          blaxel:                  # optional block (provider: blaxel)
            image: blaxel/omnigent-host:TAG  # optional fixed tag override
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES
@@ -157,8 +158,9 @@ stores into ``create_app``):
    Provider credentials are NOT in this file
    (12-factor): the Modal launcher reads ``MODAL_TOKEN_ID`` /
    ``MODAL_TOKEN_SECRET`` (or ``~/.modal.toml``) and the Daytona
-   launcher reads ``DAYTONA_API_KEY`` (plus optional
-   ``DAYTONA_TARGET`` / ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
+   launcher reads ``DAYTONA_API_KEY`` (plus optional ``DAYTONA_TARGET`` /
+   ``DAYTONA_OUTBOUND_PROXY_URL`` / ``DAYTONA_OUTBOUND_PROXY_CREDENTIALS_SECRET``),
+   and the Islo launcher
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
    server process environment. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
@@ -329,8 +331,9 @@ _ONLINE_POLL_MAX_INTERVAL_S = 5.0
 # Modal's 24h sandbox cap plus an hour of slack.
 MODAL_MANAGED_TOKEN_TTL_S = 25 * 3600
 
-# Daytona has no platform lifetime cap. Seven days bounds disconnected
-# credentials while authenticated heartbeats keep active sandboxes usable.
+# Keepalives push a Daytona sandbox's lifetime timer back indefinitely. Seven days
+# bounds disconnected credentials while authenticated heartbeats keep active
+# sandboxes usable.
 DAYTONA_MANAGED_TOKEN_TTL_S = 7 * 24 * 3600
 
 # The blaxel launch-token TTL is NOT a constant: Blaxel reaps a sandbox at its
@@ -1102,7 +1105,6 @@ class ManagedSandboxDeployment:
         dataclass_field(default_factory=dict)
     )
     shutdown_drain_s: float = 0.0
-    daytona_snapshot_reactivation: Callable[[], bool] | None = None
     factory_allowed_providers: tuple[str, ...] | None = None
     factory_project_enabled: Callable[[str | None], bool] | None = None
 
@@ -2151,17 +2153,13 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 },
                 "sandbox.daytona",
             )
-            if snapshot is not None:
-                for field in ("image", "cpu", "memory", "disk"):
-                    if section.get(field) is not None:
-                        raise ValueError(
-                            f"sandbox.daytona.snapshot conflicts with sandbox.daytona.{field}"
-                        )
+            if snapshot is not None and section.get("image") is not None:
+                raise ValueError("sandbox.daytona.snapshot conflicts with sandbox.daytona.image")
         auto_stop_minutes = _parse_provider_nonnegative_int(raw, "daytona", "auto_stop_minutes")
         min_auto_stop_minutes = minimum_auto_stop_minutes()
         if auto_stop_minutes and auto_stop_minutes < min_auto_stop_minutes:
             raise ValueError(
-                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (disabled) or at "
+                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (the default) or at "
                 f"least {min_auto_stop_minutes} (twice the keepalive interval), "
                 f"got {auto_stop_minutes}"
             )
@@ -2610,24 +2608,25 @@ def _daytona_launcher_factory(
         e.g. ``"docker.io/me/omnigent-host:latest"``, or ``None`` to
         use the official prebaked host image (env-overridable; see
         :class:`omnigent.onboarding.sandboxes.daytona.DaytonaSandboxLauncher`).
-    :param snapshot: Registered Daytona snapshot name, or ``None`` for image-based creation.
+    :param snapshot: Name of an image registered in the Daytona project, or
+        ``None`` to register *image*.
     :param env: Names of server-process environment variables (harness
         LLM credentials, gateway URLs, ``GIT_TOKEN``) injected into
         every sandbox, e.g. ``["OPENAI_API_KEY", "GIT_TOKEN"]``, or
         ``None`` to resolve from the launcher's env-var fallback /
         inject nothing.
-    :param cpu: vCPUs per sandbox, or ``None`` for the launcher default.
+    :param cpu: CPU cores per sandbox, or ``None`` for the launcher default.
     :param memory: Memory in GiB per sandbox, or ``None`` for the
         launcher default.
     :param disk: Disk in GiB per sandbox, or ``None`` for Daytona's own
         default.
-    :param auto_stop_minutes: Idle minutes before Daytona stops a
-        sandbox, or ``None`` / ``0`` to keep idle auto-stop disabled.
+    :param auto_stop_minutes: Minutes without a keepalive before Daytona
+        stops a sandbox, or ``None`` / ``0`` for the 24-hour lifetime maximum.
     :param auto_delete_interval: Minutes a STOPPED sandbox lingers
-        before Daytona deletes it server-side, or ``None`` to leave
-        auto-delete disabled.
+        before Daytona deletes it server-side, or ``None`` to never
+        delete it.
     :param secrets: Sandbox environment variable names mapped to pre-created
-        Daytona secret names, or ``None`` to attach no secrets.
+        Daytona project secret names, or ``None`` to attach no secrets.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -4330,9 +4329,6 @@ def build_owner_launcher(
     :returns: A ready launcher.
     """
     launcher = entry.launcher_factory()
-    bind_reactivation = getattr(launcher, "bind_snapshot_reactivation", None)
-    if bind_reactivation is not None and deployment is not None:
-        bind_reactivation(deployment.daytona_snapshot_reactivation)
     # getattr: embedding deployments may inject duck-typed launchers.
     bind_owner = getattr(launcher, "bind_owner", None)
     if bind_owner is not None:

@@ -232,6 +232,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     [
         "custom_agents_settings_ui",
         "-custom_agents_settings_ui",
+        "daytona_snapshot_reactivation",
         "floating_panes",
         "-floating_panes",
         "gadgets",

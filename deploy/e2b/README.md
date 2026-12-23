@@ -228,7 +228,7 @@ Modal guide.
   Modal's secret store — a stronger posture. Daytona's
   `sandbox.daytona.env` has the same trade-off; its
   `sandbox.daytona.secrets` avoids it for credentials sent in HTTPS
-  request headers.)
+  requests.)
 - **All managed sandboxes share one E2B account + API key.** Cross-user
   isolation between Omnigent users rides on E2B's sandbox boundaries, and
   the shared key can enumerate and kill any user's sandbox. Scope the

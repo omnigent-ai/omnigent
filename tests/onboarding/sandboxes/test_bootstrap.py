@@ -152,6 +152,10 @@ class _FakeLauncher(SandboxLauncher):
         """Record the keep-alive call."""
         self.log.append(f"keep_alive:{sandbox_id}")
 
+    def prepare_connect(self, sandbox_id: str) -> None:
+        """Record the pre-connect step."""
+        self.log.append(f"prepare_connect:{sandbox_id}")
+
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
         """Record the remote command and report success."""
         self.log.append(f"run:{command}")
@@ -759,9 +763,10 @@ def test_connect_runs_bare_host_command() -> None:
 
 def test_connect_sets_host_name_before_connecting() -> None:
     """
-    When ``host_name`` is set, connect must (a) edit the sandbox's
-    ``~/.omnigent/config.yaml`` to use that name, and (b) THEN run
-    ``omnigent host``. Order matters — the host reads config.yaml at
+    When ``host_name`` is set, connect must (a) let the provider make the
+    sandbox ready, (b) edit the sandbox's ``~/.omnigent/config.yaml`` to
+    use that name, and (c) THEN run ``omnigent host``. Order matters — a
+    stopped sandbox refuses the edit, and the host reads config.yaml at
     startup.
     """
     launcher = _FakeLauncher()
@@ -779,6 +784,7 @@ def test_connect_sets_host_name_before_connecting() -> None:
     # The edit lands before the host starts (which reads config.yaml).
     name_entry = next(entry for entry in launcher.log if entry.startswith("run:python3"))
     foreground_entry = next(entry for entry in launcher.log if entry.startswith("foreground:"))
+    assert launcher.log[0] == "prepare_connect:sb-1"
     assert launcher.log.index(name_entry) < launcher.log.index(foreground_entry)
 
 

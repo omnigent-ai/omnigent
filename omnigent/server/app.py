@@ -4363,13 +4363,6 @@ def create_app(
             )
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
-        if "daytona" in sandbox_config.launchable_providers():
-            sandbox_config = _dc_replace(
-                sandbox_config,
-                daytona_snapshot_reactivation=lambda: app.state.feature_flags.enabled(
-                    Feature.DAYTONA_SNAPSHOT_REACTIVATION
-                ),
-            )
         app.state.sandbox_config = sandbox_config
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
