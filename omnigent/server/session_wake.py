@@ -9,10 +9,14 @@ import time
 from typing import Any
 
 import cachetools
+from starlette.requests import Request
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.role_session_lifecycle import clear_role_stop
+from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import FACTORY_STOPPED_BY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
@@ -25,6 +29,38 @@ wake_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceSco
 )
 # The clock those backoffs run on.
 wake_clock = time.monotonic
+
+
+STOPPED_ROLE_MESSAGE = (
+    "This role is stopped. A person must message it or press Start in Team settings to resume it."
+)
+
+
+def require_session_not_stopped(conv: Conversation) -> None:
+    """Refuse execution on an explicitly stopped role without changing its marker."""
+    if conv.labels.get(FACTORY_STOPPED_BY_LABEL_KEY):
+        raise OmnigentError(STOPPED_ROLE_MESSAGE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE)
+
+
+async def resume_role_for_human_input(
+    request: Any, conv: Conversation, conversation_store: ConversationStore
+) -> Conversation:
+    """Resume an authorized person's input; agent and internal callers remain stopped."""
+    from omnigent.server.routes._agent_origin import is_agent_connection
+
+    if not conv.labels.get(FACTORY_STOPPED_BY_LABEL_KEY):
+        return conv
+    if (
+        not isinstance(request, Request)
+        or is_agent_connection(request)
+        or request.scope.get("agent_runner_confirmation") is not None
+    ):
+        require_session_not_stopped(conv)
+    if not await clear_role_stop(conversation_store, conv.id):
+        raise OmnigentError(STOPPED_ROLE_MESSAGE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE)
+    labels = dict(conv.labels)
+    labels.pop(FACTORY_STOPPED_BY_LABEL_KEY, None)
+    return dataclasses.replace(conv, labels=labels)
 
 
 def wake_due(session_id: str) -> bool:
@@ -51,7 +87,7 @@ def start_session_wake(
     wake on the route a person's request came by, and is ``None`` for server-internal callers.
     *failure_message* is the log line for a failed start, with one ``%s`` for the session id.
     """
-    if not wake_due(conv.id):
+    if conv.labels.get(FACTORY_STOPPED_BY_LABEL_KEY) or not wake_due(conv.id):
         return
     failed = wake_start_failures.get(conv.id)
 
@@ -68,7 +104,11 @@ def start_session_wake(
             current = await asyncio.to_thread(
                 conversation_store.get_conversation, conv.id, label_keys=WAKE_LABEL_KEYS
             )
-            if current is None or current.archived:
+            if (
+                current is None
+                or current.archived
+                or current.labels.get(FACTORY_STOPPED_BY_LABEL_KEY)
+            ):
                 return  # Nothing to wake, and not a failed start.
             labels = {
                 key: value for key, value in conv.labels.items() if key not in WAKE_LABEL_KEYS

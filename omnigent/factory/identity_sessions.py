@@ -63,6 +63,7 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
+from omnigent.planes.role_session_lifecycle import clear_role_stop
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
@@ -1119,20 +1120,7 @@ async def _start_identity_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )
     if factory._sessions is not None:
-        stopped_labels = await asyncio.to_thread(
-            factory._sessions.get_labels,
-            started.session_id,
-            (FACTORY_STOPPED_BY_LABEL_KEY,),
-        )
-        stopped_by = stopped_labels.get(FACTORY_STOPPED_BY_LABEL_KEY)
-        if stopped_by is not None:
-            await asyncio.to_thread(
-                factory._sessions.replace_label_if,
-                started.session_id,
-                FACTORY_STOPPED_BY_LABEL_KEY,
-                expected=stopped_by,
-                value=None,
-            )
+        await clear_role_stop(factory._sessions, started.session_id)
     result = {
         "object": "project.identity.session",
         "identity_id": api_identity_id(snapshot.id),

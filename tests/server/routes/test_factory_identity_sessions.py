@@ -3120,8 +3120,9 @@ async def test_lead_stop_applies_managed_sandbox_policy(
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
-async def test_stopped_lead_holds_digest_and_refuses_role_message_until_start(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, form: str
+@pytest.mark.parametrize("resume_by", ["start", "message"])
+async def test_stopped_lead_holds_digest_and_refuses_role_message_until_resume(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, form: str, resume_by: str
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -3189,15 +3190,193 @@ async def test_stopped_lead_holds_digest_and_refuses_role_message_until_start(
         assert refused.status_code == 409, refused.text
         assert refused.json()["error"]["code"] == "factory_router_unavailable"
         assert recording.requests == []
-        resumed = await _start(client, project_id, "orchestrator")
-        assert resumed.status_code == 200, resumed.text
-        assert resumed.json()["session_id"] == session_id
-        assert resumed.json()["created"] is False
+        if resume_by == "start":
+            resumed = await _start(client, project_id, "orchestrator")
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["session_id"] == session_id
+            assert resumed.json()["created"] is False
+        else:
+            monkeypatch.setattr(
+                "omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock()
+            )
+            accepted = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=_message("Resume the Lead"),
+                headers=HEADERS,
+            )
+            assert accepted.status_code == 202, accepted.text
+            await poll_until_async(lambda: bool(recording.requests), timeout_s=5)
+            await client._transport.app.state.session_inputs.shutdown()
+        assert FACTORY_STOPPED_BY_LABEL_KEY not in factory.conversation_store.get_labels(
+            session_id, (FACTORY_STOPPED_BY_LABEL_KEY,)
+        )
         assert factory.live_router_session(project).id == session_id
         clock[0] += 600
         await worker.run_pass()
         deliver.assert_awaited_once()
         assert deliver.await_args.args[0].id == session_id
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize("repeat", [False, True], ids=["one-shot", "repeating"])
+@pytest.mark.parametrize("resume_by", ["start", "message"])
+async def test_stopped_lead_timer_waits_until_resume(
+    client_for: Any,
+    db_uri: str,
+    form: str,
+    repeat: bool,
+    resume_by: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+    from omnigent.server.scheduled.fire import ClaimedRunExecutor
+    from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
+    from tests.server.scheduled.test_claimed_fire import _timer_deps
+
+    client = client_for("factory")
+    _use_role_form(client, form)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    app = client._transport.app
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    now = int(time.time())
+    task_id = uuid.uuid4().hex
+    tasks.create(
+        task_id,
+        "Timer",
+        "Check the board",
+        timer_rule(30, repeat=repeat),
+        ALICE,
+        PROJECT_AGENT_ID,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+        kind="timer",
+        first_run_at=now,
+        schedule_anchor=now - 30,
+    )
+    dispatch = AsyncMock()
+    clock = [float(now)]
+    deps = _timer_deps(
+        tasks,
+        conversation_store=app.state.factory.conversation_store,
+        permission_store=app.state.permission_store,
+        app_state=app.state,
+    )
+    executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch, now=lambda: clock[0])
+
+    async def fire_due() -> None:
+        task = tasks.get(task_id)
+        assert task is not None and task.next_run_at is not None
+        clock[0] = float(task.next_run_at)
+        run = tasks.claim_scheduled_run(
+            task,
+            now=int(clock[0]),
+            next_run_at=next_scheduled_time(task, int(clock[0])),
+            host_id=task.host_id,
+            lease_seconds=120,
+        )
+        assert run is not None
+        lease = StartupLease(tasks, run, now=lambda: clock[0], lease_seconds=120)
+        await executor.fire(task, lease)
+
+    stopped = await client.post(
+        f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+    )
+    assert stopped.status_code == 200, stopped.text
+    await fire_due()
+    dispatch.assert_not_awaited()
+    timer = tasks.get(task_id)
+    assert timer is not None and timer.next_run_at is not None
+    if resume_by == "start":
+        resumed = await _start(client, project_id, "orchestrator")
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["session_id"] == session_id
+    else:
+        from tests.server.helpers import install_recording_runner
+
+        recording = install_recording_runner(monkeypatch)
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock()
+        )
+        async with recording.client:
+            accepted = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json=_message("Resume timers"),
+                headers=HEADERS,
+            )
+            assert accepted.status_code == 202, accepted.text
+            await poll_until_async(lambda: bool(recording.requests), timeout_s=5)
+            await app.state.session_inputs.shutdown()
+    assert FACTORY_STOPPED_BY_LABEL_KEY not in app.state.factory.conversation_store.get_labels(
+        session_id, (FACTORY_STOPPED_BY_LABEL_KEY,)
+    )
+    await fire_due()
+    dispatch.assert_awaited_once()
+    assert dispatch.await_args.args[0].id == session_id
+
+
+async def test_person_message_resumes_stopped_lead_with_context(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    client = client_for("factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    from omnigent.entities import NewConversationItem
+
+    [before] = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_context",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Remember the previous context"}],
+                ),
+            )
+        ],
+    )
+    forwarded = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+    try:
+        stopped = await client.post(
+            f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
+        )
+        assert stopped.status_code == 200, stopped.text
+        forwarded.clear()
+        accepted = await client.post(
+            f"/v1/sessions/{session_id}/events", json=_message("Work after Stop"), headers=HEADERS
+        )
+        assert accepted.status_code == 202, accepted.text
+        assert FACTORY_STOPPED_BY_LABEL_KEY not in store.get_labels(
+            session_id, (FACTORY_STOPPED_BY_LABEL_KEY,)
+        )
+        assert (
+            app.state.factory.identities.get_identity(project_id, "orchestrator").active_session_id
+            == session_id
+        )
+        assert store.get_conversation(session_id).archived is False
+        assert store.get_item(session_id, before.id) == before
+        await poll_until_async(lambda: "Work after Stop" in json.dumps(forwarded), timeout_s=5)
+    finally:
+        await app.state.session_inputs.shutdown()
+        await runner.aclose()
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
@@ -6609,8 +6788,14 @@ async def test_role_starts_and_deleted_claims_keep_deployment_session_ids(
         assert factory.identities.get_identity(project, role.id).active_session_id == started_id
         persisted = store.get_conversation(started_id)
         assert persisted is not None and persisted.project_id == project
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            DECIMAL.to_stored(started_id), {FACTORY_STOPPED_BY_LABEL_KEY: OWNER}
+        )
         again = await _start(client, project, role.id, {"X-Forwarded-Email": OWNER})
         assert again.status_code == 200 and again.json()["session_id"] == started_id
+        assert FACTORY_STOPPED_BY_LABEL_KEY not in store.get_labels(
+            started_id, (FACTORY_STOPPED_BY_LABEL_KEY,)
+        )
     finally:
         app.state.factory.close()
 

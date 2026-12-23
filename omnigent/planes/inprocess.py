@@ -656,6 +656,7 @@ async def ensure_role_session_runner(
             conversation_store=conversation_store,
             runner_router=runner_router,
             raise_host_refusal=True,
+            allow_stopped=True,
             request=request,
         )
     except OmnigentError as exc:

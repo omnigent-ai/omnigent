@@ -20,7 +20,6 @@ from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
 from omnigent.stores.conversation_store import (
-    FACTORY_STOPPED_BY_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
@@ -391,11 +390,9 @@ def require_orchestration_source(
         # so a stopped router produces the dedicated, retryable refusal.
         peer_message_context(request.app.state, source, target_id)
         target = destination_root()
-        if target.labels.get(FACTORY_STOPPED_BY_LABEL_KEY):
-            raise OmnigentError(
-                "The project router cannot take input now; retry on a later poll",
-                code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
-            )
+        from omnigent.server.session_wake import require_session_not_stopped
+
+        require_session_not_stopped(target)
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
         source_root = ownership_cache.get(source.root_conversation_id)

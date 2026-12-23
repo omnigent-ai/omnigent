@@ -79,6 +79,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
@@ -3788,6 +3789,11 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
     ("existing", "task_overrides", "error_code"),
     [
         (_continued_session(archived=True), {}, "continued_session_archived"),
+        (
+            _continued_session(labels={FACTORY_STOPPED_BY_LABEL_KEY: "owner"}),
+            {},
+            "continued_session_archived",
+        ),
         (
             _continued_session(parent_conversation_id="conv_root"),
             {},

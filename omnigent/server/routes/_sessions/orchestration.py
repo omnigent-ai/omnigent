@@ -542,6 +542,7 @@ from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
@@ -6131,7 +6132,12 @@ async def _wait_for_host_bound_runner_client(
 
 _ROLE_REPO_KEYS = tuple(f"{MANAGED_REPO_LABEL_KEY}.{i}" for i in range(_MAX_MANAGED_WORKSPACES))
 # The session-row labels a sandbox wake reads: its requested host and recorded repositories.
-WAKE_LABEL_KEYS = (REQUESTED_HOST_ID_LABEL_KEY, MANAGED_REPO_LABEL_KEY, *_ROLE_REPO_KEYS)
+WAKE_LABEL_KEYS = (
+    REQUESTED_HOST_ID_LABEL_KEY,
+    MANAGED_REPO_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
+    *_ROLE_REPO_KEYS,
+)
 
 
 def _stopped_role_sandbox(
@@ -7333,6 +7339,7 @@ async def ensure_runner_connected(
     raise_host_refusal: bool = False,
     request: Any = None,
     unattended: bool = False,
+    allow_stopped: bool = False,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -7377,6 +7384,7 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param allow_stopped: Explicit role Start may recover before clearing its Stop marker.
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
@@ -7388,6 +7396,16 @@ async def ensure_runner_connected(
     """
 
     from omnigent.server.routes import sessions as _facade
+    from omnigent.server.session_wake import (
+        require_session_not_stopped,
+        resume_role_for_human_input,
+    )
+
+    if not allow_stopped:
+        if unattended:
+            require_session_not_stopped(conv)
+        else:
+            conv = await resume_role_for_human_input(request, conv, conversation_store)
 
     async def _reread() -> Conversation:
         refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)

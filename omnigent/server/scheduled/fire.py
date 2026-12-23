@@ -226,9 +226,11 @@ from omnigent.server.session_mcp_selection import (
     run_sandbox,
     session_mcp_label_keys,
 )
+from omnigent.server.session_wake import STOPPED_ROLE_MESSAGE
 from omnigent.server.workflows import workflows_enabled
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -2104,6 +2106,8 @@ def check_continued_session(
         return "the automation's owner does not own the session", "continued_session_forbidden"
     if conv.archived:
         return "the session is archived", "continued_session_archived"
+    if conv.labels.get(FACTORY_STOPPED_BY_LABEL_KEY):
+        return STOPPED_ROLE_MESSAGE, "continued_session_archived"
     if conv.parent_conversation_id is not None:
         return "the session is a sub-agent's session", "continued_session_incompatible"
     if conv.agent_id != task.agent_id:
@@ -4512,6 +4516,8 @@ async def _timer_session_problem(
         conversation=conv,
     ):
         return "the timer's owner can no longer send messages to the session"
+    if conv.labels.get(FACTORY_STOPPED_BY_LABEL_KEY):
+        return STOPPED_ROLE_MESSAGE
     return None
 
 
@@ -4522,7 +4528,7 @@ def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
 
 
 def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
-    """When a one-shot timer fires again after its owner couldn't be acted for, or ``None``.
+    """When a one-shot timer retries a temporary wake refusal, or ``None``.
 
     The wait grows with how late the timer already is, over the deferred-start steps,
     and the firing gives up once the next try would land ``DEFERRED_START_DEADLINE_S``
@@ -4542,7 +4548,7 @@ def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
 
 
 def _timer_identity_deadline(task: ScheduledTask) -> int:
-    """The latest a one-shot timer may be due again after its owner couldn't be acted for.
+    """The latest a one-shot timer may be due again after a temporary wake refusal.
 
     :param task: A ``kind="timer"`` task with ``COUNT=1``.
     :returns: ``DEFERRED_START_DEADLINE_S`` after the timer was due, as a Unix time.
@@ -4598,10 +4604,17 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
 
 
 async def _fire_timer(
-    deps: FireDeps, task: ScheduledTask, recorder: _ClaimedRunRecorder, dispatch: LaunchDispatch
+    deps: FireDeps,
+    task: ScheduledTask,
+    recorder: _ClaimedRunRecorder,
+    dispatch: LaunchDispatch,
+    *,
+    now: float,
 ) -> None:
     """Wake a timer's session with its hidden firing message, or a loop's with its prompt.
 
+    An explicitly stopped role skips a tick without deleting its repeating timer;
+    a one-shot uses the existing bounded deferral. Start allows the next due firing.
     A session that was deleted, archived or closed, or that the timer's owner can no
     longer send to, stops the timer instead: it is never woken or recreated. So does a
     ``/loop`` timer the session no longer names as its running loop, or whose
@@ -4618,8 +4631,19 @@ async def _fire_timer(
     problem = await _timer_session_problem(deps, task, conv)
     if problem is not None:
         _logger.info("scheduled fire: timer %s stopped: %s", task.id, problem)
+        role_stopped = problem == STOPPED_ROLE_MESSAGE
+        if role_stopped:
+            retry_at = _timer_identity_retry_at(task, now)
+            if retry_at is not None and await recorder.defer_timer_firing(
+                retry_at,
+                deadline=_timer_identity_deadline(task),
+                error=problem,
+                error_code="timer_session_unavailable",
+            ):
+                return
         await recorder.finish("skipped", error=problem, error_code="timer_session_unavailable")
-        await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
+        if not role_stopped:
+            await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
         return
     assert conv is not None
     if timer_origin(task.name) == "loop" and (
@@ -4782,6 +4806,7 @@ class ClaimedRunExecutor:
                     task,
                     recorder,
                     self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
+                    now=self._now(),
                 )
                 return
             deps = self._deps
