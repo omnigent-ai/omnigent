@@ -134,6 +134,27 @@ class TestPromptExtraction(unittest.TestCase):
             "Second question",
         )
 
+    def test_skill_invocation_args_reach_the_prompt_intact(self):
+        """A skill's slash-command args, such as a project brief, reach Claude as typed."""
+        from omnigent.spec.types import SkillSpec
+        from omnigent.tools.builtins.load_skill import format_skill_meta_text
+
+        executor = self._make_executor()
+        brief = "Triage support escalations.\nAsk me for the repos."
+        skill = SkillSpec(name="setup-project", description="Set up.", content="Draft it.")
+        meta_text = format_skill_meta_text(skill, brief)
+        self.assertIn(f"<user_request>\n{brief}\n</user_request>", meta_text)
+        # The runner gets the skill's meta text as the user message's only block.
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "user", "content": [{"type": "input_text", "text": meta_text}]},
+        ]
+        for resume_session in (False, True):
+            with self.subTest(resume_session=resume_session):
+                prompt = executor._build_prompt(messages, resume_session=resume_session)
+                self.assertEqual(prompt[-1], {"type": "text", "text": meta_text})
+
     def test_tool_history_replays_only_into_a_fresh_session(self):
         executor = self._make_executor()
         messages = [
@@ -9990,3 +10011,65 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
     )
     monkeypatch.setattr(os, "environ", runner_env)
     assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
+
+
+@pytest.mark.asyncio
+async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -> None:
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    model_context = []
+    model_input = []
+    fake_sdk = _make_recovery_fake_sdk()
+
+    class ContextClient(fake_sdk.ClaudeSDKClient):
+        async def query(self, prompt, session_id="default"):
+            if isinstance(prompt, str):
+                model_input.append({"type": "text", "text": prompt})
+            else:
+                async for message in prompt:
+                    model_input.extend(message["message"]["content"])
+            for matcher in self.options.hooks["UserPromptSubmit"]:
+                for callback in matcher.hooks:
+                    output = await callback({"prompt": prompt}, None, {})
+                    model_context.append(
+                        output.get("hookSpecificOutput", {}).get("additionalContext", "")
+                    )
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", ContextClient)
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(cli))
+    executor = ClaudeSDKExecutor(
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                **framework_text_notice_block(RECOVERY_GUIDANCE),
+                                "context_id": "context_example",
+                            },
+                            *original,
+                        ],
+                    }
+                ],
+                [],
+                "",
+            )
+        ]
+        complete = next(event for event in events if isinstance(event, TurnComplete))
+        assert complete.framework_context_injected is True
+        assert complete.framework_context_ids == ["context_example"]
+        assert RECOVERY_GUIDANCE in "\n".join(model_context)
+        assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
+    finally:
+        await executor.close()

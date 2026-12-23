@@ -52,13 +52,17 @@ export interface PullRequestPageDecision {
   offline: boolean;
 }
 
+/** Whether a route's host serves every method the page reads. */
+function servesPage({ served }: { served: ReadonlySet<string> }): boolean {
+  return PULL_REQUEST_PAGE_METHODS.every((method) => served.has(workspaceMethodName(method)));
+}
+
 /** The first route, most direct first, whose host serves every method the page reads. */
 export function pullRequestPageDecision(
   answers: RouteAnswers,
   user: string | null = null,
 ): PullRequestPageDecision {
-  const needed = PULL_REQUEST_PAGE_METHODS.map(workspaceMethodName);
-  const serving = answers.serving.find(({ served }) => needed.every((name) => served.has(name)));
+  const serving = answers.serving.find(servesPage);
   return {
     // Another user's key is another route, so nothing captured for one is sent for the other.
     route: serving
@@ -93,7 +97,10 @@ function usePullRequestPageDecision(sessionId: string): PullRequestPageDecision 
   const decision = useQuery({
     queryKey: pullRequestPageRouteKey(sessionId, routes, user),
     queryFn: async ({ signal }) => {
-      const decided = pullRequestPageDecision(await servingRoutes(sessionId, signal), user);
+      const decided = pullRequestPageDecision(
+        await servingRoutes(sessionId, signal, servesPage),
+        user,
+      );
       if (decided.route) decidedRoutes.set(decidedFor(sessionId, user), decided.route);
       else decidedRoutes.delete(decidedFor(sessionId, user));
       return decided;
@@ -157,6 +164,19 @@ export function hostChangeRoute(sessionId: string, method: Method): HostChangeRo
   if (!route || !enabledWorkspaceRoutes().includes(route.route)) return null;
   if (!route.served.has(workspaceMethodName(method))) return null;
   return { conversationId: sessionId, key: route.key };
+}
+
+/**
+ * Whether `sessionId`'s host lists `capability` on its page's route now, outside React: the
+ * signed-in user's decided route, while the flags still turn it on. Read at each use.
+ */
+export function pullRequestHostServes(sessionId: string, capability: string): boolean {
+  const route = decidedRoutes.get(decidedFor(sessionId, getCurrentUserId()));
+  return (
+    route !== undefined &&
+    enabledWorkspaceRoutes().includes(route.route) &&
+    route.served.has(capability)
+  );
 }
 
 /** Whether a change captured for `route` would still go there through `method`. */

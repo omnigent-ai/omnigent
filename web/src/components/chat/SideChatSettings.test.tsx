@@ -15,6 +15,8 @@ import { SideChatSettings } from "./SideChatSettings";
 
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabels>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useHarnessEffortFamilies: () => ({
     "claude-sdk": "anthropic",
     codex: "openai",

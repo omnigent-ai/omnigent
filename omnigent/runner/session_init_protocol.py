@@ -100,6 +100,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The server's live answer for agents' browser tools in host Chrome; older servers
     # leave it out, and the runner then keeps what it knew.
     chrome_browser_agent_tools: bool | None = None
+    # The server's live ``chrome_browser`` answer, which gates the owner's Mac Chrome;
+    # older servers leave it out, and the runner then keeps what it knew.
+    chrome_browser: bool | None = None
     # Extra instructions from registered features, for native launches. The server sends
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
@@ -152,6 +155,9 @@ class SessionInitLaunch:
 
     state: LaunchWindowState = LaunchWindowState.UNREAD
     auto_compact_window: int | None = None
+    permission_labels: dict[str, str] | None = None
+    permission_launch_args: list[str] | None = None
+    permission_error: Exception | None = None
 
 
 def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
@@ -160,6 +166,8 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
     A launch that wasn't read keeps the labels the payload was built with, so a failed
     lookup falls back to the stored window.
     """
+    if launch.permission_error is not None:
+        raise launch.permission_error
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
         return payload
@@ -167,13 +175,25 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
     if not isinstance(snapshot, dict):
         return payload
     labels = dict(snapshot.get("labels", {}))
+    labels.update(launch.permission_labels or {})
     if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     else:
         labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
     return {
         **payload,
-        SESSION_INIT_PAYLOAD_KEY: {**envelope, "snapshot": {**snapshot, "labels": labels}},
+        SESSION_INIT_PAYLOAD_KEY: {
+            **envelope,
+            "snapshot": {
+                **snapshot,
+                "labels": labels,
+                **(
+                    {"terminal_launch_args": launch.permission_launch_args}
+                    if launch.permission_launch_args is not None
+                    else {}
+                ),
+            },
+        },
     }
 
 
@@ -189,6 +209,7 @@ def build_runner_session_init_payload(
     smart_routing_available: bool | None = None,
     agent_revision: str | None = None,
     chrome_browser_agent_tools: bool | None = None,
+    chrome_browser: bool | None = None,
 ) -> dict[str, object]:
     """Build the versioned initialization fields appended to the legacy body.
 
@@ -200,6 +221,8 @@ def build_runner_session_init_payload(
         process that can route, so no call site has to remember to pass it.
     :param chrome_browser_agent_tools: The host-Chrome answer to stamp; ``None``
         stamps this server's live one.
+    :param chrome_browser: The ``chrome_browser`` answer to stamp; ``None`` stamps
+        this server's live one.
     """
     from omnigent.inference_config import snapshot_runtime_config
 
@@ -213,6 +236,10 @@ def build_runner_session_init_payload(
         from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
 
         chrome_browser_agent_tools = host_chrome_agent_tools_stamp()
+    if chrome_browser is None:
+        from omnigent.server.feature_flags import chrome_browser_stamp
+
+        chrome_browser = chrome_browser_stamp()
     envelope = RunnerSessionInitEnvelope(
         protocol_version=SESSION_INIT_PROTOCOL_VERSION,
         server_version=server_version,
@@ -229,6 +256,7 @@ def build_runner_session_init_payload(
         smart_routing_available=smart_routing_available,
         agent_revision=agent_revision,
         chrome_browser_agent_tools=chrome_browser_agent_tools,
+        chrome_browser=chrome_browser,
         snapshot=RunnerSessionInitSnapshot(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,

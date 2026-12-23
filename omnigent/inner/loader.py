@@ -500,6 +500,7 @@ def _parse_tool(
             profile=mcp_profile,
             databricks_server=data.get("databricks_server"),
             headers=data.get("headers"),
+            cwd=_mcp_cwd(name, data.get("cwd")),
         )
 
     if tool_type == "agent":
@@ -671,6 +672,16 @@ def _parse_policy(name: str, data: YamlData | str | bool | None, *, expand_env: 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _mcp_cwd(name: str, raw: object) -> str | None:
+    """An MCP tool's declared ``cwd``, or ``None`` when absent or not a string.
+
+    A relative or ``~`` path is resolved when a stdio server starts, and only stdio servers use
+    it; RunnerMcpManager decides whether a declared cwd is allowed.
+    """
+    del name
+    return raw if isinstance(raw, str) and raw else None
 
 
 def _resolve_callable(dotted_path: str) -> DynamicCallable | None:
