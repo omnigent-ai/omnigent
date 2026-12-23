@@ -57,7 +57,8 @@ export function ProjectFilesView({
 }) {
   const colorScheme = useResolvedThemeMode();
   const { lead } = useFactoryLead(projectId, false);
-  const leadSessionId = canEdit ? lead?.active_session_id : null;
+  // The roster lists the session only when this viewer can read it.
+  const leadSessionId = lead?.active_session?.id ?? null;
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
   const currentSearch = useRef(search);
@@ -197,8 +198,8 @@ export function ProjectFilesView({
           className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4 [overflow-anchor:none]"
         >
           <p className="text-xs text-muted-foreground">
-            Saved project files: uploads and ticket attachments. Working folder files are in the
-            Lead's session.
+            Saved project files: uploads and ticket attachments. Files that the Lead and roles write
+            in their working folders are in their sessions.
             {leadSessionId && (
               <>
                 {" "}
