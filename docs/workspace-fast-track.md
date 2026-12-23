@@ -85,6 +85,7 @@ stop the server workspace API route. Only `workspace_direct_access` governs
 direct-access tokens.
 
 `omnigent[workspace-api]` adds `connectrpc` and its HTTP client, `pyqwest`.
+The server images include it; the host images do not.
 On Linux older than glibc 2.28, `pyqwest` has no prebuilt wheel and builds from
 source with Rust.
 

@@ -153,8 +153,8 @@ ENV VIRTUAL_ENV=/opt/venv \
 RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -e .
 
 # ── Server builder ──────────────────────────────────────
-# Server-only additions on top of the shared builder: the SPA bundle
-# and the Postgres driver.
+# Server-only additions on top of the shared builder: the SPA bundle,
+# the Postgres driver and the workspace API.
 FROM builder AS server-builder
 
 ARG PYPI_INDEX_URL=https://pypi.org/simple
@@ -166,9 +166,10 @@ COPY --from=web-builder /web/omnigent/server/static/web-ui ./omnigent/server/sta
 RUN test -f ./omnigent/server/static/web-ui/index.html \
     || (echo "ERROR: SPA bundle missing after web-builder stage — check the web build." && exit 1)
 
-# psycopg[binary] is not a baseline dep — pulled in by the
-# [databricks] extra in pyproject — so add it explicitly here.
-RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} 'psycopg[binary]>=3.1,<4'
+# Extras the server needs beyond the baseline: the Postgres driver, and the
+# workspace API. Keep the latter out of the shared builder: a host that has it
+# always opens its workspace socket.
+RUN uv pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} -e '.[postgres,workspace-api]'
 
 # Optional managed-sandbox provider extras for the SERVER (the launcher imports
 # the provider SDK — e.g. the kubernetes client for `sandbox.provider:
