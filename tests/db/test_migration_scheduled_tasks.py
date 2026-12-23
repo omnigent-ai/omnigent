@@ -43,6 +43,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import (
     _build_alembic_config,
     _get_current_db_revision,
+    _is_serialization_failure,
     clear_engine_cache,
     get_or_create_engine,
 )
@@ -927,6 +928,19 @@ class _RollbackDatabase:
         (command.downgrade if below_every_head else command.upgrade)(config, revision)
 
 
+def _retry_rollback_setup(operation: Callable[[], Engine]) -> Engine:
+    try:
+        return operation()
+    except DBAPIError as exc:
+        if not _is_serialization_failure(exc):
+            raise
+        logging.getLogger(__name__).warning(
+            "Retrying rollback setup after a serialization failure", exc_info=True
+        )
+    # lend() discards a failed scratch database, including any internally committed DDL.
+    return operation()
+
+
 def test_rollback_database_close_disposes_admin_when_drop_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -970,6 +984,56 @@ def test_rollback_database_does_not_retry_failed_fresh_build(
         assert database._engine is None
         assert not database._sqlite_path.exists()
     finally:
+        database.close()
+
+
+@pytest.mark.parametrize(
+    ("error_code", "failures", "expected_attempts"),
+    [
+        ("40001", 1, 2),
+        ("40001", 2, 2),
+        ("23505", 1, 1),
+    ],
+)
+def test_rollback_setup_retries_only_one_serialization_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
+    failures: int,
+    expected_attempts: int,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TEST_DB_URI", raising=False)
+    database = _RollbackDatabase(tmp_path)
+    revision = ScriptDirectory.from_config(_build_alembic_config("sqlite://")).get_bases()[0]
+    attempts = 0
+
+    class DatabaseFailure(Exception):
+        sqlstate = error_code
+
+    def fail_commit(_connection: sa.Connection) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= failures:
+            raise DBAPIError("COMMIT", {}, DatabaseFailure(), False)
+
+    def operation() -> Engine:
+        return database.lend(revision)
+
+    sa.event.listen(Engine, "commit", fail_commit)
+    try:
+        if failures < expected_attempts:
+            engine = _retry_rollback_setup(operation)
+            with engine.connect() as connection:
+                assert MigrationContext.configure(connection).get_current_heads() == (revision,)
+        else:
+            with pytest.raises(DBAPIError) as caught:
+                _retry_rollback_setup(operation)
+            assert caught.value.orig.sqlstate == error_code
+            assert database._engine is None
+            assert not database._sqlite_path.exists()
+        assert attempts == expected_attempts
+    finally:
+        sa.event.remove(Engine, "commit", fail_commit)
         database.close()
 
 
@@ -1079,7 +1143,9 @@ def dispatch_migration_engine(
     The starting revision defaults to the dispatch revision; tests choose another
     one with indirect parametrization.
     """
-    engine = _rollback_database.lend(getattr(request, "param", _DISPATCH_REVISION))
+    engine = _retry_rollback_setup(
+        lambda: _rollback_database.lend(getattr(request, "param", _DISPATCH_REVISION)),
+    )
     try:
         yield engine
     finally:

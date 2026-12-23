@@ -2,9 +2,11 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // The "team is ready" card a Lead's `factory-team` block renders as. The block names roles by
 // id; their names, avatars, harnesses and state come from the project's current team.
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { ChevronRightIcon, UsersIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { ChevronRightIcon, UsersIcon, XIcon } from "lucide-react";
+import { useId, type ReactNode } from "react";
+import { harnessDisplayName } from "@/lib/agentLabels";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { Button } from "@/components/ui/button";
 import { sessionQueryOptions } from "@/hooks/useSession";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import type { TeamFence } from "@/lib/factoryFences";
@@ -47,24 +49,40 @@ function projectLink(project: FactoryTeamCardProject, search: (base: URLSearchPa
  * The team card for a `factory-team` block in the shown role session's reply. With Factory
  * off, or outside a role's session, `useFenceCardProject` reads nothing and it stays code.
  */
-export function FactoryTeamCard({ fence, fallback }: { fence: TeamFence; fallback: ReactNode }) {
-  const project = useFenceCardProject();
+export function FactoryTeamCard({
+  fence,
+  fallback,
+  onUnpin,
+}: {
+  fence: TeamFence;
+  fallback: ReactNode;
+  /** Unpins the card from above the composer; only a pinned card has it. */
+  onUnpin?: () => void;
+}) {
+  const project = teamCardProject(useFenceCardProject());
+  return (
+    <FactoryTeamCardView fence={fence} project={project} fallback={fallback} onUnpin={onUnpin} />
+  );
+}
+
+/** The project a team card shows in, or `null` when it shows its block as code. */
+export function teamCardProject(
+  project: ReturnType<typeof useFenceCardProject>,
+): FactoryTeamCardProject | null | "loading" {
+  if (project.loading) return "loading";
   const settings = project.settings.data;
   // Rows open the Rules view's team editor, which only beta projects have.
-  const shown = project.loading
-    ? "loading"
-    : project.projectId !== null &&
-        project.projectName !== null &&
-        settings?.enabled === true &&
-        settings.beta_available === true
-      ? {
-          projectId: project.projectId,
-          projectName: project.projectName,
-          canManage: teamAccess(project.owner, settings.permission_level).canManage,
-          chatSessionId: project.sessionId,
-        }
-      : null;
-  return <FactoryTeamCardView fence={fence} project={shown} fallback={fallback} />;
+  return project.projectId !== null &&
+    project.projectName !== null &&
+    settings?.enabled === true &&
+    settings.beta_available === true
+    ? {
+        projectId: project.projectId,
+        projectName: project.projectName,
+        canManage: teamAccess(project.owner, settings.permission_level).canManage,
+        chatSessionId: project.sessionId,
+      }
+    : null;
 }
 
 /**
@@ -75,10 +93,12 @@ export function FactoryTeamCardView({
   fence,
   project,
   fallback,
+  onUnpin,
 }: {
   fence: Pick<TeamFence, "title" | "roles">;
   project: FactoryTeamCardProject | null | "loading";
   fallback: ReactNode;
+  onUnpin?: () => void;
 }) {
   const ready = project !== null && project !== "loading" ? project : null;
   // The same roster query as the board and Team panel, so the card shows the current team.
@@ -111,7 +131,11 @@ export function FactoryTeamCardView({
   if (ready === null || team.data === undefined || rows.length !== fence.roles.length)
     return fallback;
   return (
-    <TeamCardFrame title={title} status={rows.length === 1 ? "1 role" : `${rows.length} roles`}>
+    <TeamCardFrame
+      title={title}
+      status={rows.length === 1 ? "1 role" : `${rows.length} roles`}
+      onUnpin={onUnpin}
+    >
       {/* Not ul/li: the chat's markdown list styles would indent each row. */}
       <div
         role="list"
@@ -142,10 +166,12 @@ export function FactoryTeamCardView({
 function TeamCardFrame({
   title,
   status,
+  onUnpin,
   children,
 }: {
   title: string;
   status: string;
+  onUnpin?: () => void;
   children?: ReactNode;
 }) {
   return (
@@ -162,6 +188,17 @@ function TeamCardFrame({
         <UsersIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <span className="font-medium">{title}</span>
         <span className="text-muted-foreground">· {status}</span>
+        {onUnpin && (
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="-my-1 ml-auto size-6 text-muted-foreground"
+            aria-label="Unpin the team card"
+            onClick={onUnpin}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        )}
       </div>
       {children}
     </section>
@@ -187,6 +224,8 @@ function TeamRow({
   project: FactoryTeamCardProject;
 }) {
   const retired = identity.retired !== null;
+  const harnessName = harness ? harnessDisplayName(harness.harness, harness.name) : null;
+  const harnessId = useId();
   const status = rowStatus(identity);
   const editor = projectLink(project, (base) => agentTeamsSearch(base, identity.id).toString());
   // Viewers who can't manage the team get the editor's read-only view.
@@ -205,6 +244,7 @@ function TeamRow({
         />
         {harness && (
           <span
+            title={harnessName ?? undefined}
             data-testid="factory-team-harness"
             className="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full border border-border/70 bg-background"
           >
@@ -219,7 +259,8 @@ function TeamRow({
           <Link
             to={editor}
             state={project.chatSessionId ? teamEditorReturnState(project.chatSessionId) : null}
-            title={`${action} role`}
+            title={harnessName ? `${action} role · ${harnessName}` : `${action} role`}
+            aria-describedby={harnessName ? harnessId : undefined}
             aria-label={`${action} ${identity.name}`}
             className={cn(
               "truncate text-sm font-medium outline-none after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring",
@@ -228,6 +269,11 @@ function TeamRow({
           >
             {identity.name}
           </Link>
+          {harnessName && (
+            <span id={harnessId} className="sr-only">
+              {harnessName}
+            </span>
+          )}
           {status && <span className="shrink-0 text-xs text-muted-foreground">· {status}</span>}
         </span>
         {/* Wraps in full: the format's length cap keeps it to a few lines in the side panel. */}
