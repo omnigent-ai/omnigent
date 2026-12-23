@@ -359,97 +359,49 @@ async def test_question_wake_checks_live_server_admission(
                 router._clients.pop(parent.runner_id, None)
 
 
+@pytest.mark.usefixtures("client")
 @pytest.mark.parametrize(
-    "service_enabled,live_waiter,catalog,retry_status,replace_question",
+    "runner_supports_registry,live_waiter,retry_status,replace_question,through_route",
     [
-        (False, True, "registered", None, False),
-        (True, True, "registered", None, False),
-        (False, False, "registered", None, False),
-        (False, True, "spec_only", None, False),
-        (False, True, "none", None, False),
-        (False, True, "small_empty", None, False),
-        (False, True, "large_empty", None, False),
-        (False, True, "many_unrelated", None, False),
-        (False, True, "selection_at_limit", None, False),
-        (False, True, "selection_overflow", None, False),
-        (False, True, "overflow_human_claim", None, False),
-        (False, False, "registered", 503, False),
-        (False, False, "registered", 200, False),
-        (False, False, "registered", 200, True),
+        (True, True, None, False, True),
+        (False, True, None, False, True),
+        (False, True, None, False, False),
+        (True, False, None, False, True),
+        (True, False, 503, False, True),
+        (True, False, 200, False, True),
+        (True, False, 200, True, True),
     ],
     ids=[
-        "disabled_service",
         "committed",
+        "older_runner_http_human_fallback",
+        "older_runner_no_label_reads",
         "tombstone_forward_failed",
-        "spec_only_deselected",
-        "registry_none",
-        "empty_selection_small_catalogue",
-        "empty_selection_large_catalogue",
-        "bounded_selection_with_unrelated_labels",
-        "selection_at_limit_delivers",
-        "selection_overflow_human_fallback",
-        "selection_overflow_preserves_human_claim",
         "hook_retry_forward_failed",
         "hook_retry_forward_committed",
         "hook_replaced_during_forward",
     ],
 )
-async def test_parent_native_answer_reports_committed_outcome_on_older_runner(
-    client: httpx.AsyncClient,
-    app: FastAPI,
+async def test_parent_native_answer_respects_runner_capabilities(
     db_uri: str,
-    service_enabled: bool,
+    runner_supports_registry: bool,
     live_waiter: bool,
-    catalog: str,
     retry_status: int | None,
     replace_question: bool,
+    through_route: bool,
 ) -> None:
     from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.mcp_selection import MCP_SELECTION_PREFIX
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.runtime import get_agent_cache, get_agent_store, get_runner_client
-    from omnigent.server.mcp_registry import McpRegistry, McpRegistryConfig, McpService
-    from omnigent.server.session_mcp_selection import MAX_SESSION_MCP_SERVICES
+    from omnigent.server.child_questions import answer_child_question
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests._helpers.polling import poll_until_async
-    from tests._helpers.session import bundle_files
     from tests.runner.test_routing import _FakeWebSocket, _hello
 
     source = "codex-native" if replace_question else "claude-native"
     answer_key = "database" if replace_question else "Which database should the worker target?"
-    empty_selection = catalog in ("small_empty", "large_empty")
-    overflow = catalog in ("selection_overflow", "overflow_human_claim")
-    extra_selections = (
-        MAX_SESSION_MCP_SERVICES
-        if overflow
-        else MAX_SESSION_MCP_SERVICES - 1
-        if catalog == "selection_at_limit"
-        else 0
-    )
-    bundle = bundle_files(
-        {
-            "config.yaml": f"""spec_version: 1
-name: question-agent
-executor:
-  type: omnigent
-  config:
-    harness: {source}
-tools:
-  tracker:
-    type: mcp
-    transport: registry
-""".encode(),
-        }
-    )
-    created = await client.post(
-        "/v1/sessions",
-        data={"metadata": "{}"},
-        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
-    )
-    assert created.status_code == 201, created.text
     store = SqlAlchemyConversationStore(db_uri)
-    agent_id = store.get_conversation(created.json()["session_id"]).agent_id
     registry = TunnelRegistry()
     router = RunnerRouter(
         registry=registry,
@@ -461,7 +413,6 @@ tools:
     async with question_family(
         db_uri,
         source,
-        bound_agent_id=agent_id,
         runner_router=router,
         answer_statuses=[retry_status]
         if retry_status is not None
@@ -469,65 +420,36 @@ tools:
         if not live_waiter
         else [],
         answer_gate=answer_gate,
-        mcp_registry=McpRegistry(
-            McpRegistryConfig(
-                services=[
-                    McpService(
-                        id="tracker",
-                        title="Tracker",
-                        url="https://example.com/mcp",
-                        auth="none",
-                        tools=["lookup"],
-                    ),
-                    *(
-                        McpService(
-                            id=f"catalogue_only_{index}",
-                            title="Catalogue only",
-                            url="https://example.com/mcp",
-                            auth="none",
-                            tools=["lookup"],
-                        )
-                        for index in range(1001 if catalog == "large_empty" else 0)
-                    ),
-                ]
-                if catalog in ("registered", "many_unrelated", "selection_at_limit")
-                or overflow
-                or empty_selection
-                else []
-            ),
-            None,
-        )
-        if catalog != "none"
-        else None,
     ) as family:
-        child_runner = "older-runner"
+        child_runner = "child-runner"
+        capabilities = [CAP_MCP_REGISTRY, CAP_TCP_EGRESS]
         registry.register(
-            child_runner, _FakeWebSocket(), _hello(harnesses=[source], capabilities=[])
+            child_runner,
+            _FakeWebSocket(),
+            _hello(
+                harnesses=[source], capabilities=capabilities if runner_supports_registry else []
+            ),
         )
         parent = store.get_conversation(family.parent_id)
         registry.register(
             parent.runner_id,
             _FakeWebSocket(),
-            _hello(harnesses=[source], capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS]),
+            _hello(harnesses=[source], capabilities=capabilities),
         )
         store.set_runner_id(family.child_id, child_runner)
         router._clients[child_runner] = get_runner_client()
         store.set_labels(
             family.child_id,
             {
-                MCP_SELECTION_PREFIX + "tracker": "1" if service_enabled else "0",
-                **{
-                    f"extra_{index}": "value"
-                    for index in range(600 if catalog == "many_unrelated" else 128)
-                },
-                **{
-                    MCP_SELECTION_PREFIX + f"extra_service_{index}": "0"
-                    for index in range(extra_selections)
-                },
-            }
-            if not empty_selection
-            else {},
+                MCP_SELECTION_PREFIX + "tracker": "0",
+                **{f"extra_{index}": "value" for index in range(600)},
+            },
         )
+        authorized_family = None
+        if not through_route:
+            child = store.get_conversation(family.child_id, label_keys=())
+            assert child is not None and parent is not None
+            authorized_family = (child, parent)
         hook_path = f"/v1/sessions/{family.child_id}/hooks/permission-request"
         if replace_question:
             hook_path = f"/v1/sessions/{family.child_id}/hooks/codex-elicitation-request"
@@ -561,52 +483,21 @@ tools:
                 hook.cancel()
                 await asyncio.gather(hook, return_exceptions=True)
             with recorded_statements(db_uri, own_work_only=True) as statements:
-                if catalog == "overflow_human_claim":
-                    from threading import Event
-
-                    from sqlalchemy import event as sqlalchemy_event
-
-                    from omnigent.server.child_questions import claim_question_resolution
-
-                    entered, resume = Event(), Event()
-
-                    def hold_read(_conn, _cursor, statement, *_args):
-                        if "FROM conversation_labels" in statement and "LIKE" in statement:
-                            entered.set()
-                            assert resume.wait(10), "The test must release its selection read"
-
-                    engine = store._conv_engine
-                    sqlalchemy_event.listen(engine, "before_cursor_execute", hold_read)
-                    answering = asyncio.create_task(family.answer(content={answer_key: "sqlite"}))
-                    try:
-                        assert await asyncio.to_thread(entered.wait, 5)
-                        handoff = _handoffs[(family.child_id, event["elicitation_id"])]
-                        human_verdict = {
-                            "action": "accept",
-                            "content": {answer_key: "postgres"},
-                        }
-                        assert (
-                            claim_question_resolution(
-                                family.child_id, event["elicitation_id"], verdict=human_verdict
-                            )
-                            == handoff.generation
-                        )
-                        resume.set()
-                        result = await asyncio.wait_for(answering, 5)
-                        assert handoff.state == "human"
-                        assert (
-                            claim_question_resolution(
-                                family.child_id, event["elicitation_id"], verdict=human_verdict
-                            )
-                            is False
-                        )
-                    finally:
-                        resume.set()
-                        await asyncio.gather(answering, return_exceptions=True)
-                        sqlalchemy_event.remove(engine, "before_cursor_execute", hold_read)
-                    assert result == {"error": "delivery_failed"}
-                    return
-                if answer_gate is None:
+                if not through_route:
+                    result = await answer_child_question(
+                        family.parent_id,
+                        {
+                            "conversation_id": family.child_id,
+                            "elicitation_id": event["elicitation_id"],
+                            "generation": family.deliveries[-1]["generation"],
+                            "action": "answer",
+                            "content": {answer_key: "sqlite"},
+                        },
+                        store,
+                        router,
+                        family=authorized_family,
+                    )
+                elif answer_gate is None:
                     result = await family.answer(content={answer_key: "sqlite"})
                 else:
                     from omnigent.server._elicitation_registry import _harness_elicitation_registry
@@ -636,17 +527,12 @@ tools:
                         assert family.deliveries[-1]["generation"] != old_generation
                     answer_gate.set()
                     result = await asyncio.wait_for(answering, 5)
-            if retry_status is None:
-                label_reads = [
-                    sql.translate(str.maketrans("", "", '"`[]'))
-                    for sql in statements
-                    if "FROM conversation_labels" in sql
-                ]
-                selection_reads = [sql for sql in label_reads if "key IN" not in sql]
-                assert len(selection_reads) == 1, label_reads
-                assert all(token in selection_reads[0] for token in ("LIMIT", "LIKE", "ESCAPE")), (
-                    selection_reads
-                )
+            if not through_route:
+                assert statements == []
+            elif retry_status is None:
+                label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+                assert len(label_reads) == 1, label_reads
+                assert "key IN" in label_reads[0].translate(str.maketrans("", "", '"`[]'))
             if replace_question:
                 assert result == {"error": "stale"}
                 assert retry_hook is not None and not retry_hook.done()
@@ -690,7 +576,7 @@ tools:
                         is None
                     )
                 return
-            if not live_waiter or overflow:
+            if not live_waiter or not runner_supports_registry:
                 assert result == {"error": "delivery_failed"}
                 if live_waiter:
                     assert not hook.done()
@@ -740,9 +626,7 @@ tools:
             assert decision["updatedInput"]["answers"] == {
                 "Which database should the worker target?": "sqlite"
             }
-            assert len(family.answer_deliveries) == (
-                0 if service_enabled or empty_selection else 1
-            )
+            assert len(family.answer_deliveries) == 1
             assert (
                 pending_elicitations.lookup(
                     event["elicitation_id"], conversation_id=family.child_id
@@ -752,12 +636,8 @@ tools:
             conversation_reads = [sql for sql in statements if "FROM conversations" in sql]
             label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
             agent_reads = [sql for sql in statements if "FROM agents" in sql]
-            assert len(label_reads) == 2, label_reads
-            if empty_selection:
-                assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 7, (
-                    statements
-                )
-            assert len(agent_reads) == 1, agent_reads
+            assert len(label_reads) == 1, label_reads
+            assert agent_reads == [], agent_reads
             assert len(conversation_reads) == 2, conversation_reads
             assert (
                 sum(
@@ -766,12 +646,8 @@ tools:
                 )
                 == 2
             ), conversation_reads
-            assert (
-                sum(
-                    "key IN" not in sql.translate(str.maketrans("", "", '"`[]'))
-                    for sql in label_reads
-                )
-                == 1
+            assert all(
+                "key IN" in sql.translate(str.maketrans("", "", '"`[]')) for sql in label_reads
             ), label_reads
         finally:
             if answer_gate is not None:

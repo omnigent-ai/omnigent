@@ -14,7 +14,7 @@ import math
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 from weakref import WeakSet
 
@@ -808,8 +808,6 @@ async def answer_child_question(
     runner_router: RunnerRouter | None = None,
     *,
     family: tuple[Conversation, Conversation] | None = None,
-    agents_by_id: Mapping[str, Agent] | None = None,
-    agent_store: AgentStore | None = None,
 ) -> dict[str, Any]:
     """Authorize a direct parent's answer or pass-up, then use the shared resolver."""
     child_id = arguments.get("conversation_id")
@@ -862,33 +860,6 @@ async def answer_child_question(
         or validate_content_against_schema(content, handoff.schema) is None
     ):
         return {"error": "invalid_content"}
-    if action == "answer" and runner_router is not None and child.runner_id:
-        from omnigent.host.frames import CAP_MCP_REGISTRY
-        from omnigent.mcp_selection import MCP_SELECTION_PREFIX
-        from omnigent.server.session_mcp_selection import MAX_SESSION_MCP_SERVICES
-
-        if not runner_router.runner_has_capability(child.runner_id, CAP_MCP_REGISTRY):
-            child_agent_id = child.agent_id
-
-            def runtime_selection_labels() -> tuple[dict[str, str], Mapping[str, Agent] | None]:
-                labels = store.get_labels_with_prefix(
-                    child_id, MCP_SELECTION_PREFIX, limit=MAX_SESSION_MCP_SERVICES + 1
-                )
-                agents = agents_by_id
-                if agents is None and agent_store is not None and child_agent_id:
-                    agents = agent_store.get_many([child_agent_id])
-                return labels, agents
-
-            labels, agents_by_id = await asyncio.to_thread(runtime_selection_labels)
-            if len(labels) > MAX_SESSION_MCP_SERVICES:
-                if (
-                    _handoffs.get((child_id, elicitation_id)) is handoff
-                    and handoff.state == "active"
-                ):
-                    handoff.state = "unavailable"
-                    await _publish_assignment(child_id, elicitation_id, handoff)
-                return {"error": "delivery_failed"}
-            child = replace(child, labels={**child.labels, **labels})
     if _handoffs.get((child_id, elicitation_id)) is not handoff or not _matches_question(
         child_id, elicitation_id, handoff
     ):
@@ -900,8 +871,19 @@ async def answer_child_question(
         await _publish_assignment(child_id, elicitation_id, handoff)
         return {"error": failure} if failure else {"status": "passed_up"}
     try:
+        from omnigent.host.frames import CAP_MCP_REGISTRY
         from omnigent.server.routes._sessions.helpers import _forward_approval_to_runner
         from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+
+        # Older peers require unbounded selection recovery to verify runtime compatibility.
+        if (
+            runner_router is not None
+            and child.runner_id
+            and not runner_router.runner_has_capability(child.runner_id, CAP_MCP_REGISTRY)
+        ):
+            handoff.state = "unavailable"
+            await _publish_assignment(child_id, elicitation_id, handoff)
+            return {"error": "delivery_failed"}
 
         verdict = {"elicitation_id": elicitation_id, "action": "accept", "content": content}
         runner_forwarded = False
@@ -909,7 +891,7 @@ async def answer_child_question(
         if handoff.source == "claude-sdk":
             try:
                 runner_forwarded = await _forward_approval_to_runner(
-                    child_id, verdict, runner_router, conversation=child, agents_by_id=agents_by_id
+                    child_id, verdict, runner_router, conversation=child
                 )
             except OmnigentError:
                 runner_forwarded = False
@@ -928,7 +910,6 @@ async def answer_child_question(
             question_ancestor_ids=handoff.ancestor_ids,
             conversation=child,
             runner_forwarded=runner_forwarded,
-            agents_by_id=agents_by_id,
         )
         if resolution == "stale":
             return {"error": "stale"}

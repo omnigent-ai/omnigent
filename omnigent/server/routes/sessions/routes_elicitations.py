@@ -229,7 +229,6 @@ def register_elicitations_routes(
             conversation_store,
             runner_router,
             family=family,
-            agent_store=agent_store,
         )
 
     @router.get(

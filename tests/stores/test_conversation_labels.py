@@ -676,47 +676,6 @@ def test_label_reads_use_exact_projection(
     assert len(queries) == 1
 
 
-def test_label_prefix_read_is_literal_and_bounded(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    prefix = "slot_%\\."
-    conv = conversation_store.create_conversation()
-    other = conversation_store.create_conversation()
-    conversation_store.set_labels(other.id, {prefix + "a": "other"})
-    conversation_store.set_labels(
-        conv.id,
-        {
-            **{f"other_{index}": "unused" for index in range(600)},
-            **{prefix + suffix: suffix for suffix in ("a", "b", "c", "d")},
-            **{prefix.upper() + str(index): "case alias" for index in range(3)},
-            "slot!x\\.a": "wildcard",
-        },
-    )
-    queries: list[tuple[str, Any]] = []
-
-    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
-        if statement.lstrip().upper().startswith("SELECT"):
-            queries.append((statement, parameters))
-
-    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
-    try:
-        assert conversation_store.get_labels_with_prefix(conv.id, prefix, limit=3) == {
-            prefix + suffix: suffix for suffix in ("a", "b", "c")
-        }
-    finally:
-        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
-    assert len(queries) == 1, queries
-    sql = queries[0][0].translate(str.maketrans("", "", '"`[]'))
-    assert all(token in sql for token in ("FROM conversation_labels", "LIKE", "ESCAPE", "LIMIT"))
-    assert "FROM conversations" not in sql
-    if conversation_store._conv_engine.dialect.name == "sqlite":
-        with conversation_store._conv_engine.connect() as connection:
-            plan = connection.exec_driver_sql(
-                "EXPLAIN QUERY PLAN " + queries[0][0], queries[0][1]
-            ).all()
-        assert "sqlite_autoindex_conversation_labels_1" in str(plan), plan
-
-
 # ── Sub-agent child lookup by label ────────────────────
 
 
