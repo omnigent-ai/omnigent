@@ -9136,6 +9136,11 @@
             "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
+          "factory_project_settings_changes": {
+            "default": false,
+            "title": "Factory Project Settings Changes",
+            "type": "boolean"
+          },
           "factory_project_updates": {
             "default": false,
             "title": "Factory Project Updates",

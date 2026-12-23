@@ -527,16 +527,33 @@ def _validate_session_approval_edit(
     codex_might_skip = (
         not skips_approval and bool(body.terminal_launch_args) and _update_skips_approval(body)
     )
+    # Genie runs with full access when its args name no mode, so even [] can skip approval.
+    genie_might_skip = (
+        not skips_approval
+        and body.terminal_launch_args is not None
+        and _update_skips_approval(body, harness="genie")
+    )
     role_needs_harness = role_edit and (
         body.permission_mode is not None
         or body.approval_mode is not None
         or body.terminal_launch_args is not None
     )
     harness = None
-    if (agent_scoped and (skips_approval or codex_might_skip)) or role_needs_harness:
+    if (
+        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip)
+    ) or role_needs_harness:
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
     if codex_might_skip:
         skips_approval = canonicalize_harness(harness) in (None, "codex-native")
+    if genie_might_skip and not skips_approval:
+        from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+
+        # An unresolved harness counts as Genie only for a session that carries Genie's flag.
+        skips_approval = canonicalize_harness(harness) == "genie" or (
+            harness is None
+            and session is not None
+            and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
+        )
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 
@@ -5392,6 +5409,25 @@ def register_core_routes(
         conv = pre_write_conv
         if conv is None:
             raise _session_not_found()
+        if (
+            terminal_launch_args is not None
+            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+            and conv.parent_conversation_id is None
+        ):
+            from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+            from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+            selected_mode = next(
+                (
+                    mode
+                    for modes in PERMISSION_LAUNCH_ARGS.values()
+                    for mode, args in modes.items()
+                    if args == terminal_launch_args
+                ),
+                None,
+            )
+            if selected_mode is not None:
+                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = selected_mode
         # Compared after the update, to report renames and archive transitions.
         title_before, archived_before = conv.title, conv.archived
         confirmation = request.scope.get("agent_runner_confirmation")
@@ -6147,6 +6183,13 @@ def register_core_routes(
                 # running, and the spawn reads the mode pinned into launch args below.
                 _confirmed_permission_mode = requested_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
+            if (
+                PROJECT_IDENTITY_LABEL_KEY in updated.labels
+                and updated.parent_conversation_id is None
+            ):
+                from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
+
+                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = _confirmed_permission_mode
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
@@ -6201,15 +6244,31 @@ def register_core_routes(
                 timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
             )
             # Raises unless the runner drove the /permissions popup, so the label
-            # can never claim a preset the Codex TUI wasn't switched to. Codex owns
-            # the durable approval state (its own session config); the label is the
-            # web read-back only, so there is no terminal_launch_args coupling here.
+            # can never claim a preset the Codex TUI wasn't switched to. Ordinary
+            # sessions rely on Codex's durable config; roles also pin launch args.
             _require_codex_approval_mode_forward(
                 session_id,
                 requested_codex_approval_mode,
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
+            if (
+                PROJECT_IDENTITY_LABEL_KEY in updated.labels
+                and updated.parent_conversation_id is None
+            ):
+                from omnigent.factory.role_launch import (
+                    ROLE_PERMISSION_MODE_LABEL_KEY,
+                    role_permission_args,
+                )
+
+                labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = requested_codex_approval_mode
+                await asyncio.to_thread(
+                    conversation_store.update_conversation_with_changes,
+                    session_id,
+                    terminal_launch_args=role_permission_args(
+                        "codex-native", requested_codex_approval_mode
+                    ),
+                )
         if family_pin_value is not None:
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id

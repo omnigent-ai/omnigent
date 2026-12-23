@@ -34,7 +34,13 @@ import {
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
+import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
+import {
+  readProjectLaunchDefaults,
+  writeProjectLaunchDefaults,
+} from "@/lib/projectLaunchPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   decodeTriggerPrompt,
   triggerServiceName,
@@ -166,11 +172,15 @@ function serve({
   config?: Record<string, unknown>;
 } = {}) {
   let remainingRoutingRefusals = routingRefusals;
+  let projectConfig = config;
   const state = {
     enabled,
+    agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }],
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
+    projectSaveGate: null as Promise<void> | null,
+    projectReadGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
@@ -179,6 +189,7 @@ function serve({
     missingLinks: false,
     connectionsError: null as "unsupported" | "resource" | null,
     refuseSettings: false,
+    refuseProjectConfig: false,
     settingsFailure: null as 500 | "network" | null,
     claimedChannel: false,
     repairFails,
@@ -277,23 +288,37 @@ function serve({
         : json({ scheduled_tasks: state.taskRows });
     if (path === "/v1/agents")
       return json({
-        data: [{ id: "intake-agent", name: "intake", harness: null, skills: [] }],
+        data: state.agents,
         has_more: false,
       });
     if (path === "/v1/hosts")
       return json({
         hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
       });
+    if (path === "/v1/hosts/intake-host/filesystem")
+      return json({
+        data: [{ name: "repo", path: "/work/repo", type: "directory" }],
+        has_more: false,
+      });
+    if (path === "/v1/hosts/intake-host/worktrees") return json({ data: [] });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
     if (path === "/v1/projects") return json({ data: state.ownedProjects, has_more: false });
     if (path === "/v1/sessions/projects") return json(state.ownedProjects);
-    if (path === PROJECT)
+    if (path === PROJECT) {
+      if (method === "GET" && state.projectReadGate) await state.projectReadGate;
+      if (method === "GET" && state.refuseProjectConfig)
+        return json({ detail: "Project settings unavailable" }, 503);
+      if (method === "PATCH") {
+        if (state.projectSaveGate) await state.projectSaveGate;
+        projectConfig = body.config;
+      }
       return json({
         id: PROJECT_ID,
         name: "Payments",
-        config: { ...config, factory: { enabled: state.enabled } },
+        config: { ...projectConfig, factory: { enabled: state.enabled } },
       });
+    }
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
       if (state.settingsFailure === "network") throw new TypeError("Failed to fetch");
@@ -724,6 +749,280 @@ it("keeps disabling Factory available for an incomplete legacy project", async (
   await waitFor(() => expect(toggle).not.toBeChecked());
   expect(server.enabled).toBe(false);
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("saves the draft host and working directory before enabling Factory in Project settings", async () => {
+  const server = serve({ enabled: false, config: {} });
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(toggle);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Choose a host for this Factory project.",
+  );
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.requests).not.toContain(`PUT ${PROJECT}/factory`);
+
+  fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(await screen.findByRole("option", { name: "Synthetic host" }));
+  fireEvent.click(toggle);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Choose a working directory on the selected host.",
+  );
+  await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Browse…" }));
+  const picker = await screen.findByRole("dialog", { name: "Select working directory" });
+  const confirm = within(picker).getByRole("button", { name: "Confirm" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent("/work");
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(server.enabled).toBe(true);
+  const writes = server.calls.filter(
+    (call) => call.method === "PATCH" || (call.method === "PUT" && call.path.endsWith("/factory")),
+  );
+  expect(writes).toEqual([
+    expect.objectContaining({
+      method: "PATCH",
+      path: PROJECT,
+      body: { config: { host_id: "intake-host", workspace: "/work", factory: { enabled: false } } },
+    }),
+    expect.objectContaining({ method: "PUT", path: `${PROJECT}/factory`, body: { enabled: true } }),
+  ]);
+});
+
+it("locks Project settings inputs while enabling Factory saves the draft", async () => {
+  const server = serve({
+    enabled: false,
+    config: {
+      host_id: "intake-host",
+      workspace: "/work/repo",
+      use_worktree: true,
+      base_branch: "main",
+    },
+  });
+  let finishSave!: () => void;
+  server.projectSaveGate = new Promise<void>((resolve) => {
+    finishSave = resolve;
+  });
+  const user = userEvent.setup();
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  const branch = screen.getByTestId("project-settings-base-branch");
+  fireEvent.change(branch, { target: { value: "save-this" } });
+  let finishEnable!: () => void;
+  server.settingsGate = new Promise<void>((resolve) => {
+    finishEnable = resolve;
+  });
+  let finishRefetch!: () => void;
+  server.projectReadGate = new Promise<void>((resolve) => {
+    finishRefetch = resolve;
+  });
+  const initialReads = server.requests.filter((request) => request === `GET ${PROJECT}`).length;
+
+  fireEvent.click(toggle);
+  await waitFor(() => expect(server.requests).toContain(`PATCH ${PROJECT}`));
+
+  expect(branch).toBeDisabled();
+  expect(screen.getByTestId("project-settings-host")).toBeDisabled();
+  await user.type(branch, "-during-save");
+  expect(branch).toHaveValue("save-this");
+  expect(server.enabled).toBe(false);
+
+  await act(async () => finishSave());
+
+  await waitFor(() => expect(server.requests).toContain(`PUT ${PROJECT}/factory`));
+  await waitFor(() =>
+    expect(
+      server.requests.filter((request) => request === `GET ${PROJECT}`).length,
+    ).toBeGreaterThan(initialReads),
+  );
+  expect(branch).toBeDisabled();
+  await user.type(branch, "-during-enable");
+  expect(branch).toHaveValue("save-this");
+  expect(server.enabled).toBe(false);
+
+  await act(async () => finishEnable());
+
+  await waitFor(() => expect(toggle).toBeChecked());
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(server.enabled).toBe(true);
+  expect(branch).toBeDisabled();
+  expect(screen.getByTestId("project-settings-save")).toBeDisabled();
+  await user.type(branch, "-during-refetch");
+  expect(branch).toHaveValue("save-this");
+
+  // The config GET reads the new Factory state only after the PUT has committed.
+  await act(async () => finishRefetch());
+
+  await waitFor(() => expect(branch).toBeEnabled());
+  expect(branch).toHaveValue("save-this");
+  expect(server.calls.find((call) => call.method === "PATCH")?.body).toEqual({
+    config: expect.objectContaining({ base_branch: "save-this" }),
+  });
+  await user.type(branch, "-after-save");
+  expect(branch).toHaveValue("save-this-after-save");
+});
+
+it("enables Factory without rewriting unchanged Project settings", async () => {
+  writeAlwaysUseWorktree(false);
+  const server = serve({
+    enabled: false,
+    config: { host_id: "intake-host", workspace: "/work/repo", use_worktree: false },
+  });
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.getByTestId("project-settings-workspace")).toHaveTextContent("/work/repo");
+  expect(
+    screen.getByText(
+      "Factory turns on or off right away; turning it on also saves the settings above.",
+    ),
+  ).toBeVisible();
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(server.enabled).toBe(true);
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect((await (await fetch(PROJECT)).json()).config.use_worktree).toBe(false);
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+    expect.objectContaining({ path: `${PROJECT}/factory`, body: { enabled: true } }),
+  ]);
+});
+
+it("clears the last-start override and opens the Lead when enabling Factory with restored settings", async () => {
+  const config = {
+    host_id: "intake-host",
+    workspace: "/work/repo",
+    agent_id: "intake-agent",
+    factory: { enabled: false },
+  };
+  const server = serve({ enabled: false, config });
+  server.roles.splice(1);
+  server.agents[0].harness = "test-harness";
+  server.agents.push({
+    id: "last-start-agent",
+    name: "last start",
+    harness: "test-harness",
+    skills: [],
+  });
+  writeProjectLaunchDefaults(
+    PROJECT_ID,
+    { agentId: "last-start-agent", hostId: "intake-host", workspace: "/work/repo" },
+    config,
+  );
+  const onOpenChange = vi.fn();
+  await resolveIdentity();
+  const { client } = mount(
+    <Routes>
+      <Route path="/c/conv_lead" element={<p>Lead chat opened</p>} />
+      <Route
+        path="*"
+        element={
+          <SidebarDataProvider identityReady={false}>
+            <ProjectSettingsDialog
+              open
+              onOpenChange={onOpenChange}
+              projectId={PROJECT_ID}
+              projectName="Payments"
+            />
+          </SidebarDataProvider>
+        }
+      />
+    </Routes>,
+  );
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(screen.getByTestId("project-settings-agent")).toHaveTextContent(/last start/i);
+  await client.fetchQuery(factoryIdentitiesOptions(PROJECT_ID));
+  expect(readProjectLaunchDefaults(PROJECT_ID, config)?.agentId).toBe("last-start-agent");
+
+  fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+  fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+  fireEvent.click(screen.getByTestId("new-chat-landing-agent-intake-agent"));
+  expect(screen.getByTestId("project-settings-agent")).toHaveTextContent(/intake/i);
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(server.enabled).toBe(true));
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(readProjectLaunchDefaults(PROJECT_ID, config)).toBeNull();
+  expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toEqual(
+    expect.objectContaining({ data: [expect.objectContaining({ is_lead: true })] }),
+  );
+  expect(onOpenChange).toHaveBeenCalledWith(false);
+  expect(await screen.findByText("Lead chat opened")).toBeVisible();
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.enabled).toBe(true);
+  expect(server.requests).toContain(`POST ${PROJECT}/identities/orchestrator/session`);
+});
+
+it("disables Factory in Project settings when its config fails to load", async () => {
+  const server = serve();
+  server.refuseProjectConfig = true;
+  await resolveIdentity();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  await screen.findByTestId("project-settings-load-error");
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).toBeChecked();
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  await waitFor(() => expect(toggle).toBeDisabled());
+  expect(server.enabled).toBe(false);
+  expect(server.requests).not.toContain(`PATCH ${PROJECT}`);
+  expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+    expect.objectContaining({ path: `${PROJECT}/factory`, body: { enabled: false } }),
+  ]);
 });
 
 it("clears settings state when the Factory control unmounts", async () => {
@@ -2814,13 +3113,13 @@ it.each(["", "login"])(
   },
 );
 
-it("preserves settings drafts while saving Factory off and on from the header", async () => {
+it("keeps the settings form mounted while toggling Factory from the header", async () => {
   const server = serve({ headerControls: true });
   await resolveIdentity();
   mountBoard();
   const header = within(screen.getByRole("banner", { name: "Project header" }));
   await header.findByRole("button", { name: "New ticket" });
-  // A saved Factory toggle must not remount the real header's unsaved settings form.
+  // Keep the real header's settings form mounted while the toggle saves.
   fireEvent.click(header.getByRole("button", { name: "Project settings" }));
   const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
   const settingsFields = within(settingsDialog);

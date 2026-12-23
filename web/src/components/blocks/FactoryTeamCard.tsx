@@ -3,7 +3,8 @@ import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // id; their names, avatars, harnesses and state come from the project's current team.
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { ChevronRightIcon, UsersIcon, XIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
+import { harnessDisplayName } from "@/lib/agentLabels";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { sessionQueryOptions } from "@/hooks/useSession";
@@ -223,6 +224,8 @@ function TeamRow({
   project: FactoryTeamCardProject;
 }) {
   const retired = identity.retired !== null;
+  const harnessName = harness ? harnessDisplayName(harness.harness, harness.name) : null;
+  const harnessId = useId();
   const status = rowStatus(identity);
   const editor = projectLink(project, (base) => agentTeamsSearch(base, identity.id).toString());
   // Viewers who can't manage the team get the editor's read-only view.
@@ -241,6 +244,7 @@ function TeamRow({
         />
         {harness && (
           <span
+            title={harnessName ?? undefined}
             data-testid="factory-team-harness"
             className="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full border border-border/70 bg-background"
           >
@@ -255,7 +259,8 @@ function TeamRow({
           <Link
             to={editor}
             state={project.chatSessionId ? teamEditorReturnState(project.chatSessionId) : null}
-            title={`${action} role`}
+            title={harnessName ? `${action} role · ${harnessName}` : `${action} role`}
+            aria-describedby={harnessName ? harnessId : undefined}
             aria-label={`${action} ${identity.name}`}
             className={cn(
               "truncate text-sm font-medium outline-none after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring",
@@ -264,6 +269,11 @@ function TeamRow({
           >
             {identity.name}
           </Link>
+          {harnessName && (
+            <span id={harnessId} className="sr-only">
+              {harnessName}
+            </span>
+          )}
           {status && <span className="shrink-0 text-xs text-muted-foreground">· {status}</span>}
         </span>
         {/* Wraps in full: the format's length cap keeps it to a few lines in the side panel. */}
