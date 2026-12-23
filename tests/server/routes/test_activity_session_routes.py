@@ -21,6 +21,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.utils import now_epoch
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import ModelChanged, SessionCreated, SessionFacts
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
@@ -420,7 +421,11 @@ async def _prepared(
 
 @pytest.mark.parametrize("operation", ["create", "fork", "rewind", "model"])
 async def test_an_observer_adds_no_statement_to_a_route_holding_its_row(
-    client: httpx.AsyncClient, db_uri: str, live_runner: LiveRunner, operation: str
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
 ) -> None:
     """With the default, and with an observer, the route runs the same statements.
 
@@ -430,6 +435,13 @@ async def test_an_observer_adds_no_statement_to_a_route_holding_its_row(
     store = SqlAlchemyConversationStore(db_uri)
     # The first request warms per-process caches, so the two measured ones match.
     assert (await (await _prepared(operation, client, store, db_uri))()).status_code < 300
+    # A write stamps the session's updated_at in whole seconds, so it runs an UPDATE only
+    # when the second has turned since the row's last write. Each measured request, from
+    # its sessions' creation on, gets one fixed second, so no UPDATE rests on the clock.
+    stamp = now_epoch()
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: stamp
+    )
     default_request = await _prepared(operation, client, store, db_uri)
     with recorded_statements(engines=[sa.Engine], own_work_only=True) as default:
         assert (await default_request()).status_code < 300
