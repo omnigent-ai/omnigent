@@ -526,9 +526,7 @@ async def replace_identity_session(
     expected_session_id: str,
 ) -> dict[str, Any]:
     trigger = "automatic" if caller.source_session_id is not None else "manual"
-    with _identity_session_attempt(
-        factory, caller, identity_id, trigger=trigger, session_id=expected_session_id
-    ) as result:
+    with _identity_session_attempt(factory, caller, identity_id, trigger=trigger) as result:
         result.update(
             await _replace_identity_session(
                 request, factory, caller, identity_id, expected_session_id, attempt=result
@@ -647,6 +645,8 @@ async def _replace_identity_session(
         return project, target, session
 
     project, target, session = await asyncio.to_thread(current_target)
+    # Only a validated session id reaches telemetry, never the caller's text.
+    attempt["session_id"] = session.id
 
     async def replace_bound(
         current_project: Project,
@@ -1234,8 +1234,7 @@ async def _start_identity_session(
                     identity_id=snapshot.id,
                     session_id=ready.session_id,
                     # Losing the bind returns another attempt's session, which this one joined.
-                    created=ready.session_id == candidate
-                    and ready.session_id != snapshot.active_session_id,
+                    created=ready.session_id == candidate and ready.session_id != expected,
                     trigger=trigger,
                 )
 
@@ -1270,7 +1269,7 @@ async def _start_identity_session(
         if not factory.claim_role_start_report(joining):
             attempt["deferred"] = True
     # A resume returns the bound session or another attempt's; a split plane's join can be new.
-    attempt["_resumed"] = started.session_id == snapshot.active_session_id or (
+    attempt["_resumed"] = started.session_id == expected or (
         candidate is not None and started.session_id != candidate
     )
     result = {

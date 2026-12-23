@@ -1693,11 +1693,14 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 10)
                     adopt = identity_sessions._adopt_role_session
                     finisher_turn, retry_turn = asyncio.Event(), asyncio.Event()
+                    retry_adopting = asyncio.Event()
 
                     async def adopt_in_turn(*args: Any, **kwargs: Any) -> Any:
                         late = asyncio.current_task() in set(
                             app.state.factory._role_finishers.values()
                         )
+                        if not late:
+                            retry_adopting.set()
                         await (finisher_turn if late else retry_turn).wait()
                         return await adopt(*args, **kwargs)
 
@@ -1708,6 +1711,8 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                         retry_turn.set()
                         joined = await joining
                     else:
+                        # The retry has joined the creation before the finisher adopts it.
+                        await asyncio.wait_for(retry_adopting.wait(), 10)
                         finisher_turn.set()
                         await asyncio.wait_for(
                             asyncio.gather(*app.state.factory._role_finishers.values()), 10

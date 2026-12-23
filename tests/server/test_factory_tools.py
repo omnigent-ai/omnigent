@@ -1486,10 +1486,19 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             ("factory_role_session_resumed", successor.id),
             ("factory_role_session_started", successor.id),
         ]
+        caplog.clear()
         failed, error = await case.replace()
         assert (
             failed and "current session ID" in error and case.ids() - case.before == {successor.id}
         )
+        # A refused restart never reports the caller's unvalidated session id.
+        [record] = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", "").startswith("factory_role_session_")
+        ]
+        assert record.event_name == "factory_role_session_start_failed"
+        assert getattr(record, "session_id", None) is None
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:

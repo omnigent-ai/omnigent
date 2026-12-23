@@ -606,6 +606,7 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        # Loop-owned, like the finisher tasks: read and claimed only on the event loop.
         self._role_start_reports: dict[tuple[Any, ...], RoleStartReport] = {}
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
@@ -645,18 +646,16 @@ class FactoryRuntime:
 
     def role_start_report(self, key: tuple[Any, ...]) -> RoleStartReport | None:
         """The report shared with the late finisher that owns *key*, if one runs."""
-        with self._lock:
-            return self._role_start_reports.get(key)
+        return self._role_start_reports.get(key)
 
     def claim_role_start_report(self, report: RoleStartReport | None) -> bool:
         """Let one of a late start's finisher and its retries report its outcome."""
         if report is None:
             return True
-        with self._lock:
-            if report.claimed:
-                return False
-            report.claimed = True
-            return True
+        if report.claimed:
+            return False
+        report.claimed = True
+        return True
 
     def finish_role_start(
         self,
