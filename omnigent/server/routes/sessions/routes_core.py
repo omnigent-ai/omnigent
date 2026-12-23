@@ -3972,7 +3972,13 @@ def register_core_routes(
                             conv_ids=conv_ids,
                             perms_by_conv=perms_by_conv,
                             project_levels=(
-                                _project_levels(user_id, list_batch, perms_by_conv, user_is_admin)
+                                _project_levels(
+                                    user_id,
+                                    list_batch,
+                                    perms_by_conv,
+                                    user_is_admin,
+                                    role_labels_loaded=True,
+                                )
                                 if permission_store is not None
                                 else {}
                             ),

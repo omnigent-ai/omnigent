@@ -12647,8 +12647,7 @@ def _reject_server_reserved_label_seed(
         AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
-        PROJECT_IDENTITY_PENDING_LABEL_KEY,
-        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEYS,
     )
 
     for key in (FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY):
@@ -12659,14 +12658,7 @@ def _reject_server_reserved_label_seed(
                     code=ErrorCode.INVALID_INPUT,
                 )
             del labels[key]
-    if any(
-        key in labels
-        for key in (
-            PROJECT_IDENTITY_LABEL_KEY,
-            PROJECT_IDENTITY_PENDING_LABEL_KEY,
-            ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-        )
-    ):
+    if any(key.casefold() in PROJECT_IDENTITY_LABEL_KEYS for key in labels):
         raise OmnigentError(
             "The project identity label is server-owned", code=ErrorCode.INVALID_INPUT
         )

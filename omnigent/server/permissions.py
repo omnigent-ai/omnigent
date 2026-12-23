@@ -18,7 +18,11 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
-from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    BoundedSessionOwner,
+    ConversationStore,
+)
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.uuid import uuid_to_bytes
 
@@ -256,7 +260,16 @@ def _check_session_access(
 
     if permission_store.check_access(user_id, conv.id, required_level):
         return True
-    via_project = project_level(user_id, conv, None)
+    via_project = project_level(
+        user_id,
+        conv,
+        None,
+        loaded_role_sessions=(
+            {conv.id: conv}
+            if label_keys is None or PROJECT_IDENTITY_LABEL_KEY in label_keys
+            else None
+        ),
+    )
     return via_project is not None and via_project >= required_level
 
 

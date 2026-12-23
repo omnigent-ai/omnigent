@@ -94,6 +94,8 @@ class SharingPolicyProvider:
         grants, asked on each call. Only ``False`` lifts the cap; anything else, or a
         reader that raises, keeps it. ``None`` always caps. With the cap lifted,
         role sessions retain their project-derived levels.
+    :param role_session_ids: Verifies loaded candidates against authoritative identity
+        bindings. Called only with caps lifted; no verifier means no role exemption.
     """
 
     def __init__(
@@ -103,11 +105,13 @@ class SharingPolicyProvider:
         state: Any,
         conversations: ConversationStore | None,
         cap_project_levels: Callable[[], bool] | None = None,
+        role_session_ids: Callable[[Sequence[Conversation]], set[str]] | None = None,
     ) -> None:
         self.inner = inner
         self._state = state
         self._conversations = conversations
         self._cap_project_levels = cap_project_levels or (lambda: True)
+        self._role_session_ids = role_session_ids
 
     def _caps_project_levels(self) -> bool:
         """Whether read-only modes cap project levels right now; ``True`` unless the
@@ -251,14 +255,24 @@ class SharingPolicyProvider:
                     missing, label_keys=(PROJECT_IDENTITY_LABEL_KEY,) if role_access else ()
                 )
             )
+        candidates = (
+            [
+                session
+                for session in found.values()
+                if session.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            ]
+            if role_access
+            else []
+        )
+        verified = (
+            self._role_session_ids(candidates)
+            if role_access and candidates and self._role_session_ids is not None
+            else set()
+        )
         allowed = {}
         for session_id, level in levels.items():
             session = found.get(session_id)
-            if (
-                role_access
-                and session is not None
-                and session.labels.get(PROJECT_IDENTITY_LABEL_KEY)
-            ):
+            if session_id in verified:
                 allowed[session_id] = level
             elif mode != SharingMode.RESTRICTED_READ_ONLY or (
                 session is not None

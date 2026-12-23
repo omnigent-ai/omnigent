@@ -4017,6 +4017,7 @@ def create_app(
         conversations=conversation_store,
         # A deployment setting, read on each call so it can be set after create_app.
         cap_project_levels=lambda: getattr(app.state, "factory_cap_project_levels", True),
+        role_session_ids=lambda sessions: app.state.factory.identities.bound_session_ids(sessions),
     )
     if project_store is not None:
         project_store.set_access_provider(app.state.project_access_provider)
