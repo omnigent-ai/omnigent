@@ -154,6 +154,13 @@ def test_check_reports_missing_links_and_flags() -> None:
     assert "**Chrome browser tab** (`chrome_browser`): held-back PRs #10" in text
     assert "**Flag without note** (`chrome_browser`): no PR labeled `docs-on-flag`" in text
     assert "Chrome browser tab** has no docs" not in text
+    assert "update `features.json` to match:" in text
+
+
+def test_check_held_pr_without_flag_key() -> None:
+    pages = {"/docs/use": {"use", "import-chats"}}
+    _, report = check(POST, FORMAT_OUT, BODY, pages, FLAGS, {11}, "0.27.0", "2026-12-20")
+    assert "- **TCP egress** (no key named): held-back PRs #11" in report
 
 
 def test_check_all_linked() -> None:

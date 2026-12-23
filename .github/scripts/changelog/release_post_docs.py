@@ -329,15 +329,15 @@ def check(
         report.append("Every feature in the post links to its docs.")
     else:
         report.append(
-            "Every feature in the post needs a “Learn more” link to its docs "
-            "before this PR merges. "
-            "Fix these in `page.mdx` and in `features.json`:"
+            "Every feature in the post needs a “Learn more” link to its docs, and an "
+            "off-by-default feature needs a note on how to turn it on. Fix these in "
+            "`page.mdx` before this PR merges, and update `features.json` to match:"
         )
         report.append("")
         for title in missing:
             report.append(
                 f"- DOCS_MISSING: **{title}** has no docs link. "
-                "No docs page or section matched it."
+                "No docs page or section matches it yet: write the docs, then add the link."
             )
         for title, url in unresolved:
             report.append(
@@ -352,14 +352,15 @@ def check(
     if flagged:
         report += ["", "#### Features behind a release flag", ""]
         report.append(
-            "This post announces these features, so their docs are now due, with a note that each "
-            "is off by default and how to turn it on. Doc-sync held back the docs of PRs labeled "
-            "`docs-on-flag`. After this post merges, run the Doc sync workflow for each PR listed "
-            "here, with its number as `pr`."
+            "This post announces these off-by-default features, so their docs are due now, "
+            "each with a note that the feature is off by default and how to turn it on. "
+            "Doc-sync held back the docs of the PRs listed here (labeled `docs-on-flag`). "
+            "After this post merges, run the Doc sync workflow for each one, with its "
+            "number as `pr`."
         )
         report.append("")
         for title, flag, held in flagged:
-            key = f"`{flag}`" if flag else "key not named"
+            key = f"`{flag}`" if flag else "no key named"
             prs = (
                 "held-back PRs " + ", ".join(f"#{n}" for n in held)
                 if held
