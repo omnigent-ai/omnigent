@@ -1051,8 +1051,14 @@ class SqlAlchemyProjectIdentityStore:
                 identity,
                 [_identity(item, self._session_ids) for item in rows],
             )
-            if set(changes) - (placement_keys | {"agent_id"}):
+            if set(changes) - (placement_keys | {"agent_id", "harness"}):
                 raise _invalid("Only placement and agent choices can change on this route")
+            agent_changed = (
+                "agent_id" in changes
+                and _agent_reference(changes["agent_id"]) != identity.agent_id
+            )
+            if "harness" in changes and not agent_changed:
+                raise _invalid("A harness repair requires an agent change")
             _overrides(
                 {
                     field: value
@@ -1066,8 +1072,6 @@ class SqlAlchemyProjectIdentityStore:
             for field, value in changes.items():
                 if field == "agent_id":
                     row.agent_id = _agent_reference(value)
-                    if row.agent_id != identity.agent_id:
-                        overrides.pop("harness", None)
                 elif value is None:
                     overrides.pop(field, None)
                 else:

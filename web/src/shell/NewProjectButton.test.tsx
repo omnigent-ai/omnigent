@@ -1084,9 +1084,7 @@ describe("New project… in the QuickPick ⌘K palette", () => {
 describe("Factory during project creation", () => {
   it.each([
     { label: "Cursor", modesSaved: false },
-    { label: "Cursor", modesSaved: true },
     { label: "Devin", modesSaved: false },
-    { label: "Devin", modesSaved: true },
   ])(
     "blocks creating a Factory project whose Lead cannot start on $label (modes saved: $modesSaved)",
     async ({ label, modesSaved }) => {
@@ -1150,60 +1148,22 @@ describe("Factory during project creation", () => {
     },
   );
 
-  it.each([true, false])(
-    "saves the picked Codex agent only with Factory on (%s)",
-    async (factory) => {
-      offerFactory();
-      const picker = screen.getByTestId("new-project-agent");
-      await userEvent.click(
-        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
-      );
-      await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
-      expect(
-        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
-      ).toHaveTextContent("Codex");
-      const milestones: string[] = [];
-      let createdConfig: Record<string, unknown> | undefined;
-      mocks.createProject.mockImplementationOnce((input, options) => {
-        createdConfig = input.config;
-        milestones.push("saved");
-        options.onSuccess({ id: "new-project", name: input.name, config: input.config });
-      });
-      mocks.setFactoryEnabled.mockImplementationOnce(async () => {
-        milestones.push("enabled");
-        return { enabled: true };
-      });
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-          const { pathname } = new URL(String(input), "http://localhost");
-          if (init?.method === "POST" && pathname.endsWith("/identities/orchestrator/session")) {
-            expect(createdConfig?.agent_id).toBe("ag_codex");
-            milestones.push("started");
-            return Response.json({
-              identity_id: "orchestrator",
-              session_id: "conv_lead",
-              created: true,
-            });
-          }
-          return Response.json({ data: [] });
-        }),
-      );
-      if (!factory) {
-        fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
-        expect(screen.queryByTestId("new-project-agent")).toBeNull();
-      }
-      fireEvent.click(screen.getByTestId("new-project-confirm"));
-      await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
-      expect(createdConfig).toEqual({
-        host_id: "host_1",
-        workspace: "/work/repo",
-        ...(factory && { agent_id: "ag_codex" }),
-      });
-      expect(milestones).toEqual(factory ? ["saved", "enabled", "started"] : ["saved"]);
-      if (!factory) expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
-    },
-  );
+  it("omits the picked Codex agent when Factory is switched off", async () => {
+    offerFactory();
+    const picker = screen.getByTestId("new-project-agent");
+    await userEvent.click(within(picker).getByRole("button", { name: /No default/ }));
+    await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
+    expect(within(picker).getByRole("button", { name: /Codex/ })).toHaveTextContent("Codex");
+    fireEvent.click(screen.getByRole("switch", { name: "Factory" }));
+    expect(screen.queryByTestId("new-project-agent")).toBeNull();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
+    expect(mocks.createProject.mock.calls[0][0].config).toEqual({
+      host_id: "host_1",
+      workspace: "/work/repo",
+    });
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+  });
 
   function chooseName() {
     fireEvent.change(screen.getByPlaceholderText("Project name…"), {

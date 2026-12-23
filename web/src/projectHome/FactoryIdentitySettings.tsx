@@ -622,7 +622,10 @@ function OwnerSettings({
         : mode;
     const inheritedMode =
       !next && projectConfig?.harness ? projectConfig.permission_mode : undefined;
-    if (offered.some((option) => option.value === inheritedMode)) {
+    if (
+      !offered.some((option) => option.value === comparableMode) &&
+      offered.some((option) => option.value === inheritedMode)
+    ) {
       changed = withOverride(changed, "permission_mode", undefined);
     } else if (
       (mode || needsExplicitMode(nextHarness, next)) &&

@@ -38,7 +38,10 @@ from omnigent.factory.session_overlay import (
     with_project_defaults,
 )
 from omnigent.factory.ticket_store import parse_id
+from omnigent.harness_aliases import canonicalize_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.launch_resolver import resolve_launch_harness
 from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
@@ -377,6 +380,7 @@ class PlacementChoices:
         agent_changed = changes.get("agent_id", self.identity.agent_id) != self.identity.agent_id
         if agent_changed:
             overrides.pop("harness", None)
+            changes["harness"] = None
         for key in PLACEMENT_KEYS:
             if key in changes:
                 if changes[key] is None:
@@ -401,6 +405,21 @@ class PlacementChoices:
                         "Ask the owner to change it."
                     ),
                 ) from exc
+            role_agents = _RoleAgents(self.factory, self.project, self.request)
+            if agent_changed and changes["agent_id"] is not None:
+                native = native_coding_agent_for_harness(
+                    resolve_launch_harness(agent, None, role_agents.spec(agent))
+                )
+                project_harness = canonicalize_harness(self.project.config.get("harness"))
+                if (
+                    native is not None
+                    and project_harness
+                    and project_harness != "auto"
+                    and native.harness != project_harness
+                ):
+                    # A concrete project harness must not replace the newly chosen agent's.
+                    changes["harness"] = overrides["harness"] = native.harness
+                    effective = self.effective(overrides)
             try:
                 _validate_model(
                     self.factory,
@@ -411,9 +430,7 @@ class PlacementChoices:
             except OmnigentError as exc:
                 raise HTTPException(status_code=422, detail=exc.message) from exc
             if agent_changed and (mode := overrides.get("permission_mode")) is not None:
-                harness, _ = _RoleAgents(self.factory, self.project, self.request).launch(
-                    agent.id, overrides, self.identity.name
-                )
+                harness, _ = role_agents.launch(agent.id, overrides, self.identity.name)
                 if harness is not None:
                     try:
                         role_create_permission_args(harness, mode)

@@ -1237,7 +1237,7 @@ describe("a role's session settings", () => {
   });
 
   it.each([
-    { projectMode: "plan", label: "Project default (Plan)" },
+    { projectMode: "acceptEdits", label: "Project default (Accept edits)" },
     { projectMode: "read-only", label: "Project default" },
   ])(
     "keeps a blank mode when selecting Project default ($projectMode)",
@@ -1261,6 +1261,18 @@ describe("a role's session settings", () => {
       expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
         agent_id: null,
       });
+      if (projectMode === "acceptEdits") {
+        await within(dialog).findByTestId("factory-team-saved");
+        await pickOption(dialog, "Permission mode", "Plan");
+        await pickOption(dialog, "Agent", "Claude Code");
+        await pickOption(dialog, "Agent", "Project default (Claude Code)");
+        expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(/^Plan$/);
+        fireEvent.click(within(dialog).getByRole("button", { name: /^Save$/ }));
+        await waitFor(() => expect(writes(recorded)).toHaveLength(2));
+        expect(JSON.parse(writes(recorded)[1].body!)).toEqual({
+          session_overrides: { permission_mode: "plan" },
+        });
+      }
     },
   );
 
