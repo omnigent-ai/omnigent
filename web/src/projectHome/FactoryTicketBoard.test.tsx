@@ -7947,9 +7947,9 @@ describe("Factory project tools", () => {
     expect(dot()).toBeVisible();
     act(() => update(1, 0));
     fireEvent.click(team);
-    // The row's description names its status, then the session's harness.
+    // The row's description names the session's harness and environment, then its status.
     expect(await screen.findByRole("link", { name: "Lead" })).toHaveAccessibleDescription(
-      "Needs response Wire Agent",
+      "Harness: Wire Agent. Environment: Unknown. Needs response",
     );
     expect(dot()).toBeVisible();
     fireEvent.click(team);
