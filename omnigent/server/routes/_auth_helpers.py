@@ -357,6 +357,7 @@ def require_access_and_level_sync(
     conversation_store: ConversationStore,
     *,
     label_keys: tuple[str, ...] | None = None,
+    loaded: Conversation | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> SessionAccess:
     """Synchronous core of :func:`require_access_and_level`.
@@ -383,6 +384,7 @@ def require_access_and_level_sync(
         3=manage, 4=owner).
     :param permission_store: Permission store, or ``None`` to skip auth.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param loaded: Target from this request, with the requested labels. Grants are read live.
     :param ancestry: Request-scoped rows to collect: the session and, for a
         sub-agent, the parents its access walked, read with *label_keys*.
     :returns: A :class:`SessionAccess` with the level and (for non-admin
@@ -391,6 +393,8 @@ def require_access_and_level_sync(
         404 no access at all / conversation not found.
     """
     _require_persisted_session_id(conversation_id)
+    if loaded is not None and loaded.id != conversation_id:
+        raise ValueError("Conversation id mismatch")
     if permission_store is None:
         return SessionAccess(level=None, conversation=None)
     if user_id is None:
@@ -420,7 +424,7 @@ def require_access_and_level_sync(
                 level=level, conversation=None, user_grant_level=access.user_grant_level
             )
 
-        conv = (
+        conv = loaded or (
             conversation_store.get_conversation(conversation_id)
             if label_keys is None
             else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
@@ -496,6 +500,7 @@ async def require_access_and_level(
     conversation_store: ConversationStore,
     *,
     label_keys: tuple[str, ...] | None = None,
+    loaded: Conversation | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> SessionAccess:
     """Authorize a caller and resolve their display level in one threaded pass.
@@ -514,6 +519,7 @@ async def require_access_and_level(
         3=manage, 4=owner).
     :param permission_store: Permission store, or ``None`` to skip auth.
     :param conversation_store: Conversation store for sub-agent lookups.
+    :param loaded: Target from this request, with the requested labels. Grants are read live.
     :param ancestry: Request-scoped rows to collect, as on the sync core.
     :returns: A :class:`SessionAccess` (level + fetched conversation).
     :raises OmnigentError: 401 / 403 / 404 as documented on the sync core.
@@ -526,6 +532,7 @@ async def require_access_and_level(
         permission_store,
         conversation_store,
         label_keys=label_keys,
+        loaded=loaded,
         ancestry=ancestry,
     )
 
