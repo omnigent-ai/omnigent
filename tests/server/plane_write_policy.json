@@ -24,6 +24,10 @@
       "omnigent.factory.share_provider:SqlProjectShareProvider.on_project_deleted",
       "omnigent.server.accounts_store:SqlAlchemyAccountStore.delete_user"
     ],
+    "project_session_cleanup_intents": [
+      "omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore",
+      "omnigent.server.project_session_cleanup:"
+    ],
     "comments": [
       "omnigent.factory.file_comments:",
       "omnigent.factory.runtime:FactoryRuntime._delete_project_file_review"
@@ -152,7 +156,8 @@
     "omnigent.factory.notifications:FactoryNotifications.start",
     "omnigent.factory.runtime:FactoryRuntime.start_beta_hooks",
     "omnigent.factory.runtime:FactoryRuntime.start_beta_retention",
-    "omnigent.factory.runtime:FactoryRuntime._sessions_deleted"
+    "omnigent.factory.runtime:FactoryRuntime._sessions_deleted",
+    "omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host"
   ],
   "dispatchers": {
     "omnigent.factory.tools:FactoryTools._call": [
@@ -206,6 +211,6 @@
   ],
   "ownership_exceptions": {
     "session": "omnigent_conversation_metadata",
-    "project": "projects omnigent_conversation_metadata[project_id]"
+    "project": "projects omnigent_conversation_metadata[project_id] project_session_cleanup_intents"
   }
 }

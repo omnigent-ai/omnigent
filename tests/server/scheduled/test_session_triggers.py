@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1529,3 +1530,60 @@ def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _St
         assert session_triggers.max_event_runs_per_minute(task) == 10
     finally:
         session_triggers.install_scheduler_wake(None)
+
+
+def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+
+    matching = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    continued = stores.session(project_id=uuid.uuid4().hex)
+    stores.task(events=["session.archived"], session_mode="continue", session_id=continued.id)
+    conv = stores.session(labels={"env": "prod", **{f"extra.{i}": "x" for i in range(256)}})
+    engine = get_or_create_engine(db_uri)
+    reads: list[str] = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        sql = " ".join(statement.lower().replace('"', "").split())
+        if sql.startswith("select") and "conversation_labels" in sql:
+            reads.append(sql)
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        _notify("session.archived", conv.id, bounded_labels=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert stores.events(matching) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []
+    assert reads
+    assert all(".key in (" in sql for sql in reads), reads
+
+
+def test_cleanup_event_rechecks_edited_trigger_during_hold(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    matched = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    conv = stores.session(labels={"env": "prod", "region": "west"})
+    held: list[Any] = []
+    event = session_triggers.SessionEvent(
+        type="session.archived", session_id=conv.id, occurrence=uuid.uuid4().hex
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(session_triggers, "_worker", SimpleNamespace(hold=held.append))
+        session_triggers._record(event, None, bounded_labels=True)
+    assert [item.task.id for item in held] == [matched.id]
+
+    stores.conversations.set_labels(conv.id, {"env": "changed", "region": "east"})
+    stores.tasks.update(
+        matched.id,
+        trigger_config={**matched.trigger_config, "labels": {"env": "prod", "region": "east"}},
+    )
+    stores.tasks.update(
+        excluded.id, trigger_config={**excluded.trigger_config, "labels": {"env": "changed"}}
+    )
+    assert session_triggers._record_held(held)
+    assert stores.events(matched) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []

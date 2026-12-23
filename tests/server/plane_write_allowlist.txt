@@ -1,4 +1,5 @@
 # A reviewed baseline: add new triples and remove stale triples.
+# The route inventory follows the shared cleanup helper's conditional remote queuing through POST too; the POST route always calls it with queue_remote=False.
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:SqlAlchemyAccountStore.delete_user.write | preferences
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:_revoke_durable_authority | omnigent_conversation_metadata[project_id]
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:_revoke_durable_authority | projects
@@ -16,6 +17,8 @@ DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_project
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.set_conversation_project.update_members | omnigent_conversation_metadata[project_id]
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore.delete_session_files_batch.write | files
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | preferences
+DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | project_session_cleanup_intents
+DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.record_session_cleanup_intent.write | project_session_cleanup_intents
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | project_ticket_counters
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.delete.write | projects
 DELETE /v1/projects/{project_id}/files/folders [omnigent.factory.file_routes:create_file_router.delete_folder] | omnigent.stores.file_store.sqlalchemy_store:SqlAlchemyFileStore.delete.write | files
@@ -280,6 +283,7 @@ POST /v1/mcp/{service_id} [omnigent.server.routes.mcp_gateway:create_mcp_gateway
 POST /v1/projects [omnigent.server.routes.projects:create_projects_router.create_project] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.create.write | projects
 POST /v1/projects/{project_id}/agents/fork [omnigent.factory.project_agents:create_project_agent_router.fork] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.create_user_agent.write | agents
 POST /v1/projects/{project_id}/agents/{agent_id}/promote [omnigent.factory.project_agents:create_project_agent_router.promote] | omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.promote_project_agent.write | agents
+POST /v1/projects/{project_id}/sessions:cleanup [omnigent.server.routes.projects:create_projects_router.cleanup_project_sessions] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.record_session_cleanup_intent.write | project_session_cleanup_intents
 POST /v1/projects/{project_id}/factory/beta/kpis/attribution/refresh [omnigent.factory.beta.kpi_values:add_routes.refresh_attribution] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._delete_doc.write | beta_factory_docs
 POST /v1/projects/{project_id}/factory/beta/kpis/attribution/refresh [omnigent.factory.beta.kpi_values:add_routes.refresh_attribution] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 POST /v1/projects/{project_id}/factory/beta/kpis/attribution/refresh [omnigent.factory.beta.kpi_values:add_routes.refresh_attribution] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
@@ -571,6 +575,12 @@ worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnige
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:_append | project_tickets
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:_update_notifications | project_ticket_events
 worker/hook [omnigent.factory.runtime:FactoryRuntime._sessions_deleted] | omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore.release_active_session.write | project_identities
+worker/hook [omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.complete_session_cleanup_intent.write | project_session_cleanup_intents
+worker/hook [omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.release_session_cleanup_intent.write | project_session_cleanup_intents
+worker/hook [omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.claim_session_cleanup_intent.write | project_session_cleanup_intents
+worker/hook [omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host] | omnigent.stores.project_store.sqlalchemy_store:SqlAlchemyProjectStore.record_session_cleanup_intent.write | project_session_cleanup_intents
+worker/hook [omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.set_conversation_project.move_standalone | omnigent_conversation_metadata[project_id]
+worker/hook [omnigent.server.project_session_cleanup:ProjectSessionCleanupWorker.schedule_host] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.set_conversation_project.update_members | omnigent_conversation_metadata[project_id]
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.add_to_totals.write | beta_factory_docs

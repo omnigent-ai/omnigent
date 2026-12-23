@@ -14,7 +14,11 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+from omnigent.db.db_models import (
+    SqlConversation,
+    SqlConversationMetadata,
+    SqlProjectSessionCleanupIntent,
+)
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
@@ -731,11 +735,6 @@ async def test_factory_project_session_cleanup_and_delete(
                 assert not any(map(is_write_statement, statements))
                 assert projects.get(project_id, user_id=ALICE) is not None
                 return
-            with recorded_statements(db_uri, own_work_only=True) as statements:
-                refused = await client.delete(delete_url, headers=AS_ALICE)
-            assert refused.status_code == 409, refused.text
-            assert refused.json()["error"]["cleanup_code"] == "members_remaining"
-            assert not any(map(is_write_statement, statements))
             if cleanup_case == "mid-batch-off":
 
                 def turn_off_after_archive(_connection, _cursor, statement, *_args):
@@ -889,6 +888,114 @@ async def test_project_cleanup_recovers_missing_family_history(
 
 
 @pytest.mark.asyncio
+async def test_legacy_project_delete_cleans_foreign_sessions_in_bounded_passes(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes import projects as projects_routes
+
+    enabled_users = {ALICE, BOB}
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    sessions = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    monkeypatch.setattr(projects_routes, "_PROJECT_DELETE_PAGE_SIZE", 1)
+    monkeypatch.setattr(projects_routes, "_PROJECT_DELETE_PAGES_PER_REQUEST", 1)
+    try:
+        async with _client(app) as client:
+            owned_session_id, project_id = await _seed(
+                db_uri, client, opted_in=True, level=LEVEL_MANAGE
+            )
+            foreign_sessions = [
+                sessions.create_conversation(
+                    agent_id=AGENT_ID,
+                    conversation_id=f"{index:032x}",
+                    project_id=project_id,
+                )
+                for index in (1, 2)
+            ]
+            for member in foreign_sessions:
+                permissions.grant(BOB, member.id, LEVEL_OWNER)
+            missing_history = sessions.create_conversation(
+                agent_id=AGENT_ID,
+                conversation_id=f"{3:032x}",
+                project_id=project_id,
+            )
+            with sessions._conv_engine.begin() as connection:
+                connection.execute(
+                    sa.delete(SqlConversation).where(SqlConversation.id == missing_history.id)
+                )
+            assert sessions.get_session_family_placements(missing_history.id) == {
+                missing_history.id: project_id
+            }
+
+            owned_members = await client.get(
+                "/v1/sessions",
+                params={
+                    "order": "desc",
+                    "sort_by": "updated_at",
+                    "limit": "100",
+                    "visibility": "all",
+                    "include_archived": "true",
+                    "project": "Board",
+                },
+                headers=AS_ALICE,
+            )
+            assert owned_members.status_code == 200, owned_members.text
+            listed_ids = {member["id"] for member in owned_members.json()["data"]}
+            assert owned_session_id in listed_ids
+            assert listed_ids.isdisjoint(member.id for member in foreign_sessions)
+
+            delete_url = f"/v1/projects/{project_id}"
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                forbidden = await client.delete(delete_url, headers=AS_BOB)
+            assert forbidden.status_code == 404, forbidden.text
+            assert not any(map(is_write_statement, statements))
+
+            legacy_unfile = {
+                "archived": True,
+                "project_id": "",
+                "labels": {"omni_project": ""},
+            }
+            archived = await client.patch(
+                f"/v1/sessions/{owned_session_id}",
+                json=legacy_unfile,
+                headers=AS_ALICE,
+            )
+            assert archived.status_code == 200, archived.text
+            owned_session = sessions.get_conversation(owned_session_id)
+            assert owned_session is not None and owned_session.archived
+            assert owned_session.project_id is None
+
+            incomplete = await client.delete(delete_url, headers=AS_ALICE)
+            assert incomplete.status_code == 409, incomplete.text
+            assert incomplete.json()["error"]["cleanup_code"] == "members_remaining"
+            assert incomplete.json()["error"]["retryable"] is True
+            assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is not None
+            assert len(sessions.list_project_conversation_ids_page(project_id, limit=10)) == 2
+
+            still_incomplete = await client.delete(delete_url, headers=AS_ALICE)
+            assert still_incomplete.status_code == 409, still_incomplete.text
+            assert still_incomplete.json()["error"]["cleanup_code"] == "members_remaining"
+            assert len(sessions.list_project_conversation_ids_page(project_id, limit=10)) == 1
+
+            deleted = await client.delete(delete_url, headers=AS_ALICE)
+            assert deleted.status_code == 200, deleted.text
+            assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is None
+            assert sessions.get_session_family_placements(missing_history.id) == {
+                missing_history.id: None
+            }
+            for member in foreign_sessions:
+                cleaned = sessions.get_conversation(member.id)
+                assert cleaned is not None and cleaned.archived and cleaned.project_id is None
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 async def test_factory_session_refuses_route_tool_and_automation_shares(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
@@ -1030,9 +1137,17 @@ async def test_factory_session_legacy_share_is_hidden_but_project_viewer_still_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    ("legacy", "background_gate_open"),
+    [(False, True), (True, True), (True, False)],
+)
 async def test_project_cleanup_routes_each_family_member_to_its_host(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    background_gate_open: bool,
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, patch
@@ -1048,6 +1163,10 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
 
     first, _ = _app(db_uri, tmp_path, LiveFlags())
     second, _ = _app(db_uri, tmp_path, LiveFlags())
+    background_gate = {"open": background_gate_open}
+    first.state.factory_background_gate = second.state.factory_background_gate = lambda: (
+        background_gate["open"]
+    )
     stores = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     hosts = HostStore(db_uri)
@@ -1073,15 +1192,16 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
     try:
         async with _client(first) as a, _client(second) as b:
             root, project_id = await _seed(db_uri, a, opted_in=True, level=None)
-            sibling = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
-            permissions.grant(ALICE if legacy else BOB, sibling.id, LEVEL_OWNER)
-            stores.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
+            remote_member = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+            permissions.grant(BOB, remote_member.id, LEVEL_OWNER)
+            if not legacy:
+                stores.add_new_sibling(root, remote_member.id, user_id=ALICE, move_existing=True)
             stores.set_host_id(root, host_a, workspace="/tmp/demo-a")
             stores.set_runner_id(root, runner_a)
-            stores.set_host_id(sibling.id, host_b, workspace="/tmp/demo-b")
-            stores.set_runner_id(sibling.id, runner_b)
+            stores.set_host_id(remote_member.id, host_b, workspace="/tmp/demo-b")
+            stores.set_runner_id(remote_member.id, runner_b)
             common._session_status_cache[root] = "running"
-            common._session_status_cache[sibling.id] = "running"
+            common._session_status_cache[remote_member.id] = "running"
             stop = AsyncMock(return_value=True)
             with (
                 patch.object(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0),
@@ -1091,25 +1211,76 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
                 ),
             ):
                 if legacy:
+                    listed = await a.get(
+                        "/v1/sessions",
+                        params={
+                            "order": "desc",
+                            "sort_by": "updated_at",
+                            "limit": "100",
+                            "visibility": "all",
+                            "include_archived": "true",
+                            "project": "Board",
+                        },
+                        headers=AS_ALICE,
+                    )
+                    assert listed.status_code == 200, listed.text
+                    assert remote_member.id not in {item["id"] for item in listed.json()["data"]}
                     response = await a.patch(
                         f"/v1/sessions/{root}",
                         headers=AS_ALICE,
                         json={"archived": True, "project_id": "", "labels": {"omni_project": ""}},
                     )
                     assert response.status_code == 200, response.text
-                    assert loaded(root).project_id == project_id
-                    assert not loaded(sibling.id).archived
+                    assert loaded(root).project_id == (None if legacy else project_id)
+                    assert not loaded(remote_member.id).archived
                     earlier = stores.create_conversation(
                         conversation_id="0" * 31 + "1", agent_id=AGENT_ID, project_id=project_id
                     )
                     stores.update_conversation(earlier.id, archived=True)
                     refusal = await a.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
                     assert refusal.status_code == 409
-                    assert loaded(earlier.id).project_id == project_id
-                    response = await b.patch(
-                        f"/v1/sessions/{sibling.id}", headers=AS_ALICE, json={"archived": True}
+                    assert refusal.json()["error"]["cleanup_code"] == "members_remaining"
+                    assert refusal.json()["error"]["retryable"] is True
+                    assert loaded(earlier.id).project_id is None
+                    intent_store = first.state.project_cleanup_intent_store
+                    assert intent_store is not None
+                    with intent_store._engine.connect() as connection:
+                        assert (
+                            connection.scalar(
+                                sa.select(sa.func.count())
+                                .select_from(SqlProjectSessionCleanupIntent)
+                                .where(SqlProjectSessionCleanupIntent.project_id == project_id)
+                            )
+                            == 1
+                        )
+                    assert not loaded(remote_member.id).archived
+                    from omnigent.server.project_session_cleanup import (
+                        ProjectSessionCleanupWorker,
                     )
-                    assert response.status_code == 200, response.text
+
+                    worker = ProjectSessionCleanupWorker(
+                        app=second,
+                        project_store=second.state.project_store,
+                        conversation_store=stores,
+                        background_enabled=lambda: background_gate["open"],
+                        schema_ready=second.state.project_store.factory_tables_ready,
+                    )
+                    with recorded_statements(engines=[intent_store._engine]) as worker_statements:
+                        await worker.process_host(host_b, 0)
+                    if not background_gate_open:
+                        assert not any(
+                            "project_session_cleanup_intents" in statement
+                            for statement in worker_statements
+                        )
+                        assert not loaded(remote_member.id).archived
+                        refusal = await a.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+                        assert refusal.status_code == 409
+                        assert refusal.json()["error"]["cleanup_code"] == "members_remaining"
+                        assert refusal.json()["error"]["retryable"] is True
+                        background_gate["open"] = True
+                        await worker.process_host(host_b, 0)
+                    cleaned = loaded(remote_member.id)
+                    assert cleaned.archived and cleaned.project_id is None
                 else:
                     url = f"/v1/projects/{project_id}/sessions:cleanup"
                     response = await a.post(url, headers=AS_ALICE)
@@ -1129,13 +1300,93 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
                 )
                 response = await a.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
                 assert response.status_code == 200, response.text
-                assert all(loaded(sid).archived for sid in (root, sibling.id))
-                assert all(loaded(sid).project_id is None for sid in (root, sibling.id))
-                assert {call.args[0] for call in stop.await_args_list} >= {root, sibling.id}
+                assert all(loaded(sid).archived for sid in (root, remote_member.id))
+                assert all(loaded(sid).project_id is None for sid in (root, remote_member.id))
+                assert {call.args[0] for call in stop.await_args_list} >= {
+                    root,
+                    remote_member.id,
+                }
     finally:
         if "root" in locals():
             common._session_status_cache.pop(root, None)
-        if "sibling" in locals():
-            common._session_status_cache.pop(sibling.id, None)
+        if "remote_member" in locals():
+            common._session_status_cache.pop(remote_member.id, None)
         first.state.factory.close()
         second.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_project_cleanup_worker_skips_intent_read_when_unavailable() -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
+
+    class IntentStore:
+        calls = 0
+
+        def claim_session_cleanup_intent(self, host_id: str, *, workspace_id: int) -> None:
+            del host_id, workspace_id
+            self.calls += 1
+
+    class Factory:
+        def __init__(self, may_be_enabled: bool) -> None:
+            self._may_be_enabled = may_be_enabled
+
+        def may_be_enabled(self) -> bool:
+            return self._may_be_enabled
+
+    intent_store = IntentStore()
+    cases = (
+        (None, intent_store, True, True),
+        (Factory(False), intent_store, True, True),
+        (Factory(True), SimpleNamespace(claim_session_cleanup_intent=None), True, True),
+        (Factory(True), intent_store, False, True),
+        (Factory(True), intent_store, True, False),
+    )
+    for factory, available_intent_store, background_enabled, schema_ready in cases:
+        app = SimpleNamespace(state=SimpleNamespace(factory=factory, session_archive=lambda: None))
+        worker = ProjectSessionCleanupWorker(
+            app=app,
+            project_store=available_intent_store,
+            conversation_store=object(),
+            background_enabled=lambda enabled=background_enabled: enabled,
+            schema_ready=lambda ready=schema_ready: ready,
+        )
+        await worker.process_host("a" * 32, 0)
+
+    assert intent_store.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_project_cleanup_worker_coalesces_host_heartbeats() -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
+
+    worker = ProjectSessionCleanupWorker(
+        app=SimpleNamespace(state=SimpleNamespace(factory=None)),
+        project_store=object(),
+        conversation_store=object(),
+        background_enabled=lambda: True,
+    )
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    calls = 0
+
+    async def process_host(host_id: str, workspace_id: int) -> None:
+        nonlocal calls
+        assert (host_id, workspace_id) == ("a" * 32, 0)
+        calls += 1
+        started.set()
+        await finish.wait()
+
+    worker.process_host = process_host  # type: ignore[method-assign]
+    worker.schedule_host("a" * 32, 0)
+    worker.schedule_host("a" * 32, 0)
+    await started.wait()
+    assert calls == 1
+    finish.set()
+    tasks = tuple(worker._host_tasks.values())
+    await asyncio.gather(*tasks)
+    await asyncio.sleep(0)
+    assert worker._host_tasks == {}

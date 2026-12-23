@@ -25,7 +25,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 import cachetools
@@ -752,6 +752,7 @@ def notify(
     *,
     occurrence: str | None = None,
     conversation: Conversation | None = None,
+    bounded_labels: bool = False,
 ) -> Future[None] | None:
     """Queue one session event for matching; cheap and safe on any hot path.
 
@@ -761,6 +762,7 @@ def notify(
         session, e.g. a response ID. ``None`` makes the event unique, so it never
         deduplicates.
     :param conversation: The session as the caller already has it, saving a read.
+    :param bounded_labels: Read only keys required by each trigger.
     :returns: The queued work, for tests, or ``None`` when triggers are off or
         the queue is full.
     """
@@ -769,7 +771,7 @@ def notify(
     event = SessionEvent(
         type=event_type, session_id=session_id, occurrence=occurrence or uuid.uuid4().hex
     )
-    return _submit(_record, event, conversation)
+    return _submit(_record, event, conversation, bounded_labels)
 
 
 def records_ticket_writes() -> bool:
@@ -1205,6 +1207,8 @@ def _continued_project(
     task: ScheduledTask,
     cache: dict[str, str | None],
     conversations: dict[str, Conversation | None] | None = None,
+    *,
+    bounded_labels: bool = False,
 ) -> str | None:
     """The project of the session *task* continues, or its root's; ``None`` if unfiled.
 
@@ -1219,10 +1223,20 @@ def _continued_project(
     if session_id not in cache:
         convs: dict[str, Conversation | None] = {} if conversations is None else conversations
         store = wiring.conversation_store
-        conv = _cached_conversation(store, session_id, convs)
+
+        def read(session_id: str) -> Conversation | None:
+            if session_id not in convs:
+                convs[session_id] = (
+                    store.get_conversation(session_id, label_keys=())
+                    if bounded_labels
+                    else store.get_conversation(session_id)
+                )
+            return convs[session_id]
+
+        conv = read(session_id)
         root = None
         if conv is not None and conv.project_id is None and _access_root_id(conv) != conv.id:
-            root = _cached_conversation(store, _access_root_id(conv), convs)
+            root = read(_access_root_id(conv))
         cache[session_id] = _session_project(conv, root) if conv is not None else None
     return cache[session_id]
 
@@ -1244,7 +1258,9 @@ def _event_project_policy() -> Iterator[None]:
 
 
 @_event_project_policy()
-def _record(event: SessionEvent, conversation: Conversation | None) -> None:
+def _record(
+    event: SessionEvent, conversation: Conversation | None, bounded_labels: bool = False
+) -> None:
     wiring = _wiring
     if not enabled() or wiring is None:
         return
@@ -1252,14 +1268,23 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     matched = listed.by_event.get(event.type, ())
     if not matched:
         return
-    conv = conversation or wiring.conversation_store.get_conversation(event.session_id)
+    base_labels = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, CREATED_BY_SESSION_LABEL_KEY)
+    conv = conversation or (
+        wiring.conversation_store.get_conversation(event.session_id, label_keys=base_labels)
+        if bounded_labels
+        else wiring.conversation_store.get_conversation(event.session_id)
+    )
     if conv is None or conv.agent_id is None:
         # Not a session, or deleted before the worker read it.
         return
     root_id = _access_root_id(conv)
     root = conv
     if root_id != conv.id:
-        root = wiring.conversation_store.get_conversation(root_id) or conv
+        root = (
+            wiring.conversation_store.get_conversation(root_id, label_keys=base_labels)
+            if bounded_labels
+            else wiring.conversation_store.get_conversation(root_id)
+        ) or conv
     from_automation = event.type not in UNMUTABLE_EVENTS and _is_event_automation_session(
         listed, conv, root
     )
@@ -1285,6 +1310,7 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
                 projects,
                 grants,
                 conversations,
+                bounded_labels=bounded_labels,
             )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
@@ -1309,6 +1335,8 @@ def _record_for_task(
     projects: dict[str, str | None] | None = None,
     grants: dict[tuple[str, str], bool] | None = None,
     conversations: dict[str, Conversation | None] | None = None,
+    *,
+    bounded_labels: bool = False,
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
     held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
@@ -1316,8 +1344,18 @@ def _record_for_task(
         {conv.id: conv, root.id: root} if conversations is None else conversations
     )
 
+    known_labels = dict(conv.labels)
+    fetched_keys = {SCHEDULED_TASK_ORIGIN_LABEL_KEY, CREATED_BY_SESSION_LABEL_KEY}
+
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
-        if event.type not in config.events or not config.matches(event.type, conv, root):
+        candidate = conv
+        if bounded_labels and config.labels:
+            missing = tuple(key for key in config.labels if key not in fetched_keys)
+            if missing:
+                known_labels.update(wiring.conversation_store.get_labels(conv.id, missing))
+                fetched_keys.update(missing)
+            candidate = replace(conv, labels=known_labels)
+        if event.type not in config.events or not config.matches(event.type, candidate, root):
             return False
         if not config.include_own_sessions and (
             from_automation or _is_own_session(task, conv, root)
@@ -1335,7 +1373,9 @@ def _record_for_task(
         ):
             return False
         # Checked on every try, so a task rebound to another session is checked again.
-        scope = _continued_project(wiring, task, continued_projects, seen)
+        scope = _continued_project(
+            wiring, task, continued_projects, seen, bounded_labels=bounded_labels
+        )
         return scope is None or _session_project(conv, root) == scope
 
     trigger_key = event.trigger_key

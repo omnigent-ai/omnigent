@@ -1396,8 +1396,11 @@ and their activity. Both confirmations precede any session changes. For an activ
 Factory project, the project owner's confirmation archives and unfiles every
 member's sessions in bounded batches and stops their runners. When a family
 runs on several hosts, cleanup continues on the corresponding servers before
-the family leaves the project. Older clients can still archive families they
-own one session at a time, then delete the project. After sessions
+the family leaves the project. An older client that sends only project DELETE
+also starts a bounded cleanup pass; a retryable conflict means deletion is still
+pending and DELETE must be retried. Completed work is retained between passes;
+a family is unfiled only after all its members are archived. A session moved to
+another project during cleanup is not archived by that cleanup. After sessions
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
 the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
 closing after a partial failure keeps the changes already completed.
@@ -2067,6 +2070,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_header_move_to_project.py::test_header_folder_tag_moves_session_into_existing_project`.
   Repeat from the header menu's Add to project by hand and expect the row to
   regroup under that project.
+- **`project`, Factory deletion and older clients:**
+  `tests/server/test_factory_access.py::test_factory_project_session_cleanup_and_delete`
+  covers the current cleanup flow; `tests/server/test_factory_access.py::test_legacy_project_delete_cleans_foreign_sessions_in_bounded_passes`
+  covers retrying DELETE. `tests/server/test_project_cleanup_label_budget.py` checks
+  bounded label reads, routing, and refusal to archive a session moved during cleanup.
 - **`siblings`, moving existing sessions:** use an owned active session and nest.
   Drag into the nest, then onto **Remove from nest** in the footer. Repeat through
   the sidebar kebab and right-click **Move session → Nests**, search by a nest or
@@ -2692,6 +2700,16 @@ its discoverability.
 
 ## Gotchas
 
+- With Factory access enabled, remote cleanup from legacy DELETE needs the cleanup
+  schema and the live Factory background gate; deploy the schema before opening
+  the gate. If the gate is off, the schema is
+  unavailable, or a host is connected to an older server, cleanup can remain
+  pending; retry deletion after the gate and schema are available and the host
+  connects to an updated server. Turning Factory access off follows the existing
+  non-Factory deletion path rather than queuing remote work.
+  Modern cleanup requests can instead be directed to the host's server. Cleanup
+  reads only the labels needed for routing, teardown and matching event triggers;
+  the legacy session PATCH still returns the subject's full labels.
 - UI flag overrides require a known server identity and reported flags. Turning
   QuickPick off suspends the other overrides and hides the header flag. The flag
   is also absent where the app header is hidden, including the desktop terminal

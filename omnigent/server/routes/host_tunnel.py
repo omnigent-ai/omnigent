@@ -263,6 +263,7 @@ def create_host_tunnel_router(
     on_host_connect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_update: Callable[[str, str | None], Awaitable[None]] | None = None,
+    on_host_heartbeat: Callable[[int, str], Awaitable[None]] | None = None,
     on_runner_exited: RunnerExitedCallback | None = None,
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
@@ -305,6 +306,8 @@ def create_host_tunnel_router(
         a host's tunnel closes. Receives the ``host_id``.
     :param on_host_update: Optional async callback fired when a connected
         host reports changed harness readiness. Receives ``host_id`` and owner.
+    :param on_host_heartbeat: Optional bounded server callback fired after each
+        persisted host heartbeat. Receives ``workspace_id`` and ``host_id``.
     :param local_single_user: When ``True``, allow a host to re-own a
         ``host_id`` already registered under a different owner — needed
         only for the single-user loopback local server, where the owner
@@ -698,6 +701,8 @@ def create_host_tunnel_router(
                         connection_id=frame.connection_id,
                         managed_token=managed_token,
                         token_ttl_s=managed_token_ttl_s,
+                        workspace_id=conn.workspace_id,
+                        on_host_heartbeat=on_host_heartbeat,
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
@@ -1758,6 +1763,8 @@ async def _heartbeat_loop(
     connection_id: str | None = None,
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
+    workspace_id: int = 0,
+    on_host_heartbeat: Callable[[int, str], Awaitable[None]] | None = None,
 ) -> None:
     """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
     failure_count = 0
@@ -1815,6 +1822,21 @@ async def _heartbeat_loop(
 
         if renewal_ttl_s is not None:
             next_token_renewal_at = renewal_started_at + renewal_ttl_s / 2
+        if on_host_heartbeat is not None:
+            try:
+                await on_host_heartbeat(workspace_id, host_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.exception(
+                    "Host heartbeat callback failed for %s",
+                    host_id,
+                    extra=debug_event(
+                        "host_heartbeat_callback_failed",
+                        host_id=host_id,
+                        connection_id=connection_id,
+                    ),
+                )
         if failure_count:
             _logger.info(
                 "Host %s heartbeat persistence recovered after %d failure(s)",

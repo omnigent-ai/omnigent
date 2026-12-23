@@ -97,7 +97,12 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -901,11 +906,15 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = conversation or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    conv = conversation or await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+    )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    owner = await asyncio.to_thread(
+        routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+    )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -942,12 +951,14 @@ async def _require_archive_spares_source_runner(
     source_id = normalize_uuid(raw_source)
     if not source_id or source_id == normalize_uuid(session_id):
         return
-    target = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    target = await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=()
+    )
+    source = await asyncio.to_thread(conversation_store.get_conversation, source_id, label_keys=())
     if target is None or source is None or not source.runner_id:
         return
     if source.runner_id == target.runner_id and await _owns_host_runner(
-        target, conversation_store
+        target, conversation_store, label_keys=()
     ):
         raise OmnigentError(
             "An agent cannot archive a session that owns the runner it runs on",
@@ -5068,9 +5079,12 @@ def register_core_routes(
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
+        cleanup_project_id: str | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
+            if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
+                return False
             archive_options: dict[str, Any] = (
                 {"expected_identity": expected_identity, "stopped_by": stopped_by}
                 if expected_identity is not None
@@ -5087,9 +5101,17 @@ def register_core_routes(
             if updated is None:
                 return False
         else:
-            updated = await asyncio.to_thread(
-                conversation_store.update_conversation, session_id, archived=archived
-            )
+            if cleanup_project_id is not None:
+                if not await asyncio.to_thread(
+                    conversation_store.archive_conversation_if_project,
+                    session_id,
+                    expected_project_id=cleanup_project_id,
+                ):
+                    return False
+            else:
+                updated = await asyncio.to_thread(
+                    conversation_store.update_conversation, session_id, archived=archived
+                )
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
@@ -5135,6 +5157,7 @@ def register_core_routes(
         withdraw_startup: bool = False,
     ) -> bool:
         """Archive under session ownership or verified Factory project ownership."""
+        member: Conversation | None = None
         if cleanup_project is None:
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
@@ -5151,7 +5174,9 @@ def register_core_routes(
                     code=ErrorCode.CONFLICT,
                     fields={"cleanup_code": "factory_off"},
                 )
-            member = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            member = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+            )
             if (
                 cleanup_project.user_id != user_id
                 or member is None
@@ -5165,7 +5190,12 @@ def register_core_routes(
                 await _require_archive_spares_source_runner(
                     request, session_id, conversation_store
                 )
-        await _require_archive_teardown_replica(request, session_id, conversation_store)
+        await _require_archive_teardown_replica(
+            request,
+            session_id,
+            conversation_store,
+            member if cleanup_project is not None else None,
+        )
         if not await _set_session_archived(
             request,
             session_id,
@@ -5174,12 +5204,16 @@ def register_core_routes(
             expected_identity=expected_identity,
             stopped_by=stopped_by,
             withdraw_startup=withdraw_startup,
+            cleanup_project_id=cleanup_project.id if cleanup_project is not None else None,
         ):
             return False
         await asyncio.to_thread(
             conversation_store.delete_label, session_id, pinned_label_key(user_id)
         )
-        session_triggers.notify("session.archived", session_id)
+        if cleanup_project is not None:
+            session_triggers.notify("session.archived", session_id, bounded_labels=True)
+        else:
+            session_triggers.notify("session.archived", session_id)
         return True
 
     if register_session_archive is not None:
@@ -5259,6 +5293,8 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
+        cleanup_patch = _is_project_delete_patch(body)
+        cleanup_labels = (*ROUTING_LABEL_KEYS, PROJECT_IDENTITY_LABEL_KEY)
         pre_write_conv = await _require_access(
             user_id,
             session_id,
@@ -5266,11 +5302,17 @@ def register_core_routes(
             permission_store,
             conversation_store,
             read_conversation=True,
+            label_keys=cleanup_labels if cleanup_patch else None,
         )
         if pre_write_conv is None:  # Without permissions the check reads nothing.
-            pre_write_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id
-            )
+            if cleanup_patch:
+                pre_write_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id, label_keys=cleanup_labels
+                )
+            else:
+                pre_write_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, session_id
+                )
         # Bound the launch args before any check scans them.
         try:
             _validate_terminal_launch_args(body.terminal_launch_args)
@@ -5652,7 +5694,14 @@ def register_core_routes(
             return snapshot
         # Validate membership and nesting before runner or session writes.
         if set_project or family_pin_value is not None:
-            members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            if cleanup_patch:
+                members = await asyncio.to_thread(
+                    conversation_store.get_session_family, session_id, label_keys=cleanup_labels
+                )
+            else:
+                members = await asyncio.to_thread(
+                    conversation_store.get_session_family, session_id
+                )
             if family_pin_value is not None and (conv is None or conv.family_id is None):
                 raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
             active = [member for member in members if not member.archived]
@@ -5664,7 +5713,12 @@ def register_core_routes(
             if set_project:
                 for member in members:
                     await _require_access(
-                        user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
+                        user_id,
+                        member.id,
+                        LEVEL_OWNER,
+                        permission_store,
+                        conversation_store,
+                        label_keys=() if cleanup_patch else None,
                     )
                 if body.project_id is None:
                     raise OmnigentError(
@@ -5686,16 +5740,18 @@ def register_core_routes(
                         if not members:
                             raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                         cleanup_members = await asyncio.to_thread(
-                            conversation_store.get_project_cleanup_family, session_id
+                            conversation_store.get_project_cleanup_family,
+                            session_id,
+                            label_keys=ROUTING_LABEL_KEYS,
                         )
                         placements = await asyncio.to_thread(
                             conversation_store.get_session_family_placements, session_id
                         )
                         require_family_in_project(cleanup_members, project.id, placements)
-                        local, remote = await preflight_project_family_archive(
+                        local, remote_members = await preflight_project_family_archive(
                             request, cleanup_members, conversation_store
                         )
-                        if remote is not None:
+                        if remote_members:
                             # The old client PATCHes each sibling on its host before sending DELETE.
                             await archive_project_member(request, user_id, project, conv)
                         else:
@@ -5705,7 +5761,7 @@ def register_core_routes(
                                 project, session_id, cleanup_members, conversation_store
                             )
                         return await updated_session_snapshot(
-                            request, user_id, session_id, include_usage
+                            request, user_id, session_id, include_usage, cleanup=True
                         )
                 factory = getattr(request.app.state, "factory", None)
                 if factory is not None and factory.may_be_enabled():
@@ -6611,7 +6667,12 @@ def register_core_routes(
         return await updated_session_snapshot(request, user_id, session_id, include_usage)
 
     async def updated_session_snapshot(
-        request: Request, user_id: str | None, session_id: str, include_usage: bool
+        request: Request,
+        user_id: str | None,
+        session_id: str,
+        include_usage: bool,
+        *,
+        cleanup: bool = False,
     ) -> SessionResponse:
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
@@ -6629,6 +6690,7 @@ def register_core_routes(
             liveness_lookup=liveness_lookup,
             include_items=False,
             include_usage=include_usage,
+            bounded_family_labels=cleanup,
             runner_exit_reports=runner_exit_reports,
             viewer_id=user_id,
             request=request,

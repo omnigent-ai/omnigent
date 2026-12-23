@@ -7562,7 +7562,12 @@ def _runner_rebind_signal(session_id: str) -> Iterator[asyncio.Event]:
 _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT = 16
 
 
-async def _owns_host_runner(conv: Conversation, conversation_store: ConversationStore) -> bool:
+async def _owns_host_runner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+) -> bool:
     """
     Whether ``conv`` owns the host runner it is bound to.
 
@@ -7590,7 +7595,14 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
             break
         visited.add(ancestor_id)
         try:
-            ancestor = await asyncio.to_thread(conversation_store.get_conversation, ancestor_id)
+            if label_keys is None:
+                ancestor = await asyncio.to_thread(
+                    conversation_store.get_conversation, ancestor_id
+                )
+            else:
+                ancestor = await asyncio.to_thread(
+                    conversation_store.get_conversation, ancestor_id, label_keys=label_keys
+                )
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Runner ownership check for %s could not read ancestor %s; leaving the runner up",
@@ -9729,7 +9741,9 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
-    runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+    runner_client = await _get_runner_client(
+        session_id, runner_router, for_control=True, label_keys=ROUTING_LABEL_KEYS
+    )
     if runner_client is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
     if runner_client is None:

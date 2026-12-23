@@ -21,6 +21,7 @@ import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
 from omnigent.db.db_models import (
     SqlProject,
+    SqlProjectSessionCleanupIntent,
     SqlProjectShare,
     SqlProjectTicketCounter,
 )
@@ -31,11 +32,12 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import (
+    _PROJECT_CLEANUP_INTENT_TTL_SECONDS,
     SqlAlchemyProjectStore,
     _ticket_counter_storage_exists,
     _ticket_number_schema_ready,
 )
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 
 # projects.id is a Uuid16 column (16 raw bytes) read back as bare 32-char hex.
@@ -184,6 +186,252 @@ def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
     assert any("project_tickets" in sql for sql in available)
     assert any("project_identities" in sql for sql in available)
     assert any("project_shares" in sql for sql in available)
+
+
+def test_delete_ordinary_project_succeeds_without_cleanup_intent_table(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project = store.create(_uid("ordinary-without-intents"), "Ordinary", "owner@example.test")
+    with store._engine.begin() as connection:
+        SqlProjectSessionCleanupIntent.__table__.drop(connection)
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete(project.id, user_id="owner@example.test")
+
+    assert not any("project_session_cleanup_intents" in statement for statement in statements)
+
+
+def test_factory_cleanup_waits_for_cleanup_intent_migration(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project_id = _factory_project(store, "factory-without-intents")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{"enabled":true}}')
+        )
+        SqlProjectSessionCleanupIntent.__table__.drop(connection)
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        with pytest.raises(OmnigentError) as incomplete:
+            store.delete(project_id, user_id="owner@example.test")
+        assert store.claim_session_cleanup_intent("e" * 32, workspace_id=0, now=100) is None
+        with pytest.raises(OmnigentError) as unavailable:
+            store.record_session_cleanup_intent(
+                project_id,
+                "e" * 32,
+                "f" * 32,
+                owner_user_id="owner@example.test",
+            )
+
+    assert incomplete.value.fields == {"retryable": True}
+    assert unavailable.value.fields == {"retryable": True}
+    assert not any("FROM project_session_cleanup_intents" in statement for statement in statements)
+
+
+def test_cleanup_intent_claim_queries_follow_bounded_indexes(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    assert store.session_cleanup_intent_tables_ready()
+    with store._engine.connect() as connection:
+        available_plan = connection.exec_driver_sql(
+            "EXPLAIN QUERY PLAN SELECT project_id, session_id "
+            "FROM project_session_cleanup_intents "
+            "WHERE workspace_id = 0 AND host_id = ? AND available_at <= 100 "
+            "ORDER BY available_at, project_id, session_id LIMIT 1",
+            (bytes.fromhex("f" * 32),),
+        ).all()
+        expired_plan = connection.exec_driver_sql(
+            "EXPLAIN QUERY PLAN SELECT project_id, session_id "
+            "FROM project_session_cleanup_intents "
+            "WHERE workspace_id = 0 AND host_id = ? AND created_at < 100 "
+            "ORDER BY created_at, project_id, session_id LIMIT 101",
+            (bytes.fromhex("f" * 32),),
+        ).all()
+
+    assert any("ix_project_session_cleanup_host_available" in row[3] for row in available_plan)
+    assert any("ix_project_session_cleanup_host_created" in row[3] for row in expired_plan)
+
+
+def test_delete_skips_cleanup_intent_write_when_factory_background_is_off(
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project_id = _factory_project(store, "factory-delete-background-off")
+    host_id, session_id = "a" * 32, "b" * 32
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{"enabled":true}}')
+        )
+        connection.execute(
+            sa.insert(SqlProjectSessionCleanupIntent).values(
+                workspace_id=0,
+                project_id=project_id,
+                host_id=host_id,
+                session_id=session_id,
+                owner_user_id="owner@example.test",
+                created_at=1,
+            )
+        )
+    store.set_session_cleanup_intents_enabled(lambda: False)
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete(project_id, user_id="owner@example.test")
+
+    assert not any("project_session_cleanup_intents" in statement for statement in statements)
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectSessionCleanupIntent)
+            )
+            == 1
+        )
+
+
+def test_delete_removes_cleanup_intents_in_bounded_batches(
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project_id = _factory_project(store, "factory-delete-intent-batch")
+    host_id = "a" * 32
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.id == project_id)
+            .values(config='{"factory":{"enabled":true}}')
+        )
+        connection.execute(
+            sa.insert(SqlProjectSessionCleanupIntent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project_id,
+                    "host_id": host_id,
+                    "session_id": f"{index:032x}",
+                    "owner_user_id": "owner@example.test",
+                    "created_at": index,
+                }
+                for index in range(101)
+            ],
+        )
+
+    with pytest.raises(OmnigentError) as incomplete:
+        store.delete(project_id, user_id="owner@example.test")
+    assert incomplete.value.fields == {"retryable": True}
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectSessionCleanupIntent)
+            )
+            == 1
+        )
+
+    assert store.delete(project_id, user_id="owner@example.test")
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectSessionCleanupIntent)
+            )
+            == 0
+        )
+
+
+def test_claim_cleanup_intent_expires_stale_rows_in_bounded_batches(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project_id = _factory_project(store, "factory-expired-intent-batch")
+    host_id = "c" * 32
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectSessionCleanupIntent),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project_id,
+                    "host_id": host_id,
+                    "session_id": f"{index:032x}",
+                    "owner_user_id": "owner@example.test",
+                    "created_at": 1,
+                }
+                for index in range(101)
+            ],
+        )
+
+    now = _PROJECT_CLEANUP_INTENT_TTL_SECONDS + 100
+    assert store.claim_session_cleanup_intent(host_id, workspace_id=0, now=now) is None
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectSessionCleanupIntent)
+            )
+            == 1
+        )
+    assert store.claim_session_cleanup_intent(host_id, workspace_id=0, now=now) is None
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectSessionCleanupIntent)
+            )
+            == 0
+        )
+
+
+def test_claim_preserves_intent_refreshed_during_stale_collection(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    project_id = _uid("factory-refreshed-cleanup-intent")
+    host_id = "c" * 32
+    session_id = "a" * 32
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectSessionCleanupIntent).values(
+                workspace_id=0,
+                project_id=project_id,
+                host_id=host_id,
+                session_id=session_id,
+                created_at=1,
+            )
+        )
+
+    now = _PROJECT_CLEANUP_INTENT_TTL_SECONDS + 100
+    refreshed = False
+
+    def refresh_before_delete(
+        _connection: sa.Connection,
+        cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        nonlocal refreshed
+        if not refreshed and statement.startswith("DELETE FROM project_session_cleanup_intents"):
+            cursor.execute(
+                "UPDATE project_session_cleanup_intents "
+                "SET created_at = 101, available_at = 101, lease_token = NULL "
+                "WHERE created_at = 1"
+            )
+            refreshed = True
+
+    sa.event.listen(store._engine, "before_cursor_execute", refresh_before_delete)
+    try:
+        intent = store.claim_session_cleanup_intent(host_id, workspace_id=0, now=now)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", refresh_before_delete)
+
+    assert refreshed
+    assert intent is not None
+    assert intent.project_id == project_id
+    assert intent.created_at == 101
+
+
+def test_idle_cleanup_intent_claim_is_read_only(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.claim_session_cleanup_intent("d" * 32, workspace_id=0, now=100) is None
+
+    assert any(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+    assert not any(is_write_statement(statement) for statement in statements)
+    assert not any("BEGIN IMMEDIATE" in statement for statement in statements)
 
 
 def test_delete_skips_ticket_counter_until_number_schema_is_ready(db_uri: str) -> None:

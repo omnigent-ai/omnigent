@@ -2717,9 +2717,8 @@ def test_session_usage_pages_the_stores_usage_read(
     """
     A store's usage read replaces the full-row tree listing with the same sums.
 
-    Each page resumes after the previous page's last member. The default
-    store, whose read returns ``None``, and a store without the read keep
-    listing full rows.
+    Each page resumes after the previous page's last member. A store that
+    declines the read and a store without it keep listing full rows.
     """
     from omnigent.runtime.policies import builder as builder_mod
     from omnigent.runtime.policies.builder import load_session_usage
@@ -2728,14 +2727,19 @@ def test_session_usage_pages_the_stores_usage_read(
     store = _UsagePageStore(db_uri)
     members = _seed_usage_page_tree(store)
     root = members[0]
-    full_rows = SqlAlchemyConversationStore(db_uri)
+
+    class FullRowsStore(SqlAlchemyConversationStore):
+        pass
+
+    full_rows = FullRowsStore(db_uri)
     assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
+    native = SqlAlchemyConversationStore(db_uri)
 
     for conv in members:
         store.cursors.clear()
-        assert load_session_usage(
-            conv.id, store, root_conversation_id=root.id
-        ) == load_session_usage(conv.id, full_rows)
+        expected = load_session_usage(conv.id, full_rows)
+        assert load_session_usage(conv.id, store, root_conversation_id=root.id) == expected
+        assert load_session_usage(conv.id, native, root_conversation_id=root.id) == expected
         # Four members at three a page.
         assert len(store.cursors) == 2
         assert store.cursors[0] is None

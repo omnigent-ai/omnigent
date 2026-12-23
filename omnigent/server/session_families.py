@@ -127,6 +127,7 @@ def project_families(
     expand: bool = False,
     include_archived: bool = False,
     archived_only: bool = False,
+    bounded_labels: bool = False,
 ) -> tuple[list[Conversation], dict[str, SessionFamily]]:
     """Annotate rows; only explicitly opted-in sidebar lists expand their families."""
     candidates = [item for item in sessions if item.family_id is not None]
@@ -152,7 +153,13 @@ def project_families(
             if item.family_id is not None and item.id in candidate_owners
         )
     )
-    members_by_family = conversations.get_session_families(family_ids) if family_ids else {}
+    members_by_family = (
+        conversations.get_session_families(family_ids, label_keys=())
+        if family_ids and bounded_labels and not expand
+        else conversations.get_session_families(family_ids)
+        if family_ids
+        else {}
+    )
     member_owners = owned_ids(
         [member.id for members in members_by_family.values() for member in members]
     )

@@ -130,7 +130,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
     ROUTING_DECISION_LABEL_KEY,
@@ -553,6 +553,7 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -1214,7 +1215,9 @@ async def _stop_host_runner_intentionally(
 
         if host_session_recoverer is not None:
             for related_id in stop_targets:
-                related = await asyncio.to_thread(conversation_store.get_conversation, related_id)
+                related = await asyncio.to_thread(
+                    conversation_store.get_conversation, related_id, label_keys=()
+                )
                 if related is not None:
                     await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
 
@@ -1321,10 +1324,20 @@ async def _archive_stop(
     # down. So retry a transient blip a few times; only give up (and skip, the
     # conservative choice that never kills a live session) on a sustained
     # outage, which a later lifecycle event then reaps.
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+
+    label_keys = (
+        *ROUTING_LABEL_KEYS,
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+    )
     conv: Any = None
     for _attempt in range(_ARCHIVE_STOP_LOOKUP_ATTEMPTS):
         try:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=label_keys
+            )
             break
         except Exception:  # noqa: BLE001
             if _attempt + 1 >= _ARCHIVE_STOP_LOOKUP_ATTEMPTS:
@@ -1352,7 +1365,11 @@ async def _archive_stop(
     # resources so children sharing an ancestor's runner leave the ancestor up.
     try:
         runner_client = await _facade._get_runner_client(
-            session_id, runner_router, conversation=conv, for_control=True
+            session_id,
+            runner_router,
+            conversation=conv,
+            for_control=True,
+            label_keys=ROUTING_LABEL_KEYS,
         )
         if runner_client is not None:
             # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
@@ -1373,7 +1390,7 @@ async def _archive_stop(
     if conv.host_id and conv.runner_id:
         try:
             # A sub-agent riding an ancestor's runner leaves it up for the owner.
-            if await _owns_host_runner(conv, conversation_store):
+            if await _owns_host_runner(conv, conversation_store, label_keys=()):
                 await _stop_host_runner_intentionally(
                     session_id,
                     conv.host_id,
@@ -18291,6 +18308,7 @@ async def _get_session_snapshot(
     request: Request | None = None,
     include_usage: bool = True,
     agent: Agent | None = None,
+    bounded_family_labels: bool = False,
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -18602,7 +18620,13 @@ async def _get_session_snapshot(
         if request is not None:
             from omnigent.server.session_families import project_families
 
-            _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+            _, families = project_families(
+                conv_store,
+                permission_store,
+                [conv],
+                viewer_id,
+                bounded_labels=bounded_family_labels,
+            )
         return liveness, usage, host, pending, families
 
     liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(

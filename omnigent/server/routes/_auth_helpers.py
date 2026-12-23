@@ -162,6 +162,7 @@ def _require_access_sync(
     conversation_store: ConversationStore,
     *,
     read_conversation: bool = False,
+    label_keys: tuple[str, ...] | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Synchronous core of :func:`require_access`.
@@ -180,6 +181,7 @@ def _require_access_sync(
     :param read_conversation: Read the session's row here, just before the
         check that would otherwise read it, and return it for the caller to
         reuse. The caller's grants are read live either way.
+    :param label_keys: Exact labels to load when reading session rows, or all when ``None``.
     :param ancestry: Request-scoped conversation rows to collect and reuse.
     :returns: The session's row when *read_conversation* is set and the
         server has permissions, else ``None``.
@@ -195,7 +197,13 @@ def _require_access_sync(
             code=ErrorCode.UNAUTHORIZED,
         )
     conversation = (
-        conversation_store.get_conversation(conversation_id) if read_conversation else None
+        (
+            conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+            if label_keys is not None
+            else conversation_store.get_conversation(conversation_id)
+        )
+        if read_conversation
+        else None
     )
     # A row found under a different spelling of the id is still the caller's,
     # but the check reads its own by the spelling it was given.
@@ -208,6 +216,7 @@ def _require_access_sync(
         conversation_store,
         checked,
         ancestry=ancestry,
+        label_keys=label_keys,
     ):
         return conversation
     # Distinguish "has some access but not enough" from "no access at all".
@@ -219,6 +228,7 @@ def _require_access_sync(
         conversation_store,
         checked,
         ancestry=ancestry,
+        label_keys=label_keys,
     )
     if has_any:
         level_name = _LEVEL_NAMES.get(required_level, str(required_level))
@@ -240,6 +250,7 @@ async def require_access(
     conversation_store: ConversationStore,
     *,
     read_conversation: bool = False,
+    label_keys: tuple[str, ...] | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Check permission, raising 403 or 404 on failure.
@@ -260,6 +271,7 @@ async def require_access(
     :param conversation_store: Conversation store for sub-agent lookups.
     :param read_conversation: Also return the session's row the check
         authorized on, for the caller to reuse.
+    :param label_keys: Exact labels to load when reading session rows, or all when ``None``.
     :param ancestry: Request-scoped conversation rows to collect and reuse.
     :returns: The session's row when *read_conversation* is set and the
         server has permissions, else ``None``.
@@ -274,6 +286,7 @@ async def require_access(
         permission_store,
         conversation_store,
         read_conversation=read_conversation,
+        label_keys=label_keys,
         ancestry=ancestry,
     )
 

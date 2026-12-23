@@ -3773,6 +3773,9 @@ def create_app(
             with monitor_event_loop():
                 yield
         finally:
+            cleanup_worker = getattr(app_inst.state, "project_session_cleanup_worker", None)
+            if cleanup_worker is not None:
+                await cleanup_worker.shutdown()
             if remove_ticket_activity_forwarder is not None:
                 await asyncio.to_thread(remove_ticket_activity_forwarder)
             if froze_startup_heap:
@@ -3889,6 +3892,15 @@ def create_app(
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     app.state.host_sharded = host_sharded
+    app.state.project_cleanup_intent_store = (
+        project_store
+        if project_store is not None
+        and callable(getattr(project_store, "record_session_cleanup_intent", None))
+        else None
+    )
+    app.state.project_store = project_store
+    if project_store is not None:
+        project_store.set_session_cleanup_intents_enabled(factory_background_open)
     app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
@@ -7445,6 +7457,29 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
 
+        project_cleanup_worker = None
+        if (
+            plane != "project"
+            and project_store is not None
+            and conversation_store is not None
+            and app.state.project_cleanup_intent_store is not None
+        ):
+            from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
+
+            project_cleanup_worker = ProjectSessionCleanupWorker(
+                app=app,
+                project_store=project_store,
+                conversation_store=conversation_store,
+                background_enabled=factory_background_open,
+                schema_ready=project_store.session_cleanup_intent_tables_ready,
+            )
+        app.state.project_session_cleanup_worker = project_cleanup_worker
+
+        async def _on_host_heartbeat(workspace_id: int, host_id: str) -> None:
+            worker = app.state.project_session_cleanup_worker
+            if worker is not None:
+                worker.schedule_host(host_id, workspace_id)
+
         app.include_router(
             create_host_tunnel_router(
                 host_registry,
@@ -7458,6 +7493,7 @@ def create_app(
                 on_host_connect=_on_host_connected,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
+                on_host_heartbeat=_on_host_heartbeat,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
                 chrome_profile_setup=(

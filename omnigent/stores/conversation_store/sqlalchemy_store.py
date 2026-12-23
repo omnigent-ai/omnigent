@@ -3525,24 +3525,36 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Return the public id of a stored session; stores that map ids override this."""
         return stored
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
-        source = self.get_conversation(session_id)
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        source = self.get_conversation(session_id, label_keys=label_keys)
         if source is None:
             return []
         family_id = source.family_id
         if family_id is None:
             return [source]
-        return self.get_session_families([family_id])[family_id]
+        return self.get_session_families([family_id], label_keys=label_keys)[family_id]
 
-    def get_project_cleanup_family(self, session_id: str) -> list[Conversation]:
+    def get_project_cleanup_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
         """Recover bounded surviving history rows for cleanup from metadata membership."""
-        source = self.get_conversation(session_id)
+        source = self.get_conversation(session_id, label_keys=label_keys)
         if source is not None:
-            return self.get_session_family(session_id)
+            if source.family_id is None:
+                return [source]
+            return self.get_session_families([source.family_id], label_keys=label_keys)[
+                source.family_id
+            ]
         with self._session("read_missing_project_cleanup_family") as session:
             metadata = session.get(SqlConversationMetadata, (current_workspace_id(), session_id))
             family_id = metadata.family_id if metadata is not None else None
-        return self.get_session_families([family_id])[family_id] if family_id else []
+        return (
+            self.get_session_families([family_id], label_keys=label_keys)[family_id]
+            if family_id
+            else []
+        )
 
     def get_session_family_placements(self, session_id: str) -> dict[str, str | None]:
         """Read bounded family project membership, including sessions without history rows."""
@@ -3567,7 +3579,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise OmnigentError("Session family is too large", code=ErrorCode.CONFLICT)
         return {row.id: row.project_id for row in rows}
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -3582,7 +3596,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
@@ -3937,7 +3951,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Undo writes the conversation database. Keep its row locks through detachment.
                 metadata.commit()
 
-        source = self.get_conversation(conversation_id)
+        source = self.get_conversation(
+            conversation_id, **({"label_keys": ()} if require_archived else {})
+        )
         if source is None and (project_id is not None or expected_project_id is None):
             return False
         missing_source_family_id = None
@@ -6976,6 +6992,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        """Read a paged usage tree without hydrating session labels."""
+        page = self.list_spawn_tree_for_policy_page(
+            root_conversation_id, full_row_ids=frozenset(), limit=limit, after=after
+        )
+        return cast("PagedList[SpawnTreeUsage] | None", page)
+
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
@@ -7162,6 +7187,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -7382,7 +7409,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             shared_read_scope(),
             self._conv_session("select_updated_conversation_labels") as labels_session,
         ):
-            labels = _fetch_labels(labels_session, conversation_id)
+            labels = _fetch_labels(labels_session, conversation_id, keys=label_keys)
             if meta is None:
                 meta = self._get_meta(conversation_id)
         return ConversationUpdateResult(
@@ -7409,6 +7436,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         terminal_launch_args: list[str] | None = None,
         archived: bool | None = None,
         reported_model: str | None = None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
     ) -> Conversation | None:
         """Update a conversation, preserving the legacy return contract."""
         result = self.update_conversation_with_changes(
@@ -7428,8 +7457,49 @@ class SqlAlchemyConversationStore(ConversationStore):
             terminal_launch_args=terminal_launch_args,
             archived=archived,
             reported_model=reported_model,
+            label_keys=label_keys,
         )
         return result.conversation if result is not None else None
+
+    def archive_conversation_if_project(
+        self, conversation_id: str, *, expected_project_id: str
+    ) -> bool:
+        """Hold the metadata lock until the archive commits, including on split stores."""
+        now = now_epoch()
+
+        def write(metadata_session: Session) -> bool:
+            metadata = metadata_session.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), conversation_id),
+                with_for_update=True,
+            )
+            if metadata is None or metadata.project_id != expected_project_id:
+                return False
+            with self._profile_label_session(
+                metadata_session, operation="archive_project_member"
+            ) as session:
+                row = session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=True,
+                )
+                if row is None:
+                    return False
+                if not row.archived:
+                    _upsert_labels(
+                        session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
+                    )
+                    row.archived = True
+                    row.updated_at = now
+                recovery = _read_session_recovery(session, conversation_id)
+                if recovery is not None:
+                    _write_session_recovery(
+                        session, conversation_id, replace(recovery, phase="stopped")
+                    )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+            return True
+
+        return run_write_transaction(self._session_immediate, "archive_project_member", write)
 
     def archive_conversation_if_runner(
         self,
