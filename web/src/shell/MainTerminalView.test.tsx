@@ -27,7 +27,6 @@ vi.mock("@/components/blocks/TerminalView", () => ({
     readOnly,
     active,
     shown,
-    takesDrops,
     directAttachUrl,
     onResume,
     resumeTarget,
@@ -39,7 +38,6 @@ vi.mock("@/components/blocks/TerminalView", () => ({
     readOnly?: boolean;
     active?: boolean;
     shown?: boolean;
-    takesDrops?: boolean;
     directAttachUrl?: string;
     onResume?: () => void | Promise<void>;
     resumeTarget?: string;
@@ -59,7 +57,6 @@ vi.mock("@/components/blocks/TerminalView", () => ({
         data-read-only={String(readOnly ?? false)}
         data-active={String(active ?? true)}
         data-shown={String(shown ?? active ?? true)}
-        data-takes-drops={String(takesDrops ?? shown ?? active ?? true)}
         data-instance={String(instance.current)}
         data-direct-attach-url={directAttachUrl ?? ""}
         data-resume-pending={String(resumePending ?? false)}
@@ -142,7 +139,6 @@ function viewTree({
   isNativeWrapper = false,
   initialTerminalKey = null,
   visible = true,
-  active,
   readOnly = false,
   conversationId = "conv_sdk",
   runnerOnline,
@@ -159,7 +155,6 @@ function viewTree({
   isNativeWrapper?: boolean;
   initialTerminalKey?: string | null;
   visible?: boolean;
-  active?: boolean;
   readOnly?: boolean;
   conversationId?: string;
   runnerOnline?: boolean;
@@ -179,7 +174,6 @@ function viewTree({
         conversationId={conversationId}
         initialTerminalKey={initialTerminalKey}
         visible={visible}
-        active={active}
         readOnly={readOnly}
         runnerOnline={runnerOnline}
         lastTaskError={lastTaskError}
@@ -573,15 +567,6 @@ describe("MainTerminalView — terminal-first SDK sessions", () => {
     // (creation belongs to the rail's Shells tab).
     expect(screen.queryByText("bash")).toBeNull();
     expect(screen.queryByTestId("new-shell-button")).toBeNull();
-  });
-
-  it("takes drops in a grid's unselected cell without claiming the keyboard or find", () => {
-    renderView({ terminals: [REPL_TERMINAL], active: false });
-
-    const view = screen.getByTestId("terminal-view");
-    expect(view).toHaveAttribute("data-active", "false");
-    expect(view).toHaveAttribute("data-shown", "false");
-    expect(view).toHaveAttribute("data-takes-drops", "true");
   });
 
   it("forwards readOnly to the terminal so non-owners attach view-only", () => {

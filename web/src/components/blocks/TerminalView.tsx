@@ -829,7 +829,7 @@ export function TerminalView({
     const session = sessionRef.current;
     const sessionHostId = getSessionHost(sessionId) ?? null;
     if (!session) return null;
-    // On screen is enough: a drop on a split's unfocused pane is meant for that pane.
+    // takesDrops, not focus: a drop on an unfocused pane or unselected grid cell is meant for it.
     if (!takesDropsRef.current || stateRef.current.kind !== "connected" || readOnlyRef.current) {
       return null;
     }
