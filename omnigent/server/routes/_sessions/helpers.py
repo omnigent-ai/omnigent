@@ -2353,16 +2353,10 @@ def _pending_elicitation_snapshot_for_session(
     events = pending_elicitations.snapshot_for(conv.id)
     other_pending = [
         session_id
-        for session_id in pending_elicitations.pending_session_ids()
+        for session_id in pending_elicitations.pending_session_ids(
+            root_conversation_id=conv.root_conversation_id
+        )
         if session_id != conv.id
-    ]
-    # A session's root never changes, so one recorded under another root would
-    # fail the walk's root check below; skip it before the walk reads it.
-    roots = pending_elicitations.roots_for(other_pending)
-    other_pending = [
-        session_id
-        for session_id in other_pending
-        if session_id not in roots or roots[session_id] == conv.root_conversation_id
     ]
     if not other_pending:
         return events

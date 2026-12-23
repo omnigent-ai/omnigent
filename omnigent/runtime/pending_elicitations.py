@@ -64,6 +64,9 @@ _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScoped
 # snapshot can skip other trees' sessions unread. Dropped with the session's
 # ``_pending`` entry.
 _roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# Root -> pending session -> first pending revision. Mirrors can learn roots
+# out of order. Until then the session belongs to the None bucket.
+_sessions_by_root: WorkspaceScopedCache[str | None, dict[str, int]] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
@@ -182,9 +185,12 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             return
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
+            first_prompt = not ids
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             revision = _bump_revision_locked(conversation_id)
+            if first_prompt:
+                _sessions_by_root.setdefault(None, {})[conversation_id] = revision
             count = len(ids)
         _notify_count_hook(conversation_id, count, revision)
         _notify_observer(conversation_id, event)
@@ -258,7 +264,7 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
-            _roots.pop(conversation_id, None)
+            _remove_from_root_locked(conversation_id)
         if removed:
             revision = _bump_revision_locked(conversation_id)
     if removed:
@@ -364,21 +370,31 @@ def counts_for(conversation_ids: list[str]) -> dict[str, int]:
         }
 
 
-def pending_session_ids() -> list[str]:
+def pending_session_ids(*, root_conversation_id: str | None = None) -> list[str]:
     """
-    Return ids of every session with at least one outstanding elicitation.
+    Return sessions with outstanding prompts in first-publish order.
 
-    Used by ``GET /v1/sessions/{id}`` to mirror descendant sub-agents'
-    pending prompts into an ancestor snapshot: the snapshot walks up from
-    these sessions to find the ones below it, so the lookup costs one
-    batched read per tree level rather than a query per session in the
-    snapshotted session's tree.
-
-    :returns: Session ids with outstanding elicitations, e.g.
-        ``["conv_child123"]``. Empty when nothing is pending anywhere.
+    :param root_conversation_id: Limit candidates for a snapshot to this
+        tree and sessions whose roots are still unknown. Omit for all trees.
     """
     with _lock:
-        return list(_pending.keys())
+        if root_conversation_id is None:
+            return _pending.keys()
+        if not _pending:
+            return []
+        known = _sessions_by_root.get(root_conversation_id, {})
+        candidates = known | _sessions_by_root.get(None, {})
+    return sorted(candidates, key=candidates.__getitem__)
+
+
+def _remove_from_root_locked(conversation_id: str) -> int:
+    """Remove a pending session from its bucket, preserving its order on a move."""
+    root = _roots.pop(conversation_id, None)
+    sessions = _sessions_by_root[root]
+    first_revision = sessions.pop(conversation_id)
+    if not sessions:
+        del _sessions_by_root[root]
+    return first_revision
 
 
 def record_root(conversation_id: str, root_conversation_id: str) -> None:
@@ -394,8 +410,11 @@ def record_root(conversation_id: str, root_conversation_id: str) -> None:
         e.g. ``"conv_root123"``.
     """
     with _lock:
-        if conversation_id in _pending:
-            _roots[conversation_id] = root_conversation_id
+        if conversation_id not in _pending or _roots.get(conversation_id) == root_conversation_id:
+            return
+        first_revision = _remove_from_root_locked(conversation_id)
+        _roots[conversation_id] = root_conversation_id
+        _sessions_by_root.setdefault(root_conversation_id, {})[conversation_id] = first_revision
 
 
 def roots_for(conversation_ids: list[str]) -> dict[str, str]:
@@ -541,6 +560,7 @@ def reset_for_tests() -> None:
     with _lock:
         _pending.clear()
         _roots.clear()
+        _sessions_by_root.clear()
         _native_resolutions.clear()
         _revisions.clear()
     _observer = None
