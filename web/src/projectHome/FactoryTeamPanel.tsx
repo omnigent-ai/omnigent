@@ -35,6 +35,7 @@ import { useTicketSessionRow } from "./FactoryTicketRoles";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { harnessDisplayName } from "@/lib/agentLabels";
+import { formatStatusModelLabel } from "@/lib/composerModelLabel";
 import { SessionMetaLine, sessionLocationLabel } from "@/shell/sessionRowMeta";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
@@ -459,6 +460,10 @@ function TeamMemberRow({
   const harnessLabel =
     (harness && harnessDisplayName(harness.harness, harness.name)) ||
     (summary?.harness_uses_agent_default ? "Agent default" : "Unknown");
+  const modelLabel =
+    formatStatusModelLabel(summary?.model ?? null) ??
+    (summary?.model_uses_agent_default ? "Agent default" : null);
+  const harnessDescription = modelLabel ? `${harnessLabel} · ${modelLabel}` : harnessLabel;
   const environment = environmentLabel(session, hostsById, hostsPending);
   const showMetadata = hasPinButton && !!sessionId;
   const statusId = useId();
@@ -493,21 +498,20 @@ function TeamMemberRow({
       {showMetadata && (
         <>
           <span id={metadataId} className="sr-only">
-            Harness: {harnessLabel}. Environment: {environment}.
+            Harness: {harnessDescription}. Environment: {environment}.
           </span>
           <span className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
             <Tooltip>
               <TooltipTrigger asChild>
                 <span
                   role="img"
-                  aria-label={`Harness: ${harnessLabel}`}
-                  tabIndex={0}
+                  aria-label={`Harness: ${harnessDescription}`}
                   className="flex shrink-0"
                 >
                   <ComposerAgentIcon agent={harness ?? { name: "", harness: null }} />
                 </span>
               </TooltipTrigger>
-              <TooltipContent side="bottom">{harnessLabel}</TooltipContent>
+              <TooltipContent side="bottom">{harnessDescription}</TooltipContent>
             </Tooltip>
             <span aria-hidden>·</span>
             <Tooltip>
@@ -515,7 +519,6 @@ function TeamMemberRow({
                 <span
                   role="img"
                   aria-label={`Environment: ${environment}`}
-                  tabIndex={0}
                   className="flex shrink-0"
                 >
                   <SessionMetaLine

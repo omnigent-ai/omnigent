@@ -262,8 +262,6 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   await userEvent.unhover(pin);
   act(() => reviewer().focus());
   await userEvent.tab();
-  await userEvent.tab();
-  await userEvent.tab();
   expect(pin).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(synchronousMoves).toEqual([{ pressed: "true", focused: true, pinned: true }]);
@@ -517,7 +515,7 @@ it.each(["codex", null])(
     expect(screen.queryByRole("group", { name: "Team view" })).not.toBeInTheDocument();
     const roleRow = reviewer;
     expect(roleRow()).toHaveAccessibleDescription(
-      `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
+      `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
     );
     await waitFor(() => expect(TeamSocket.instances.length).toBeGreaterThan(0));
     act(() => TeamSocket.instances.at(-1)!.open());
@@ -550,7 +548,7 @@ it.each(["codex", null])(
     expect(roleRow()).toHaveTextContent(harnessLabel);
     expect(roleRow()).not.toHaveTextContent("auto");
     expect(roleRow()).toHaveAccessibleDescription(
-      `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
+      `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
     );
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
       data: [{ active_session: { harness } }],
@@ -564,7 +562,7 @@ it.each(["codex", null])(
     });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harness === null ? "Unknown" : "Agent default"}. Environment: Sandbox (starting). Idle`,
+        `Harness: ${harness === null ? "Unknown" : "Agent default"} · review-model. Environment: Sandbox (starting). Idle`,
       ),
     );
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
@@ -573,7 +571,7 @@ it.each(["codex", null])(
     await applyStatusFrame("changed", { status: "idle", harness, host_id: null, updated_at: 4 });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Environment: Sandbox (starting). Idle`,
+        `Harness: ${harnessLabel} · review-model. Environment: Sandbox (starting). Idle`,
       ),
     );
     // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
@@ -581,20 +579,22 @@ it.each(["codex", null])(
     await applyStatusFrame("snapshot", { status: "running" });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: Codex. Environment: Sandbox. Running`,
+        `Harness: Codex · review-model. Environment: Sandbox. Running`,
       ),
     );
     expect(roleRow()).not.toHaveTextContent("Sandbox (starting)");
     await applyStatusFrame("changed", { status: "idle", background_work_running: true });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: Codex. Environment: Sandbox. Running in background`,
+        `Harness: Codex · review-model. Environment: Sandbox. Running in background`,
       ),
     );
     expect(reviewer()).toHaveAccessibleDescription(/Running in background$/);
     await applyStatusFrame("changed", { status: "idle" });
     await waitFor(() =>
-      expect(roleRow()).toHaveAccessibleDescription(`Harness: Codex. Environment: Sandbox. Idle`),
+      expect(roleRow()).toHaveAccessibleDescription(
+        `Harness: Codex · review-model. Environment: Sandbox. Idle`,
+      ),
     );
     // The unchanged roster proves live status does not depend on its projection.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
@@ -620,6 +620,7 @@ it("rebinds the status and session link when a role gets a replacement session, 
 });
 
 it("shows accessible harness and environment icons on role rows, with no line for absent sessions", async () => {
+  const user = userEvent.setup();
   client.setQueryData(
     ["hosts", { includeSandbox: true }],
     [
@@ -641,18 +642,31 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   const cases: {
     name: string;
     fields: Partial<typeof summary>;
+    listedHostId?: string | null;
     harness?: string;
     environment: string;
   }[] = [
     {
       name: "Lead",
-      fields: { host_id: "laptop", harness: "claude-native" },
-      harness: "Claude Code",
+      fields: { host_id: "laptop", harness: "claude-native", model: "  claude-opus-4-8  " },
+      harness: "Claude Code · claude-opus-4-8",
       environment: "Developer laptop",
     },
     { name: "Builder", fields: { host_id: "sandbox" }, environment: "Modal Sandbox" },
+    {
+      name: "Bound sandbox role",
+      fields: { host_id: "bound-sandbox", is_sandbox: true, sandbox_status: null },
+      listedHostId: "bound-sandbox",
+      environment: "Sandbox",
+    },
+    {
+      name: "Older roster bound role",
+      fields: { host_id: undefined },
+      listedHostId: "sandbox",
+      environment: "Modal Sandbox",
+    },
     { name: "Reviewer", fields: { host_id: "test-box" }, environment: "Test-sandbox Sandbox" },
-    { name: "Local role", fields: {}, environment: "Local machine" },
+    { name: "Local role", fields: { host_id: null }, environment: "Local machine" },
     {
       name: "Unknown role",
       fields: { harness: "auto" },
@@ -679,6 +693,12 @@ it("shows accessible harness and environment icons on role rows, with no line fo
       name: "Default role",
       fields: { harness: "auto", harness_uses_agent_default: true },
       harness: "Agent default",
+      environment: "Local machine",
+    },
+    {
+      name: "Default model role",
+      fields: { model: null, model_uses_agent_default: true },
+      harness: "Codex · Agent default",
       environment: "Local machine",
     },
     { name: "Remote role", fields: { host_id: "unlisted-host" }, environment: "Remote host" },
@@ -710,7 +730,14 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   client.setQueryData(LIST_KEY, {
     pages: [
       sessionRowsPage(
-        roles.map((role) => wireListRow(role.active_session_id!, { status: "idle" })),
+        roles.map((role, index) =>
+          wireListRow(role.active_session_id!, {
+            status: "idle",
+            ...(cases[index].listedHostId !== undefined
+              ? { host_id: cases[index].listedHostId }
+              : {}),
+          }),
+        ),
       ),
     ],
     pageParams: [undefined],
@@ -722,14 +749,13 @@ it("shows accessible harness and environment icons on role rows, with no line fo
     expect(row).toHaveAccessibleDescription(
       `Harness: ${harness}. Environment: ${environment}. Idle`,
     );
-    expect(within(row).getByRole("img", { name: `Harness: ${harness}` })).toHaveAttribute(
+    expect(within(row).getByRole("img", { name: `Harness: ${harness}` })).not.toHaveAttribute(
       "tabindex",
-      "0",
     );
-    expect(within(row).getByRole("img", { name: `Environment: ${environment}` })).toHaveAttribute(
-      "tabindex",
-      "0",
-    );
+    expect(
+      within(row).getByRole("img", { name: `Environment: ${environment}` }),
+    ).not.toHaveAttribute("tabindex");
+    expect(row.querySelector("a, button, input, select, textarea, [tabindex]")).toBeNull();
   }
   expect(
     within(screen.getByRole("button", { name: "Writer" })).queryByTestId("session-row-meta"),
@@ -738,17 +764,33 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   expect(screen.queryByRole("button", { name: "Overview" })).toBeNull();
   expect(screen.queryByText(/hidden-saved/)).toBeNull();
   const lead = screen.getByRole("link", { name: "Lead" });
-  const harnessIcon = within(lead).getByRole("img", { name: "Harness: Claude Code" });
-  await userEvent.hover(harnessIcon);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
-  await userEvent.unhover(harnessIcon);
+  const harnessIcon = within(lead).getByRole("img", {
+    name: "Harness: Claude Code · claude-opus-4-8",
+  });
+  await user.hover(harnessIcon);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code · claude-opus-4-8");
+  await user.keyboard("{Escape}");
+  await user.unhover(harnessIcon);
+  const environmentIcon = within(lead).getByRole("img", {
+    name: "Environment: Developer laptop",
+  });
+  await user.hover(environmentIcon);
+  await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("Developer laptop"));
+  await user.keyboard("{Escape}");
+  await user.unhover(environmentIcon);
+  const defaultModel = within(screen.getByRole("link", { name: "Default model role" })).getByRole(
+    "img",
+    { name: "Harness: Codex · Agent default" },
+  );
+  await user.hover(defaultModel);
+  await waitFor(() =>
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Codex · Agent default"),
+  );
+  await user.keyboard("{Escape}");
+  await user.unhover(defaultModel);
   act(() => lead.focus());
-  await userEvent.tab();
-  expect(harnessIcon).toHaveFocus();
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
-  await userEvent.tab();
-  expect(within(lead).getByRole("img", { name: "Environment: Developer laptop" })).toHaveFocus();
-  expect(await screen.findByRole("tooltip")).toHaveTextContent("Developer laptop");
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Pin Lead" })).toHaveFocus();
   expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
   expect(sessionReads).toEqual([]);
 });
