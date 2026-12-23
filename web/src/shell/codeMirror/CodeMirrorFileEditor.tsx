@@ -178,11 +178,11 @@ function CodeMirrorFileEditorSession({
       path={path}
       truncated={truncated}
       editing={editing}
-      // Offsets only match the saved file while the buffer is clean; readers can't comment.
+      // Offsets only match the saved file while the buffer is clean.
       commentOptions={
         commentOptions && {
           ...commentOptions,
-          canComment: commentOptions.canComment && !isDirty && hasEditAccess,
+          canComment: commentOptions.canComment && !isDirty,
         }
       }
       banner={

@@ -327,7 +327,7 @@ describe("CodeMirrorFileEditor editing keys and comments", () => {
     expect(view().state.doc.line(1).text).toMatch(/^\s+const alpha/);
   });
 
-  it("does not offer new comments without edit access", () => {
+  it("offers new comments to a commenter without edit access, on a read-only buffer", () => {
     vi.mocked(permissions.useCanEdit).mockReturnValue(false);
     const { view } = renderEditor({
       commentOptions: {
@@ -335,6 +335,24 @@ describe("CodeMirrorFileEditor editing keys and comments", () => {
         activeSelection: null,
         onSetActiveSelection: () => {},
         canComment: true,
+      },
+    });
+    expect(view().contentDOM).toHaveAttribute("aria-readonly", "true");
+    act(() => view().dispatch({ selection: { anchor: 0, head: 5 } }));
+    expect(
+      Object.values(usePaletteCommandsStore.getState().groups).filter(
+        (group) => group.heading === "Selection",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not offer new comments when its caller says the viewer can't comment", () => {
+    const { view } = renderEditor({
+      commentOptions: {
+        comments: [],
+        activeSelection: null,
+        onSetActiveSelection: () => {},
+        canComment: false,
       },
     });
     act(() => view().dispatch({ selection: { anchor: 0, head: 5 } }));
