@@ -317,12 +317,14 @@ async def test_manager_can_message_role_session_when_project_cap_is_lifted(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+@pytest.mark.parametrize("lead", [True, False], ids=["lead", "role"])
 async def test_role_session_requests_do_not_reread_loaded_conversations(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    lead: bool,
 ) -> None:
     app, _ = _app(db_uri, tmp_path, "factory")
     store = SqlAlchemyConversationStore(db_uri)
@@ -354,12 +356,17 @@ async def test_role_session_requests_do_not_reread_loaded_conversations(
             )
         ]
         counts["runtime_lead_checks"] = identity_projections.count("project_identities.id")
-        counts["provider_lead_checks"] = identity_projections.count(
-            "project_identities.project_id"
-        )
-        counts["role_binding_checks"] = sum(
-            "project_identities.active_session_id" in projection
+        counts["provider_lead_checks"] = sum(
+            projection
+            in (
+                "project_identities.project_id",
+                "project_identities.project_id, project_identities.active_session_id",
+            )
             for projection in identity_projections
+        )
+        counts["role_binding_checks"] = identity_projections.count(
+            "project_identities.project_id, project_identities.id, "
+            "project_identities.active_session_id"
         )
         return counts
 
@@ -373,7 +380,7 @@ async def test_role_session_requests_do_not_reread_loaded_conversations(
         )
         session_id = role.id
         SqlAlchemyPermissionStore(db_uri).grant(ALICE, session_id, LEVEL_OWNER)
-        _bind_role(db_uri, project_id, session_id)
+        _bind_role(db_uri, project_id, session_id, lead=lead)
         app.state.factory_sharing_mode = MODES[mode]
         get_counts = []
         for capped, expected in ((True, LEVEL_READ), (False, LEVEL_EDIT), (True, LEVEL_READ)):
@@ -383,6 +390,55 @@ async def test_role_session_requests_do_not_reread_loaded_conversations(
             with recorded_statements(db_uri) as statements:
                 assert await _level(client, session_id) == expected
             get_counts.append(conversation_reads(statements))
+
+        label_counts = []
+        for capped in (True, False, True):
+            app.state.factory_cap_project_levels = capped
+            with recorded_statements(db_uri) as statements:
+                labels = await client.get(
+                    f"/v1/sessions/{session_id}/labels",
+                    params={"key": "example"},
+                    headers=AS_BOB,
+                )
+                assert labels.status_code == 200, labels.text
+                assert labels.json()["labels"] == {}
+            label_counts.append(conversation_reads(statements))
+
+        tickets_url = f"/v1/projects/{project_id}/tickets"
+        created = await client.post(tickets_url, json={"title": "Role work"}, headers=AS_ALICE)
+        assert created.status_code == 200, created.text
+        ticket_id = created.json()["id"]
+        assert (
+            app.state.factory.tickets.link_session(project_id, ticket_id, session_id) is not None
+        )
+        listing_counts = {}
+        for name, url, params in (
+            ("tickets", tickets_url, {}),
+            ("roles", f"/v1/projects/{project_id}/identities", {"include_sessions": "true"}),
+        ):
+            counts = []
+            for capped in (True, False, True):
+                app.state.factory_cap_project_levels = capped
+                warmed = await client.get(url, params=params, headers=AS_BOB)
+                assert warmed.status_code == 200, warmed.text
+                with recorded_statements(db_uri) as statements:
+                    listed = await client.get(url, params=params, headers=AS_BOB)
+                    assert listed.status_code == 200, listed.text
+                    if name == "tickets":
+                        ticket = next(
+                            row for row in listed.json()["data"] if row["id"] == ticket_id
+                        )
+                        agents = ticket["card_status"]["agents"]
+                        assert len(agents) == 1 and agents[0]["session_id"] == session_id
+                        assert agents[0]["redacted"] is False
+                    else:
+                        assert any(
+                            row["active_session"] is not None
+                            and row["active_session"]["id"] == session_id
+                            for row in listed.json()["data"]
+                        )
+                counts.append(conversation_reads(statements))
+            listing_counts[name] = counts
 
         checker_counts = []
         permissions = SqlAlchemyPermissionStore(db_uri)
@@ -416,16 +472,20 @@ async def test_role_session_requests_do_not_reread_loaded_conversations(
                 watch_counts.append(conversation_reads(statements))
 
     print(f"{mode} GET conversation SELECTs (caps on/off/on): {get_counts}")
+    print(f"{mode} selective labels SELECTs (caps on/off/on): {label_counts}")
     print(f"{mode} common checker SELECTs (caps on/off/on): {checker_counts}")
     print(f"{mode} watched tick conversation SELECTs (caps on/off/on): {watch_counts}")
-    for counts in (get_counts, checker_counts, watch_counts):
+    print(f"{mode} ticket/role list SELECTs (caps on/off/on): {listing_counts}")
+    for counts in (get_counts, label_counts, checker_counts, watch_counts):
         assert counts[0]["conversations"] > 0
         assert counts[0]["conversation_labels"] > 0
         # Runtime activity and SQL-provider opt-in each check the Lead's PK.
         assert [count["runtime_lead_checks"] for count in counts] == [1, 1, 1], counts
         assert [count["provider_lead_checks"] for count in counts] == [1, 1, 1], counts
-        assert [count["role_binding_checks"] for count in counts] == [0, 1, 0], counts
-        assert [count["project_identities"] for count in counts] == [2, 3, 2], counts
+        assert [count["role_binding_checks"] for count in counts] == [0, int(not lead), 0], counts
+        assert [count["project_identities"] for count in counts] == [2, 2 if lead else 3, 2], (
+            counts
+        )
         row_reads = [
             {
                 table: capture[table]
@@ -438,6 +498,17 @@ async def test_role_session_requests_do_not_reread_loaded_conversations(
             for capture in counts
         ]
         assert row_reads[0] == row_reads[1] == row_reads[2], counts
+    for counts in listing_counts.values():
+        baseline = counts[0]["project_identities"]
+        assert [count["role_binding_checks"] for count in counts] == [0, int(not lead), 0], counts
+        assert [count["project_identities"] for count in counts] == [
+            baseline,
+            baseline + int(not lead),
+            baseline,
+        ], counts
+        for table in ("conversations", "conversation_labels", "omnigent_conversation_metadata"):
+            assert counts[0][table] > 0
+            assert counts[0][table] == counts[1][table] == counts[2][table], counts
 
 
 @pytest.mark.asyncio

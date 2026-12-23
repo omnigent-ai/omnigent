@@ -72,7 +72,11 @@ def _readable(
     remaining = [session for session in sessions if session.id not in readable]
     readable.update(
         session_id
-        for session_id, level in project_session_levels(user_id, remaining).items()
+        for session_id, level in project_session_levels(
+            user_id,
+            remaining,
+            loaded_role_sessions={session.id: session for session in remaining},
+        ).items()
         if level >= LEVEL_READ
     )
     return readable

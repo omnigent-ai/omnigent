@@ -110,6 +110,12 @@ def project_session_levels(
     return access.session_levels(user_id, sessions) if access is not None else {}
 
 
+def project_role_labels_needed() -> bool:
+    """Whether the live project policy needs role labels in an initial hydration."""
+    reader = getattr(_project_session_access.get(), "role_labels_needed", None)
+    return reader is not None and reader() is True
+
+
 def project_shares_input(user_id: str, session: Conversation) -> bool:
     """Whether *session*'s project lets anyone besides *user_id* add input to it."""
     access = _project_session_access.get()

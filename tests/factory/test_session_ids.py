@@ -10,7 +10,10 @@ import pytest
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import (
+    SqlAlchemyProjectIdentityStore,
+    collect_lead_session_bindings,
+)
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.ticket_store import (
@@ -86,6 +89,26 @@ def test_role_binding_checks_are_one_bounded_tenant_scoped_read(
     assert "FROM project_identities" in reads[0]
     assert "project_identities.active_session_id" in reads[0]
     assert "project_identities.instructions" not in reads[0]
+    settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=codec)
+    with collect_lead_session_bindings(True):
+        assert settings.projects_turned_on({project_id: {"factory": {"enabled": True}}}) == {
+            project_id
+        }
+        with recorded_statements(db_uri) as statements:
+            assert identities.bound_session_ids([conversation]) == {session_id}
+        assert statements == []
+        with workspace_scope(7), recorded_statements(db_uri) as statements:
+            assert identities.bound_session_ids([conversation]) == set()
+        assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 1
+    assert identities.release_active_session(project_id, lead.id, session_id)
+    with collect_lead_session_bindings(True):
+        settings.projects_turned_on({project_id: {"factory": {"enabled": True}}})
+        with recorded_statements(db_uri) as statements:
+            assert identities.bound_session_ids([conversation]) == set()
+        assert statements == []
+    with recorded_statements(db_uri) as statements:
+        assert identities.bound_session_ids([conversation]) == set()
+    assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 1
     with workspace_scope(7), recorded_statements(db_uri) as statements:
         assert identities.bound_session_ids([conversation]) == set()
     reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]

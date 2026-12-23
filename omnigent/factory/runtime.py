@@ -1808,6 +1808,16 @@ class FactoryRuntime:
             if project_id in projects
         }
 
+    def role_labels_needed(self) -> bool:
+        """Whether session authorization needs the role label in its initial read."""
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+
+        return (
+            self.may_be_enabled()
+            and isinstance(self._access_provider, SharingPolicyProvider)
+            and self._access_provider.role_labels_needed()
+        )
+
     def session_levels(
         self,
         user_id: str | None,

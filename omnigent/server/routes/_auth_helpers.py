@@ -37,6 +37,7 @@ from omnigent.server.auth import (
 from omnigent.server.permissions import (
     check_session_access,
     project_level,
+    project_role_labels_needed,
     report_authorized,
     resolved_allows,
     resolved_level,
@@ -425,10 +426,16 @@ def require_access_and_level_sync(
                 level=level, conversation=None, user_grant_level=access.user_grant_level
             )
 
+        read_label_keys = label_keys
+        if loaded is None and label_keys is not None and project_role_labels_needed():
+            read_label_keys = tuple(dict.fromkeys((*label_keys, PROJECT_IDENTITY_LABEL_KEY)))
+        role_labels_loaded = (
+            read_label_keys is None or PROJECT_IDENTITY_LABEL_KEY in read_label_keys
+        )
         conv = loaded or (
             conversation_store.get_conversation(conversation_id)
-            if label_keys is None
-            else conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+            if read_label_keys is None
+            else conversation_store.get_conversation(conversation_id, label_keys=read_label_keys)
         )
         if conv is None:
             raise OmnigentError(
@@ -446,11 +453,7 @@ def require_access_and_level_sync(
                 user_id,
                 conv,
                 level,
-                loaded_role_sessions=(
-                    {conv.id: conv}
-                    if label_keys is None or PROJECT_IDENTITY_LABEL_KEY in label_keys
-                    else None
-                ),
+                loaded_role_sessions=({conv.id: conv} if role_labels_loaded else None),
             )
             if via_project is not None:
                 level = via_project if level is None else max(level, via_project)

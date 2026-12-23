@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.identity_store import collect_lead_session_bindings
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, ConversationStore
@@ -123,6 +124,13 @@ class SharingPolicyProvider:
                 "Couldn't read the project-level cap; project levels stay capped", exc_info=True
             )
             return True
+
+    def role_labels_needed(self) -> bool:
+        """Whether initial labels must include the marker to reuse the row for policy."""
+        mode = factory_sharing_mode(self._state)
+        return mode == SharingMode.RESTRICTED_READ_ONLY or (
+            mode == SharingMode.READ_ONLY and not self._caps_project_levels()
+        )
 
     def _project_level(self, level: int | None, mode: SharingMode) -> int | None:
         # Levels compare as ints, so one that isn't READ, EDIT or MANAGE gives nothing.
@@ -231,13 +239,26 @@ class SharingPolicyProvider:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:
             return {}
+        role_access = mode in _READ_ONLY_MODES and not self._caps_project_levels()
+        with collect_lead_session_bindings(role_access):
+            return self._session_levels(
+                user_id, session_ids, mode, role_access, loaded_role_sessions
+            )
+
+    def _session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        mode: SharingMode,
+        role_access: bool,
+        loaded_role_sessions: Mapping[str, Conversation] | None,
+    ) -> dict[str, int]:
         levels = self.inner.session_levels(user_id, session_ids)
         if mode not in _READ_ONLY_MODES:
             return levels
         levels = {
             session_id: level for session_id, level in levels.items() if level in GRANTABLE_LEVELS
         }
-        role_access = not self._caps_project_levels()
         loaded = loaded_role_sessions or {}
         found = {
             session_id: session
