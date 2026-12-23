@@ -229,10 +229,13 @@ the header menu), and each place is a separate entry point.
   The width is remembered independently of session panels, clamped to leave
   board space, and restored after Expand/Restore or a temporary viewport squeeze.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
-  Activity names each entry's role or person, says what changed, tags
-  final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. A long
-  question on the ask card folds behind **Show more** and **Show less**, and
+  Activity names each entry's role or person and shows whom an agent acts for
+  in the actor's hover. It tags final and work updates and renders Markdown
+  comments with **Show more** for long ones. Agent notes start open. Each actor's
+  description-only edits fold into one “edited the description N times” row at
+  the newest edit. Expanding lists earlier edits; folds never cross the unread
+  line. A long question on the ask card folds behind **Show more** and
+  **Show less**, and
   expands to the whole comment that raised it once that has loaded. Markdown
   formatting and links work both folded and expanded; following a question link
   leaves its choices and folding alone. **See the full ask** links to, scrolls
