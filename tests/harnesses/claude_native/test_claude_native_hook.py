@@ -40,6 +40,7 @@ from omnigent.native import native_policy_hook, policy_allow_cache
 from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
+from tests._helpers.child_questions import question_family
 from tests.native_hook_helpers import make_failing_client, make_verdict_client
 
 # Hook commands run with a pinned PATH export whose directories may contain
@@ -4328,3 +4329,31 @@ def test_mcp_elicitation_hook_forwards_form_and_returns_verdict(
         ("http://127.0.0.1:8787/v1/sessions/conv_mcp/hooks/claude-elicitation", payload)
     ]
     assert json.loads(capsys.readouterr().out) == expected
+
+
+@pytest.mark.asyncio
+async def test_parent_answer_reaches_native_question_hook(db_uri: str) -> None:
+    import asyncio
+
+    async with question_family(db_uri, "claude-native") as family:
+        request = asyncio.create_task(
+            family.client.post(
+                f"/v1/sessions/{family.child_id}/hooks/permission-request",
+                json={
+                    "tool_name": "AskUserQuestion",
+                    "tool_input": {
+                        "questions": [{"question": "Color?", "options": [{"label": "Blue"}]}]
+                    },
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(family.delivered.wait(), 3)
+            assert await family.answer() == {"status": "answered"}
+            response = await asyncio.wait_for(request, 3)
+            assert response.json()["hookSpecificOutput"]["decision"]["updatedInput"][
+                "answers"
+            ] == {"Color?": "Blue"}
+        finally:
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)

@@ -2155,15 +2155,23 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
                 status[0] = "dead"
                 stop_result[0] = {"status": "failed", "error": f"unknown runner: {runner_id}"}
             if archive_mode == "ordinary":
-                archived = await client.patch(
-                    f"/v1/sessions/{root}", headers=AS_ALICE, json={"archived": True}
-                )
-                assert archived.status_code == 200, archived.text
-                from omnigent.server.routes._sessions.orchestration import _pending_archive_stops
+                from omnigent.server.routes.sessions import routes_core
 
-                task = _pending_archive_stops.get(root)
-                if task is not None:
-                    assert await task
+                spawn = routes_core._spawn_archive_stop
+                spawned = []
+
+                def retain_stop(*args, **kwargs):
+                    task = spawn(*args, **kwargs)
+                    spawned.append(task)
+                    return task
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(routes_core, "_spawn_archive_stop", retain_stop)
+                    archived = await client.patch(
+                        f"/v1/sessions/{root}", headers=AS_ALICE, json={"archived": True}
+                    )
+                assert archived.status_code == 200, archived.text
+                assert len(spawned) == 1 and await spawned[0]
                 assert _STOP_RECEIPT_LABEL in stores.get_conversation(root).labels
             await worker.process_host(host_id, 0)
             parent = stores.get_conversation(root)
