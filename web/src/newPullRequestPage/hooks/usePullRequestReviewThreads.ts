@@ -115,9 +115,11 @@ export function usePullRequestReviewThreads(
             : reviewThreadsPollInterval(current, readBudget, REVIEW_THREADS_BACKSTOP_MS)
       : false,
     refetchIntervalInBackground: false,
-    // Focused again, threads read once if their last read is at least 30 s old.
+    // Shown again, threads read once if their last read is at least 30 s old; a failed read
+    // waits for Refresh, as its poll does.
     ...(readBudget && {
-      refetchOnWindowFocus: (current: { state: { dataUpdatedAt: number } }) =>
+      refetchOnWindowFocus: (current: { state: { status: string; dataUpdatedAt: number } }) =>
+        current.state.status !== "error" &&
         Date.now() - current.state.dataUpdatedAt >= SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
     }),
   });
