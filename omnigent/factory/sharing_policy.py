@@ -1,13 +1,13 @@
 """The deployment's sharing mode, applied to whichever project access provider is registered.
 
-A project share never gives more than the deployment lets an owner grant on a
-session directly. :class:`SharingPolicyProvider` caps the registered provider's
-answers by the live :class:`~omnigent.server.auth.SharingMode`, read on every
-call, and a mode that can't be read counts as ``off``. Stored grants are kept,
-so relaxing the mode restores them, and listing and revoking work in every mode.
+:class:`SharingPolicyProvider` caps the registered provider's answers by the live
+:class:`~omnigent.server.auth.SharingMode`, read on every call, and a mode that
+can't be read counts as ``off``. Stored grants are kept, so relaxing the mode
+restores them, and listing and revoking work in every mode.
 
 Read-only modes cap project levels too, unless a deployment setting lifts that
-cap; project session access stays capped either way.
+cap. With that cap lifted, role sessions retain project-derived access; ordinary
+sessions still obey the session sharing restrictions.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, ConversationStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     Grant,
@@ -92,8 +92,8 @@ class SharingPolicyProvider:
     :param conversations: Reads the working directories ``restricted_read_only`` checks.
     :param cap_project_levels: Whether read-only modes cap project levels and project
         grants, asked on each call. Only ``False`` lifts the cap; anything else, or a
-        reader that raises, keeps it. ``None`` always caps. Project session access is
-        capped either way.
+        reader that raises, keeps it. ``None`` always caps. With the cap lifted,
+        role sessions retain their project-derived levels.
     """
 
     def __init__(
@@ -212,8 +212,7 @@ class SharingPolicyProvider:
         self.inner.revoke(project, user_id, actor=actor)
 
     def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
-        """The inner levels, READ at most under the read-only modes, and none under
-        ``restricted_read_only`` for a session in a home, root or unknown directory."""
+        """Cap ordinary sessions by sharing mode; uncapped projects also share role input."""
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:
             return {}
@@ -221,24 +220,34 @@ class SharingPolicyProvider:
         if mode not in _READ_ONLY_MODES:
             return levels
         levels = {
-            session_id: LEVEL_READ
-            for session_id, level in levels.items()
-            if level in GRANTABLE_LEVELS
+            session_id: level for session_id, level in levels.items() if level in GRANTABLE_LEVELS
         }
-        if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
-            found = (
-                self._conversations.get_conversations(list(levels), label_keys=())
-                if self._conversations is not None
-                else {}
+        role_access = not self._caps_project_levels()
+        found = (
+            self._conversations.get_conversations(
+                list(levels), label_keys=(PROJECT_IDENTITY_LABEL_KEY,) if role_access else ()
             )
-            levels = {
-                session_id: level
-                for session_id, level in levels.items()
-                if (session := found.get(session_id)) is not None
+            if levels
+            and self._conversations is not None
+            and (role_access or mode == SharingMode.RESTRICTED_READ_ONLY)
+            else {}
+        )
+        allowed = {}
+        for session_id, level in levels.items():
+            session = found.get(session_id)
+            if (
+                role_access
+                and session is not None
+                and session.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            ):
+                allowed[session_id] = level
+            elif mode != SharingMode.RESTRICTED_READ_ONLY or (
+                session is not None
                 and session.workspace
                 and not workspace_sharing_blocked(session.workspace)
-            }
-        return levels
+            ):
+                allowed[session_id] = LEVEL_READ
+        return allowed
 
     def on_project_created(self, project: Project) -> None:
         self.inner.on_project_created(project)

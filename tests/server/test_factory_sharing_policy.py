@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,11 +17,14 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.server import session_sharing
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
+from omnigent.server.routes.sessions import routes_events
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider, Page
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.helpers import build_agent_bundle
 from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _client, _level, _seed
 from tests.server.test_project_access_provider import AGENT_ID, ALICE, BOB
 
@@ -181,6 +185,98 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
     assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+@pytest.mark.parametrize("workspace", [SHAREABLE, "/home/alice", "/", None])
+async def test_manager_can_message_role_session_when_project_cap_is_lifted(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    workspace: str | None,
+) -> None:
+    app, shares = _app(db_uri, tmp_path, "factory")
+    app.state.factory_cap_project_levels = False
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(CAROL)
+    dispatch = AsyncMock(
+        return_value=SimpleNamespace(item_id=None, pending_id=None, rejected=None)
+    )
+    monkeypatch.setattr(routes_events, "session_inputs", lambda app: None)
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=object()))
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(routes_events, "_dispatch_session_event_to_runner", dispatch)
+    event = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Hello Lead"}]},
+    }
+    async with _client(app) as client:
+        ordinary_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
+        agent = app.state.agent_store.get(AGENT_ID)
+        assert agent is not None
+        app.state.factory.artifact_store.put(agent.bundle_location, build_agent_bundle(agent.name))
+        lead = store.create_conversation(
+            title="Lead",
+            agent_id=agent.id,
+            project_id=project_id,
+            workspace=workspace,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"},
+        )
+        permissions.grant(ALICE, lead.id, LEVEL_OWNER)
+        app.state.factory_sharing_mode = MODES[mode]
+        url = f"/v1/sessions/{lead.id}"
+        project = await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)
+        assert project.status_code == 200, project.text
+        assert project.json()["permission_level"] == LEVEL_MANAGE
+        opened = await client.get(url, headers=AS_BOB)
+        assert opened.status_code == 200, opened.text
+        assert opened.json()["permission_level"] == LEVEL_EDIT
+        sent = await client.post(f"{url}/events", json=event, headers=AS_BOB)
+        assert sent.status_code == 202, sent.text
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.args[0] == lead.id
+        assert dispatch.await_args.args[2].data == event["data"]
+        assert dispatch.await_args.kwargs["created_by"] == BOB
+
+        outsider = {"X-Forwarded-Email": CAROL}
+        assert (await client.get(url, headers=outsider)).status_code == 404
+        assert (
+            await client.post(f"{url}/events", json=event, headers=outsider)
+        ).status_code == 404
+
+        ordinary = await client.get(f"/v1/sessions/{ordinary_id}", headers=AS_BOB)
+        assert ordinary.status_code == (200 if mode == "read_only" else 404), ordinary.text
+        if ordinary.status_code == 200:
+            assert ordinary.json()["permission_level"] == LEVEL_READ
+        assert (
+            await client.post(f"/v1/sessions/{ordinary_id}/events", json=event, headers=AS_BOB)
+        ).status_code == (403 if mode == "read_only" else 404)
+
+        app.state.factory_cap_project_levels = True
+        capped_project = await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)
+        assert capped_project.status_code == 200, capped_project.text
+        assert capped_project.json()["permission_level"] == LEVEL_READ
+        readable = mode == "read_only" or workspace == SHAREABLE
+        capped = await client.get(url, headers=AS_BOB)
+        assert capped.status_code == (200 if readable else 404), capped.text
+        if readable:
+            assert capped.json()["permission_level"] == LEVEL_READ
+        assert (await client.post(f"{url}/events", json=event, headers=AS_BOB)).status_code == (
+            403 if readable else 404
+        )
+        app.state.factory_cap_project_levels = False
+        assert await _level(client, lead.id) == LEVEL_EDIT
+
+        project_row = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+        assert project_row is not None
+        shares.revoke(project_row, BOB, actor=ALICE)
+        assert (await client.get(url, headers=AS_BOB)).status_code == 404
+        assert (await client.post(f"{url}/events", json=event, headers=AS_BOB)).status_code == 404
+        dispatch.assert_awaited_once()
+
+
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -206,6 +302,43 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
     assert read_only.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
     # Grants carry no directory, so the rule doesn't block sharing the project.
     assert _granted(restricted, project, LEVEL_READ)
+
+
+@pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+def test_role_access_reuses_one_granted_session_batch(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    project, sessions = _project_with_sessions(db_uri, [SHAREABLE, "/home/alice", None])
+    shares = SqlProjectShareProvider(db_uri)
+    policy = _policy(db_uri, shares, MODES[mode], cap=_uncapped)
+    conversations = policy._conversations
+    assert conversations is not None
+    for session_id in sessions[1:]:
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: "orchestrator"})
+    ungranted = conversations.create_conversation(
+        labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"}
+    )
+    hydrate = conversations.get_conversations
+    reads: list[tuple[list[str], tuple[str, ...] | None]] = []
+
+    def load(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        reads.append((ids, label_keys))
+        return hydrate(ids, label_keys=label_keys)
+
+    monkeypatch.setattr(conversations, "get_conversations", load)
+    assert policy.session_levels(BOB, [*sessions, ungranted.id]) == {
+        sessions[0]: LEVEL_READ,
+        sessions[1]: LEVEL_EDIT,
+        sessions[2]: LEVEL_EDIT,
+    }
+    assert len(reads) == 1
+    assert set(reads[0][0]) == set(sessions)
+    assert reads[0][1] == (PROJECT_IDENTITY_LABEL_KEY,)
+    shares.grant(project, BOB, LEVEL_READ, actor=ALICE)
+    assert policy.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
+    policy._state.factory_sharing_mode = MODES["off"]
+    assert policy.session_levels(BOB, sessions) == {}
+    assert len(reads) == 2
 
 
 LEGACY_COMMENT_LEVEL = 5
