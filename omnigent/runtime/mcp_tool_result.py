@@ -99,6 +99,11 @@ def native_image_payload(data: str, media_type: str) -> str | None:
     if payload is None:
         return None
     canonical, decoded = payload
+    from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+
+    # The encoded payload's size counts toward the cap, as it did before raw-byte validation.
+    if len(canonical) // 4 * 3 > MAX_IMAGE_UPLOAD_BYTES:
+        return None
     return canonical if valid_native_image_bytes(decoded, media_type) else None
 
 
