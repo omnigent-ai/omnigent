@@ -22,12 +22,6 @@ vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({
     return gate.on ? gate.scheduler : null;
   },
   pullRequestMetadataClient: () => (gate.on ? gate.client : null),
-  forgetPullRequestMetadataRepository: (githubHost: string, repository: string, hostId: string) =>
-    (gate.client as PullRequestMetadataClient | null)?.forgetRepository(
-      githubHost,
-      repository,
-      hostId,
-    ),
 }));
 // The session's capability probe: a reload starts with it in flight, then it says what's served.
 const route = vi.hoisted(() => ({ decided: true, served: true }));
@@ -70,9 +64,9 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { createGitHubCooldowns } from "@/lib/githubCooldown";
 import { createGitHubReadBudgets } from "@/lib/githubReadBudget";
 import { PullRequestMetadataClient } from "@/lib/pullRequestMetadata/client";
+import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 import { PullRequestMetadataScheduler } from "@/lib/pullRequestMetadata/scheduler";
 import { setSessionHost } from "@/lib/sessionHost";
-import { forgetRepositoryAccounts } from "@/pullRequestPage/pullRequestAccountScope";
 import type { Namespace } from "@/lib/pullRequestMetadata/store";
 import type { ListStatsCall, MetadataTransport } from "@/lib/pullRequestMetadata/transport";
 import { useReferencedPullRequest } from "@/lib/pullRequestReferences/useReferencedPullRequest";
@@ -164,7 +158,10 @@ function unchanged(call: ListStatsCall): unknown {
 }
 
 /** A kept entry with diff stats and a requested reviewer, as a list's reads write it. */
-async function keptSizeAndReviewers(state: "OPEN" | "MERGED"): Promise<void> {
+async function keptSizeAndReviewers(
+  state: "OPEN" | "MERGED",
+  reviewer = "reviewer-user",
+): Promise<void> {
   const earlier = new PullRequestMetadataClient({
     namespace: NAMESPACE,
     enabled: () => true,
@@ -179,7 +176,7 @@ async function keptSizeAndReviewers(state: "OPEN" | "MERGED"): Promise<void> {
       state,
       isDraft: false,
       author: "author-user",
-      requestedReviewers: [{ login: "reviewer-user", kind: "user" }],
+      requestedReviewers: [{ login: reviewer, kind: "user" }],
       reviews: [],
       additions: 12,
       deletions: 3,
@@ -430,6 +427,28 @@ describe("the Pull Requests list on the catalog", () => {
     ).toBe(true);
   });
 
+  it("leaves what depends on the reading account blank until the host serves the catalog", async () => {
+    // The account that read the entry is a requested reviewer: that's Needs you for it alone.
+    await keptSizeAndReviewers("OPEN", READER.login);
+    route.decided = false;
+    const transport = new FakeTransport();
+    transport.answer = unchanged;
+    await openCatalog(transport);
+    const { result, rerender } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].reviewers.map((reviewer) => reviewer.login)).toEqual([
+      READER.login,
+    ]);
+    expect(result.current.rows[0].needsYou).toBe(false);
+
+    route.decided = true;
+    rerender();
+    await settle();
+
+    expect(result.current.rows[0].needsYou).toBe(true);
+  });
+
   it("keeps a selected kept row watch-only while the host's capabilities load", async () => {
     await keptSizeAndReviewers("OPEN");
     route.decided = false;
@@ -458,23 +477,21 @@ describe("the Pull Requests list on the catalog", () => {
     expect(readUrls()).toEqual([URL]);
   });
 
-  it("doesn't paint the old account's answers after an account switch, and reads the row", async () => {
-    await keptSizeAndReviewers("OPEN");
-    const before = await openCatalog(new FakeTransport());
-    // The switch's reply landed: every read of the repository on this host is forgotten.
-    forgetRepositoryAccounts(new QueryClient(), { session: SESSION, prUrl: URL });
-    await before.client.flush();
-    before.scheduler.close();
-    before.client.close();
-    route.decided = false;
-    await openCatalog(new FakeTransport());
-
-    const { result } = renderList();
+  it("doesn't listen for session host changes with the flag off", async () => {
+    let renders = 0;
+    renderHook(
+      () => {
+        renders += 1;
+        return usePullRequestMetadataSession(SESSION, { paintWhileLoading: true });
+      },
+      { wrapper },
+    );
     await settle();
+    const before = renders;
 
-    expect(result.current.rows[0].stats).toBeUndefined();
-    expect(result.current.rows[0].reviewers).toEqual([]);
-    expect(readUrls()).toEqual([URL]);
+    act(() => setSessionHost(SESSION, "host-2"));
+
+    expect(renders).toBe(before);
   });
 
   it("reads exactly as before with the flag off: the per-row read, and no catalog", async () => {

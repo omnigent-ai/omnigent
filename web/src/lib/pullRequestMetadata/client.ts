@@ -365,27 +365,6 @@ export class PullRequestMetadataClient {
     this.scheduleFlush();
   }
 
-  /**
-   * The account a host reads `repository` as was switched: drop what any account read there on
-   * `hostId`, or on every host when it isn't known, here and on this device.
-   */
-  forgetRepository(githubHost: string, repository: string, hostId: string | null): void {
-    const sameRepository = (host: string, name: string) =>
-      host.toLowerCase() === githubHost.toLowerCase() &&
-      name.toLowerCase() === repository.toLowerCase();
-    for (const [id, entry] of this.entries) {
-      const reader = entry.key.reader;
-      if (!sameRepository(reader.githubHost, entry.data.repository)) continue;
-      if (hostId === null || reader.hostId === hostId) this.drop(id, entry);
-    }
-    for (const [key, reader] of this.effective) {
-      const [, host, name] = JSON.parse(key) as [string, string, string];
-      if (sameRepository(host, name) && (hostId === null || reader.hostId === hostId))
-        this.effective.delete(key);
-    }
-    this.scheduleFlush();
-  }
-
   /** Write pending changes now, as `pagehide` does; otherwise they're batched. */
   flush(): Promise<void> {
     if (this.flushTimer) {

@@ -626,7 +626,10 @@ export function usePullRequestListEntries(
         // Each PR's own account: linked PRs can sit on other hosts or accounts.
         row: {
           ...(entry
-            ? catalogListRow(association, entry, mergeReadiness.get(association.url))
+            ? catalogListRow(association, entry, mergeReadiness.get(association.url), {
+                // Until the host answers, which account reads the repository isn't known.
+                viewerKnown: metadataAsks,
+              })
             : pullRequestListRow(
                 association,
                 pr,
@@ -675,6 +678,7 @@ export function usePullRequestListEntries(
     sessionSources,
     linker,
     catalogEntries,
+    metadataAsks,
   ]);
   const rows = useMemo(() => entries.map((entry) => entry.row), [entries]);
   const entriesByUrl = useMemo(

@@ -74,10 +74,11 @@ export function usePullRequestMetadataSession(
     () => (scheduler && session ? scheduler.hostDisabled(session) : false),
     () => false,
   );
-  const hostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
-    session ? getSessionHost(session) : null,
-  );
   const client = catalog?.client ?? null;
+  // With the catalog off, nothing listens for host changes.
+  const hostId = useSyncExternalStore(client ? subscribeSessionHostChanges : noSubscription, () =>
+    client && session ? getSessionHost(session) : null,
+  );
   const [hydratedClient, setHydratedClient] = useState<PullRequestMetadataClient | null>(null);
   useEffect(() => {
     if (!client) return undefined;
