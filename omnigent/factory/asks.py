@@ -127,6 +127,7 @@ def route_ask(
     *,
     requested_by: str | None,
     owner: str | None,
+    stage_id: str,
     members: Mapping[str, int],
     asker: str | None,
     question: str | None,
@@ -139,7 +140,9 @@ def route_ask(
     :param question: What it asks: the comment that raises it, else the label's value.
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    pending = pending_sign_offs(
+        labels, requested_by=requested_by, owner=owner, stage_id=stage_id, settings=settings
+    )
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
@@ -187,6 +190,7 @@ def open_ask(
     *,
     requested_by: str | None,
     owner: str | None,
+    stage_id: str,
     settings: Mapping[str, Any] | None = None,
 ) -> Ask | None:
     """The ticket's open ask: its latest ``ask`` event while ``needs-human`` is set.
@@ -198,7 +202,9 @@ def open_ask(
         return None
     if latest is not None:
         return Ask.from_event(latest)
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    pending = pending_sign_offs(
+        labels, requested_by=requested_by, owner=owner, stage_id=stage_id, settings=settings
+    )
     reason = next(
         (key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)),
         QUESTION,

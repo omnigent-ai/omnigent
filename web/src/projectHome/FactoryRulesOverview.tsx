@@ -151,7 +151,7 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
-  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  const work = settings.work_rules?.format === 3 ? settings.work_rules : undefined;
   const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
@@ -276,6 +276,7 @@ export function FactoryRulesOverview({
         <Section title="Approvals">
           {work && approvals ? (
             <FactoryApprovalRules
+              stages={settings.stages.stages}
               key={projectId + String(owner)}
               projectId={projectId}
               work={work}

@@ -1028,7 +1028,7 @@ def test_work_rules_settings_validation_grid(
     original = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
     assert original is not None
     assert project_work_rules(factory_settings(original.config)) == default_work_rules()
-    assert default_work_rules().document() == {"format": 2, "kinds": [], "approvals": []}
+    assert default_work_rules().document() == {"format": 3, "kinds": [], "approvals": []}
     template = software_template().document()
     boundary = [{"id": f"kind_{i}", "name": str(i)} for i in range(32)]
     assert len(validate_work_rules({**template, "kinds": boundary, "approvals": []}).kinds) == 32
@@ -1101,11 +1101,15 @@ def test_work_rules_settings_validation_grid(
     assert configured["work_rules"]["approvals"] == before["approvals"]
     for key in ("bug", "brief"):
         assert pending_sign_offs(
-            [{"key": "kind", "value": key}], requested_by=MANAGER, owner=OWNER, settings=configured
+            [{"key": "kind", "value": key}],
+            requested_by=MANAGER,
+            owner=OWNER,
+            stage_id="open",
+            settings=configured,
         ) == ["owner-ok"]
     configured = {"work_rules": {"format": 1, "kinds": saved_profiles}, "work_rules_approvals": []}
     explicit = project_work_rules(configured).document()
-    assert explicit and explicit["approvals"][0]["required"]
+    assert explicit and explicit["approvals"][0]["id"]
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     assert configured["work_rules"]["approvals"] == explicit["approvals"]
     # A full saved list still has room for the converted owner requirement.
@@ -1113,6 +1117,7 @@ def test_work_rules_settings_validation_grid(
         {
             "key": f"{index:032x}",
             "name": f"Review {index}" if index else "Project owner confirmation",
+            "required": True,
             "when": [{}],
         }
         for index in range(20)
@@ -1123,9 +1128,9 @@ def test_work_rules_settings_validation_grid(
     }
     converted = project_work_rules(configured).document()
     assert converted
-    assert [rule["key"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
+    assert [rule["id"] for rule in converted["approvals"][:-1]] == [rule["key"] for rule in full]
     confirmation = converted["approvals"][-1]
-    assert confirmation["required"] and confirmation["enabled"]
+    assert confirmation["id"]
     assert "bug" in confirmation["when"][0]["kinds"]
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     assert configured["work_rules"]["approvals"] == converted["approvals"]
@@ -1133,7 +1138,7 @@ def test_work_rules_settings_validation_grid(
         validate_work_rules(
             {**template, "approvals": [*full, {"key": "approved", "name": "Extra", "when": [{}]}]}
         )
-    # The old 11,967-character list fits, but extending owner-ok would overflow it.
+    # Converted approvals retain the owner restrictions in the smaller format.
     for index, rule in enumerate(full):
         rule.update(name=f"{index}" + "é" * 77, required=True)
     full[0]["key"] = "owner-ok"
@@ -1143,8 +1148,8 @@ def test_work_rules_settings_validation_grid(
     }
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     approvals = configured["work_rules"]["approvals"]
-    assert approvals[0]["key"] == "owner-ok" and len(approvals[0]["when"]) == 1
-    assert approvals[-1]["key"] == confirmation["key"]
+    assert approvals[0]["id"] == "owner-ok" and len(approvals[0]["when"]) > 1
+    assert len(approvals) == 20
     # A saved registry must not lose explicit decisions or acquire fresh defaults.
     previous = {
         "work_rules": {
@@ -1185,7 +1190,7 @@ def test_work_rules_settings_validation_grid(
         }
     ]
     reopened = project_work_rules(previous).document()
-    assert reopened and not reopened["approvals"][0]["enabled"]
+    assert reopened and not reopened["approvals"]
     assert [item["id"] for item in reopened["kinds"]] == ["feature", "brief"]
     store_work_rules(previous, reopened)
     assert project_work_rules(previous).document() == reopened

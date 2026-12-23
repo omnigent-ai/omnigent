@@ -634,7 +634,7 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
         actor_user_id=ALICE,
         changes={
             "work_rules": {
-                "format": 2,
+                "format": 3,
                 "kinds": [],
                 "approvals": [
                     {"name": "Review", "when": [{}], "approvers": {"roles": ["editor"]}}

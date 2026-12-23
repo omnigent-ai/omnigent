@@ -706,6 +706,7 @@ def _with_ask(
             ticket.labels,
             latest,
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
@@ -822,6 +823,7 @@ def _settle(
     before: Sequence[Mapping[str, Any]],
     after: list[dict[str, str]],
     requested_by: str | None,
+    stage_id: str,
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
@@ -845,7 +847,12 @@ def _settle(
     )
     settings = factory_settings(caller.project.config)
     current = open_ask(
-        before, latest_ask, requested_by=requested_by, owner=owner, settings=settings
+        before,
+        latest_ask,
+        requested_by=requested_by,
+        owner=owner,
+        stage_id=stage_id,
+        settings=settings,
     )
     routing_labels = original_labels if original_labels is not None else after
     # Raw secret equality is not stored, so resubmitting a redacted question refreshes routing.
@@ -861,6 +868,7 @@ def _settle(
             if routing_question is not None
             else needs_human(routing_labels),
             roles=reads.role_names,
+            stage_id=stage_id,
             settings=settings,
         )
         stored_question = comment if comment is not None else needs_human(after)
@@ -886,7 +894,7 @@ def _settle(
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(
-        after, requested_by=requested_by, owner=owner, settings=settings
+        after, requested_by=requested_by, owner=owner, stage_id=stage_id, settings=settings
     ):
         cleared_by = signed[-1]
     else:
@@ -999,6 +1007,7 @@ def create_ticket(
             after=stored,
             filing=True,
             requested_by=requester,
+            stage_id=stage_id or _stages(current.project).initial.id,
             latest_ask=None,
             comment=None,
             explicit=True,
@@ -1180,6 +1189,7 @@ def update_ticket(
             before=ticket.labels,
             after=labels_after(ticket.labels, added, sorted(removed)),
             requested_by=ticket.requested_by,
+            stage_id=moved_to.id if moved_to else ticket.stage_id,
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,
@@ -1293,6 +1303,7 @@ def comment_on_ticket(
             before=ticket.labels,
             after=[dict(label) for label in ticket.labels],
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             latest_ask=latest,
             comment=posted["text"],
             explicit=False,
@@ -1664,6 +1675,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
             ticket.labels,
             latest,
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
             settings=factory_settings(caller.project.config),
         )
@@ -1847,7 +1859,9 @@ def _board_hit(
             ticket.labels,
             asks.get(ticket.id),
             requested_by=ticket.requested_by,
+            stage_id=ticket.stage_id,
             owner=caller.project.user_id,
+            settings=factory_settings(caller.project.config),
         )
         if ask is None:
             return None

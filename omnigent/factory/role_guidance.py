@@ -126,13 +126,15 @@ of switching to a bot. Replies to a ticket's Slack thread keep using its reply s
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
-Match any one group of an enabled approval. Within a group, match requester, kind and
-all label checks. Match each key and optional exact value, reversing the match for exclude.
+Every listed approval is required when any one condition group matches. Within a group,
+match requester, kind, stage and all label checks. Empty stage lists match any stage.
+Match each label key and optional exact value, reversing the match for exclude.
 The risk field checks the label named risk. For no_kind, include tickets
 with no kind or a kind outside the current registry.
-Ask for required decisions before starting work for ask_at=start or before completing
-for ask_at=completion. Check existing decisions first. Informational approvals never
-hold up work. Rules never grant permission to push or merge.
+Check existing decisions first. Ask before starting work for ask_at=start or before
+completing for ask_at=completion. With stages selected, start means when entering the
+stage, before work there starts; completion means before leaving that stage.
+Rules never grant permission to push or merge.
 When a rule lists `approvers`, ask one of those people to use the ticket approval action.
 Only people can give these approvals. Labels and agent comments never count for them.
 For rules without configured approvers, use the existing sign-off labels.
@@ -462,7 +464,7 @@ project's roles and helper sessions, and the ticket is the record people read.
   or refusal honestly. Resending after an uncertain result can deliver the handoff twice,
   so read the session's history before you send again. `omnigent_factory__identity_session`
   never starts a second session.
-- **Review.** Only when an enabled, required `approved` rule matches the ticket and
+- **Review.** Only when an `approved` rule matches the ticket and
   the project has a review stage (the stages' names and instructions say
   which one), finish by rebasing your branch onto the current tip and moving the ticket
   to that stage. The comment gives the branch, the full commit SHA, the base and the

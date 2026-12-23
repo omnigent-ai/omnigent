@@ -414,7 +414,7 @@ function serve({
         snapshot: "b".repeat(64),
         last_position: state.ticket.last_position,
         pending: [],
-        approvals: state.signOffs.approvals?.map((row) => ({
+        approvals: state.signOffs.approvals.map((row) => ({
           ...row,
           recorded: true,
           action: null,
@@ -428,6 +428,7 @@ function serve({
           snapshot: "a".repeat(64),
           last_position: state.ticket.last_position,
           pending: [],
+          approvals: [],
           stored_commits: [],
         },
       );
@@ -3040,10 +3041,10 @@ it("combines a sign-off ask and pending approval into one card and submits the a
     raised_by_session_id: "conv_lead",
   };
   const approval = {
-    key: "risk-ok",
+    id: "risk-ok",
     name: "Risk approval",
     scope: "ticket" as const,
-    required: true,
+    stages: [],
     applies: true,
     recorded: false,
     eligible: true,
@@ -3072,7 +3073,7 @@ it("combines a sign-off ask and pending approval into one card and submits the a
   );
   expect(
     server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
-  ).toEqual([expect.objectContaining({ body: { key: "risk-ok", snapshot: "a".repeat(64) } })]);
+  ).toEqual([expect.objectContaining({ body: { id: "risk-ok", snapshot: "a".repeat(64) } })]);
 });
 
 it("keeps a recorded wait visible beside the ticket's open question", async () => {

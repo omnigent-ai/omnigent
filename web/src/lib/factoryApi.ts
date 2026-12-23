@@ -48,6 +48,7 @@ export interface ApprovalLabelFilter {
 
 /** Filters within a condition must all match. */
 export interface ApprovalCondition {
+  stages?: string[];
   no_kind?: boolean;
   kinds: string[];
   risk: boolean | null;
@@ -72,10 +73,8 @@ export function describeApprovers(approvers: Approvers) {
 
 export interface ApprovalRule {
   approvers?: Approvers;
-  key: string;
+  id: string;
   name: string;
-  enabled: boolean;
-  required: boolean;
   ask_at?: "start" | "completion";
   when: ApprovalCondition[];
 }
@@ -108,7 +107,7 @@ export interface FactorySettings {
   software_template?: FactoryWorkRules;
   approval_delegation?: boolean;
   approval_label_filters?: boolean;
-  approval_limits?: { ordinary: number; confirmation_key: string };
+  approval_limits?: { ordinary: number; confirmation_id: string };
   kind_limit_reached?: boolean;
   kind_slots_available?: number;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
@@ -1135,10 +1134,10 @@ export function listTicketSessions(
 
 export interface TicketSignOffs {
   membership?: string | null;
-  approvals?: {
-    key: string;
+  approvals: {
+    id: string;
     name: string;
-    required: boolean;
+    stages: string[];
     ask_at?: "start" | "completion";
     applies: boolean;
     recorded: boolean;
@@ -1151,18 +1150,18 @@ export interface TicketSignOffs {
   snapshot: string;
   last_position: number;
   pending: {
-    key: string;
+    id: string;
     scope: "ticket" | "commit";
     eligible: boolean;
     action: "approve" | null;
     unavailable_reason: string | null;
   }[];
-  stored_commits: { key: string; sha: string; freshness: "unverified" }[];
+  stored_commits: { id: string; sha: string; freshness: "unverified" }[];
 }
 
 export interface TicketSignOffSubmission {
   sha?: string;
-  key: string;
+  id: string;
   withdraw?: boolean;
   snapshot: string;
 }

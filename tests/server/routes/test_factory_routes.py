@@ -123,7 +123,7 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     action = path + f"/{ticket}/sign-offs"
     read = await client.get(action, headers=AS_BOB)
     assert read.status_code == 200, read.text
-    submission = {"key": "risk-ok", "snapshot": read.json()["snapshot"]}
+    submission = {"id": "risk-ok", "snapshot": read.json()["snapshot"]}
     assert (
         await client.post(action, json=submission, headers=_from_agent(db_uri, BOB))
     ).status_code == 403
@@ -136,9 +136,9 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 409
     events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
     assert events[-1]["user_id"] == BOB and events[-1]["session_id"] is None
-    assert events[-1]["payload"]["sign_off"]["key"] == "risk-ok"
+    assert events[-1]["payload"]["sign_off"]["id"] == "risk-ok"
     assert (
-        await client.post(action, json={**submission, "key": "owner-ok"}, headers=AS_ALICE)
+        await client.post(action, json={**submission, "id": "owner-ok"}, headers=AS_ALICE)
     ).status_code == 422
     # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
     _share(db_uri, project, LEVEL_READ)
@@ -162,7 +162,7 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     rules = opened["software_template"]
     rules["approvals"] = [
         {"name": "Legal", "when": [{"risk": True, "kinds": ["feature"], "requester": "owner"}]},
-        {"name": "Editorial", "when": [{}], "required": True, "ask_at": "start"},
+        {"name": "Editorial", "when": [{}], "ask_at": "start"},
     ]
     agent = _from_agent(db_uri, ALICE)
 
@@ -195,10 +195,10 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
 
     state = await view()
     assert [r["name"] for r in state["approvals"]] == ["Legal", "Editorial"]
-    assert [r["name"] for r in state["pending"]] == ["Editorial"]
-    assert state["pending"][0]["ask_at"] == "start"
+    assert [r["name"] for r in state["pending"]] == ["Legal", "Editorial"]
+    assert state["pending"][1]["ask_at"] == "start"
     legal = rules["approvals"][0]
-    decision = {"key": legal["key"], "snapshot": state["snapshot"]}
+    decision = {"id": legal["id"], "snapshot": state["snapshot"]}
     for headers in (AS_BOB, agent):
         assert (await client.post(url, json=decision, headers=headers)).status_code == 403
     assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
@@ -245,19 +245,19 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert (await save()).status_code == 400
     # Restored built-ins use their existing signer policy and audit label changes.
     risk = next(
-        item for item in opened["software_template"]["approvals"] if item["key"] == "risk-ok"
+        item for item in opened["software_template"]["approvals"] if item["id"] == "risk-ok"
     )
-    rules["approvals"] = [{**risk, "required": False}]
+    rules["approvals"] = [risk]
     assert (await save()).status_code == 200
     for withdraw in (False, True):
         state = await view()
-        assert not state["pending"]
-        action = {"key": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
+        assert bool(state["pending"]) != withdraw
+        action = {"id": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
         response = await client.post(url, json=action, headers=AS_ALICE)
         assert response.status_code == 200, response.text
         events = (await client.get(ticket + "/events", headers=AS_ALICE)).json()["data"]
         payload = events[-1]["payload"]
-        assert payload["sign_off"]["key"] == "risk-ok"
+        assert payload["sign_off"]["id"] == "risk-ok"
         assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
 
     opened = await _view(client, project)
@@ -280,7 +280,7 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert filed.is_success, filed.text
     path = root + "/tickets/" + filed.json()["id"]
     matched = (await client.get(path + "/sign-offs", headers=AS_BOB)).json()
-    assert [rule["key"] for rule in matched["approvals"]] == ["risk-ok"]
+    assert [rule["id"] for rule in matched["approvals"]] == ["risk-ok"]
     assert (
         await client.patch(path, headers=AS_BOB, json={"remove_labels": ["kind"]})
     ).status_code == 403
@@ -298,7 +298,7 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
         assert removed.status_code == 200, removed.text
         opened = removed.json()
         assert all(kind["id"] != value for kind in opened["work_rules"]["kinds"])
-        assert opened["work_rules"]["approvals"][0]["key"] == "risk-ok"
+        assert opened["work_rules"]["approvals"][0]["id"] == "risk-ok"
     _share(db_uri, project, LEVEL_EDIT)
     stale = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
     assert stale.status_code == 400 and "ticket kind" in stale.text
@@ -325,7 +325,7 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     opened = cleared.json()
     assert "labels" not in opened["work_rules"]["approvals"][0]["when"][0]
     state = (await client.get(url, headers=AS_BOB)).json()
-    delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
+    delegated = {"id": "risk-ok", "snapshot": state["snapshot"]}
     assert (
         await client.post(url, json=delegated, headers=_from_agent(db_uri, BOB))
     ).status_code == 403
@@ -1193,7 +1193,7 @@ async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: 
     config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
     assert "work_rules" not in config["factory"]
     limits = opened.json()["approval_limits"]
-    assert limits["ordinary"] == 20 and limits["confirmation_key"]
+    assert limits["ordinary"] == 20 and limits["confirmation_id"]
     rules = opened.json()["software_template"]
     headers = {"If-Match": opened.headers["ETag"]}
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
@@ -1850,3 +1850,64 @@ async def test_a_project_at_the_plain_cap_still_cleans_up(
     assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN
     assert app.state.factory.settings.disable_for_cleanup(project_id, actor_user_id=ALICE)
     assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN + 1
+
+
+@pytest.mark.asyncio
+async def test_stage_condition_routes_panel_asks_and_stage_removal(
+    server: Any, db_uri: str
+) -> None:
+    """Current stages scope the panel and routed asks, and named stages cannot be removed."""
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    opened = await _view(client, project)
+    rules = opened["software_template"]
+    rules["approvals"] = [
+        rule for rule in rules["approvals"] if rule["id"] in ("approved", "product-ok")
+    ]
+    rules["approvals"][1]["when"] = [{"stages": ["review"]}]
+    saved = await client.patch(
+        root + "/factory/settings",
+        headers={**AS_ALICE, "If-Match": f'"{opened["work_rules_fingerprint"]}"'},
+        json={"work_rules": rules},
+    )
+    assert saved.status_code == 200, saved.text
+    created = await client.post(
+        root + "/tickets", headers=AS_BOB, json={"title": "Review release"}
+    )
+    assert created.status_code == 200, created.text
+    ticket = root + "/tickets/" + created.json()["id"]
+    agent = _from_agent(db_uri, ALICE)
+    for stage in ("open", "review", "in_progress"):
+        moved = await client.patch(
+            ticket,
+            headers=agent,
+            json={
+                "stage_id": stage,
+                "add_labels": [{"key": "needs-human", "value": f"Product approval {stage}"}],
+            },
+        )
+        assert moved.status_code == 200, moved.text
+        ask = moved.json()["ask"]
+        if stage == "review":
+            assert ask["reason"] == "product-ok"
+            assert set(ask["responders"]) == {ALICE, BOB}
+        else:
+            assert ask["reason"] == "question"
+            assert ask["responders"] == [BOB]
+        panel = await client.get(ticket + "/sign-offs", headers=AS_ALICE)
+        assert panel.status_code == 200, panel.text
+        assert {row["id"] for row in panel.json()["pending"]} == (
+            {"approved", "product-ok"} if stage == "review" else set()
+        )
+    stages = saved.json()["stages"]
+    stages["stages"] = [stage for stage in stages["stages"] if stage["id"] != "review"]
+    refused = await client.put(
+        root + "/factory/stages", headers=AS_ALICE, json={"stages": stages["stages"], "moves": {}}
+    )
+    assert refused.status_code == 400, refused.text
+    assert (
+        "Remove this stage from these approvals first: Technical review, Product approval"
+        in refused.text
+    )

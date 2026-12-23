@@ -176,14 +176,14 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
+    id: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
     sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def validate_scope(self) -> "TicketSignOff":
-        if (self.sha is not None) != (self.key in ("approved", "owner-ok") and not self.withdraw):
+        if (self.sha is not None) != (self.id in ("approved", "owner-ok") and not self.withdraw):
             raise ValueError("Supply a full commit SHA only for commit approvals")
         return self
 

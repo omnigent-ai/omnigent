@@ -403,7 +403,9 @@ def enrich_ticket_page(
             row["labels"],
             asks.get(row["id"]),
             requested_by=row["requested_by"],
+            stage_id=row["stage_id"],
             owner=caller.project.user_id,
+            settings=factory_settings(caller.project.config),
         )
         row["ask"] = ask.view() if ask is not None else None
         agents = (

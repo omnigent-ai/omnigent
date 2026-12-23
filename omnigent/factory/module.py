@@ -140,9 +140,9 @@ def settings_view(
     if caller.is_owner and isinstance(rules, WorkRules):
         view["approval_limits"] = {
             "ordinary": MAX_APPROVALS,
-            "confirmation_key": OWNER_CONFIRMATION_KEY,
+            "confirmation_id": OWNER_CONFIRMATION_KEY,
         }
-        view["software_template"] = software_template().document()
+        view["software_template"] = software_template(settings).document()
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner or caller.level >= LEVEL_MANAGE:

@@ -360,6 +360,7 @@ function serve({
             snapshot: "a".repeat(64),
             last_position: ticket().last_position,
             pending: [],
+            approvals: [],
             stored_commits: [],
           },
         ];
@@ -3545,7 +3546,7 @@ describe("Factory ticket board levels", () => {
       level,
       extraSettings: () => ({
         work_rules: {
-          format: 2,
+          format: 3,
           approvals: [],
           kinds: [{ id: "kind-generated", name: "Announcement" }],
         },
@@ -13525,7 +13526,7 @@ describe("Config contents", () => {
             : {
                 work_rules_fingerprint: level >= LEVEL_MANAGE ? "1" : undefined,
                 work_rules: {
-                  format: 2,
+                  format: 3,
                   approvals: [],
                   kinds: [
                     {
@@ -13873,16 +13874,15 @@ describe("Config contents", () => {
     const entry = "/projects/Payments?tab=rules&rules_section=kinds";
     const feature = { id: "feature", name: "Feature", start: { instructions: "" } };
     const bug = { id: "bug", name: "Bug" };
-    const defaults = { format: 2, kinds: [feature, bug], approvals: [] };
+    const defaults = { format: 3, kinds: [feature, bug], approvals: [] };
     const updated = { ...feature, name: "Enhancement", start: { instructions: "Plan" } };
     const template = {
       ...defaults,
       approvals: [
         {
-          key: "approved",
+          id: "approved",
           name: "Technical review",
-          enabled: true,
-          required: true,
+
           when: [{ kinds: [], requester: "any" as const, risk: null }],
         },
       ],
@@ -13901,8 +13901,7 @@ describe("Config contents", () => {
         approvals: [
           {
             ...template.approvals[0],
-            enabled: false,
-            required: false,
+
             when: [
               template.approvals[0].when[0],
               { ...template.approvals[0].when[0], kinds: ["bug"] },
@@ -13918,21 +13917,22 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Cancel"));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-      expect(section.getByRole("button", { name: "Rule" })).toHaveTextContent("Optional");
+      expect(section.getByRole("button", { name: "Rule" })).toHaveTextContent(
+        "Ask before completing",
+      );
       const condition = section.getByRole("button", { name: "Edit condition 1" });
       fireEvent.click(condition);
       fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
       await waitFor(() => expect(condition).toHaveFocus());
-      fireEvent.click(section.getByText("Save and activate"));
+      fireEvent.click(section.getByText("Save"));
       await section.findByRole("button", { name: "Edit Technical review" });
       expect(section.queryByText(/Paused/)).toBeNull();
       expect(writes()[0]).toMatchObject({
         work_rules: {
           approvals: [
             {
-              key: "approved",
-              enabled: true,
-              required: false,
+              id: "approved",
+
               when: [{ kinds: [] }, { kinds: ["bug"] }],
             },
           ],
@@ -13972,6 +13972,9 @@ describe("Config contents", () => {
       fireEvent.click(menu.getByText("Bug"));
       expect(section.queryByText("All tickets")).toBeNull();
       fireEvent.click(menu.getByText("Feature"));
+      fireEvent.click(menu.getByText("Stage"));
+      expect(menu.queryByText("Done")).toBeNull();
+      fireEvent.click(menu.getByText("Review"));
       fireEvent.click(menu.getByText("Requester"));
       fireEvent.click(menu.getByText("External requester"));
       fireEvent.click(menu.getByText("Labels"));
@@ -13985,7 +13988,7 @@ describe("Config contents", () => {
       fireEvent.click(menu.getByText("Add label"));
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       expect(section.getByText("priority = high")).toBeVisible();
-      expect(section.getAllByText("AND")).toHaveLength(3);
+      expect(section.getAllByText("AND")).toHaveLength(4);
       expect(section.getByText("Exclude label")).toBeVisible();
       expect(section.getByText("draft")).toBeVisible();
       await waitFor(() =>
@@ -14014,18 +14017,19 @@ describe("Config contents", () => {
       fireEvent.keyDown(overflow, { key: "Escape" });
       expect(writes()[2]).toMatchObject({
         work_rules: {
-          format: 2,
+          format: 3,
           approvals: [
-            { key: "approved", enabled: true },
+            { id: "approved" },
             {
-              key: "",
+              id: "",
               name: "Legal",
               approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
-              required: true,
+
               ask_at: "start",
               when: [
                 {
                   requester: "external",
+                  stages: ["review"],
                   labels: [
                     { key: "priority", value: "high", exclude: false },
                     { key: "draft", value: null, exclude: true },
@@ -14055,12 +14059,12 @@ describe("Config contents", () => {
       fireEvent.click(section.getByText("Delete approval"));
       fireEvent.click(await section.findByRole("button", { name: "Delete Technical review" }));
       expect(writes()[3]).toMatchObject({
-        work_rules: { approvals: [{ key: "approved", enabled: true }] },
+        work_rules: { approvals: [{ id: "approved" }] },
       });
       fireEvent.click(section.getByText("Delete approval"));
       expect(await section.findByText("No approvals configured.")).toBeVisible();
       expect(preconditions).toEqual(['"0"', '"1"', '"1"', '"2"', '"3"']);
-      expect(writes()[4]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
+      expect(writes()[4]).toMatchObject({ work_rules: { format: 3, approvals: [] } });
     });
 
     it("keeps kind, requester and risk editable on servers without label filters", async () => {
@@ -14106,7 +14110,7 @@ describe("Config contents", () => {
       const { server, writes } = serveWorkRules();
       const confirmation = {
         ...template.approvals[0],
-        key: "f".repeat(32),
+        id: "f".repeat(32),
         name: "Owner confirmation",
       };
       server.saved = {
@@ -14115,7 +14119,7 @@ describe("Config contents", () => {
           confirmation,
           ...Array.from({ length: 19 }, (_, i) => ({
             ...template.approvals[0],
-            key: String(i).padStart(32, "0"),
+            id: String(i).padStart(32, "0"),
             name: `Review ${i}`,
           })),
         ],
@@ -14133,7 +14137,7 @@ describe("Config contents", () => {
       const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
       expect(saved).toHaveLength(21);
       expect(saved?.[0]).toMatchObject(confirmation);
-      expect(saved?.[20]).toMatchObject({ name: "Legal", key: "" });
+      expect(saved?.[20]).toMatchObject({ name: "Legal", id: "" });
       expect(saved?.[20]).not.toHaveProperty("approvers");
       expect(section.getByText("Add approval")).toBeDisabled();
       fireEvent.click(section.getByRole("button", { name: "Delete Owner confirmation" }));
@@ -14148,6 +14152,10 @@ describe("Config contents", () => {
     }
     function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
       const server = {
+        stages: [
+          { id: "review", name: "Review" },
+          { id: "done", name: "Done", is_complete: true },
+        ],
         delegation: undefined as boolean | undefined,
         labelFilters: undefined as boolean | undefined,
         saved: undefined as FactoryWorkRules | undefined,
@@ -14160,12 +14168,13 @@ describe("Config contents", () => {
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
+          stages: { stages: server.stages },
           approval_delegation: server.delegation,
           approval_label_filters: server.labelFilters,
           work_rules: server.saved ?? (unified ? template : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
-          approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
+          approval_limits: { ordinary: 20, confirmation_id: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
@@ -14234,14 +14243,14 @@ describe("Config contents", () => {
                 enabled: true,
                 beta_available: true,
                 permission_level: LEVEL_MANAGE,
-                stages: { stages: [] },
+                stages: { stages: server.stages },
                 mandate: "",
                 approval_delegation: server.delegation,
                 approval_label_filters: server.labelFilters,
                 work_rules: server.saved,
                 software_template: software,
                 kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
-                approval_limits: { ordinary: 20, confirmation_key: "f".repeat(32) },
+                approval_limits: { ordinary: 20, confirmation_id: "f".repeat(32) },
                 work_rules_fingerprint: String(server.revision),
               },
             ];
@@ -14256,7 +14265,7 @@ describe("Config contents", () => {
 
     const productApproval = {
       ...template.approvals[0],
-      key: "product-ok",
+      id: "product-ok",
       name: "Product approval",
       when: [{ kinds: ["feature"], requester: "non_owner" as const, risk: null }],
     };
@@ -14266,7 +14275,7 @@ describe("Config contents", () => {
         ...template,
         approvals: [...template.approvals, productApproval],
       });
-      server.saved = { format: 2, kinds: [], approvals: [] };
+      server.saved = { format: 3, kinds: [], approvals: [] };
       const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(
@@ -14306,7 +14315,7 @@ describe("Config contents", () => {
           approvals: [productApproval],
         });
         const existing = id ? [{ id, name: "FEATURE", start: { instructions: "Keep this" } }] : [];
-        server.saved = { format: 2, kinds: existing, approvals: [] };
+        server.saved = { format: 3, kinds: existing, approvals: [] };
         renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
         const section = within(await screen.findByRole("region", { name: "Approvals" }));
         fireEvent.click(
@@ -14479,7 +14488,7 @@ describe("Config contents", () => {
       betaAvailable: true,
       extraSettings: () => ({
         work_rules_fingerprint: "0",
-        work_rules: { format: 2, approvals: [], kinds: [{ id: "bug", name: "Bug" }] },
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "bug", name: "Bug" }] },
       }),
       override(method, path) {
         if (fail && method === "GET" && path === settingsPath) return [503, {}];
