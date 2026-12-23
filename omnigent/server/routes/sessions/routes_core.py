@@ -91,6 +91,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
+from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -432,6 +433,7 @@ RoleSessionReplace = Callable[
         Callable[[], Awaitable[bool]],
         Callable[[], Awaitable[Conversation]],
         Callable[[], Awaitable[None]],
+        Callable[[Conversation], Awaitable[tuple[str | None, Agent | None]]],
     ],
     Awaitable[tuple[str, bool]],
 ]
@@ -6530,6 +6532,7 @@ def register_core_routes(
         copied_files: dict[str, str] | None = None,
         kept_title: str | None = None,
         acting_user_id: str | None = None,
+        source_agent: Agent | None = None,
     ) -> SessionResponse | None:
         """Fork *source_id* as :func:`fork_session` documents.
 
@@ -6639,7 +6642,11 @@ def register_core_routes(
         # The fork keeps the source's agent unless the body names another, so
         # check the agent the fork would actually bind.
         reject_proactive_agent_id(body.agent_id if body.agent_id is not None else source.agent_id)
-        source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
+        reuse_source_agent = (
+            validate_only and source_agent is not None and source_agent.id == source.agent_id
+        )
+        if source_agent is None or source_agent.id != source.agent_id:
+            source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
         target_agent_id = body.agent_id
         switching_agent = target_agent_id is not None and target_agent_id != source.agent_id
         if source_agent is None and not switching_agent:
@@ -6743,15 +6750,12 @@ def register_core_routes(
         # the agent declares otherwise.
         continuation_harness: str | None = None
         if continue_source:
-            wrapped = native_coding_agent_for_wrapper_label(
-                source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-            )
-            continuation_harness = (
-                wrapped.harness
-                if wrapped is not None
-                else await asyncio.to_thread(
-                    _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
-                )
+            continuation_harness = await asyncio.to_thread(
+                resolve_continuation_harness,
+                source,
+                agent=source_agent if reuse_source_agent else None,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
             )
         # A fork that keeps no history has no attachments to replay.
         if copy_history:
@@ -7847,6 +7851,8 @@ def register_core_routes(
         copied_files: dict[str, str] | None = None,
         acting_user_id: str | None = None,
         prepare_stops_source: bool = False,
+        model_override: str | None = None,
+        source_agent: Agent | None = None,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -7875,6 +7881,7 @@ def register_core_routes(
             the fork's copy.
         :param prepare_stops_source: Allow an active source only when *prepare*
             confirms its runner accepted a Stop before the fork is created.
+        :param model_override: Current role model; ``None`` inherits the source.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
@@ -7977,7 +7984,11 @@ def register_core_routes(
                 )
                 if not runner_online and not host_bound:
                     raise runner_offline
-                fork_request = SessionForkRequest()
+                fork_request = (
+                    SessionForkRequest(model_override=model_override)
+                    if model_override is not None
+                    else SessionForkRequest()
+                )
                 fork_options: dict[str, Any] = {
                     "kept_title": title,
                     "before_item_id": before_item_id,
@@ -7990,8 +8001,14 @@ def register_core_routes(
                 if prepare is not None:
                     # Refuse before the source's live client is freed, so a clear
                     # that can't continue leaves it untouched.
+                    # A restart's prepared agent replaces this first load only.
                     await _fork_session(
-                        request, source.id, fork_request, validate_only=True, **fork_options
+                        request,
+                        source.id,
+                        fork_request,
+                        validate_only=True,
+                        source_agent=source_agent,
+                        **fork_options,
                     )
                 profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
                 if host_bound and profile_catalog is not None:
@@ -8255,6 +8272,7 @@ def register_core_routes(
         claim: Callable[[], Awaitable[bool]],
         revalidate: Callable[[], Awaitable[Conversation]],
         release: Callable[[], Awaitable[None]],
+        resolve_launch: Callable[[Conversation], Awaitable[tuple[str | None, Agent | None]]],
     ) -> tuple[str, bool]:
         """Stop a role session, continue it in a fork, then archive the source."""
 
@@ -8274,6 +8292,7 @@ def register_core_routes(
                     raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
                 claimed = True
                 source = await revalidate()
+                model_override, source_agent = await resolve_launch(source)
 
                 async def stop_and_revalidate() -> None:
                     await revalidate()
@@ -8292,6 +8311,8 @@ def register_core_routes(
                     copy_history=True,
                     acting_user_id=user_id,
                     prepare_stops_source=True,
+                    model_override=model_override,
+                    source_agent=source_agent,
                 )
                 try:
                     archived = await archive_session_for_person(request, user_id, source.id)

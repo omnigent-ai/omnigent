@@ -10564,6 +10564,7 @@ async def _auto_create_claude_terminal(
     _runner_auth = _RunnerDatabricksAuth(_auth_factory)
 
     from omnigent.harnesses.claude_native.main import (
+        _merge_default_model_arg,
         _serves_canonical_anthropic_ids,
         build_native_claude_terminal_env,
         claude_config_with_launch_model_pinned,
@@ -10918,6 +10919,7 @@ async def _auto_create_claude_terminal(
     # Bound here so the vocabulary record below reads the same rows the
     # launch validated against, whether or not that validation ran.
     launch_catalog: list[dict[str, object]] | None = None
+    defer_to_cli_default = False
     if claude_binding is None and (session_model_override or launch_model is None):
         from omnigent.harnesses.claude_native.main import (
             claude_catalog_launch_spelling,
@@ -11064,9 +11066,7 @@ async def _auto_create_claude_terminal(
                         extra={"session_id": session_id},
                     )
                     launch_model = unpinned_launch_model
-        if launch_model is None and (
-            launch_catalog or (discovery_failed and reported_resume_model)
-        ):
+        if launch_model is None and (launch_catalog or (discovery_failed and is_default_resume)):
             # Failed discovery cannot retire the model a Default session last ran.
             resumed_model: str | None = None
             reported_model = reported_resume_model
@@ -11135,6 +11135,7 @@ async def _auto_create_claude_terminal(
             # harness's ``reported_model`` records what it actually ran —
             # while the store's background re-probe converges the catalog.
             elif launch_catalog_was_stale:
+                defer_to_cli_default = True
                 _logger.info(
                     "claude catalog for session=%s is stale; deferring the Default "
                     "launch to the CLI's own default model",
@@ -11220,6 +11221,9 @@ async def _auto_create_claude_terminal(
             ),
         ),
     )
+    # Stale Default resumes deliberately leave model selection to the CLI.
+    if claude_config is not None and claude_config.require_model and not defer_to_cli_default:
+        base_claude_args = _merge_default_model_arg(base_claude_args, model=None, required=True)
 
     # Pass ``ap_server_url`` so ``build_hook_settings`` registers the
     # claude-native ``PermissionRequest`` command hook and writes

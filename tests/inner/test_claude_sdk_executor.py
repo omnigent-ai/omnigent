@@ -3093,6 +3093,37 @@ class TestSkillsFilterTranslation(unittest.TestCase):
         self.assertIsNone(_resolve_skills_option("bogus"))
 
 
+async def test_databricks_empty_discovery_requires_a_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from omnigent.models.model_catalog import ModelResolutionError
+
+    cfg = tmp_path / "databricks.cfg"
+    cfg.write_text("[example]\nhost = https://example.com\ntoken = example-token\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    client_type = httpx.Client
+    requests = []
+
+    def empty_listing(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"model_services": [], "data": []})
+
+    def client_with_transport(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(empty_listing)
+        return client_type(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_with_transport)
+    executor = ClaudeSDKExecutor(
+        gateway=True,
+        databricks_profile="example",
+    )
+    with pytest.raises(ModelResolutionError, match="exposes no Claude model services"):
+        [event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    assert requests
+
+
 async def _turn_options(executor, config=None):
     """Return the ``ClaudeAgentOptions`` one turn builds, stopping before the CLI starts."""
     captured = {}
@@ -8945,6 +8976,7 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
     [prompt] = fake_sdk.created_clients[0].prompts
+    assert fake_sdk.created_clients[0].options.model == (model_override or "claude-sonnet-4-5")
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt
     assert "turn-2" in prompt
