@@ -5,7 +5,7 @@ import {
   QueryObserver,
   type QueryKey,
 } from "@tanstack/react-query";
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type MouseEventHandler } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -198,6 +198,8 @@ it("shows no pin controls or pin preference reads while Factory is off", async (
   expect(getCurrentUserId()).toBe("viewer@example.test");
   expect(reviewer()).toBeVisible();
   expect(reviewer()).not.toHaveClass("pointer-coarse:pr-9");
+  expect(screen.getByText("Idle")).toBeVisible();
+  expect(screen.queryByTestId("session-state-badge")).toBeNull();
   expect(screen.getByText("No session").closest("button")).not.toHaveClass("pointer-coarse:pr-9");
   expect(screen.queryByRole("button", { name: /pin Reviewer/i })).toBeNull();
   expect(reads.mock.calls.filter(([key]) => key.startsWith("omnigent:factory-role-pins:"))).toEqual(
@@ -243,12 +245,12 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   expect(leadPin).toHaveClass("text-foreground");
   expect(reviewer()).toHaveClass("pointer-coarse:pr-9");
   expect(screen.getByRole("button", { name: "Lead" })).toHaveClass("pointer-coarse:pr-9");
+  expect(within(reviewer()).getByText("Idle")).toHaveClass("sr-only");
+  for (const status of screen.getAllByText("No session")) {
+    expect(status).toHaveClass("sr-only");
+  }
   expect(screen.getByRole("button", { name: "Lead" })).toHaveAccessibleDescription("No session");
-  for (const status of [
-    screen.getByText("Idle"),
-    ...screen.getAllByText("No session"),
-    reviewer().lastElementChild,
-  ]) {
+  for (const status of [reviewer().lastElementChild]) {
     expect(status).toHaveClass(
       "pointer-fine:group-hover/team-member:opacity-0",
       "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
@@ -301,41 +303,50 @@ it("follows a listed role session through its states without any request", () =>
   setSession({ status: "running" });
   renderTeam(true);
   expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
-  expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
-  expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
+  expect(within(reviewer()).getByText("Running")).toHaveClass("sr-only");
+  expect(within(reviewer()).getByTestId("running-dot")).toHaveClass("size-3");
+  expect(within(reviewer()).getByRole("img", { name: "Session running" })).toBeVisible();
   expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
-  expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
-  expect(screen.getByText("Needs response")).toHaveClass(
+  expect(
+    within(screen.getByTestId("session-state-badge")).getByText("Needs response"),
+  ).toHaveAttribute("data-slot", "badge");
+  expect(within(reviewer()).getByRole("img", { name: "1 approval prompt waiting" })).toBeVisible();
+  expect(screen.getByTestId("session-state-badge").parentElement).toHaveClass(
     "pointer-fine:group-hover/team-member:opacity-0",
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
   expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
-  expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
+  expect(within(reviewer()).getByText("Idle")).toHaveClass("sr-only");
+  expect(screen.queryByTestId("session-state-badge")).toBeNull();
+  expect(screen.queryByTestId("running-dot")).toBeNull();
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
   expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
   act(() => setSession({ status: "idle", background_work_running: true }));
   expect(reviewer()).toHaveAccessibleDescription("Running in background Wire Agent");
+  expect(within(reviewer()).getByText("Running in background")).toHaveClass("sr-only");
+  expect(within(reviewer()).getByTestId("running-dot")).toHaveClass("size-3");
   act(() => setSession({ status: "failed" }));
   expect(reviewer()).toHaveAccessibleDescription("Failed Wire Agent");
-  expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
-  expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
-  expect(screen.getByText("Failed")).toHaveClass("shrink-0");
-  expect(screen.getByText("Failed")).toHaveClass(
+  expect(within(reviewer()).getByText("Failed")).toHaveClass("sr-only");
+  expect(within(reviewer()).getByRole("img", { name: "Latest message is an error" })).toBeVisible();
+  expect(screen.getByTestId("session-state-badge").parentElement).toHaveClass(
     "pointer-fine:group-hover/team-member:opacity-0",
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
   expect(reviewer()).toHaveAccessibleDescription("Failed Wire Agent");
-  expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
+  expect(within(reviewer()).getByRole("img", { name: "Latest message is an error" })).toBeVisible();
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );
   expect(reviewer()).toHaveAccessibleDescription("Disconnected Wire Agent");
+  expect(within(reviewer()).getByText("Disconnected")).toHaveClass("sr-only");
+  expect(within(reviewer()).getByRole("img", { name: "Host disconnected" })).toBeVisible();
   expect(sessionReads).toEqual([]);
 });
 
