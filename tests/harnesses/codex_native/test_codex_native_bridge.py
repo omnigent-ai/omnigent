@@ -18,12 +18,16 @@ from omnigent.harnesses.codex_native import bridge as codex_native_bridge
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
     CodexNativeBridgeState,
+    CodexSteeredInput,
+    CodexSteerStatus,
+    acknowledge_steered_input,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
     clear_bridge_state,
     codex_home_for_bridge_dir,
     codex_mcp_config_overrides,
     codex_terminal_interactive,
+    discard_steered_input,
     fail_pending_mcp_startup,
     mcp_startup_waiting_detail,
     pending_mcp_servers,
@@ -44,7 +48,9 @@ from omnigent.harnesses.codex_native.bridge import (
     record_app_server_stopped,
     record_certificate_failure,
     record_child_usage_baseline,
+    record_steered_input,
     settle_pending_mcp_startup,
+    take_steered_inputs,
     update_active_turn_id,
     update_mcp_server_startup,
     write_bridge_startup_error,
@@ -206,12 +212,13 @@ def test_shell_reconciliation_requires_idle_or_the_original_parent(
 
 
 @pytest.mark.parametrize(
-    "changed_field", ["pending_shell_command_id", "session_id", "thread_id", "socket_path"]
+    "changed_field",
+    ["pending_shell_command_id", "session_id", "thread_id", "socket_path", "active_turn_id"],
 )
-def test_shell_reconciliation_does_not_clear_a_newer_submission_or_session(
+def test_shell_reconciliation_ignores_stale_idle_responses(
     tmp_path: Path, changed_field: str
 ) -> None:
-    """A delayed fence response cannot change state that replaced its captured submission."""
+    """A turn can start while an idle response is in flight."""
     from dataclasses import replace
 
     _seed_active_turn(tmp_path, None)
@@ -222,10 +229,12 @@ def test_shell_reconciliation_does_not_clear_a_newer_submission_or_session(
     assert observed is not None
     newer = replace(observed, **{changed_field: "newer_value"})
     write_bridge_state(tmp_path, newer)
+    snapshot = read_bridge_state(tmp_path)
+    assert snapshot is not None
 
     codex_native_bridge.reconcile_shell_command_state(tmp_path, observed, None)
 
-    assert read_bridge_state(tmp_path) == newer
+    assert read_bridge_state(tmp_path) == snapshot
 
 
 def test_shell_reconciliation_never_restores_a_completed_turn(tmp_path: Path) -> None:
@@ -1770,3 +1779,82 @@ def test_clear_bridge_state_removes_egress_certificate_failure(tmp_path: Path) -
     clear_bridge_state(bridge_dir)
 
     assert read_certificate_failure(bridge_dir) is None
+
+
+def _steer(
+    turn_id: str, client_message_id: str, status: CodexSteerStatus = "accepted"
+) -> CodexSteeredInput:
+    return CodexSteeredInput(
+        turn_id=turn_id,
+        client_message_id=client_message_id,
+        turn_start_params={
+            "threadId": "thread_123",
+            "input": [{"type": "text", "text": client_message_id}],
+        },
+        status=status,
+    )
+
+
+def test_steered_inputs_are_taken_once_for_their_turn(bridge_dir: Path) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a"))
+    record_steered_input(bridge_dir, _steer("turn_2", "steer_b"))
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_c"))
+
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == [
+        _steer("turn_1", "steer_a"),
+        _steer("turn_1", "steer_c"),
+    ]
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []
+    assert take_steered_inputs(bridge_dir, "turn_2", interrupted=False) == [
+        _steer("turn_2", "steer_b")
+    ]
+
+
+def test_recording_a_steer_again_moves_it_and_keeps_every_unresolved_record(
+    bridge_dir: Path,
+) -> None:
+    for index in range(40):
+        record_steered_input(bridge_dir, _steer("turn_1", f"steer_{index}"))
+    record_steered_input(bridge_dir, _steer("turn_2", "steer_39"))
+
+    taken = take_steered_inputs(bridge_dir, "turn_1", interrupted=True)
+    expected_ids = [f"steer_{index}" for index in range(39)]
+    assert [steer.client_message_id for steer in taken] == expected_ids
+    assert take_steered_inputs(bridge_dir, "turn_2", interrupted=True) == [
+        _steer("turn_2", "steer_39")
+    ]
+
+
+@pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "completed"])
+def test_sent_steer_whose_turn_ends_first_is_left_to_its_sender(
+    bridge_dir: Path, interrupted: bool
+) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a", status="sent"))
+
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=interrupted) == []
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=False) == []
+    assert acknowledge_steered_input(bridge_dir, "steer_a", "turn_1") is interrupted
+    assert acknowledge_steered_input(bridge_dir, "steer_a", "turn_1") is False
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []
+
+
+def test_acknowledged_steer_is_kept_for_the_turn_codex_named(bridge_dir: Path) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a", status="sent"))
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_b", status="sent"))
+
+    assert acknowledge_steered_input(bridge_dir, "steer_a", "turn_2") is False
+    discard_steered_input(bridge_dir, "steer_b")
+
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []
+    assert take_steered_inputs(bridge_dir, "turn_2", interrupted=True) == [
+        _steer("turn_2", "steer_a")
+    ]
+    assert acknowledge_steered_input(bridge_dir, "steer_b", "turn_1") is False
+
+
+def test_relaunch_drops_steers_recorded_for_the_previous_app_server(bridge_dir: Path) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a"))
+
+    clear_bridge_state(bridge_dir)
+
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []

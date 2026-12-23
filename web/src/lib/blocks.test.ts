@@ -69,6 +69,19 @@ describe("structuredErrorFields", () => {
     expect(structuredErrorFields({ code, source: "execution" }, "polly")).toEqual({});
   });
 
+  it.each([
+    "claude_prompt_pending",
+    "claude_terminal_dialog_open",
+    "claude_input_box_occupied",
+    "claude_composer_not_cleared",
+    "claude_message_not_accepted",
+    "claude_terminal_not_ready",
+    "claude_terminal_exited",
+    "claude_terminal_not_advertised",
+  ])("keeps the Claude refusal headline for %s from the harness", (code) => {
+    expect(structuredErrorFields({ code, source: "harness" }, "claude-native-ui")).toEqual({});
+  });
+
   it("keeps tool failures and errors with no agent identity generic", () => {
     expect(structuredErrorFields({ code: "timeout", source: "tool" }, "polly")).toEqual({});
     expect(structuredErrorFields({ code: "RuntimeError", source: "tool" }, "polly")).toEqual({});

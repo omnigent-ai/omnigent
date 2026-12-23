@@ -335,6 +335,7 @@ class SqlAlchemyAgentStore(AgentStore):
         :returns: The :class:`Agent` if found, otherwise ``None``.
         """
         with self._session("select_agent_by_name") as session:
+            # Bounded to two rows: a second match is refused, as it always was, not picked.
             row = session.execute(
                 select(SqlAgent)
                 .where(

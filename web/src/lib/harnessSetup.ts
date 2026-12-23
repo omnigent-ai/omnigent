@@ -233,6 +233,15 @@ export function skillInvocationPrefix(harness: string | null | undefined): "$" |
   return harness === "codex-native" ? "$" : "/";
 }
 
+/**
+ * Text that runs skill *name* when typed in *harness*'s terminal: `$name` in Codex, `/skill:name`
+ * in Pi, `/name` elsewhere. Pi's skill catalog already names its skills `skill:<name>`.
+ */
+export function nativeSkillCommand(harness: string | null | undefined, name: string): string {
+  if (harness === "pi-native") return `/skill:${name}`;
+  return `${skillInvocationPrefix(harness)}${name}`;
+}
+
 /** Whether the harness runs leading-`!` input as a shell command; exact ids, as routed. */
 export function supportsNativeShellInput(harness: string | null | undefined): boolean {
   return harness === "claude-native" || harness === "codex-native";
