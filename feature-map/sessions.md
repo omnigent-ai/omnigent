@@ -321,33 +321,43 @@ the header menu), and each place is a separate entry point.
   agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
   is available from the phone's project tool picker → Team → Edit team or No session.
   Under **Routing**, **Receives routed events** picks the router, and under
-  **Reviews changes**, the project owner can use **Add reviewer** and each
-  role's **Remove** button to keep an ordered list of up to five reviewers.
+  one **Reviewer** section, the project owner or a Manager can use **Add reviewer**
+  and each role's **Remove** button to keep an ordered list of up to five reviewers.
+  It explains: “A reviewer is an agent that checks a ticket's change before it's
+  approved.” Without one, the owner reviews changes. For the owner, the explanation
+  says “Without one, you review changes yourself.” For everyone else, it says
+  “Without one, the project owner reviews changes.”
   Any selected reviewer can approve changes; tickets entering review go to every
   listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
   that, and on older projects the owner chooses them here.
-  Removing one preserves the remaining order. With an automatic review stage,
-  removing all shows **No reviewer set** because automatic handoffs need an
-  explicit role; a project without that stage shows **Project owner only**.
-  Shared callers can read the selection but cannot change it. Older servers
-  show the same empty states beside their single-reviewer selector.
+  Removing one preserves the remaining order. Removing all shows
+  **No reviewer: you review changes yourself.** to the owner and
+  **No reviewer: the project owner reviews changes.** to everyone else.
+  Shared Viewers and Editors can read the selection but cannot change it.
+  Older servers show the same explanation and empty state in one **Reviewer**
+  section beside their single-reviewer selector.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, **Rules → Agent teams → Routing** starts
-  with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
-  one is missing, it offers the owner **Choose an existing role**; selecting one
-  writes immediately through the existing reviewer setting.
-  While a review project has no reviewer, the owner, who sets reviewers,
-  sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
-  its **Team** item). For that, Board opening reads the project's roles, for the
-  owner only. The Team tool then starts with a **No reviewer set** notice whose
-  **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
-  Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
+  **Config → Agent teams → Routing** has the single **Reviewer** section above,
+  with no separate setup card. Only when the project has a review stage (the settings'
+  non-empty `review_stage`) and no reviewer is set does the owner see a dot on
+  the rail's **Team** tab (on phones, on the header's ⋯ menu and its **Team** item).
+  Attention uses the short label **Reviewer not set**, so the tab reads
+  **Team: Reviewer not set**.
+  Approval rules don't affect it. With no review stage, or on an older server that
+  doesn't report one, there's no notice. It reads `review_stage` from the existing
+  settings observers, with no additional settings observer or polling.
+  The Team tool starts with **No reviewer: you review changes yourself.** Its
+  **Choose reviewer** button opens **Config → Agent teams → Routing** and focuses
+  the picker in that **Reviewer** section (or Routing in the legacy Team dialog).
+  The notice and attention marks clear once a reviewer is set
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
+  `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
   channels** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
@@ -381,6 +391,8 @@ the header menu), and each place is a separate entry point.
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  The last ticket/session panel is remembered per viewer and project, restored on initial
+  arrival or an in-app link (not Back or Forward), and forgotten when closed.
   When the panel moves from one team chat to another, its header gets **Back to
   {name}**, which returns to the earlier chat as the browser's Back does.
   It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
@@ -1027,24 +1039,24 @@ browser.
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
   counted in a warning; the owner and Managers **Accept** one to make it the
-  mandate (not while edits are unsaved) or **Dismiss** it, and others only read
+  mandate (not while edits are unsaved) or **Reject** it, and others only read
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
   When a session proposes again, the server resolves its earlier waiting proposal as
   replaced, so only the newest is listed and counted, and the owner has nothing to
-  dismiss. One an older server still lists as replaced is left out too.
+  reject. One an older server still lists as replaced is left out too.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
-  count re-reads every minute and clears as each one is accepted or dismissed.
+  count re-reads every minute and clears as each one is accepted or rejected.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
   **Mandate proposal** card. The card loads the text by id from the session's own
   project, shows it rendered with **What changed** (not for a first mandate), and
   lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
-  **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
-  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  **Reject**; others read it. It reads Waiting for review, Replaced by a newer
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Rejected, or
   No longer waiting; once resolved, replaced included, it offers no actions and its
   text folds under **Proposed text**. An edit closed because the proposal was
   replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
@@ -1080,7 +1092,7 @@ browser.
   composer. Every copy of a pinned card in the chat's replies, older ones included, keeps
   a stub with only the card's name; an edit open on an older copy moves into the pin. A
   proposal has one open edit: **Edit** on another copy moves it there, text and all. The
-  proposal stays pinned until it's accepted, dismissed or replaced; the team card's X
+  proposal stays pinned until it's accepted, rejected or replaced; the team card's X
   unpins it, remembered per chat in the browser, and brings every copy back. Once the
   owner sends a newer message, the cards go back in place, and an open edit returns to the
   reply it was pinned from (`web/src/components/blocks/FactoryCardPins.test.tsx`).

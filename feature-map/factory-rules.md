@@ -20,6 +20,8 @@ Only project owners can edit **Approvals**.
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
+  The last ticket/session panel is remembered per viewer and project, restored on initial
+  arrival or an in-app link (not Back or Forward), and forgotten when closed.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -51,7 +53,11 @@ Only project owners can edit **Approvals**.
   100 with an explicit Load more agents control. Role-derived placements and agents
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
-  reject stale settings with Reload, and apply only at the next start. Unset agents
+  reject stale settings with Reload. Owner permission picker choices and observed
+  downgrades survive reconnects; observed escalations apply only to the live session.
+  A changed configured permission mode applies at the next initialization when it
+  belongs to the session's harness and narrows its stored mode. Use the session's
+  permission picker to widen its mode. Other settings apply at the next start. Unset agents
   inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or

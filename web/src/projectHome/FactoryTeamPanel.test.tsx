@@ -292,7 +292,7 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   ).toContainElement(pin);
   await userEvent.click(leadPin);
   expect(screen.queryByRole("heading", { name: "Pinned" })).toBeNull();
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Wire Agent. Environment: Unknown. Idle");
   expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
   act(() => reviewer().focus());
   await userEvent.keyboard("{Enter}");
@@ -306,20 +306,22 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   expect(
     screen.getByRole("heading", { name: "Pinned" }).closest("li")!.nextElementSibling,
   ).toContainElement(restoredPin);
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Wire Agent. Environment: Unknown. Idle");
 });
 
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });
   renderTeam(true);
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Running");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Running",
+  );
   expect(screen.getByText("Running")).not.toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Running")).toHaveClass("text-xs", "text-muted-foreground");
   expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Unknown. Environment: Unknown. Needs response",
+    "Harness: Wire Agent. Environment: Unknown. Needs response",
   );
   expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Needs response")).toHaveClass(
@@ -327,19 +329,21 @@ it("follows a listed role session through its states without any request", () =>
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Harness: Wire Agent. Environment: Unknown. Idle");
   expect(screen.getByText("Idle")).not.toHaveAttribute("data-slot", "badge");
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Unknown. Environment: Unknown. Needs response",
+    "Harness: Wire Agent. Environment: Unknown. Needs response",
   );
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
   act(() => setSession({ status: "idle", background_work_running: true }));
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Unknown. Environment: Unknown. Running in background",
+    "Harness: Wire Agent. Environment: Unknown. Running in background",
   );
   act(() => setSession({ status: "failed" }));
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Failed");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Failed",
+  );
   expect(screen.getByText("Failed")).toHaveAttribute("data-slot", "badge");
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   expect(screen.getByText("Failed")).toHaveClass("shrink-0");
@@ -348,13 +352,15 @@ it("follows a listed role session through its states without any request", () =>
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
-  expect(reviewer()).toHaveAccessibleDescription("Harness: Unknown. Environment: Unknown. Failed");
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Wire Agent. Environment: Unknown. Failed",
+  );
   expect(screen.getByText("Failed")).toHaveAttribute("data-variant", "destructive");
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );
   expect(reviewer()).toHaveAccessibleDescription(
-    "Harness: Unknown. Environment: Unknown. Disconnected",
+    "Harness: Wire Agent. Environment: Unknown. Disconnected",
   );
   expect(sessionReads).toEqual([]);
 });
@@ -376,8 +382,10 @@ it("reads global and pinned session caches for different team roles", () => {
   watch(["conversations", "", false, null]);
   watch(["pinned-conversations"]);
   renderTeam();
-  expect(screen.getByRole("link", { name: "Lead" })).toHaveAccessibleDescription("Running");
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(screen.getByRole("link", { name: "Lead" })).toHaveAccessibleDescription(
+    "Running Wire Agent",
+  );
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
   expect(sessionReads).toEqual([]);
 });
 
@@ -391,7 +399,7 @@ it("shows Unknown for a failed list or session read, and recovers when a list ho
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
   expect(sessionReads).toEqual(["reviewer-1"]);
   act(() => setSession({ status: "idle" }));
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
   await act(async () => {
     await client
       .fetchQuery({
@@ -403,7 +411,7 @@ it("shows Unknown for a failed list or session read, and recovers when a list ho
   });
   expect(reviewer()).toHaveAccessibleDescription("Unknown");
   act(() => setSession({ status: "running" }));
-  expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
 });
 
 it("reads a role session that no loaded list holds, then follows live updates without polling", async () => {
@@ -439,11 +447,11 @@ it("reads a role session that no loaded list holds, then follows live updates wi
     });
   }
   await emit({ status: "running", blocked_on: null }, "snapshot");
-  expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
   await emit({ status: "idle", background_work_running: true });
-  expect(reviewer()).toHaveAccessibleDescription("Running in background");
+  expect(reviewer()).toHaveAccessibleDescription("Running in background Wire Agent");
   await emit({ status: "idle" });
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
 
   await act(async () => {
     await vi.advanceTimersByTimeAsync(120_000);
@@ -573,22 +581,20 @@ it.each(["codex", null])(
     await applyStatusFrame("snapshot", { status: "running" });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Environment: Sandbox. Running`,
+        `Harness: Codex. Environment: Sandbox. Running`,
       ),
     );
     expect(roleRow()).not.toHaveTextContent("Sandbox (starting)");
     await applyStatusFrame("changed", { status: "idle", background_work_running: true });
     await waitFor(() =>
       expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Environment: Sandbox. Running in background`,
+        `Harness: Codex. Environment: Sandbox. Running in background`,
       ),
     );
     expect(reviewer()).toHaveAccessibleDescription(/Running in background$/);
     await applyStatusFrame("changed", { status: "idle" });
     await waitFor(() =>
-      expect(roleRow()).toHaveAccessibleDescription(
-        `Harness: ${harnessLabel}. Environment: Sandbox. Idle`,
-      ),
+      expect(roleRow()).toHaveAccessibleDescription(`Harness: Codex. Environment: Sandbox. Idle`),
     );
     // The unchanged roster proves live status does not depend on its projection.
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
@@ -606,7 +612,7 @@ it("rebinds the status and session link when a role gets a replacement session, 
   setSession({ status: "running", pending_elicitations_count: 1 });
   detail = (id) => new Response(JSON.stringify({ id, created_at: 1, status: "idle" }));
   renderTeam();
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
   act(() => setMembers([{ ...REVIEWER, active_session_id: "reviewer-2" }]));
   await waitFor(() => expect(reviewer()).toHaveAttribute("href", "/c/reviewer-2"));
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
@@ -800,3 +806,40 @@ it.each([true, false])(
     expect(sandbox).not.toHaveTextContent("sandbox-host");
   },
 );
+it("names the live harness in its icon and tooltip without another read", async () => {
+  setMembers([
+    {
+      ...REVIEWER,
+      active_session: {
+        id: "reviewer-1",
+        title: null,
+        state: "idle",
+        updated_at: 1,
+        pending_elicitations_count: 0,
+        blocked_on: null,
+        harness: "codex",
+      },
+    },
+  ]);
+  setSession({ status: "running", agent_name: "claude-native-ui", harness: "claude-native" });
+  renderTeam(true);
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Claude Code. Environment: Unknown. Running",
+  );
+  expect(reviewer()).not.toHaveTextContent("claude-native-ui");
+  expect(reviewer().querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+  const icon = within(reviewer()).getByRole("img", { name: "Harness: Claude Code" });
+  await userEvent.hover(icon);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code");
+  await userEvent.unhover(icon);
+  act(() =>
+    setSession({ status: "running", agent_name: "custom_agent", harness: "future-harness" }),
+  );
+  expect(reviewer()).toHaveAccessibleDescription(
+    "Harness: Future Harness. Environment: Unknown. Running",
+  );
+  expect(reviewer()).not.toHaveTextContent("future-harness");
+  await userEvent.hover(within(reviewer()).getByRole("img", { name: "Harness: Future Harness" }));
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Future Harness");
+  expect(sessionReads).toEqual([]);
+});

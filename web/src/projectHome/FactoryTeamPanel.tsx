@@ -20,21 +20,21 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
-import { getSessionState } from "@/hooks/useSessionState";
+import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { AttentionDot } from "./FactoryAttentionBadges";
+import { FactoryHarnessLabel, factorySessionHarness } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
-import { useTeamSessionStatus } from "./useTeamSessionStatus";
+import { useTicketSessionRow } from "./FactoryTicketRoles";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
-import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
-import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
+import { harnessDisplayName } from "@/lib/agentLabels";
 import { SessionMetaLine, sessionLocationLabel } from "@/shell/sessionRowMeta";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
@@ -215,6 +215,29 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
   return useTeamCache(featureOn && !refused.has(projectId) ? roles : undefined, needsResponse);
 }
 
+/**
+ * Reuses a listed role session or reads its row as ticket cards do.
+ * Undefined means not read yet; null means the read failed or found no session.
+ */
+function useTeamSessionRow(sessionId: string | null, listed: Conversation | null | undefined) {
+  const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
+  if (listed !== undefined) return listed;
+  if (denied || (query.isError && query.dataUpdatedAt === 0)) return null;
+  return query.data;
+}
+
+/** Empty before a read settles; "Unknown" when no readable row is available. */
+function teamSessionStatus(row: Conversation | null | undefined): string {
+  if (row === null) return "Unknown";
+  if (!row) return "";
+  const state = rowSessionState(row);
+  if (state?.kind === "awaiting") return "Needs response";
+  if (state?.kind === "running") return state.background ? "Running in background" : "Running";
+  if (state?.kind === "error") return "Failed";
+  if (state?.kind === "disconnected") return "Disconnected";
+  return row.status === "idle" ? "Idle" : "Unknown";
+}
+
 export function FactoryTeamPanel({
   projectId,
   reviewerSetupNeeded,
@@ -224,7 +247,7 @@ export function FactoryTeamPanel({
   onOpenSession,
 }: {
   projectId: string;
-  /** Whether tickets enter review with no reviewer set, which the panel points to fixing. */
+  /** Owner-only notice when required technical review has no configured reviewer. */
   reviewerSetupNeeded: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
@@ -298,10 +321,7 @@ export function FactoryTeamPanel({
             <AttentionDot className="mt-1.5" />
             <div className="flex min-w-0 flex-col items-start gap-2">
               <p>
-                <span className="font-medium">{reviewerEmptyStateText(true)}.</span>{" "}
-                <span className="text-muted-foreground">
-                  Reviews won’t be handed off until you pick a reviewer.
-                </span>
+                <span className="font-medium">{reviewerEmptyStateText(true)}</span>
               </p>
               <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
                 Choose reviewer
@@ -377,7 +397,13 @@ export function FactoryTeamPanel({
 }
 
 function environmentLabel(
-  session: ProjectIdentity["active_session"],
+  session:
+    | Pick<
+        NonNullable<ProjectIdentity["active_session"]>,
+        "host_id" | "sandbox_status" | "is_sandbox"
+      >
+    | null
+    | undefined,
   hostsById: ReadonlyMap<string, Host>,
   hostsPending: boolean,
 ) {
@@ -410,22 +436,33 @@ function TeamMemberRow({
   onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
-  const { status, row } = useTeamSessionStatus(sessionId, listed);
+  const row = useTeamSessionRow(sessionId, listed);
+  const status = teamSessionStatus(row);
   const metadataId = useId();
   const summary = identity.active_session;
-  const session =
-    summary && row?.host_id !== undefined ? { ...summary, host_id: row.host_id } : summary;
-  const harness = session?.harness === "auto" ? null : session?.harness;
-  const harnessLabel = harness
-    ? (nativeCodingAgentForHarness(harness)?.displayName ??
-      BRAIN_HARNESS_LABELS[harness] ??
-      harness)
-    : session?.harness_uses_agent_default
-      ? "Agent default"
-      : "Unknown";
+  const session = summary
+    ? row?.host_id !== undefined
+      ? { ...summary, host_id: row.host_id }
+      : summary
+    : row;
+  const liveHarness = factorySessionHarness(row);
+  const summaryHarness =
+    summary?.harness && summary.harness !== "auto" ? { name: "", harness: summary.harness } : null;
+  const harness =
+    liveHarness?.harness && liveHarness.harness !== "auto"
+      ? liveHarness
+      : summary
+        ? summaryHarness
+        : liveHarness?.harness === "auto"
+          ? null
+          : liveHarness;
+  const harnessLabel =
+    (harness && harnessDisplayName(harness.harness, harness.name)) ||
+    (summary?.harness_uses_agent_default ? "Agent default" : "Unknown");
   const environment = environmentLabel(session, hostsById, hostsPending);
   const showMetadata = hasPinButton && !!sessionId;
   const statusId = useId();
+  const harnessId = useId();
   const statusClassName = cn(
     "shrink-0",
     hasPinButton &&
@@ -437,7 +474,17 @@ function TeamMemberRow({
     "min-w-0 w-full",
     hasPinButton && "pointer-coarse:pr-9",
   );
-  const name = (
+  const name = !hasPinButton ? (
+    <>
+      <FactoryAvatar name={identity.name} colorKey={identity.id} />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{identity.name}</span>
+        <span id={harnessId} className="text-xs text-muted-foreground">
+          <FactoryHarnessLabel agent={liveHarness} />
+        </span>
+      </span>
+    </>
+  ) : (
     <span className="flex min-w-0 flex-1 flex-col gap-1">
       <span className="flex min-w-0 items-center gap-2">
         <FactoryAvatar name={identity.name} colorKey={identity.id} />
@@ -457,7 +504,7 @@ function TeamMemberRow({
                   tabIndex={0}
                   className="flex shrink-0"
                 >
-                  <ComposerAgentIcon agent={{ name: "", harness: harness ?? null }} />
+                  <ComposerAgentIcon agent={harness ?? { name: "", harness: null }} />
                 </span>
               </TooltipTrigger>
               <TooltipContent side="bottom">{harnessLabel}</TooltipContent>
@@ -514,7 +561,13 @@ function TeamMemberRow({
       to={`/c/${encodeURIComponent(sessionId)}`}
       className={rowClassName}
       aria-label={identity.name}
-      aria-describedby={showMetadata ? `${metadataId} ${statusId}` : statusId}
+      aria-describedby={
+        showMetadata
+          ? `${metadataId} ${statusId}`
+          : !hasPinButton && liveHarness
+            ? `${statusId} ${harnessId}`
+            : statusId
+      }
       title="Open session"
       onClick={openBesideBoard}
     >
