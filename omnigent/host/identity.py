@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import socket
 import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -38,6 +40,14 @@ HOST_TOKEN_ENV_VAR = identity_env.HOST_TOKEN_ENV_VAR
 # auth provider.
 MANAGED_HOST_TOKEN_HEADER = "X-Omnigent-Host-Token"
 
+# The hostname a generated ``host.name`` was taken from. ``None`` marks an
+# explicitly chosen name, which never follows hostname changes.
+NAME_FROM_HOSTNAME_KEY = "name_from_hostname"
+
+# Configs written before NAME_FROM_HOSTNAME_KEY: an EC2 private-IP hostname such
+# as "ip-10-90-45-193" is taken to be generated, so a re-provisioned box can rename.
+_EC2_HOSTNAME_PATTERN = re.compile(r"ip(?:-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){4}(?:\..+)?")
+
 
 @dataclass
 class HostIdentity:
@@ -48,10 +58,14 @@ class HostIdentity:
         Format: bare 32-char uuid4 hex.
     :param name: Human-readable name displayed in the Web UI
         host picker, e.g. ``"corey-laptop"``.
+    :param refreshed_name: The machine's current hostname when ``name`` was
+        generated from an earlier one, e.g. ``"ip-10-90-37-46"``. The host asks
+        the server to rename it and saves the name only once the server accepts.
     """
 
     host_id: str
     name: str
+    refreshed_name: str | None = None
 
 
 HOST_SLICE_KEY_ENABLED_ENV_VAR = "OMNIGENT_HOST_SLICE_KEY_ENABLED"
@@ -83,6 +97,52 @@ def export_configured_slice_key(path: Path) -> None:
 def host_config_path(path: Path | None = None) -> Path:
     """Return the effective config path used for host identity."""
     return path if path is not None else global_config_path(CONFIG_PATH)
+
+
+def _read_config(path: Path) -> dict[str, object]:
+    """Return the parsed config at *path*, or an empty dict when it is absent."""
+    if not path.exists():
+        return {}
+    with open(path) as f:
+        return yaml.safe_load(f) or {}
+
+
+def _write_config(path: Path, cfg: dict[str, object]) -> None:
+    """Atomically replace the config at *path* (the file a symlink points to)."""
+    path = Path(os.path.realpath(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Write a sibling temp file and rename it over the target (rename is atomic on
+    # the same filesystem), so a crash mid-write can't truncate the config. The
+    # rename adopts mkstemp's 0600 mode intentionally — config.yaml holds only host
+    # identity, and 0600 is the right posture for a per-user file; do not "restore"
+    # a wider umask mode here.
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _host_section(cfg: dict[str, object]) -> dict[str, Any]:
+    """Return the config's ``host`` section, or a new empty one."""
+    host_section = cfg.get("host")
+    return host_section if isinstance(host_section, dict) else {}
+
+
+def _refreshed_name(host_section: dict[str, Any], name: str) -> str | None:
+    """Return the current hostname when *name* was generated from an earlier one."""
+    if NAME_FROM_HOSTNAME_KEY in host_section:
+        generated = host_section[NAME_FROM_HOSTNAME_KEY] == name
+    else:
+        generated = isinstance(name, str) and _EC2_HOSTNAME_PATTERN.fullmatch(name) is not None
+    if not generated:
+        return None
+    hostname = socket.gethostname()
+    return hostname if hostname and hostname != name else None
 
 
 def _validated_host_id(host_id: str, *, source: str, remedy: str) -> str:
@@ -166,15 +226,8 @@ def load_or_create_host_identity(
             name=env_name,
         )
 
-    cfg: dict[str, object] = {}
-    if path.exists():
-        with open(path) as f:
-            cfg = yaml.safe_load(f) or {}
-
-    host_section = cfg.get("host")
-    if not isinstance(host_section, dict):
-        host_section = {}
-
+    cfg = _read_config(path)
+    host_section = _host_section(cfg)
     host_id = host_section.get("host_id")
     name = host_section.get("name")
 
@@ -193,6 +246,7 @@ def load_or_create_host_identity(
                 host_id, source=f"host_id in {path}", remedy=config_host_id_remedy
             ),
             name=name,
+            refreshed_name=_refreshed_name(host_section, name),
         )
 
     # Otherwise complete the section, preserving any provided value and
@@ -203,7 +257,9 @@ def load_or_create_host_identity(
         if host_id
         else uuid.uuid4().hex
     )
-    name = name or socket.gethostname()
+    if not name:
+        name = socket.gethostname()
+        host_section[NAME_FROM_HOSTNAME_KEY] = name
     identity = HostIdentity(host_id=host_id, name=name)
 
     host_section["host_id"] = identity.host_id
@@ -235,38 +291,43 @@ def reset_host_id(path: Path | None = None) -> tuple[str | None, str]:
         when no identity was persisted before.
     """
     path = host_config_path(path)
-    cfg: dict[str, object] = {}
-    if path.exists():
-        with open(path) as f:
-            cfg = yaml.safe_load(f) or {}
-
-    host_section = cfg.get("host")
-    if not isinstance(host_section, dict):
-        host_section = {}
+    cfg = _read_config(path)
+    host_section = _host_section(cfg)
 
     old_host_id = host_section.get("host_id")
     new_host_id = uuid.uuid4().hex
     host_section["host_id"] = new_host_id
-    host_section.setdefault("name", socket.gethostname())
+    if "name" not in host_section:
+        host_section["name"] = host_section[NAME_FROM_HOSTNAME_KEY] = socket.gethostname()
     cfg["host"] = host_section
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic write: reset-id is a recovery command run when things are already
-    # broken, so a crash mid-write must not truncate the whole config. Write a
-    # sibling temp file and rename it over the target (rename is atomic on the
-    # same filesystem). The rename adopts mkstemp's 0600 mode intentionally —
-    # config.yaml holds only host identity, and 0600 is the right posture for a
-    # per-user file; do not "restore" a wider umask mode here.
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w") as f:
-            yaml.safe_dump(cfg, f, default_flow_style=False, sort_keys=True)
-        os.replace(tmp_name, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+    # reset-id is a recovery command run when things are already broken, so a
+    # crash mid-write must not truncate the whole config.
+    _write_config(path, cfg)
 
     return (old_host_id if isinstance(old_host_id, str) else None), new_host_id
+
+
+def record_registered_host_name(name: str, *, loaded_name: str, path: Path | None = None) -> bool:
+    """Save the hostname-derived *name* the server registered this host under.
+
+    The write is skipped when ``host.name`` no longer holds *loaded_name*, the
+    name this host process loaded, so a rename made meanwhile is kept.
+
+    :param name: The registered name, e.g. ``"ip-10-90-37-46"``.
+    :param loaded_name: The name the running host loaded, e.g. ``"ip-10-90-45-193"``.
+    :param path: Optional config YAML path. Defaults to the user-level path,
+        honoring ``OMNIGENT_CONFIG_HOME`` when set.
+    :returns: Whether the config was updated.
+    """
+    path = host_config_path(path)
+    cfg = _read_config(path)
+    host_section = _host_section(cfg)
+    if host_section.get("name") != loaded_name:
+        return False
+    host_section["name"] = host_section[NAME_FROM_HOSTNAME_KEY] = name
+    cfg["host"] = host_section
+    _write_config(path, cfg)
+    return True
 
 
 def host_identity_env_override_active() -> bool:

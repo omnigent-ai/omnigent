@@ -637,7 +637,7 @@ def set_sandbox_host_name(launcher: SandboxLauncher, sandbox_id: str, host_name:
         "os.makedirs(os.path.dirname(p), exist_ok=True); "
         "cfg=yaml.safe_load(open(p)) if os.path.exists(p) else {}; "
         "cfg=cfg or {}; "
-        f"h=cfg.get('host') or {{}}; h['name']='{safe_name}'; "
+        f"h=cfg.get('host') or {{}}; h['name']='{safe_name}'; h['name_from_hostname']=None; "
         "h.setdefault('host_id', uuid.uuid4().hex); "
         "cfg['host']=h; "
         "yaml.safe_dump(cfg, open(p,'w'), default_flow_style=False, sort_keys=True)"

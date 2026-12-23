@@ -937,6 +937,29 @@ def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None
     assert decoded.workspace_socket is None
     assert decoded.workspace_token_key is None
     assert decoded.process_age_ms is None
+    assert decoded.refreshed_name is None
+
+
+def test_hello_refreshed_name_and_registered_reply_round_trip() -> None:
+    """A hostname refresh request rides the hello; the server's reply names the result."""
+    from omnigent.host.frames import HostRegisteredFrame
+
+    hello = HostHelloFrame(
+        version="0.1.0",
+        frame_protocol_version=1,
+        name="ip-10-90-45-193",
+        refreshed_name="ip-10-90-37-46",
+    )
+    assert decode_host_frame(encode_host_frame(hello)) == hello
+    unchanged = dataclasses.replace(hello, refreshed_name=None)
+    assert "refreshed_name" not in json.loads(encode_host_frame(unchanged))
+
+    registered = HostRegisteredFrame(name="ip-10-90-37-46")
+    assert json.loads(encode_host_frame(registered)) == {
+        "kind": "host.registered",
+        "name": "ip-10-90-37-46",
+    }
+    assert decode_host_frame(encode_host_frame(registered)) == registered
 
 
 def test_hello_frame_process_age_tolerates_older_and_newer_peers() -> None:
