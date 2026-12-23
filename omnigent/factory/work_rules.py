@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -131,14 +132,19 @@ class Approvers(_Rule):
         return self
 
 
-class ApprovalRule(_Rule):
-    """Stable decision identity, independent of display name and applicability."""
+class _ApprovalFields(_Rule):
+    """Fields shared by current and stored legacy approvals."""
 
-    id: str = Field(default="", pattern=r"^(approved|product-ok|risk-ok|owner-ok|[0-9a-f]{32})?$")
     name: str = Field(min_length=1, max_length=80)
     ask_at: Literal["start", "completion"] = "completion"
     approvers: Approvers | None = Field(default=None, exclude_if=lambda value: value is None)
     when: list[ApprovalCondition] = Field(min_length=1, max_length=8)
+
+
+class ApprovalRule(_ApprovalFields):
+    """Stable decision identity, independent of display name and applicability."""
+
+    id: str = Field(default="", pattern=r"^(approved|product-ok|risk-ok|owner-ok|[0-9a-f]{32})?$")
 
     @model_validator(mode="before")
     @classmethod
@@ -152,6 +158,29 @@ class ApprovalRule(_Rule):
                 key: item for key, item in value.items() if key not in ("enabled", "required")
             }
         return value
+
+
+class _LegacyApprovalRule(_ApprovalFields):
+    key: str = Field(pattern=r"^(approved|product-ok|risk-ok|owner-ok|[0-9a-f]{32})$")
+    enabled: bool = True
+    required: bool = False
+
+    @field_validator("when", mode="before")
+    @classmethod
+    def _legacy_conditions(cls, value: Any) -> Any:
+        if isinstance(value, list) and any(
+            isinstance(item, dict) and "stages" in item for item in value
+        ):
+            raise ValueError("Legacy approval conditions cannot contain stages")
+        return value
+
+    def current(self) -> ApprovalRule:
+        return ApprovalRule.model_validate(
+            {
+                **self.model_dump(exclude={"key", "enabled", "required"}),
+                "id": self.key,
+            }
+        )
 
 
 def _distinct_approvals(rules: list[ApprovalRule]) -> list[ApprovalRule]:
@@ -259,15 +288,36 @@ class WorkRules(_Rule):
         return self.approvals
 
 
+class _LegacyWorkRules(_Rule):
+    format: Literal[2]
+    kinds: list[KindRule] = Field(max_length=WORK_RULES_MAX_KINDS)
+    approvals: list[_LegacyApprovalRule] = Field(max_length=MAX_APPROVALS + 1)
+
+    @model_validator(mode="after")
+    def _registry(self) -> _LegacyWorkRules:
+        # Validate every entry before optional approvals are removed.
+        validate_work_rules(
+            {
+                "format": 3,
+                "kinds": [kind.model_dump() for kind in self.kinds],
+                "approvals": [rule.current().model_dump() for rule in self.approvals],
+            }
+        )
+        if _approvals_too_large(self.approvals):
+            raise ValueError("Legacy approval list exceeds its storage limit")
+        return self
+
+
 def _exceeds_storage_limit(part: object) -> bool:
     return len(json.dumps(part, separators=(",", ":"))) > WORK_RULES_MAX_STORED
 
 
-def _approvals_too_large(rules: list[ApprovalRule]) -> bool:
+def _approvals_too_large(rules: list[ApprovalRule] | list[_LegacyApprovalRule]) -> bool:
     # Measure the original payload without the fixed timing and No-kind defaults.
     regular = []
     for rule in rules:
-        if rule.id == OWNER_CONFIRMATION_KEY:
+        identity = rule.id if isinstance(rule, ApprovalRule) else rule.key
+        if identity == OWNER_CONFIRMATION_KEY:
             if _exceeds_storage_limit(rule.model_dump()):
                 return True
             continue
@@ -321,7 +371,9 @@ def software_template(settings: Mapping[str, Any] | None = None) -> WorkRules:
     settings = settings or {}
     reviewed = review_stage(settings, project_stages(settings))
     conditions = {
-        "approved": ApprovalCondition(stages=[reviewed.id] if reviewed else []),
+        "approved": ApprovalCondition(
+            stages=[reviewed.id] if reviewed and not reviewed.is_complete else []
+        ),
         "product-ok": ApprovalCondition(kinds=["feature"], requester="non_owner"),
         "risk-ok": ApprovalCondition(risk=True),
         "owner-ok": ApprovalCondition(requester="external"),
@@ -372,17 +424,12 @@ def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
 
 def _active_approvals(saved: object, retired: set[str]) -> list[ApprovalRule]:
     """A removed filter must never become an all-ticket requirement."""
-    if not isinstance(saved, list):
-        raise TypeError("Stored approvals must be a list")
+    legacy = TypeAdapter(list[_LegacyApprovalRule]).validate_python(saved, strict=True)
     active = []
-    for item in saved:
-        if not item.get("required", False):
+    for item in legacy:
+        if not item.required:
             continue
-        data = {
-            key: value for key, value in item.items() if key not in ("key", "enabled", "required")
-        }
-        data["id"] = item["key"]
-        rule = ApprovalRule.model_validate(data)
+        rule = item.current()
         conditions = []
         for condition in rule.when:
             ids = [key for key in condition.kinds if key not in retired]
@@ -460,6 +507,7 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
         if isinstance(stored, dict) and stored.get("format") == 1:
             stored = _saved_profiles(stored, settings)
         elif isinstance(stored, dict) and stored.get("format") == 2:
+            _LegacyWorkRules.model_validate(stored)
             stored = {
                 **stored,
                 "format": 3,

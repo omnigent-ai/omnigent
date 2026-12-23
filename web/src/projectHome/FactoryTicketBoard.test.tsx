@@ -14079,7 +14079,7 @@ describe("Config contents", () => {
     it.each([false, true])(
       "keeps kind, requester and risk editable without label filters (previous contract: %s)",
       async (previousContract) => {
-        const { server, writes } = serveWorkRules(true, template, previousContract);
+        const { server, writes, decisions } = serveWorkRules(true, template, previousContract);
         server.delegation = true;
         renderHome(
           true,
@@ -14090,6 +14090,7 @@ describe("Config contents", () => {
         fireEvent.click(section.getByRole("button", { name: "Add condition" }));
         const menu = within(await screen.findByRole("dialog"));
         expect(menu.queryByText("Labels")).toBeNull();
+        expect(menu.queryByText("Stage")).toBe(previousContract ? null : menu.getByText("Stage"));
         fireEvent.click(menu.getByText("Bug"));
         fireEvent.click(menu.getByText("Requester"));
         fireEvent.click(menu.getByText("External requester"));
@@ -14103,9 +14104,28 @@ describe("Config contents", () => {
           { kinds: ["bug"], requester: "external", risk: false },
         ]);
         expect(saved?.[0].when[0]).not.toHaveProperty("labels");
-        expect(saved?.[0]).not.toHaveProperty("key");
-        expect(saved?.[0]).not.toHaveProperty("required");
-        expect(saved?.[0]).not.toHaveProperty("enabled");
+        if (previousContract) {
+          expect(writes()[0]).toEqual({
+            work_rules: {
+              format: 2,
+              kinds: [feature, bug],
+              approvals: [
+                {
+                  key: "approved",
+                  name: "Technical review",
+                  enabled: true,
+                  required: true,
+                  ask_at: "completion",
+                  when: [{ kinds: ["bug"], no_kind: false, requester: "external", risk: false }],
+                },
+              ],
+            },
+          });
+        } else {
+          expect(saved?.[0]).not.toHaveProperty("key");
+          expect(saved?.[0]).not.toHaveProperty("required");
+          expect(saved?.[0]).not.toHaveProperty("enabled");
+        }
         if (previousContract) {
           fireEvent.click(
             within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
@@ -14115,6 +14135,18 @@ describe("Config contents", () => {
           const panel = await screen.findByTestId("factory-ticket-panel");
           expect(await within(panel).findByText("Previous risk approval")).toBeVisible();
           expect(within(panel).getByText("Before completing")).toBeVisible();
+          fireEvent.click(
+            within(panel).getByRole("button", { name: "Approve Previous risk approval" }),
+          );
+          expect(await within(panel).findByText("Sign-off recorded.")).toBeVisible();
+          fireEvent.click(
+            within(panel).getByRole("button", { name: "Withdraw Previous risk approval" }),
+          );
+          expect(await within(panel).findByText("Approval withdrawn.")).toBeVisible();
+          expect(decisions()).toEqual([
+            { key: "risk-ok", snapshot: "a".repeat(64) },
+            { key: "risk-ok", snapshot: "b".repeat(64), withdraw: true },
+          ]);
         }
       },
     );
@@ -14193,6 +14225,8 @@ describe("Config contents", () => {
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
         refuse: false,
+        decisionCount: 0,
+        recorded: false,
       };
       const preconditions: (string | null)[] = [];
       const recorded = serve({
@@ -14229,25 +14263,38 @@ describe("Config contents", () => {
         }),
         override(method, path, body, _url, headers) {
           if (previousContract && path.endsWith("/sign-offs")) {
+            if (method === "POST") {
+              const decision = body as Record<string, unknown>;
+              if (
+                typeof decision.key !== "string" ||
+                Object.keys(decision).some(
+                  (key) => !["key", "snapshot", "withdraw", "sha"].includes(key),
+                )
+              ) {
+                return [422, { detail: "Previous server requires key and forbids unknown fields" }];
+              }
+              server.decisionCount++;
+              server.recorded = !decision.withdraw;
+            }
             const row = {
               key: "risk-ok",
               name: "Previous risk approval",
               required: true,
               ask_at: "completion",
               applies: true,
-              recorded: false,
+              recorded: server.recorded,
               scope: "ticket",
-              eligible: false,
-              action: null,
+              eligible: true,
+              action: server.recorded ? "withdraw" : "approve",
               unavailable_reason: null,
             };
             return [
               200,
               {
-                snapshot: "a".repeat(64),
+                snapshot: (server.decisionCount ? "b" : "a").repeat(64),
                 last_position: ticket().last_position,
                 approvals: [row],
-                pending: [row],
+                pending: server.recorded ? [] : [row],
                 stored_commits: [],
               },
             ];
@@ -14285,6 +14332,33 @@ describe("Config contents", () => {
                     kinds: { name: string; start: { instructions: string } }[];
                   };
             };
+            if (previousContract && "format" in work_rules) {
+              const legacy = work_rules as unknown as {
+                format: number;
+                approvals?: Record<string, unknown>[];
+              };
+              if (
+                legacy.format !== 2 ||
+                legacy.approvals?.some(
+                  (rule) =>
+                    typeof rule.key !== "string" ||
+                    Object.keys(rule).some(
+                      (key) =>
+                        ![
+                          "key",
+                          "name",
+                          "enabled",
+                          "required",
+                          "ask_at",
+                          "approvers",
+                          "when",
+                        ].includes(key),
+                    ) ||
+                    (rule.when as Record<string, unknown>[]).some((group) => "stages" in group),
+                )
+              )
+                return [422, { detail: "Previous server requires format 2 without id or stages" }];
+            }
             if (
               !server.delegation &&
               "approvals" in work_rules &&
@@ -14334,7 +14408,11 @@ describe("Config contents", () => {
       });
       const writes = () =>
         recorded.filter(({ method }) => method === "PATCH").map(({ body }) => body);
-      return { server, writes, preconditions };
+      const decisions = () =>
+        recorded
+          .filter(({ method, path }) => method === "POST" && path.endsWith("/sign-offs"))
+          .map(({ body }) => body);
+      return { server, writes, preconditions, decisions };
     }
 
     const productApproval = {
@@ -14377,7 +14455,20 @@ describe("Config contents", () => {
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByText("Apply template"));
       await waitFor(() =>
-        expect(writes()).toMatchObject([{ work_rules: { ...template, kinds: [] } }]),
+        expect(writes()).toEqual([
+          {
+            work_rules: {
+              ...template,
+              kinds: [],
+              approvals: [
+                {
+                  ...template.approvals[0],
+                  when: [{ ...template.approvals[0].when[0], stages: [] }],
+                },
+              ],
+            },
+          },
+        ]),
       );
       expect(await section.findByRole("button", { name: "Edit Technical review" })).toBeVisible();
       expect(section.queryByRole("button", { name: /Preview software/ })).toBeNull();

@@ -165,7 +165,7 @@ it.each([
   const plain = await screen.findByRole("region", { name: "Approvals" });
   expect(plain).toHaveTextContent("Sign-off recorded.");
   expect(screen.queryByRole("button")).toBeNull();
-  expect(writes).toEqual([{ id: "risk-ok", snapshot: initial.snapshot }]);
+  expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
 });
 
 it("highlights a named approver outside the ask's responders and retains read-error recovery", async () => {
@@ -198,7 +198,7 @@ it("highlights a named approver outside the ask's responders and retains read-er
   expect(card).toHaveTextContent("Please review the release risk.");
   fireEvent.click(approve);
   await within(card).findByText("Sign-off recorded.");
-  expect(writes).toEqual([{ id: "risk-ok", snapshot: initial.snapshot }]);
+  expect(writes).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   unavailable = true;
   await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
   expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
@@ -238,7 +238,7 @@ it.each([
   let signed = false;
   const { requests } = setup((method, body) => {
     if (method === "POST") {
-      expect(body).toEqual({ id: "risk-ok", snapshot: initial.snapshot });
+      expect(body).toEqual({ key: "risk-ok", snapshot: initial.snapshot });
       signed = true;
     }
     return [
@@ -271,6 +271,11 @@ it.each([
   });
   expect(region).toHaveTextContent("Sign-off recorded.");
   expect(region).toHaveTextContent("Current head unverified");
+  expect(within(region).getByText("Technical review").parentElement).toHaveTextContent(
+    "Commit recorded",
+  );
+  expect(within(region).getByText(stored.sha)).toBeVisible();
+
   expect(screen.queryAllByRole("button")).toHaveLength(remaining.length);
   expect(requests).toEqual(["GET", "POST", "GET"]);
 });
@@ -302,7 +307,7 @@ it("refetches a 409 and requires a new human decision with the new snapshot", as
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Approve Risk approval" })).toBeEnabled(),
   );
-  expect(submissions).toEqual([{ id: "risk-ok", snapshot: initial.snapshot }]);
+  expect(submissions).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   expect(requests).toEqual(["GET", "POST", "GET"]);
   fireEvent.click(screen.getByRole("button", { name: "Approve Risk approval" }));
   expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
@@ -310,8 +315,8 @@ it("refetches a 409 and requires a new human decision with the new snapshot", as
     expect(screen.queryByRole("button", { name: "Approve Risk approval" })).toBeNull(),
   );
   expect(submissions).toEqual([
-    { id: "risk-ok", snapshot: initial.snapshot },
-    { id: "risk-ok", snapshot: "b".repeat(64) },
+    { key: "risk-ok", snapshot: initial.snapshot },
+    { key: "risk-ok", snapshot: "b".repeat(64) },
   ]);
 });
 
@@ -325,18 +330,6 @@ it("preserves a non-stale conflict reason without replaying the decision", async
   expect(await screen.findByRole("alert")).toHaveTextContent("no room for another event");
   await waitFor(() => expect(requests).toEqual(["GET", "POST", "GET"]));
   expect(screen.getByRole("alert")).not.toHaveTextContent("requirements changed");
-});
-
-it("shows a stored commit without claiming it matches the live head", async () => {
-  setup(() => [
-    200,
-    { ...initial, approvals: [requirement, commitApproval], stored_commits: [stored] },
-  ]);
-  expect(await screen.findByRole("button", { name: "Approve Risk approval" })).toBeEnabled();
-  expect(screen.getByText("Technical review")).toBeVisible();
-  expect(screen.getByText("Technical review").parentElement).toHaveTextContent("Commit recorded");
-  expect(screen.getByText(stored.sha)).toBeVisible();
-  expect(screen.getByText(/Current head unverified/)).toBeVisible();
 });
 
 it("shows each approval once and withdraws the owner's decision with the current snapshot", async () => {
@@ -374,8 +367,8 @@ it("shows each approval once and withdraws the owner's decision with the current
   fireEvent.click(await screen.findByRole("button", { name: "Withdraw Legal" }));
   expect(await screen.findByText("Approval withdrawn.")).toBeVisible();
   expect(writes).toEqual([
-    { id, snapshot: "0".repeat(64) },
-    { id, snapshot: "1".repeat(64), withdraw: true },
+    { key: id, snapshot: "0".repeat(64) },
+    { key: id, snapshot: "1".repeat(64), withdraw: true },
   ]);
 });
 
@@ -401,7 +394,7 @@ it("requires the full reviewed commit for a delegated technical approval", async
   });
   fireEvent.click(button);
   await screen.findByText("Sign-off recorded.");
-  expect(writes).toEqual([{ id: "approved", sha, snapshot: initial.snapshot }]);
+  expect(writes).toEqual([{ key: "approved", sha, snapshot: initial.snapshot }]);
 });
 
 it("drops a recorded decision on a membership update at the same ticket position", async () => {

@@ -7,6 +7,7 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.factory.signoffs import applies
 from omnigent.factory.work_rules import (
+    InvalidWorkRules,
     WorkRules,
     check_work_rules_change,
     project_work_rules,
@@ -16,8 +17,9 @@ from omnigent.factory.work_rules import (
 
 
 @pytest.mark.parametrize("version", [1, 2])
-@pytest.mark.parametrize("has_review", [False, True])
-def test_saved_approval_conversion(has_review: bool, version: int) -> None:
+@pytest.mark.parametrize("review_stage_kind", ["active", "missing", "end"])
+def test_saved_approval_conversion(review_stage_kind: str, version: int) -> None:
+    has_review = review_stage_kind == "active"
     settings = (
         {}
         if has_review
@@ -25,6 +27,12 @@ def test_saved_approval_conversion(has_review: bool, version: int) -> None:
             "stages": {"stages": [{"id": "open", "name": "Open"}, {"id": "done", "name": "Done"}]}
         }
     )
+    if review_stage_kind == "end":
+        settings["review_stage"] = "done"
+    template_settings = deepcopy(settings)
+    template = software_template(template_settings)
+    assert template.approvals[0].when[0].stages == (["review"] if has_review else [])
+    assert check_work_rules_change(template_settings, template.document())["format"] == 3
     revision = "a" * 32
     old = {
         "format": 2,
@@ -63,6 +71,20 @@ def test_saved_approval_conversion(has_review: bool, version: int) -> None:
                 "when": [{"kinds": ["retired"]}],
             },
         ]
+    for field, value in (
+        ("required", None),
+        ("enabled", None),
+        ("required", "false"),
+        ("enabled", 1),
+    ):
+        malformed = deepcopy(settings)
+        approvals = (
+            malformed["work_rules"]["approvals"]
+            if version == 2
+            else malformed["work_rules_approvals"]
+        )
+        approvals[0][field] = value
+        assert isinstance(project_work_rules(malformed), InvalidWorkRules)
     rules = project_work_rules(settings)
     assert isinstance(rules, WorkRules)
     assert rules.format == 3
@@ -107,16 +129,6 @@ def test_saved_approval_conversion(has_review: bool, version: int) -> None:
 
 @pytest.mark.parametrize("stage_id", ["removed", "done"])
 def test_deleted_stage_read_and_stage_revision(stage_id: str) -> None:
-    from omnigent.errors import ErrorCode, OmnigentError
-    from omnigent.factory.module import FactorySettingsChange
-
-    with pytest.raises(OmnigentError, match="Reload the approvals editor") as refused:
-        FactorySettingsChange.model_validate(
-            {"work_rules": {"format": 2, "kinds": [], "approvals": []}}
-        )
-    assert refused.value.code == ErrorCode.CONFLICT
-    with pytest.raises(OmnigentError, match="Reload the approvals editor"):
-        check_work_rules_change({}, {"format": 2, "kinds": [], "approvals": []})
     document = software_template().document()
     document["approvals"][0]["when"][0]["stages"] = [stage_id]
     rules = project_work_rules({"work_rules": document})

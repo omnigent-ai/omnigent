@@ -3073,7 +3073,7 @@ it("combines a sign-off ask and pending approval into one card and submits the a
   );
   expect(
     server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
-  ).toEqual([expect.objectContaining({ body: { id: "risk-ok", snapshot: "a".repeat(64) } })]);
+  ).toEqual([expect.objectContaining({ body: { key: "risk-ok", snapshot: "a".repeat(64) } })]);
 });
 
 it("keeps a recorded wait visible beside the ticket's open question", async () => {

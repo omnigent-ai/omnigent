@@ -865,13 +865,28 @@ export async function updateWorkRules(
     | { action: "add" | "remove"; value: string; start?: { instructions?: string } },
   fingerprint: string | undefined,
 ): Promise<FactorySettings> {
+  // Deprecated format-2 editor requests; remove in 0.30.0.
+  const document =
+    "format" in rules && rules.format === 2
+      ? {
+          ...rules,
+          approvals: rules.approvals?.map(({ id, when, ...rule }) => ({
+            ...rule,
+            key: id,
+            enabled: true,
+            required: true,
+            ask_at: rule.ask_at ?? "completion",
+            when: when.map(({ stages: _stages, ...condition }) => condition),
+          })),
+        }
+      : rules;
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
     method: "PATCH",
     headers: {
       "Content-Type": "application/json",
       ...(fingerprint ? { "If-Match": `"${fingerprint}"` } : {}),
     },
-    body: JSON.stringify({ work_rules: rules }),
+    body: JSON.stringify({ work_rules: document }),
     // Replaying the entire registry later could overwrite a newer edit.
     retryRateLimited: false,
   });
@@ -1232,7 +1247,15 @@ export function approveTicketSignOff(
   ticketId: string,
   submission: TicketSignOffSubmission,
 ): Promise<TicketSignOffs> {
-  return send(ticketPath(projectId, ticketId, "/sign-offs"), "POST", submission);
+  // Deprecated key-only requests support older servers; remove in 0.30.0.
+  const { id, ...decision } = submission;
+  return send(
+    ticketPath(projectId, ticketId, "/sign-offs"),
+    "POST",
+    { ...decision, key: id },
+    false,
+    { retryRateLimited: false },
+  );
 }
 
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */

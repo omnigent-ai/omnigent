@@ -1872,6 +1872,7 @@ def _board_hit(
     caller: FactoryCaller,
     selected: _BoardFilter,
     asks: dict[str, TicketEvent],
+    settings: Mapping[str, Any],
 ) -> dict[str, str] | None:
     if selected.needs is not None:
         ask = open_ask(
@@ -1880,7 +1881,7 @@ def _board_hit(
             requested_by=ticket.requested_by,
             stage_id=ticket.stage_id,
             owner=caller.project.user_id,
-            settings=factory_settings(caller.project.config),
+            settings=settings,
         )
         if ask is None:
             return None
@@ -1909,6 +1910,7 @@ def _board_scan(
     Charge prefetched rows and the store's lookahead against the shared budget,
     including rows after a match cap. Sparse pages can be empty with a cursor.
     """
+    settings = factory_settings(caller.project.config) if selected.needs is not None else {}
     found: list[tuple[Ticket, dict[str, str]]] = []
     cursor, more = after, True
     while budget[0] > 1 and more:
@@ -1940,7 +1942,7 @@ def _board_scan(
                 continue
             if skip_number is not None and ticket.number == skip_number:
                 continue
-            hit = _board_hit(ticket, caller, selected, asks)
+            hit = _board_hit(ticket, caller, selected, asks, settings)
             if hit is not None:
                 found.append((ticket, hit))
                 if len(found) == limit:
@@ -1972,7 +1974,8 @@ def _named_board_hit(
             if selected.needs == "you"
             else {}
         )
-    hit = _board_hit(ticket, caller, selected, asks)
+    settings = factory_settings(caller.project.config) if selected.needs is not None else {}
+    hit = _board_hit(ticket, caller, selected, asks, settings)
     return (ticket, hit) if hit is not None else None
 
 

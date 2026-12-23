@@ -251,7 +251,13 @@ function GroupMenu({
   return (
     <div className="flex flex-wrap gap-2">
       <div className="min-w-32 flex-1">
-        {["Ticket kind", "Stage", "Requester", labelFilters ? "Labels" : "Risk"].map((name) => (
+        {[
+          "Ticket kind",
+          // Deprecated format-2 editor support; remove in 0.30.0.
+          ...(work.format === 2 ? [] : ["Stage"]),
+          "Requester",
+          labelFilters ? "Labels" : "Risk",
+        ].map((name) => (
           <Button
             key={name}
             size="sm"
