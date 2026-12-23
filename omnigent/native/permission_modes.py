@@ -1,6 +1,14 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+
+CLAUDE_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+
+
+def claude_sdk_permission_mode(env: Mapping[str, str]) -> str:
+    """The mode the SDK worker reads at startup, including an inherited host setting."""
+    return env.get("HARNESS_CLAUDE_SDK_PERMISSION_MODE", "auto")
+
 
 # Any explicit agent choice, including yolo: false, suppresses automatic defaults.
 SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
@@ -46,12 +54,23 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
         "yolo": ["--yolo"],
     },
     "antigravity-native": {"default": [], "skip": ["--dangerously-skip-permissions"]},
+    # Genie is headless: the runner reads this token and starts Genie's thread with the
+    # matching sandbox and approval settings (see genie_session_permission_mode).
+    "genie": {
+        "full-access": ["--genie-permission-mode", "full-access"],
+        "ask-for-approval": ["--genie-permission-mode", "ask-for-approval"],
+        "approve-for-me": ["--genie-permission-mode", "approve-for-me"],
+    },
     "devin-native": {
         "normal": [],
         "accept-edits": ["--permission-mode", "accept-edits"],
         "smart": ["--permission-mode", "smart"],
         "dangerous": ["--permission-mode", "dangerous"],
     },
+    # Omnigent's Pi extension registers this flag. In it the server asks before
+    # terminal commands, new sessions, filing on another board, and Pi's own tools but
+    # reads; other tools follow Omnigent policy. Without it, Pi never asks.
+    "pi-native": {"ask": ["--omnigent-approval=ask"]},
 }
 
 # Shared by every rejection of an automation's permission_mode.
@@ -191,7 +210,80 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "yolo": "full-access",
     },
     "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "genie": {
+        "ask-for-approval": "manual",
+        "approve-for-me": "automatic",
+        "full-access": "full-access",
+    },
 }
+
+GENIE_PERMISSION_MODE_FLAG = "--genie-permission-mode"
+# The spawn-env key the runner sets and the Genie harness reads.
+GENIE_PERMISSION_MODE_ENV = "HARNESS_GENIE_PERMISSION_MODE"
+# The mode of a Genie session whose launch args name none: one created before Genie
+# had modes, or by a client that sends none. Genie ran with full access then.
+GENIE_UNFLAGGED_PERMISSION_MODE = "full-access"
+# The mode for a flag whose value Omnigent doesn't know, so a bad value never widens access.
+GENIE_UNKNOWN_PERMISSION_MODE = "ask-for-approval"
+
+
+def genie_permission_mode_from_launch_args(args: Sequence[str] | None) -> str | None:
+    """
+    Read the Genie permission mode a session's launch args name.
+
+    The last ``--genie-permission-mode`` (or ``--genie-permission-mode=<mode>``) before
+    the ``--`` prompt separator wins. A last flag with a missing or unknown value names
+    :data:`GENIE_UNKNOWN_PERMISSION_MODE`, not an earlier valid mode.
+
+    :param args: The session's ``terminal_launch_args``, e.g.
+        ``["--genie-permission-mode", "ask-for-approval"]``.
+    :returns: A mode from ``PERMISSION_LAUNCH_ARGS["genie"]``, or ``None`` when no flag
+        is present.
+    """
+    options = list(args or ())
+    if "--" in options:
+        options = options[: options.index("--")]
+    value: str | None = None
+    found = False
+    for index, arg in enumerate(options):
+        if arg == GENIE_PERMISSION_MODE_FLAG:
+            found = True
+            value = options[index + 1] if index + 1 < len(options) else None
+        elif arg.startswith(GENIE_PERMISSION_MODE_FLAG + "="):
+            found = True
+            value = arg.partition("=")[2]
+    if not found:
+        return None
+    return value if value in PERMISSION_LAUNCH_ARGS["genie"] else GENIE_UNKNOWN_PERMISSION_MODE
+
+
+def genie_agent_created_launch_args(args: Sequence[str] | None) -> list[str]:
+    """
+    Launch args for a Genie session an agent or automation starts.
+
+    Only a person picks the unflagged mode (full access), so args that name no mode get
+    Ask for approval, ahead of any ``--`` prompt text.
+
+    :param args: The args chosen so far, e.g. ``None`` or an inherited mode's args.
+    :returns: Args that name a Genie mode.
+    """
+    options = list(args or ())
+    if genie_permission_mode_from_launch_args(options) is not None:
+        return options
+    cut = options.index("--") if "--" in options else len(options)
+    ask = PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"]
+    return [*options[:cut], *ask, *options[cut:]]
+
+
+def genie_session_permission_mode(args: Sequence[str] | None) -> str:
+    """
+    The mode a Genie session with these launch args runs in.
+
+    :param args: The session's ``terminal_launch_args``.
+    :returns: The named mode, or :data:`GENIE_UNFLAGGED_PERMISSION_MODE` when none is named.
+    """
+    return genie_permission_mode_from_launch_args(args) or GENIE_UNFLAGGED_PERMISSION_MODE
+
 
 # A child spawned to do work inherits these. A planning or read-only parent's
 # child would stop to ask before its first edit, so those modes stay with the parent.
