@@ -13200,9 +13200,16 @@ def host_attach(
 
     try:
         runner_id = asyncio.run(_attach())
-    except httpx.TransportError as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
+        # No connection was made, so nothing reached the server.
         raise click.ClickException(
             f"Couldn't reach a server at {display_server_url(base_url)}: {exc}"
+        ) from exc
+    except httpx.TransportError as exc:
+        # The request may have reached the server, so the launch may have happened.
+        raise click.ClickException(
+            f"Lost the connection to {display_server_url(base_url)} ({exc!r}); the session "
+            f"may already be running. Check it before attaching again."
         ) from exc
     click.echo(f"Runner {runner_id} is running session {session_id}.")
 

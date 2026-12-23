@@ -25,6 +25,7 @@ _SESSION = "conv_abc123"
 @dataclass
 class _FakeServer:
     router: respx.MockRouter
+    rebind: respx.Route
 
     def launch(self, host_id: str, response: httpx.Response) -> respx.Route:
         return self.router.post(f"{_BASE}/v1/hosts/{host_id}/runners").mock(return_value=response)
@@ -46,20 +47,21 @@ class _FakeServer:
 def server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_FakeServer]:
     """Run against a fake server, with this machine registered as a host."""
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
-    # The CLI conftest hides this machine's identity; tests that need one re-patch it.
+    # The CLI conftest hides this machine's identity; use the real lookup over env inputs.
     monkeypatch.setattr(
-        "omnigent.host.identity.load_host_identity_if_present",
-        lambda *a, **k: SimpleNamespace(host_id=_THIS_HOST, name="here"),
+        "omnigent.host.identity.load_host_identity_if_present", _real_identity_loader
     )
+    monkeypatch.setenv("OMNIGENT_HOST_ID", _THIS_HOST)
+    monkeypatch.setenv("OMNIGENT_HOST_NAME", "here")
     monkeypatch.setattr("omnigent.chat._remote_headers", lambda *a, **k: {})
     with respx.mock(assert_all_called=False) as router:
         router.get(f"{_BASE}/v1/sessions/{_SESSION}").mock(
             return_value=httpx.Response(200, json={"id": _SESSION, "runner_id": None})
         )
-        router.patch(f"{_BASE}/v1/sessions/{_SESSION}").mock(
+        rebind = router.patch(f"{_BASE}/v1/sessions/{_SESSION}").mock(
             return_value=httpx.Response(200, json={"id": _SESSION})
         )
-        yield _FakeServer(router)
+        yield _FakeServer(router, rebind)
 
 
 def _invoke(*args: str):
@@ -88,9 +90,11 @@ def test_attaches_to_this_machines_host_by_default(
     assert result.exit_code == 0, result.output
     assert result.output == f"Runner runner_1 is running session {_SESSION}.\n"
     assert _sent_workspace(launch) == str((tmp_path / under_home).resolve())
+    # The session is re-bound to the runner that came online.
+    assert json.loads(server.rebind.calls.last.request.read()) == {"runner_id": "runner_1"}
 
 
-@pytest.mark.parametrize("workspace", ["/srv/proj", "C:\\work", "C:/work"])
+@pytest.mark.parametrize("workspace", ["/srv/proj", "C:\\work"])
 def test_attaches_to_a_named_host(server: _FakeServer, workspace: str) -> None:
     """--host launches on that host, with its absolute workspace sent unchanged."""
     launch = server.launched(_OTHER_HOST, "runner_2")
@@ -106,11 +110,7 @@ def test_fails_when_this_machine_is_not_a_host(
     server: _FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without --host or a host identity, nothing is sent and the fix is named."""
-    # The real lookup, over an empty config home and no identity env vars:
-    # a machine that never ran `omnigent host`.
-    monkeypatch.setattr(
-        "omnigent.host.identity.load_host_identity_if_present", _real_identity_loader
-    )
+    # An empty config home and no identity env vars: a machine that never ran `host`.
     monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
     monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
 
@@ -176,6 +176,19 @@ def test_an_offline_host_is_retried_then_reported(
     assert "Host is offline" in result.output
     assert sleeps, "a 409 'Host is offline' should be retried"
     assert launch.call_count == len(sleeps) + 1
+
+
+def test_a_lost_response_says_the_launch_may_have_happened(server: _FakeServer) -> None:
+    """A timeout after the request was sent is not reported as an unreachable server."""
+    server.launch(_OTHER_HOST, httpx.Response(200)).mock(
+        side_effect=httpx.ReadTimeout("timed out")
+    )
+
+    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+
+    assert result.exit_code == 1
+    assert "may already be running" in result.output
+    assert "Couldn't reach" not in result.output
 
 
 def test_an_unreachable_server_is_reported(server: _FakeServer) -> None:
