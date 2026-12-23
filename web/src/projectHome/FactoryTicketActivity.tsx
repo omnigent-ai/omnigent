@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -244,7 +243,11 @@ export function FactoryTicketActivity({
     followed.placement !== targetPlacement
   ) {
     setFollowed({ ticketId, target, placement: targetPlacement });
-    if (Array.isArray(targetGroup)) setFoldOpen(targetGroup, true);
+    if (Array.isArray(targetGroup)) {
+      const notes = isAgentNote(targetGroup[0]);
+      const open = nextOpenFolds.get(targetGroup[0].id) ?? notes;
+      if (!open && (notes || targetPlacement !== "summary")) setFoldOpen(targetGroup, true);
+    }
   }
   const programmaticScroll = useRef<ProgrammaticScroll | null>(null);
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
@@ -371,11 +374,11 @@ export function FactoryTicketActivity({
         ref={listRef}
         className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
       >
-        {grouped.map((group) => {
+        {grouped.flatMap((group) => {
           const renderEntry = (
             entry: TicketEvent,
             overrides?: { summary: string; updatedAt: number; since: number; children: ReactNode },
-            rowKey = entry.id,
+            rowKey = `event:${entry.id}`,
           ) => (
             <ActivityEntry
               projectId={projectId}
@@ -397,55 +400,62 @@ export function FactoryTicketActivity({
           const groupKey = nextFoldKeys.get(firstEvent.id) ?? firstEvent.id;
           const open =
             Array.isArray(group) && (nextOpenFolds.get(firstEvent.id) ?? isAgentNote(firstEvent));
-          return (
-            <Fragment key={groupKey}>
-              <FactoryTicketUnreadDivider
-                firstUnreadPosition={timelineUnread}
-                eventPosition={timelineEvent.position}
-              />
-              {Array.isArray(group) ? (
-                isAgentNote(firstEvent) ? (
-                  <AgentNotesFold
-                    notes={group}
-                    open={open}
-                    onOpenChange={(nextOpen) => setFoldOpen(group, nextOpen)}
-                    renderEntry={renderEntry}
-                  />
-                ) : (
-                  renderEntry(
-                    timelineEvent,
-                    {
-                      summary: `edited the description ${group.length} times`,
-                      updatedAt: timelineEvent.created_at,
-                      since: firstEvent.created_at,
-                      children: (
-                        <>
-                          <Button
-                            type="button"
-                            variant="link"
-                            size="sm"
-                            className="h-auto self-start px-0 text-sm text-muted-foreground"
-                            aria-expanded={open}
-                            onClick={() => setFoldOpen(group, !open)}
-                          >
-                            {open ? "Hide description edits" : "Show description edits"}
-                          </Button>
-                          {open && (
-                            <ol className="flex flex-col gap-3">
-                              {group.slice(0, -1).map((entry) => renderEntry(entry))}
-                            </ol>
-                          )}
-                        </>
-                      ),
-                    },
-                    groupKey,
-                  )
-                )
-              ) : (
-                renderEntry(group, undefined, groupKey)
-              )}
-            </Fragment>
-          );
+          const rows: ReactNode[] = [
+            <FactoryTicketUnreadDivider
+              key={`divider:${groupKey}`}
+              firstUnreadPosition={timelineUnread}
+              eventPosition={timelineEvent.position}
+            />,
+          ];
+          if (Array.isArray(group)) {
+            if (isAgentNote(firstEvent)) {
+              rows.push(
+                <AgentNotesFold
+                  key={`group:${groupKey}`}
+                  notes={group}
+                  open={open}
+                  onOpenChange={(nextOpen) => setFoldOpen(group, nextOpen)}
+                />,
+              );
+              if (open) {
+                rows.push(...group.map((note) => renderEntry(note, undefined, `note:${note.id}`)));
+              }
+            } else {
+              rows.push(
+                renderEntry(
+                  timelineEvent,
+                  {
+                    summary: `edited the description ${group.length} times`,
+                    updatedAt: timelineEvent.created_at,
+                    since: firstEvent.created_at,
+                    children: (
+                      <>
+                        <Button
+                          type="button"
+                          variant="link"
+                          size="sm"
+                          className="h-auto self-start px-0 text-sm text-muted-foreground"
+                          aria-expanded={open}
+                          onClick={() => setFoldOpen(group, !open)}
+                        >
+                          {open ? "Hide description edits" : "Show description edits"}
+                        </Button>
+                        {open && (
+                          <ol className="flex flex-col gap-3">
+                            {group.slice(0, -1).map((entry) => renderEntry(entry))}
+                          </ol>
+                        )}
+                      </>
+                    ),
+                  },
+                  `group:${groupKey}`,
+                ),
+              );
+            }
+          } else {
+            rows.push(renderEntry(group, undefined, `group:${groupKey}`));
+          }
+          return rows;
         })}
       </ol>
       {!query.loadsOlder && (
@@ -576,38 +586,33 @@ function ActivityEntry({
   );
 }
 
-/** A run of agent notes behind one control. */
+/** The control for a run of agent notes. */
 function AgentNotesFold({
   notes,
   open,
   onOpenChange,
-  renderEntry,
 }: {
   notes: TicketEvent[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  renderEntry: (event: TicketEvent) => ReactNode;
 }) {
   const label = `${notes.length} agent ${notes.length === 1 ? "note" : "notes"}`;
   return (
-    <>
-      <li className="relative flex items-center gap-3 text-muted-foreground">
-        <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">
-          <BotIcon aria-hidden className="size-3.5" />
-        </span>
-        <Button
-          type="button"
-          variant="link"
-          size="sm"
-          className="h-auto px-0 text-sm text-muted-foreground hover:text-foreground"
-          aria-expanded={open}
-          onClick={() => onOpenChange(!open)}
-        >
-          {open ? `Hide ${label}` : label}
-        </Button>
-      </li>
-      {open && notes.map((note) => renderEntry(note))}
-    </>
+    <li className="relative flex items-center gap-3 text-muted-foreground">
+      <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">
+        <BotIcon aria-hidden className="size-3.5" />
+      </span>
+      <Button
+        type="button"
+        variant="link"
+        size="sm"
+        className="h-auto px-0 text-sm text-muted-foreground hover:text-foreground"
+        aria-expanded={open}
+        onClick={() => onOpenChange(!open)}
+      >
+        {open ? `Hide ${label}` : label}
+      </Button>
+    </li>
   );
 }
 
