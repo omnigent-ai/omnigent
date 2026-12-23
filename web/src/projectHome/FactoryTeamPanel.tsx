@@ -15,6 +15,7 @@ import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
@@ -28,7 +29,7 @@ import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sess
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryHarnessLabel, factorySessionHarness } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
+import { TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
@@ -231,6 +232,7 @@ function useTeamSessionRow(sessionId: string | null, listed: Conversation | null
 function teamSessionStatus(row: Conversation | null | undefined): string {
   if (row === null) return "Unknown";
   if (!row) return "";
+
   const state = rowSessionState(row);
   if (state?.kind === "awaiting") return "Needs response";
   if (state?.kind === "running") return state.background ? "Running in background" : "Running";
@@ -242,14 +244,16 @@ function teamSessionStatus(row: Conversation | null | undefined): string {
 export function FactoryTeamPanel({
   projectId,
   reviewerSetupNeeded,
+  reviewStageName,
   focusOnOpen,
   onClose,
   onEditTeam,
   onOpenSession,
 }: {
   projectId: string;
-  /** Owner-only notice when required technical review has no configured reviewer. */
+  /** Owner-only notice when the project has a review stage and no reviewer. */
   reviewerSetupNeeded: boolean;
+  reviewStageName?: string | null;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
@@ -320,14 +324,17 @@ export function FactoryTeamPanel({
             className="flex items-start gap-2 rounded-md border p-3 text-sm"
           >
             <AttentionDot className="mt-1.5" />
-            <div className="flex min-w-0 flex-col items-start gap-2">
-              <p>
-                <span className="font-medium">{reviewerEmptyStateText(true)}</span>
-              </p>
-              <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
-                Choose reviewer
-              </Button>
-            </div>
+            <p>
+              No reviewer —{" "}
+              <Button
+                variant="link"
+                className="h-auto p-0 text-sm"
+                onClick={() => onEditTeam(TEAM_ROUTING)}
+              >
+                Set up a reviewer
+              </Button>{" "}
+              for tickets in {reviewStageName ? `the ${reviewStageName} stage` : "the review stage"}
+            </p>
           </section>
         )}
         {identities.data !== undefined && (
@@ -466,6 +473,7 @@ function TeamMemberRow({
   const harnessDescription = modelLabel ? `${harnessLabel} · ${modelLabel}` : harnessLabel;
   const environment = environmentLabel(session, hostsById, hostsPending);
   const showMetadata = hasPinButton && !!sessionId;
+  const state = row ? rowSessionState(row) : null;
   const statusId = useId();
   const harnessId = useId();
   const statusClassName = cn(
@@ -543,11 +551,16 @@ function TeamMemberRow({
         type="button"
         className={`${rowClassName} text-left`}
         aria-label={identity.name}
-        aria-describedby={statusId}
+        aria-describedby={!hasPinButton && liveHarness ? `${statusId} ${harnessId}` : statusId}
         onClick={onOpenInTeam}
       >
         {name}
-        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
+        <span
+          id={statusId}
+          className={
+            hasPinButton ? "sr-only" : cn(statusClassName, "text-xs text-muted-foreground")
+          }
+        >
           No session
         </span>
       </button>
@@ -575,7 +588,20 @@ function TeamMemberRow({
       onClick={openBesideBoard}
     >
       {name}
-      {status === "Needs response" ? (
+      {hasPinButton && (
+        <span id={statusId} className="sr-only">
+          {status}
+        </span>
+      )}
+      {hasPinButton ? (
+        state ? (
+          <span className={statusClassName}>
+            <SessionStateBadge state={state.kind === "running" ? { kind: "running" } : state} />
+          </span>
+        ) : status === "Unknown" ? (
+          <span className={cn(statusClassName, "text-xs text-muted-foreground")}>{status}</span>
+        ) : null
+      ) : status === "Needs response" ? (
         <Badge
           id={statusId}
           className={cn(
