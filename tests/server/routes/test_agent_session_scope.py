@@ -1023,17 +1023,33 @@ def _notice(text: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("filed", [False, True], ids=["unfiled", "ordinary-project"])
+@pytest.mark.parametrize(
+    ("filed", "sub_agents"),
+    [(False, 0), (True, 0), (False, 3)],
+    ids=["unfiled", "ordinary-project", "more-sub-agents-than-checked-sessions"],
+)
 async def test_a_native_clear_rotates_an_ordinary_session_while_factory_is_on(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
     answering_runner: None,
     filed: bool,
+    sub_agents: int,
 ) -> None:
     """A forwarder's `/clear`: a fresh session takes the runner, and the old one hears it ended."""
     client = multi_user_client
     native = await _native_session(multi_user_app, client, db_uri, filed=filed)
+    for index in range(sub_agents):
+        started = await client.post(
+            f"/v1/sessions/{native.session}/events",
+            headers=native.headers,
+            json={"type": "external_codex_subagent_start", "data": {"thread_id": f"t{index}"}},
+        )
+        assert started.status_code == 202, started.text
+    if sub_agents:
+        # The session and its sub-agents share the runner; only the session counts.
+        monkeypatch.setattr(_agent_origin, "MAX_RUNNER_SESSIONS", 2)
     _set_factory(multi_user_app, True)
     store = SqlAlchemyConversationStore(db_uri)
 

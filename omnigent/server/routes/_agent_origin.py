@@ -9,6 +9,7 @@ it; :func:`require_agent_origin` is the one that refuses unverified agent reques
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from fastapi import Request
@@ -31,6 +32,8 @@ from omnigent.util.uuid import normalize_uuid
 # A request that carries only a runner token is checked against at most this many of the
 # runner's sessions.
 MAX_RUNNER_SESSIONS = 50
+# Rows read to find them: every sub-agent a session starts is bound to the same runner.
+MAX_RUNNER_ROWS = 500
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,47 @@ def _parent_chain_is_unresolved(
     return True
 
 
+def _checked_through_parent(session: Conversation, hosted: Mapping[str, Conversation]) -> bool:
+    """Whether an unfiled sub-agent is bound beside an ancestor that stands for it.
+
+    Such a sub-agent takes its owner and its project from its parent. A parent cycle
+    reaches no such ancestor, so its sessions are still checked one by one.
+    """
+    seen: set[str] = set()
+    current = session
+    # Use the same chain limit as require_owned_session.
+    for _ in range(32):
+        parent = hosted.get(current.parent_conversation_id or "")
+        if current.project_id is not None or parent is None:
+            return current is not session
+        if current.id in seen:
+            return False
+        seen.add(current.id)
+        current = parent
+    return False
+
+
+def _sessions_to_check(bound: list[Conversation]) -> list[Conversation]:
+    """The runner's sessions, with the unfiled sub-agents of one parent counted once.
+
+    Their parent stands for them when it is bound to this runner too; otherwise the
+    first of them does.
+    """
+    hosted = {session.id: session for session in bound}
+    represented: set[str] = set()
+    sessions: list[Conversation] = []
+    for session in bound:
+        if _checked_through_parent(session, hosted):
+            continue
+        parent_id = session.parent_conversation_id
+        if parent_id is not None and parent_id not in hosted and session.project_id is None:
+            if parent_id in represented:
+                continue
+            represented.add(parent_id)
+        sessions.append(session)
+    return sessions
+
+
 def resolve_agent_origin(
     connection: HTTPConnection,
     *,
@@ -110,8 +154,11 @@ def resolve_agent_origin(
       runner. A loopback caller may omit the token, or send one off the allow-list,
       unless the session is bound to a token's runner.
     - Without a named session, a runner token speaks for the caller's sessions bound
-      to its runner. A runner with more than :data:`MAX_RUNNER_SESSIONS` sessions
-      reports an overflow instead, as does a runner with an unresolved bound session.
+      to its runner. The unfiled sub-agents of one parent are checked once, through the
+      parent when it is bound there too. A runner with more than
+      :data:`MAX_RUNNER_SESSIONS` sessions to check, or more than :data:`MAX_RUNNER_ROWS`
+      bound in all, reports an overflow instead, as does a runner with an unresolved
+      bound session.
     - Anything else verifies no session.
 
     The token-only answer may name several sessions. A limit that restricts agents
@@ -160,12 +207,15 @@ def resolve_agent_origin(
             # An allow-listed token authorizes any runner, so it names none of them.
             return AgentOrigin(is_agent=True)
         bound = conversation_store.list_conversations_by_runner_id(
-            runner_id, limit=MAX_RUNNER_SESSIONS + 1, label_keys=()
+            runner_id, limit=MAX_RUNNER_ROWS + 1, label_keys=()
         )
-        if len(bound) > MAX_RUNNER_SESSIONS:
+        if len(bound) > MAX_RUNNER_ROWS:
+            return AgentOrigin(is_agent=True, overflow=True)
+        sessions = _sessions_to_check(bound)
+        if len(sessions) > MAX_RUNNER_SESSIONS:
             return AgentOrigin(is_agent=True, overflow=True)
         verified: set[str] = set()
-        for session in bound:
+        for session in sessions:
             if auth_off or owned(session.id, allow_inactive=True) is not None:
                 verified.add(session.id)
             elif _parent_chain_is_unresolved(session, conversation_store, conversation_cache):
