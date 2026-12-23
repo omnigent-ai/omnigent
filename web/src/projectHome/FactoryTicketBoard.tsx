@@ -397,6 +397,7 @@ function FactoryProjectHome({
     if (chatSessionId !== null) ticketPanelSearch.set(PROJECT_PANEL_CHAT_PARAM, chatSessionId);
   }
   const ticketPanelChoice = ticketPanelSearch.toString();
+  const pendingPanelClear = useRef({ ticket: false, session: false });
   const panelRestore = useRef({
     preference: sessionPreference,
     handled: false,
@@ -409,6 +410,7 @@ function FactoryProjectHome({
     tab,
     ticketId,
     requestedSessionId,
+    // Restore on an initial arrival or an in-app link.
     canRestore: navigationType === "PUSH" || initialNavigation,
   });
   useLayoutEffect(() => {
@@ -429,12 +431,14 @@ function FactoryProjectHome({
     if (previous.tab !== tab) return;
     // A removed parameter on the same view closes that panel.
     if (previous.ticketId !== null && ticketId === null) {
-      ticketPreference?.write("");
+      if (ticketPreference === null) pendingPanelClear.current.ticket = true;
+      else ticketPreference.write("");
       panelRestore.current.restoredTicket = null;
       panelRestore.current.handled = true;
     }
     if (previous.requestedSessionId !== null && requestedSessionId === null) {
-      sessionPreference?.write("");
+      if (sessionPreference === null) pendingPanelClear.current.session = true;
+      else sessionPreference.write("");
       panelRestore.current.handled = true;
     }
   }, [
@@ -456,6 +460,13 @@ function FactoryProjectHome({
       };
     }
     if (sessionPreference === null || ticketPreference === null) return;
+    // A close before identity resolved still forgets the viewer's saved panel.
+    if (pendingPanelClear.current.ticket || pendingPanelClear.current.session) {
+      if (pendingPanelClear.current.ticket) ticketPreference.write("");
+      if (pendingPanelClear.current.session) sessionPreference.write("");
+      pendingPanelClear.current = { ticket: false, session: false };
+      panelRestore.current.handled = true;
+    }
     if (searchParams.has("tab")) {
       panelRestore.current.handled = false;
       return;

@@ -5734,6 +5734,86 @@ describe("Factory team session panel", () => {
       identity.owner = "viewer@example.test";
     });
 
+    it.each(["ticket", "session"])(
+      "forgets an explicit %s closed before identity resolves",
+      async (surface) => {
+        vi.resetModules();
+        vi.doUnmock("@/lib/identity");
+        const { FactoryProjectGate } = await import("./FactoryTicketBoard");
+        const { CapabilitiesProvider: StartupCapabilities } =
+          await import("@/lib/CapabilitiesContext");
+        const { InitialNavigationProvider: StartupNavigation } = await import("@/lib/routing");
+        const { resolveIdentity } = await import("@/lib/identity");
+        let answerIdentity!: (reply: Reply) => void;
+        const identityReply = new Promise<Reply>((resolve) => {
+          answerIdentity = resolve;
+        });
+        const rememberedKey = surface === "ticket" ? ticketStorageKey : storageKey;
+        const search = surface === "ticket" ? `ticket=${TICKET_ID}` : "session=lead-1";
+        localStorage.setItem(rememberedKey, surface === "ticket" ? search : "lead-1");
+        const roster = serveRoster();
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          override: (method, path) => (path === "/v1/me" ? identityReply : roster(method, path)),
+        });
+        render(
+          <QueryClientProvider
+            client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+          >
+            <StartupCapabilities
+              info={{
+                ...FALLBACK_SERVER_INFO,
+                features: { factory: true },
+                factory_available: true,
+              }}
+            >
+              <TooltipProvider>
+                <MemoryRouter initialEntries={[`/projects/Payments?${search}`]}>
+                  <StartupNavigation>
+                    <Routes>
+                      <Route
+                        path="/projects/:projectName"
+                        element={
+                          <FactoryProjectGate
+                            projectName="Payments"
+                            searchQuery=""
+                            sessionsBoard={null}
+                          />
+                        }
+                      />
+                    </Routes>
+                    <LocationProbe />
+                  </StartupNavigation>
+                </MemoryRouter>
+              </TooltipProvider>
+            </StartupCapabilities>
+          </QueryClientProvider>,
+        );
+        if (surface === "ticket") {
+          const panel = await screen.findByTestId("factory-ticket-panel");
+          await within(panel).findByText("It loops after sign-in.");
+          fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+        } else {
+          await screen.findByRole("complementary", { name: "Lead chat" });
+          fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+        }
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/),
+        );
+        expect(localStorage.getItem(rememberedKey)).not.toBeNull();
+        await act(async () => {
+          answerIdentity([200, { user_id: "viewer@example.test" }]);
+          await resolveIdentity();
+        });
+
+        await waitFor(() => expect(localStorage.getItem(rememberedKey)).toBeNull());
+        expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+      },
+    );
+
     it("reopens the Lead after leaving and returning, without adding history", async () => {
       serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
       renderHome(true);
