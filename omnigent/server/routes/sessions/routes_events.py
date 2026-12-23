@@ -1196,6 +1196,14 @@ _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COM
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
 
 
+def _has_attachment_block(content: object) -> bool:
+    """Return whether message *content* carries an image or file block."""
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        for block in content
+    )
+
+
 def _legacy_side_chat_attachment(
     content: object,
     session_id: str,
@@ -2300,6 +2308,16 @@ def register_events_routes(
                 resolve_harness=lambda: _resolve_harness(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
+            )
+        if (
+            body.type == "message"
+            and _has_attachment_block(body.data.get("content"))
+            and _codex_side_chat_thread_id(conv) is not None
+        ):
+            # Refuse before persisting, resuming or forwarding: Codex side chats send text only.
+            raise OmnigentError(
+                "Codex side chats take text only. Remove the attachment and try again.",
+                code=ErrorCode.INVALID_INPUT,
             )
         # For item types, validate the data payload shape against
         # the item-type's discriminator class. The control types

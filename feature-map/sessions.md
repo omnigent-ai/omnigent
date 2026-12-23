@@ -523,7 +523,8 @@ the header menu), and each place is a separate entry point.
 - `side-chat-quotes`: Ask in side chat adds selected parent text to the visible,
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
-  Live side chats accept pasted images in every reply text field.
+  Live side chats accept pasted images in every reply text field, except Codex
+  side chats, which take text only and refuse attachments.
 - `side-chat-anchors`: Behind the `side_chat_anchors` release flag (off by default), Side chat from here, in a response's hover actions, starts a
   side chat whose copied history ends at that response; other entry points copy the
   whole history and record no response. A side chat started from a response records it,
@@ -1829,7 +1830,8 @@ text and choose **Reply** to quote it in that chat's composer. Adding a quote
 keeps existing comments before that quote. Edit between quotes or after the last
 one, then send when ready. Paste an image into any reply text field after the
 side chat has started. The first question is text-only; an image paste there
-explains that the chat must be started first. Grid sessions use the same reply
+explains that the chat must be started first. Codex side chats take text only: they
+refuse attached files, and the server refuses them too. Grid sessions use the same reply
 composer and support interleaved comments and pasted images too. A viewer whose
 composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Ask in side chat** when selecting parent text.

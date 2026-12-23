@@ -187,6 +187,8 @@ interface CopiedBlock {
 /** Leading side-chat id characters on items it copied; the server's `SIDE_CHAT_COPY_ID_PREFIX_LEN`. */
 const SIDE_CHAT_COPY_ID_PREFIX_LEN = 12;
 
+const CODEX_TEXT_ONLY_NOTICE = "Codex side chats take text only. Attachments can't be sent.";
+
 /** A `pending:` tab has no child session yet; its first send creates the fork. */
 function isPendingSideChat(id: string): boolean {
   return id.startsWith("pending:");
@@ -1125,6 +1127,12 @@ function SideChatComposer({
   useEffect(() => {
     if (queues && queuedMessages.length > 0 && !settingsSaving) maybeFlushQueuedHead(childId);
   }, [queues, queuedMessages, busy, agentId, childId, maybeFlushQueuedHead, settingsSaving]);
+  // Codex side chats reach the model as text only, so attachments are never sent.
+  const textOnly = usesNativeSideChatFork(harness);
+  useEffect(() => {
+    if (textOnly && files.length > 0)
+      updateComposer(composerKey, (draft) => ({ ...draft, files: [] }));
+  }, [textOnly, files.length, composerKey, updateComposer]);
   const info = useServerInfo();
   const attachmentPolicy = info === "loading" ? null : (info.filesystem_attachments ?? null);
   useEffect(() => {
@@ -1378,7 +1386,7 @@ function SideChatComposer({
   }, [autoFocus, ready, dropFocusRequest]);
   const canSend =
     serializeReplyDraft({ quotes, text }).trim().length > 0 ||
-    (!pending && files.length > 0) ||
+    (!pending && !textOnly && files.length > 0) ||
     reviewComments.length > 0;
   // The tags and review comments a send carries. A grid cell's come from its session draft.
   const sharedTags = presentTaggedMentions(sessionMentions, [
@@ -1390,6 +1398,10 @@ function SideChatComposer({
     reviewComments,
   };
   const addFiles = (incoming: File[]) => {
+    if (textOnly) {
+      toast.error(CODEX_TEXT_ONLY_NOTICE);
+      return;
+    }
     const { accepted, errors } = validateAttachments(incoming, attachmentPolicy);
     errors.forEach((message) => toast.error(message));
     if (accepted.length) setFiles((current) => [...current, ...accepted]);
@@ -1622,7 +1634,7 @@ function SideChatComposer({
       runSkill(skill);
       return;
     }
-    const outgoing = files.length > 0 ? files : undefined;
+    const outgoing = files.length > 0 && !textOnly ? files : undefined;
     // A grid cell sends what the full-screen composer sends: tags expanded, review comments kept.
     const composed = gridCell
       ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext)
@@ -1762,7 +1774,7 @@ function SideChatComposer({
 
   return (
     <>
-      {!pending && (
+      {!pending && !textOnly && (
         <input
           ref={fileInputRef}
           type="file"
@@ -1942,14 +1954,16 @@ function SideChatComposer({
         actions={{
           leading: pending ? null : (
             <>
-              <ComposerAddMenu
-                disabled={agentId === null}
-                onAttach={() => fileInputRef.current?.click()}
-                showGoal={false}
-                showPlan={false}
-                planActive={false}
-                testIdPrefix="side-chat"
-              />
+              {!textOnly && (
+                <ComposerAddMenu
+                  disabled={agentId === null}
+                  onAttach={() => fileInputRef.current?.click()}
+                  showGoal={false}
+                  showPlan={false}
+                  planActive={false}
+                  testIdPrefix="side-chat"
+                />
+              )}
               {gridComposer?.leading}
             </>
           ),
