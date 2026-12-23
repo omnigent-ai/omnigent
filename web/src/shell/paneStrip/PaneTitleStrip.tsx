@@ -39,7 +39,7 @@ import { cn } from "@/lib/utils";
 import { PANE_ZOOM_LABELS, paneCommandLabel } from "../paneCommandTable";
 import { MOVE_PANE_LABEL, NO_ROOM_TO_MOVE_REASON } from "../paneMove";
 import type { PaneMenuChoice } from "./paneMenu";
-import { useFloatingLayout } from "../useFloatingPanes";
+import { useTabsSidebar } from "../useTabsSidebar";
 import {
   PANE_STRIP_GRIP_ATTRIBUTE,
   type PaneStripZone,
@@ -216,10 +216,8 @@ export interface PaneTitleStripProps {
   /** The pane is active or the pointer is over it: its actions show. */
   actionsShown: boolean;
   zoomed: boolean;
-  /** The split's focused pane: its toolbar carries the accent line, unless `focusLine` is off. */
+  /** The split's focused pane: its toolbar carries the accent line. */
   focused?: boolean;
-  /** Off where the pane shows its focus another way, such as a card's brighter edge. */
-  focusLine?: boolean;
   /**
    * The row starts at the window's top-left corner: on the Mac with the sidebar collapsed, the
    * traffic lights and the title-bar cluster sit at its start (index.css sizes the room).
@@ -254,7 +252,6 @@ export function PaneTitleStrip({
   actionsShown,
   zoomed,
   focused = false,
-  focusLine = true,
   windowCorner = false,
   windowTop = false,
   titleBarRow = windowTop,
@@ -264,8 +261,8 @@ export function PaneTitleStrip({
   held = false,
 }: PaneTitleStripProps) {
   const movable = onDragStart !== undefined;
-  // In the floating design only the title moves the pane; the rest of the row's space maximizes it.
-  const titleGrip = useFloatingLayout();
+  // With the tabs sidebar only the title moves the pane; the rest of the row's space maximizes it.
+  const titleGrip = useTabsSidebar();
   // A movable pane's title is the grip it's dragged by; a compact row's is its icon alone, while
   // the row has room for it.
   const gripShown = movable && layout.icon;
@@ -283,10 +280,10 @@ export function PaneTitleStrip({
     pane.focus();
   };
   // Which part of the row the pointer is over: the title, or the rest of its space. A row that
-  // can't move has no grip; without floating panes, the whole row is both.
+  // can't move has no grip; without the tabs sidebar, the whole row is both.
   const zoneOf = (event: { target: EventTarget | null }): PaneStripZone => {
     if (!movable) return "row";
-    // A row with no room for its grip moves from anywhere, as one without floating panes does.
+    // A row with no room for its grip moves from anywhere, as one without the tabs sidebar does.
     if (!titleGrip || !gripShown) return "whole";
     return paneStripZone(event.target);
   };
@@ -303,7 +300,7 @@ export function PaneTitleStrip({
     event.currentTarget.toggleAttribute("data-pane-strip-over-grip", overGrip);
   };
   // A double-click on the row's own space maximizes or restores the pane, as a title bar's does,
-  // except on the title of floating panes, which is for moving it.
+  // except on a title that is for moving it.
   const toggleZoomFromRow = (event: ReactMouseEvent<HTMLDivElement>) => {
     const toggleZoom = pane.commands?.toggleZoom;
     if (event.button !== 0 || !toggleZoom || onAControl(event)) return;
@@ -352,7 +349,7 @@ export function PaneTitleStrip({
           {windowCorner ? (
             <span aria-hidden data-pane-strip-window-inset="" className="pane-strip-window-inset" />
           ) : null}
-          {focused && focusLine ? (
+          {focused ? (
             // The split's focused pane: a faint neutral line along its toolbar's top, drawn over
             // the session header's glass (z-30), which reaches down over the top row, and under
             // the surfaces that float above the page. The other panes' dimming does the rest.

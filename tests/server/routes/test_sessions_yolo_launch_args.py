@@ -445,6 +445,45 @@ _CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
 
 
 @pytest.mark.parametrize(
+    ("parent_launch_args", "child_harness", "expected"),
+    [
+        pytest.param(
+            ["--genie-permission-mode", "ask-for-approval"],
+            "genie",
+            PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            id="ask-child-stays-ask",
+        ),
+        pytest.param(
+            ["--genie-permission-mode", "approve-for-me"],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="automatic-maps-to-codex",
+        ),
+        pytest.param(
+            ["--genie-permission-mode", "full-access"],
+            "genie",
+            None,
+            id="parent-skips-approval",
+        ),
+    ],
+)
+def test_sub_agent_inherits_a_genie_parents_permission_mode(
+    parent_launch_args: list[str],
+    child_harness: str,
+    expected: list[str] | None,
+) -> None:
+    """A Genie parent's sub-agent starts in the parent's mode, by concept."""
+    parent = Conversation(
+        id="parent",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="parent",
+        terminal_launch_args=parent_launch_args,
+    )
+    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+
+
+@pytest.mark.parametrize(
     ("parent_harness", "parent_labels", "parent_launch_args", "child_harness", "expected"),
     [
         # A Codex parent's recorded mode can go stale, so it passes nothing on.
@@ -502,3 +541,44 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
         terminal_launch_args=parent_launch_args,
     )
     assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+
+
+@pytest.mark.parametrize(
+    ("harness", "session_args", "launch_args", "skips"),
+    [
+        # Clearing a Genie session's flag gives it full access.
+        ("genie", PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], [], True),
+        ("genie", None, ["--genie-permission-mode", "full-access"], True),
+        ("genie", None, ["--genie-permission-mode", "ask-for-approval"], False),
+        ("claude-native", None, [], False),
+        # An unresolved harness counts as Genie only when the session carries Genie's flag.
+        (None, PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], [], True),
+        (None, ["--model", "opus"], [], False),
+    ],
+)
+def test_an_agent_edit_that_drops_a_genie_flag_counts_as_skipping_approval(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str | None,
+    session_args: list[str] | None,
+    launch_args: list[str],
+    skips: bool,
+) -> None:
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.schemas import UpdateSessionRequest
+
+    monkeypatch.setattr(routes_core, "_resolve_harness", lambda *_args, **_kwargs: harness)
+    session = Conversation(
+        id="genie-session",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="genie-session",
+        terminal_launch_args=session_args,
+    )
+    body = UpdateSessionRequest(terminal_launch_args=launch_args)
+
+    assert (
+        routes_core._validate_session_approval_edit(
+            session, body, agent_scoped=True, agent_store=None, agent_cache=None
+        )
+        is skips
+    )

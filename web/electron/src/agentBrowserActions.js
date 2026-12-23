@@ -138,4 +138,4 @@ function viewTitle(webContents) {
   }
 }
 
-module.exports = { performAgentBrowserAction, viewTitle };
+module.exports = { HISTORY_ACTIONS, performAgentBrowserAction, viewTitle };

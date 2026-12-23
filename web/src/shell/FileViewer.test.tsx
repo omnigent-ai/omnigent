@@ -39,9 +39,18 @@ import { registerFindSurface } from "@/lib/findRouting";
 import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
+const sandboxResume = vi.hoisted(() => ({
+  status: "none" as "none" | "asleep" | "resuming" | "failed",
+  failure: null as string | null,
+  availability: { available: false } as { available: boolean; reason?: string },
+  resume: vi.fn(),
+}));
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("@/hooks/useSandboxResume", () => ({
+  useSandboxResume: () => sandboxResume,
+}));
 
 // ── Mock heavy child components ───────────────────────────────────────────────
 
@@ -97,6 +106,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection,
     addressCount,
     addressFileCount,
+    pendingBodyRef,
   }: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onClickComment?: (comment: any) => void;
@@ -108,13 +118,21 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection?: { comment_id?: string } | null;
     addressCount?: number;
     addressFileCount?: number;
+    pendingBodyRef?: { current: string };
   }) => (
     <div
       data-testid="comments-panel"
       data-active-comment-id={activeSelection?.comment_id ?? ""}
+      data-selection={JSON.stringify(activeSelection)}
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
+      <textarea
+        aria-label="Draft comment"
+        onChange={(event) => {
+          if (pendingBodyRef) pendingBodyRef.current = event.target.value;
+        }}
+      />
       {[...(comments ?? []), ...(addressedComments ?? [])].map((c: { id: string }) => (
         <button
           key={c.id}
@@ -322,6 +340,7 @@ interface RenderProps {
   onShare?: () => void;
   shareDisabledReason?: string;
   linkedCommentId?: string;
+  commentSelection?: ComponentProps<typeof FileViewer>["commentSelection"];
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
@@ -359,6 +378,7 @@ function viewerTree({
   shareDisabledReason,
   registerLeaveGuard,
   linkedCommentId,
+  commentSelection,
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -390,6 +410,7 @@ function viewerTree({
           shareDisabledReason={shareDisabledReason}
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
+          commentSelection={commentSelection}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
         />
@@ -421,6 +442,10 @@ function localDesktopContext() {
 beforeEach(() => {
   useCommentsMock.mockReset();
   useOptionalCommentSenderMock.mockReturnValue(null);
+  sandboxResume.status = "none";
+  sandboxResume.failure = null;
+  sandboxResume.availability = { available: false };
+  sandboxResume.resume.mockReset();
   // FileViewer persists global view preferences (diff/layout/preview) to
   // localStorage. Clear it between tests so a preference written by one test
   // can't leak into another that asserts the hardcoded defaults.
@@ -700,6 +725,93 @@ describe("FileViewer mobile keyboard inset", () => {
 });
 
 describe("FileViewer comments panel open/close semantics", () => {
+  it("keeps a comment being written when another handed selection arrives", () => {
+    vi.mocked(toast.error).mockClear();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      const handed = (id: string, start: number, anchor: string) => ({
+        id,
+        path: "file1.py",
+        start_index: start,
+        end_index: start + anchor.length,
+        anchor_content: anchor,
+        text: "hello world",
+      });
+      const props = { open: true, path: "file1.py", commentSelection: handed("a", 0, "hello") };
+      const { rerender } = renderViewer(props);
+      const first = JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-selection", first);
+      fireEvent.change(screen.getByLabelText("Draft comment"), { target: { value: "Draft" } });
+      rerender(viewerTree({ ...props, commentSelection: handed("b", 6, "world") }));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-selection", first);
+      expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/comment you're writing/));
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
+  it("opens the thread of a comment a handed selection exactly covers", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      renderViewer({
+        open: true,
+        path: "file1.py",
+        commentSelection: {
+          id: "on-c1",
+          path: "file1.py",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "hello",
+          text: "hello world",
+        },
+      });
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
+  it("starts a comment on a handed selection once the file loads, over a stale comment link", () => {
+    useCommentsMock.mockReturnValue(
+      makeCommentsQuery([
+        { ...makeComment("c1"), start_index: 6, end_index: 11, anchor_content: "world" },
+      ]),
+    );
+    const mockFile = vi.mocked(useFileContent);
+    try {
+      mockFile.mockReturnValue({ data: undefined } as ReturnType<typeof useFileContent>);
+      const commentSelection = {
+        id: "review",
+        path: "file1.py",
+        start_index: 0,
+        end_index: 5,
+        anchor_content: "hello",
+        text: "hello world",
+      };
+      const props = { open: true, path: "file1.py", commentSelection, initialSearch: "comment=c1" };
+      const { rerender } = renderViewer(props);
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      mockFile.mockReturnValue({ data: { content: "hello world", path: "file1.py" } } as ReturnType<
+        typeof useFileContent
+      >);
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" }),
+      );
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
   it("keeps the panel closed on fresh open even when the file has comments", () => {
     // The panel no longer auto-opens — users open it manually via the icon.
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
@@ -1152,7 +1264,7 @@ describe("FileViewer URL sync — diff param", () => {
       renderViewer({ open: true, path, initialSearch: "diff=1" });
       await act(async () => {});
       expect(prepareDiffEditor).not.toHaveBeenCalled();
-      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", path, { requested: false });
+      expect(useFileDiff).toHaveBeenLastCalledWith("conv_1", null, { requested: false });
     },
   );
 
@@ -2314,13 +2426,16 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     expect(viewModeOf()).toBe("editor");
   });
 
-  it("offers Preview, Edit, and Source options in the view-mode menu", () => {
-    renderViewer({ open: true, path: "notes.md" });
-    openModeMenu();
-    expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
-  });
+  it.each(["notes.md", "page.mdx"])(
+    "offers Preview, Edit, and Source options in the view-mode menu for %s",
+    (path) => {
+      renderViewer({ open: true, path });
+      openModeMenu();
+      expect(screen.getByRole("menuitem", { name: "Preview" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
+    },
+  );
 
   it("switches markdown to the rich-text editor when Edit is chosen", () => {
     renderViewer({ open: true, path: "notes.md" });
@@ -3602,6 +3717,22 @@ describe("FileViewer video files", () => {
 
 describe("FileViewer content refresh", () => {
   afterEach(() => vi.mocked(useFileContent).mockReset());
+
+  it("shows resume progress and retry while the file read waits on its sandbox", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    vi.mocked(useFileContent).mockReturnValue({ data: undefined } as never);
+    sandboxResume.status = "resuming";
+    const view = renderViewer({ open: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Resuming sandbox…");
+
+    sandboxResume.status = "failed";
+    sandboxResume.failure = "The sandbox didn't come online.";
+    sandboxResume.availability = { available: true };
+    view.rerender(viewerTree({ open: true }));
+    expect(screen.getByRole("alert")).toHaveTextContent("The sandbox didn't come online.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(sandboxResume.resume).toHaveBeenCalledOnce();
+  });
 
   it.each([
     { name: "open in the active viewport", open: true, visible: true },

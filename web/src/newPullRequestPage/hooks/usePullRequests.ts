@@ -35,6 +35,8 @@
 //
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
+import { recordMutation } from "@/lib/pullRequestMetadata/mutations";
+import type { PullRequestMetadataCatalog } from "@/lib/pullRequestMetadata/react";
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
 import { githubReadBudgetEnabled } from "@/lib/capabilities";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
@@ -44,11 +46,11 @@ import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable
 import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
+import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
-  PULL_REQUEST_LIST_POLL_MS,
-  SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
-  pacedPollInterval,
-} from "@/lib/pullRequestPolling";
+  pullRequestRefreshPreference,
+  selectedPullRequestPollMs,
+} from "@/lib/pullRequestRefreshPreference";
 import {
   keepsShownPullRequest,
   PullRequestRefreshFailedError,
@@ -1107,11 +1109,9 @@ function detailsPollInterval(
     return { interval, idlePaced: false };
   }
   // A session that tracks its PRs reads every 10 s to find new links; turn ends bring them
-  // too, so with the read budget on it reads every 30 s.
+  // too, so with the read budget on it reads every 30 s unless the user chose Faster.
   if (info?.tracking_available) {
-    return githubReadBudgetEnabled()
-      ? { interval: SELECTED_PULL_REQUEST_BUDGET_POLL_MS, idlePaced: true }
-      : { interval: 10_000, idlePaced: false };
+    return { interval: selectedPullRequestPollMs(), idlePaced: githubReadBudgetEnabled() };
   }
   return { interval: computePullRequestPollInterval(info), idlePaced: false };
 }
@@ -1175,6 +1175,8 @@ export function usePullRequestInfo(
     options?.prUrl,
     options?.poll === true,
   );
+  // A change of the refresh choice re-renders, so the next poll takes its interval at once.
+  pullRequestRefreshPreference.use();
   const infoOptions = pullRequestInfoQueryOptions(context, { ...options, checksPacing });
   const query = useQuery(infoOptions);
   // The session's own info as another view cached it; a PR's read doesn't read it again.
@@ -2529,7 +2531,12 @@ function useLifecycleWrite<Change extends { prUrl: string }, Answer extends { pr
 }
 
 /** Convert the PR to a draft, or mark it ready for review, through the session's host. */
-export function usePullRequestDraftChange(conversationId: string, operation: DraftWriteOperation) {
+export function usePullRequestDraftChange(
+  conversationId: string,
+  operation: DraftWriteOperation,
+  /** The session's metadata catalog, which a surface on it records the answer into. */
+  catalog: PullRequestMetadataCatalog | null = null,
+) {
   return useLifecycleWrite<{ prUrl: string }, { pr_url: string; is_draft: boolean }>({
     conversationId,
     operation,
@@ -2538,6 +2545,17 @@ export function usePullRequestDraftChange(conversationId: string, operation: Dra
         conversationId,
         prUrl,
         operation === "pull_request_convert_to_draft",
+        catalog
+          ? (parsed, answer, sentAt) =>
+              recordMutation(
+                catalog,
+                conversationId,
+                prUrl,
+                { isDraft: parsed.is_draft },
+                answer,
+                sentAt,
+              )
+          : undefined,
       ),
     patch: (pr, answer) => ({ ...pr, is_draft: answer.is_draft }),
   });

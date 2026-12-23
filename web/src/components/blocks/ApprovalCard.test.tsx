@@ -69,6 +69,31 @@ describe("ApprovalCard — binary approve/reject", () => {
     expect(screen.queryByTestId("approval-card-options")).toBeNull();
   });
 
+  it("keeps pending approvals visible but non-actionable in read-only sessions", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ApprovalCard
+        elicitationId="elic_read_only"
+        message="Approve running rm -rf /tmp/cache?"
+        phase="tool_call"
+        policyName="approve_shell_commands"
+        contentPreview="rm -rf /tmp/cache"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        readOnly
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(screen.getByText("Approve running rm -rf /tmp/cache?")).toBeInTheDocument();
+    expect(
+      screen.getByText("This session is read only, so this request can't be answered here."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   describe("the approve chord in the Approve button tooltip", () => {
     const pending = (elicitationId: string, requestedSchema: object = {}) => ({
       type: "elicitation",
@@ -272,6 +297,66 @@ describe("ApprovalCard — binary approve/reject", () => {
     );
     expect(screen.getByText(/approve_shell_commands/)).toBeDefined();
     expect(screen.getByText(/tool_call/)).toBeDefined();
+  });
+
+  it("shows a real policy name on a Genie-relayed card whose policy is not native", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_genie_policy"
+        message="Genie wants to run pytest"
+        phase="pre_tool_use"
+        policyName="custom_guardrail"
+        contentPreview="pytest"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    expect(screen.getByText(/custom_guardrail/)).toBeDefined();
+    expect(screen.queryByText(/· Genie/)).toBeNull();
+  });
+
+  it("names Genie by its provenance stamp, not by the message text", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_genie_mcp"
+        message="Approve the tool call"
+        phase="pre_tool_use"
+        policyName="genie_native_mcp_elicitation"
+        contentPreview="pytest"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    expect(screen.getByText(/· Genie/)).toBeDefined();
+    expect(screen.queryByText(/Codex/)).toBeNull();
+  });
+
+  it("names Genie, not Codex, on a command approval the Genie relay forwarded", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_genie_cmd"
+        message="Genie wants to run **/bin/zsh -lc 'echo hi > /tmp/x'**"
+        phase="codex_command_approval"
+        policyName="genie_native_command_approval"
+        contentPreview={JSON.stringify({ command: "/bin/zsh -lc 'echo hi > /tmp/x'" })}
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        codexCommand={{
+          command: "/bin/zsh -lc 'echo hi > /tmp/x'",
+          cwd: "/home/dev/project",
+          reason: "Write outside the workspace.",
+          execPolicyAmendment: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Genie wants to run this command.")).toBeDefined();
+    expect(screen.queryByText(/Codex/)).toBeNull();
   });
 
   it("renders Codex command approvals from structured extras instead of raw JSON", () => {
@@ -1523,6 +1608,35 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", 
     expect(submitSpy).toHaveBeenCalledWith("elic_codex_id", "accept", {
       framework: "React",
     });
+  });
+
+  it("titles a Genie question as Genie even though its phase is the Codex one", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_genie_question"
+        message="Genie needs input"
+        phase="codex_request_user_input"
+        policyName="genie_native_request_user_input"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        askUserQuestion={{
+          questions: [
+            {
+              id: "framework",
+              question: "Which framework?",
+              header: "Framework",
+              options: [{ label: "React" }],
+              multiSelect: false,
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Genie needs input")).toBeDefined();
+    expect(screen.queryByText("Codex needs input")).toBeNull();
   });
 
   it("labels Codex structured input prompts as Codex prompts", () => {
@@ -3081,6 +3195,24 @@ describe("Kiro approval delivery", () => {
       native_delivery_attempt: "reject-attempt",
     });
   });
+
+  it("offers no retry in a read-only session", () => {
+    render(
+      <MemoryRouter>
+        <TooltipProvider>
+          <ApprovalCard
+            {...props}
+            onSubmit={vi.fn()}
+            readOnly
+            nativeDelivery={{ state: "unconfirmed", attempt: "second", action: "accept" }}
+          />
+        </TooltipProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText(/previous attempt may still be pending/)).toBeVisible();
+    expect(screen.getByText(/this request can't be answered here/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
+  });
 });
 
 describe("question custom selection and editing", () => {
@@ -3179,7 +3311,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
   });
@@ -3200,7 +3334,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     expect(within(questions).getByText("Vue")).toBeInTheDocument();
     expect(screen.queryByRole("radio")).toBeNull();
     expect(screen.queryByRole("button", { name: /submit|cancel/i })).toBeNull();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
   });
 
   it("says a send failed offline and resends the same verdict on Retry", () => {
@@ -3232,7 +3368,9 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
     expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
   });
@@ -3287,7 +3425,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
     render(nativeCard({ answerable: false }));
 
     expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
   });
 
@@ -3296,7 +3436,9 @@ describe("ApprovalCard — unconfirmed native delivery and answers that didn't r
       nativeCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
     );
 
-    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   });
 

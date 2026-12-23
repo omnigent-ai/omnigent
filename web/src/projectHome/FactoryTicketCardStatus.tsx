@@ -24,10 +24,17 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
+import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import {
+  askAttentionText,
+  askAudience,
+  askNeedsViewer,
+  waitingOnText,
+} from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
 import { useFactoryIdentities } from "./FactoryTicketRoles";
@@ -50,6 +57,7 @@ export function CardStatusProvider({
   enabled,
   visible,
   canEdit = false,
+  refreshSettings = false,
   children,
 }: {
   projectId: string;
@@ -57,6 +65,8 @@ export function CardStatusProvider({
   visible: boolean;
   /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
   canEdit?: boolean;
+  /** Also re-read the project's settings on each refresh, for a change made by an agent. */
+  refreshSettings?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
@@ -81,6 +91,12 @@ export function CardStatusProvider({
           },
           { cancelRefetch: false },
         );
+        if (refreshSettings) {
+          void client.refetchQueries(
+            { queryKey: factoryKeys.settings(projectId), type: "active" },
+            { cancelRefetch: false },
+          );
+        }
       }
     };
     tick();
@@ -90,7 +106,7 @@ export function CardStatusProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [client, projectId, enabled, visible]);
+  }, [client, projectId, enabled, visible, refreshSettings]);
   const value = useMemo(
     () => ({ enabled, viewerId, projectId, canEdit }),
     [enabled, viewerId, projectId, canEdit],
@@ -113,11 +129,11 @@ function waitText(
   ask: TicketAsk | null | undefined,
 ): string {
   if (wait.kind === "person") {
-    const audience = askAudience(
-      ask ?? { reason: "question", question: null, responders: wait.responders },
-      viewerId,
-    );
-    return audience.kind === "none" ? "Waiting on a response" : waitingOnText(audience);
+    const personAsk = ask ?? { reason: "question", question: null, responders: wait.responders };
+    const audience = askAudience(personAsk, viewerId);
+    return audience.kind === "none"
+      ? askAttentionText(personAsk, viewerId)
+      : waitingOnText(audience);
   }
   if (wait.kind === "sign_off") {
     if (wait.reason === "product-ok") return "Waiting on product approval";
@@ -242,9 +258,11 @@ function StalledNote({
   const routerId = defaultAssigneeRoleId(identities.data?.router_identity_id);
   // A comment @mentions the router by its role name, so Wake waits for that name to load.
   // A failed refresh may leave an old router cached, so Wake stays off until a read works.
-  const routerName = identities.isError
+  const router = identities.isError
     ? null
-    : (identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null);
+    : identities.data?.data.find((identity) => identity.id === routerId);
+  const routerName = router?.name ?? null;
+  const noSession = router?.active_session_id === null;
   const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
   // Another role whose name the matcher can't tell apart would take the router's mention.
   const shared =
@@ -276,7 +294,9 @@ function StalledNote({
       <span className="min-w-0 flex-1 truncate font-medium text-amber-800 dark:text-amber-300">
         {`Stalled · no one on this for ${idleFor}`}
       </span>
-      {wake.isSuccess ? (
+      {noSession ? (
+        <span className="text-muted-foreground">{routerName} has no active session</span>
+      ) : wake.isSuccess ? (
         <span className="text-muted-foreground">{`Wake sent to ${who}`}</span>
       ) : (
         <Button
@@ -323,7 +343,7 @@ function StalledNote({
           </Button>
         </span>
       )}
-      {routerName !== null && !mentionable && (
+      {!noSession && routerName !== null && !mentionable && (
         <span className="w-full text-muted-foreground">
           Wake is unavailable: a comment can't @-mention this router's name.
         </span>
@@ -340,7 +360,10 @@ function StalledNote({
 /** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
 function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
   // Older servers send no flag, so their null names stay hidden.
-  return row.name || (row.redacted === false ? "Untitled session" : null);
+  return (
+    nativeCodingAgentForAgentName(row.name)?.displayName ??
+    (row.name || (row.redacted === false ? "Untitled session" : null))
+  );
 }
 
 /**
@@ -364,7 +387,7 @@ function SessionPlaceholderAvatar() {
 export interface CardActivity {
   /** A session working, every working one gone quiet, or facts too old or unclear to tell. */
   kind: "running" | "stalled" | "unknown";
-  lines: { id: string; title: string; detail?: string }[];
+  lines: { id: string; title: string; detail?: string; stalled?: boolean }[];
 }
 
 /** What the card's corner mark says about its linked sessions, from recorded facts only. */
@@ -394,7 +417,7 @@ export function cardActivity(status: TicketCardStatus, now: number): CardActivit
     });
     return {
       kind: lines.every((line) => line.stalled) ? "stalled" : "running",
-      lines: lines.map(({ stalled: _stalled, ...line }) => line),
+      lines,
     };
   }
   if (
@@ -445,6 +468,20 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
             {activity.lines.map((line) => (
               <span key={line.id} className="flex flex-col">
                 <span className="font-medium">{line.title}</span>
+                <FactoryCachedHarnessLabel
+                  hideIfName={
+                    sessionName(
+                      status.agents?.find((agent) => agent.session_id === line.id) ?? {},
+                    ) ?? undefined
+                  }
+                  sessionId={
+                    status.agents?.some(
+                      (agent) => agent.session_id === line.id && sessionName(agent) !== null,
+                    )
+                      ? line.id
+                      : null
+                  }
+                />
                 {line.detail && <span className="text-muted-foreground">{line.detail}</span>}
               </span>
             ))}
@@ -481,55 +518,80 @@ export function TicketCardAgents({
     return name !== null ? [{ ...agent, name, roleless }] : [];
   });
   const stale = isStale(status, now);
+  const activity = cardActivity(status, now);
+  const working = named.find((agent) =>
+    activity?.lines.some((line) => line.id === agent.session_id && line.stalled === false),
+  );
   return (
-    <span className="flex shrink-0 items-center tabular-nums">
-      {named.length === 0 ? (
-        count
-      ) : (
-        <TooltipProvider delayDuration={0}>
-          {/* The screen reader text below names each agent and the count. */}
-          <AvatarStack
-            overlap
-            aria-hidden
-            data-testid="factory-card-agents"
-            overflowTestId="factory-card-agents-more"
-            countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
-            items={named.map((agent) => ({
-              id: agent.session_id,
-              name: agent.name,
-              avatar: agent.roleless ? (
-                <SessionPlaceholderAvatar />
-              ) : (
-                <FactoryAvatar
-                  name={agent.name}
-                  colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
-                />
-              ),
-            }))}
-            more={Math.max(0, total - named.length)}
-            tooltipProps={CARD_TOOLTIP_GUARDS}
-            tooltip={
-              <TicketAgentNames
-                projectId={projectId}
-                ticketId={ticketId}
-                count={count}
-                known={named}
-                total={total}
-                capped={capped}
-              />
-            }
-          />
-        </TooltipProvider>
+    <span className="flex min-w-0 items-center gap-1 tabular-nums">
+      {working && (
+        <span
+          aria-hidden
+          className="inline-flex min-w-0 items-center gap-1 truncate text-xs text-muted-foreground"
+        >
+          <FactoryCachedHarnessLabel sessionId={working.session_id} working />
+        </span>
       )}
+      <span className="inline-flex shrink-0 items-center">
+        {named.length === 0 ? (
+          count
+        ) : (
+          <TooltipProvider delayDuration={0}>
+            {/* The screen reader text below names each agent and the count. */}
+            <AvatarStack
+              overlap
+              aria-hidden
+              data-testid="factory-card-agents"
+              overflowTestId="factory-card-agents-more"
+              countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+              items={named.map((agent) => ({
+                id: agent.session_id,
+                name: agent.name,
+                avatar: agent.roleless ? (
+                  <SessionPlaceholderAvatar />
+                ) : (
+                  <FactoryAvatar
+                    name={agent.name}
+                    colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+                  />
+                ),
+              }))}
+              more={Math.max(0, total - named.length)}
+              tooltipProps={CARD_TOOLTIP_GUARDS}
+              tooltip={
+                <TicketAgentNames
+                  projectId={projectId}
+                  ticketId={ticketId}
+                  count={count}
+                  known={named}
+                  total={total}
+                  capped={capped}
+                />
+              }
+            />
+          </TooltipProvider>
+        )}
+      </span>
       <span className="sr-only">
         {named.length > 0 && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
           // The corner mark already names each working session and its last update.
-          if (activityMark && agent.state === "running" && !stale) return "";
+          const describedByMark = activityMark && agent.state === "running" && !stale;
+          if (describedByMark) return null;
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
-          return `${sessionName(agent) ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
+          const name = sessionName(agent);
+          return (
+            <span key={agent.session_id}>
+              {`${name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`}
+              <FactoryCachedHarnessLabel
+                sessionId={name === null ? null : agent.session_id}
+                hideIfName={name ?? undefined}
+                textOnly
+              />{" "}
+            </span>
+          );
         })}
       </span>
     </span>
@@ -614,8 +676,9 @@ function TicketAgentNames({
         <span className="font-medium">{names.map((agent) => agent.name).join(", ")}</span>
       ) : (
         names.map((agent) => (
-          <span key={agent.session_id} className="font-medium">
+          <span key={agent.session_id} className="flex flex-col font-medium">
             {agent.name}
+            <FactoryCachedHarnessLabel sessionId={agent.session_id} hideIfName={agent.name} />
           </span>
         ))
       )}
