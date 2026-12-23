@@ -264,7 +264,7 @@ it("shows roster metadata, unknown and absent sessions, retired roles last, and 
 });
 
 it.each([true, false])(
-  "keeps bound hosts unresolved until the hosts read succeeds: %s",
+  "labels bound environments after the hosts read settles, succeeds: %s",
   async (succeeds) => {
     let finish!: (response: Response) => void;
     vi.stubGlobal(
@@ -319,8 +319,16 @@ it.each([true, false])(
         succeeds ? "success" : "error",
       ),
     );
-    expect(remote).toHaveTextContent(succeeds ? "Remote host" : "remote-host");
-    expect(sandbox).toHaveTextContent(succeeds ? "Sandbox" : "sandbox-host");
+    await waitFor(() => {
+      expect(remote).toHaveAccessibleDescription(
+        "Harness: Unknown. Model: Unknown. Environment: Remote host. Status: Idle",
+      );
+      expect(sandbox).toHaveAccessibleDescription(
+        "Harness: Unknown. Model: Unknown. Environment: Sandbox. Status: Idle",
+      );
+    });
+    expect(remote).not.toHaveTextContent("remote-host");
+    expect(sandbox).not.toHaveTextContent("sandbox-host");
     client.clear();
   },
 );

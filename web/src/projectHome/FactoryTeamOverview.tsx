@@ -49,13 +49,13 @@ function sessionValue(value: string | null | undefined, usesDefault: boolean | u
 function environmentLabel(
   session: ProjectIdentity["active_session"],
   hostsById: ReadonlyMap<string, Host>,
-  hostsLoaded: boolean,
+  hostsPending: boolean,
 ) {
   if (!session) return "Unknown";
   if (!session.host_id && session.sandbox_status) return `Sandbox (${session.sandbox_status})`;
   if (session.host_id === undefined) return "Unknown";
   if (session.host_id && !hostsById.has(session.host_id)) {
-    if (!hostsLoaded) return sessionLocationLabel(session, hostsById);
+    if (hostsPending) return sessionLocationLabel(session, hostsById);
     return session.is_sandbox ? "Sandbox" : "Remote host";
   }
   if (session.is_sandbox && !session.host_id) return "Sandbox";
@@ -75,7 +75,7 @@ export function FactoryTeamOverview({
   onEditTeam: (memberId: string) => void;
 }) {
   const descriptionPrefix = useId();
-  const { data: hosts, isSuccess: hostsLoaded } = useHosts({ includeSandbox: true });
+  const { data: hosts, isPending: hostsPending } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
     [hosts],
@@ -104,7 +104,7 @@ export function FactoryTeamOverview({
             identity={identity}
             listed={identity.active_session_id ? rows.get(identity.active_session_id) : undefined}
             hostsById={hostsById}
-            hostsLoaded={hostsLoaded}
+            hostsPending={hostsPending}
             descriptionPrefix={descriptionPrefix}
             onEditTeam={onEditTeam}
           />
@@ -118,14 +118,14 @@ function FactoryTeamOverviewRow({
   identity,
   listed,
   hostsById,
-  hostsLoaded,
+  hostsPending,
   descriptionPrefix,
   onEditTeam,
 }: {
   identity: ProjectIdentity;
   listed: Conversation | null | undefined;
   hostsById: ReadonlyMap<string, Host>;
-  hostsLoaded: boolean;
+  hostsPending: boolean;
   descriptionPrefix: string;
   onEditTeam: (memberId: string) => void;
 }) {
@@ -146,7 +146,7 @@ function FactoryTeamOverviewRow({
         )
       : "—",
     hasSession ? sessionValue(session?.model, session?.model_uses_agent_default) : "—",
-    hasSession ? environmentLabel(session, hostsById, hostsLoaded) : "—",
+    hasSession ? environmentLabel(session, hostsById, hostsPending) : "—",
     identity.retired ? "Retired" : !hasSession ? "No session" : status || "Unknown",
   ];
   const descriptionId = `${descriptionPrefix}-${identity.id}`;

@@ -389,6 +389,27 @@ it.each(["codex", null])(
     expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
       data: [{ active_session: { harness } }],
     });
+    // An explicit null clears the harness, while automatic routing preserves it.
+    await applyStatusFrame("changed", {
+      status: "idle",
+      harness: null,
+      host_id: null,
+      updated_at: 3,
+    });
+    await waitFor(() =>
+      expect(overviewRole()).toHaveAccessibleDescription(
+        `Harness: ${harness === null ? "Unknown" : "Agent default"}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+      ),
+    );
+    expect(client.getQueryData(factoryKeys.identities(PROJECT_ID))).toMatchObject({
+      data: [{ active_session: { harness: null, updated_at: 3 } }],
+    });
+    await applyStatusFrame("changed", { status: "idle", harness, host_id: null, updated_at: 4 });
+    await waitFor(() =>
+      expect(overviewRole()).toHaveAccessibleDescription(
+        `Harness: ${harnessLabel}. Model: review-model. Environment: Sandbox (starting). Status: Idle`,
+      ),
+    );
     // A collapsed shared folder has no roster watcher and this reader owns no role sessions.
     sidebar.rerender({ expanded: false });
     await applyStatusFrame("snapshot", { status: "running" });
