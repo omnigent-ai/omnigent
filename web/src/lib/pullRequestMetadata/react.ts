@@ -1,10 +1,11 @@
 // How React surfaces read the pull request metadata catalog: the catalog while its gate is on,
 // a session's catalog where its host serves one, and the entries of the pull requests shown.
 
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 import {
   usePullRequestCapabilityServed,
   usePullRequestPageRoute,
@@ -46,6 +47,10 @@ export function usePullRequestMetadataCatalog(): PullRequestMetadataCatalog | nu
 export interface PullRequestMetadataSessionCatalog extends PullRequestMetadataCatalog {
   /** Whether the session's host serves the catalog, so its surfaces may ask for reads. */
   asks: boolean;
+  /** Whether the catalog has loaded what this device kept, so a missing entry means none. */
+  hydrated: boolean;
+  /** The host the session is bound to now, or null while that isn't known. */
+  hostId: string | null;
 }
 
 /**
@@ -69,10 +74,29 @@ export function usePullRequestMetadataSession(
     () => (scheduler && session ? scheduler.hostDisabled(session) : false),
     () => false,
   );
+  const hostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
+    session ? getSessionHost(session) : null,
+  );
+  const client = catalog?.client ?? null;
+  const [hydratedClient, setHydratedClient] = useState<PullRequestMetadataClient | null>(null);
+  useEffect(() => {
+    if (!client) return undefined;
+    let current = true;
+    void client.ready.then(() => {
+      if (current) setHydratedClient(client);
+    });
+    return () => {
+      current = false;
+    };
+  }, [client]);
+  const hydrated = client !== null && hydratedClient === client;
   const asks = coldFill || revalidate;
   const painting = options.paintWhileLoading === true && route === "loading";
   const shown = !!catalog && !!session && !disabled && (asks || painting);
-  return useMemo(() => (shown && catalog ? { ...catalog, asks } : null), [shown, catalog, asks]);
+  return useMemo(
+    () => (shown && catalog ? { ...catalog, asks, hydrated, hostId } : null),
+    [shown, catalog, asks, hydrated, hostId],
+  );
 }
 
 /**

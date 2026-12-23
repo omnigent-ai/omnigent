@@ -392,7 +392,7 @@ export function usePullRequestListEntries(
     [metadata, associations, linkingSessionOf, conversationId],
   );
   const visibleRows = useMemo(() => new Set(readWindow?.visible ?? []), [readWindow?.visible]);
-  const catalogEntries = usePullRequestMetadataEntries(metadata, catalogTargets, (target) =>
+  const keptEntries = usePullRequestMetadataEntries(metadata, catalogTargets, (target) =>
     metadataAsks
       ? {
           fields: LIST_ROW_FIELDS,
@@ -401,6 +401,17 @@ export function usePullRequestListEntries(
         }
       : null,
   );
+  // Until the host serves the catalog, only what the session's current host read is shown.
+  const metadataHostId = metadata?.hostId ?? null;
+  const catalogEntries = useMemo(() => {
+    if (metadataAsks) return keptEntries;
+    const current = [...keptEntries].filter(
+      ([, entry]) => entry.key.reader.hostId === metadataHostId,
+    );
+    return current.length === keptEntries.size ? keptEntries : new Map(current);
+  }, [keptEntries, metadataAsks, metadataHostId]);
+  // Whether a row the catalog shows nothing for has none: its kept entries loaded, for a known host.
+  const keptKnown = !!metadata?.hydrated && metadataHostId !== null;
   const catalogUrls = useMemo(
     () => new Set(catalogTargets.map((target) => target.url)),
     [catalogTargets],
@@ -408,20 +419,23 @@ export function usePullRequestListEntries(
   const exceptions = readWindow?.exceptions;
   const readUrls = useMemo(() => {
     if (!metadata) return readWindow ? readTargets : undefined;
+    const windowed = (url: string) => !readWindow || readTargets.has(url);
     return new Set(
       associations
         .map((association) => association.url)
-        .filter((url) =>
-          catalogUrls.has(url)
-            ? (exceptions?.includes(url) ?? false) ||
-              // Until the host serves the catalog, a row it kept nothing for reads as before.
-              (!metadataAsks && !catalogEntries.has(url) && (!readWindow || readTargets.has(url)))
-            : !readWindow || readTargets.has(url),
-        ),
+        .filter((url) => {
+          const exception = exceptions?.includes(url) ?? false;
+          if (!catalogUrls.has(url)) return windowed(url);
+          if (metadataAsks) return exception;
+          // Until the host serves the catalog a kept row only watches it, and a row with
+          // nothing kept reads as before once that's known.
+          return keptKnown && !catalogEntries.has(url) && (exception || windowed(url));
+        }),
     );
   }, [
     metadata,
     metadataAsks,
+    keptKnown,
     readWindow,
     readTargets,
     associations,

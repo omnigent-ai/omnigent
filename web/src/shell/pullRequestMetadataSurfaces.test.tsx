@@ -22,6 +22,12 @@ vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({
     return gate.on ? gate.scheduler : null;
   },
   pullRequestMetadataClient: () => (gate.on ? gate.client : null),
+  forgetPullRequestMetadataRepository: (githubHost: string, repository: string, hostId: string) =>
+    (gate.client as PullRequestMetadataClient | null)?.forgetRepository(
+      githubHost,
+      repository,
+      hostId,
+    ),
 }));
 // The session's capability probe: a reload starts with it in flight, then it says what's served.
 const route = vi.hoisted(() => ({ decided: true, served: true }));
@@ -65,6 +71,8 @@ import { createGitHubCooldowns } from "@/lib/githubCooldown";
 import { createGitHubReadBudgets } from "@/lib/githubReadBudget";
 import { PullRequestMetadataClient } from "@/lib/pullRequestMetadata/client";
 import { PullRequestMetadataScheduler } from "@/lib/pullRequestMetadata/scheduler";
+import { setSessionHost } from "@/lib/sessionHost";
+import { forgetRepositoryAccounts } from "@/pullRequestPage/pullRequestAccountScope";
 import type { Namespace } from "@/lib/pullRequestMetadata/store";
 import type { ListStatsCall, MetadataTransport } from "@/lib/pullRequestMetadata/transport";
 import { useReferencedPullRequest } from "@/lib/pullRequestReferences/useReferencedPullRequest";
@@ -184,13 +192,14 @@ async function keptSizeAndReviewers(state: "OPEN" | "MERGED"): Promise<void> {
   earlier.close();
 }
 
-async function openCatalog(transport: FakeTransport) {
+async function openCatalog(transport: FakeTransport, { loaded = true } = {}) {
   const client = new PullRequestMetadataClient({
     namespace: NAMESPACE,
     enabled: () => true,
     flushDelayMs: 0,
   });
-  await client.ready;
+  // A reload renders before IndexedDB answers: `loaded: false` leaves the load in flight.
+  if (loaded) await client.ready;
   const scheduler = new PullRequestMetadataScheduler({
     client,
     transport,
@@ -219,10 +228,11 @@ function wrapper({ children }: { children: ReactNode }) {
   );
 }
 
-function renderList() {
+function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
   return renderHook(
     () =>
-      usePullRequestListEntries({
+      usePullRequestListEntries(
+        {
         conversationId: SESSION,
         active: true,
         associations: [association],
@@ -231,9 +241,17 @@ function renderList() {
         onSelect: () => {},
         unlinkPending: false,
         managesSessionLinks: false,
-      }),
+        },
+        options,
+      ),
     { wrapper },
   );
+}
+
+/** The rows the list's last render read on their own. */
+function readUrls(): string[] {
+  const options = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+  return [...(options.readUrls ?? [])];
 }
 
 const scope = {
@@ -274,6 +292,7 @@ beforeEach(() => {
   gate.schedulerAsked = 0;
   route.decided = true;
   route.served = true;
+  setSessionHost(SESSION, READER.hostId);
   reads.infoOptions = [];
   reads.lookups = [];
 });
@@ -283,6 +302,7 @@ afterEach(() => {
   (gate.client as PullRequestMetadataClient | null)?.close();
   gate.scheduler = null;
   gate.client = null;
+  setSessionHost(SESSION, null);
   vi.useRealTimers();
 });
 
@@ -390,6 +410,71 @@ describe("the Pull Requests list on the catalog", () => {
     // A list without a window reads every row, as with the flag off.
     expect(options.readUrls).toBeUndefined();
     expect(transport.calls).toEqual([]);
+  });
+
+  it("reads no row on its own while IndexedDB loads after a reload, then paints what it kept", async () => {
+    await keptSizeAndReviewers("OPEN");
+    route.decided = false;
+    await openCatalog(new FakeTransport(), { loaded: false });
+
+    const { result } = renderList();
+    expect(readUrls()).toEqual([]);
+    await settle();
+
+    expect(result.current.rows[0].stats?.additions).toBe(12);
+    // No render, before or after the load, read a row on its own.
+    expect(
+      reads.infoOptions.every(
+        (options) => (options as { readUrls?: ReadonlySet<string> }).readUrls?.size === 0,
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps a selected kept row watch-only while the host's capabilities load", async () => {
+    await keptSizeAndReviewers("OPEN");
+    route.decided = false;
+    const transport = new FakeTransport();
+    await openCatalog(transport);
+
+    const { result } = renderList({ readWindow: { visible: [URL], exceptions: [URL] } });
+    await settle();
+
+    expect(result.current.rows[0].stats?.additions).toBe(12);
+    expect(readUrls()).toEqual([]);
+    expect(transport.calls).toEqual([]);
+  });
+
+  it("doesn't paint what another host read after the session moved, and reads the row", async () => {
+    await keptSizeAndReviewers("OPEN");
+    setSessionHost(SESSION, "host-2");
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    const { result } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    expect(result.current.rows[0].reviewers).toEqual([]);
+    expect(readUrls()).toEqual([URL]);
+  });
+
+  it("doesn't paint the old account's answers after an account switch, and reads the row", async () => {
+    await keptSizeAndReviewers("OPEN");
+    const before = await openCatalog(new FakeTransport());
+    // The switch's reply landed: every read of the repository on this host is forgotten.
+    forgetRepositoryAccounts(new QueryClient(), { session: SESSION, prUrl: URL });
+    await before.client.flush();
+    before.scheduler.close();
+    before.client.close();
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    const { result } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    expect(result.current.rows[0].reviewers).toEqual([]);
+    expect(readUrls()).toEqual([URL]);
   });
 
   it("reads exactly as before with the flag off: the per-row read, and no catalog", async () => {

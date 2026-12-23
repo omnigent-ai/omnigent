@@ -4,6 +4,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 
+import { forgetPullRequestMetadataRepository } from "@/lib/pullRequestMetadata/lifecycle";
 import { getSessionHost } from "@/lib/sessionHost";
 import { pullRequestStateChangesHeld, pullRequestUrlKey } from "@/lib/pullRequestStateHolds";
 import { draftOwner } from "@/lib/workspaceDraftOwner";
@@ -61,6 +62,8 @@ export function forgetRepositoryAccounts(
   const repository = repositoryKeyOfUrl(prUrl);
   if (repository === null) return;
   const host = getSessionHost(session);
+  const [githubHost, nameWithOwner] = repository.split("\n");
+  forgetPullRequestMetadataRepository(githubHost, nameWithOwner, host);
   const sameHost = (other: string) => {
     const otherHost = getSessionHost(other);
     return host === null || otherHost === null || otherHost === host;

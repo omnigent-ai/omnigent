@@ -79,6 +79,18 @@ export function pullRequestMetadataScheduler(
   return scheduler;
 }
 
+/**
+ * A host switched the account it reads `repository` as: the open catalog, if any, forgets
+ * what was read there, so a reload doesn't show the old account's answers.
+ */
+export function forgetPullRequestMetadataRepository(
+  githubHost: string,
+  repository: string,
+  hostId: string | null,
+): void {
+  client?.forgetRepository(githubHost, repository, hostId);
+}
+
 /** How long sign-out waits for the catalog to be revoked before it navigates anyway. */
 const REVOKE_TIMEOUT_MS = 1000;
 

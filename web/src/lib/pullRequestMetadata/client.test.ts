@@ -462,6 +462,31 @@ describe("readers", () => {
     client.close();
     expect(title(await tab())).toBeUndefined();
   });
+
+  it("forgets a repository read on one host after its account switched, keeping the rest", async () => {
+    const OTHER_REPOSITORY = "https://github.com/example-org/other-repo/pull/8";
+    const OTHER_HOST: CatalogReader = { ...ACTIVE, sessionId: "conv_2", hostId: "host-2" };
+    const client = await tab();
+    client.recordRead(ACTIVE, URL, { readAt: 10, data: { title: "Switched" }, fields: ["title"] });
+    client.recordRead(ACTIVE, OTHER_REPOSITORY, {
+      readAt: 10,
+      data: { title: "Other repository" },
+      fields: ["title"],
+    });
+    client.recordRead(OTHER_HOST, URL, { readAt: 10, data: { title: "Other host" }, fields: ["title"] });
+    await client.flush();
+
+    client.forgetRepository("GitHub.com", "Example-Org/Example-Repo", "host-1");
+    await client.flush();
+    client.close();
+
+    const reloaded = await tab();
+    expect(title(reloaded)).toBeUndefined();
+    expect(reloaded.get({ pr: OTHER_REPOSITORY, reader: ACTIVE })?.data.title).toBe(
+      "Other repository",
+    );
+    expect(title(reloaded, OTHER_HOST)).toBe("Other host");
+  });
 });
 
 describe("mutations", () => {
