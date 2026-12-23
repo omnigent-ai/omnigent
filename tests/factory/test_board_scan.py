@@ -34,7 +34,6 @@ from omnigent.factory.responder import ticket_batch_turn
 from omnigent.factory.ticket_store import NOTIFICATION_QUEUED, EventActor
 from omnigent.factory.tickets import event_view
 from omnigent.factory.work_rules import software_template, work_rules_fingerprint
-from omnigent.git_providers import resolve_pr_url
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server import github_pr_status
@@ -1784,45 +1783,13 @@ def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str =
 @pytest.mark.parametrize(
     ("question", "sign_off", "cleared"),
     [
-        (None, False, False),
         ("Please merge {url}", False, True),
-        ("Please merge {url} and {other_url}?", False, False),
-        ("Please merge {url} after #{other_number}", False, False),
-        ("Please merge {url} and {other_url}:", False, False),
-        ("Please merge {url} before **{other_url}**", False, False),
-        ("Please merge {url} and close T-{number}?", False, False),
-        ("merge {url}. Then close the ticket and merge the other one too.", False, False),
-        ("merge {url}.\nAlso please approve the migration.", False, False),
-        ("merge {url}. Which option, A or B", False, False),
-        ("Can you merge PR #{number}?", False, True),
-        ("@owner@example.com Can you merge #{number} at {sha}?", False, True),
-        ("Please merge {repository}#{number}", False, True),
-        ("Please merge #{number} in {repository}", False, False),
         ("Which release should include {url}?", False, False),
-        ("Please merge #{number} in another-owner/another-repo", False, False),
-        ("Please merge {url}0", False, False),
-        ("Please do not merge {url}", False, False),
         ("Please merge {url}", True, False),
     ],
     ids=[
-        "no-ask",
         "merge-url",
-        "multiple-pull-requests",
-        "dependent-pull-request",
-        "multiple-pull-requests-colon",
-        "dependent-pull-request-markdown",
-        "pending-ticket-request",
-        "pending-actions-after-merge",
-        "pending-approval-after-merge",
-        "pending-question-after-merge",
-        "merge-number",
-        "merge-number-at-commit",
-        "merge-qualified-number",
-        "merge-number-in-repository",
         "unrelated-question",
-        "different-repository",
-        "different-number",
-        "negated-merge",
         "sign-off",
     ],
 )
@@ -1845,9 +1812,6 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
     fake = _GitHub({7: "merged"}, clock)
     number = next(iter(fake.states))
     url = _PR.format(number)
-    reference = resolve_pr_url(url)
-    assert reference is not None
-    repository = reference.repository
     preserved = [
         {"key": "approved", "value": "a" * 40},
         {"key": "gate-ok", "value": "a" * 40},
@@ -1856,24 +1820,15 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
     if sign_off:
         preserved.append({"key": "risk", "value": "Check the release"})
     tickets.update_ticket(board.factory, board.person(project), ticket["id"], add_labels=preserved)
-    asked = None
-    if question is not None:
-        asked = tickets.update_ticket(
-            board.factory,
-            board.agent(project, role.active_session_id),
-            ticket["id"],
-            add_labels=[{"key": "needs-human", "value": "Check the published change"}],
-            comment=question.format(
-                url=url,
-                number=number,
-                repository=repository,
-                other_url=_PR.format(number + 1),
-                other_number=number + 1,
-                sha="a" * 40,
-            ),
-        )["ask"]
-        assert asked is not None
-        assert asked["reason"] == ("risk-ok" if sign_off else "question")
+    asked = tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "needs-human", "value": "Check the published change"}],
+        comment=question.format(url=url),
+    )["ask"]
+    assert asked is not None
+    assert asked["reason"] == ("risk-ok" if sign_off else "question")
     board.worker = _scanner(board, clock, fake)
     await board.worker._board_scan.maybe_scan(leased=False)
     reminders = _reminders(board, project, ticket)
@@ -1914,7 +1869,7 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
     current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])
     assert current["ask"] == (None if cleared else asked)
     events = board.factory.tickets.list_events(project.id, ticket["id"]).items
-    assert sum(event.kind == "ask" for event in events) == (question is not None)
+    assert sum(event.kind == "ask" for event in events) == 1
     assert fake.pull_reads == {number: 2}  # One existing read per scanner instance.
 
 

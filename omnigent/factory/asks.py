@@ -249,16 +249,27 @@ def without_needs_human(labels: Iterable[Mapping[str, str]]) -> list[dict[str, s
 def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> bool:
     """Match only a single merge sentence for this PR."""
     reference = resolve_pr_url(url)
-    if ask.reason != QUESTION or ask.options or not ask.question or reference is None:
+    if (
+        ask.reason != QUESTION
+        or ask.options
+        or not ask.question
+        or len(ask.question) >= ASK_QUESTION_MAX_CHARS
+        or reference is None
+    ):
         return False
-    targets = [re.escape(reference.url), re.escape(f"{reference.repository}#{reference.number}")]
+    targets = [re.escape(reference.url)]
     if linked_urls and all(
         (linked := resolve_pr_url(link)) is not None
         and linked.host == reference.host
         and linked.repository.lower() == reference.repository.lower()
         for link in linked_urls
     ):
-        targets.append(re.escape(f"#{reference.number}"))
+        targets.extend(
+            [
+                re.escape(f"{reference.repository}#{reference.number}"),
+                re.escape(f"#{reference.number}"),
+            ]
+        )
     target = "(?:" + "|".join(targets) + ")"
     wrapped_target = rf"(?:{target}|`{target}`|<{target}>|\*\*{target}\*\*)"
     request = (
