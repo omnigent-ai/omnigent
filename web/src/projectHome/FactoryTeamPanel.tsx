@@ -27,14 +27,17 @@ import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { AttentionDot } from "./FactoryAttentionBadges";
-import { FactoryHarnessLabel, factorySessionHarness } from "./FactoryHarnessLabel";
+import {
+  FactoryHarnessIcon,
+  FactoryHarnessLabel,
+  factorySessionHarness,
+} from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
 import { useHosts, type Host } from "@/hooks/useHosts";
-import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { harnessDisplayName } from "@/lib/agentLabels";
 import { formatStatusModelLabel } from "@/lib/composerModelLabel";
 import { SessionMetaLine, sessionLocationLabel } from "@/shell/sessionRowMeta";
@@ -506,51 +509,54 @@ function TeamMemberRow({
       </span>
     </>
   ) : (
-    <span className="flex min-w-0 flex-1 flex-col gap-1">
-      <span className="flex min-w-0 items-center gap-2">
-        <FactoryAvatar name={identity.name} colorKey={identity.id} />
-        <span className="min-w-0 truncate">{identity.name}</span>
+    <>
+      <FactoryAvatar name={identity.name} colorKey={identity.id} />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{identity.name}</span>
+        {showMetadata && (
+          <>
+            <span id={metadataId} className="sr-only">
+              Harness: {harnessDescription}. Environment: {environment}.
+            </span>
+            <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    role="img"
+                    aria-label={`Harness: ${harnessDescription}`}
+                    className="flex min-w-0"
+                  >
+                    {/* FactoryHarnessLabel's look, without its native title beside this tooltip. */}
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      {harness && <FactoryHarnessIcon agent={harness} className="size-3.5" />}
+                      <span className="truncate">{harnessLabel}</span>
+                    </span>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{harnessDescription}</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    role="img"
+                    aria-label={`Environment: ${environment}`}
+                    className="flex shrink-0"
+                  >
+                    <SessionMetaLine
+                      project={null}
+                      environment={environment}
+                      repo={null}
+                      branch={null}
+                    />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{environment}</TooltipContent>
+              </Tooltip>
+            </span>
+          </>
+        )}
       </span>
-      {showMetadata && (
-        <>
-          <span id={metadataId} className="sr-only">
-            Harness: {harnessDescription}. Environment: {environment}.
-          </span>
-          <span className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span
-                  role="img"
-                  aria-label={`Harness: ${harnessDescription}`}
-                  className="flex shrink-0"
-                >
-                  <ComposerAgentIcon agent={harness ?? { name: "", harness: null }} />
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{harnessDescription}</TooltipContent>
-            </Tooltip>
-            <span aria-hidden>·</span>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span
-                  role="img"
-                  aria-label={`Environment: ${environment}`}
-                  className="flex shrink-0"
-                >
-                  <SessionMetaLine
-                    project={null}
-                    environment={environment}
-                    repo={null}
-                    branch={null}
-                  />
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{environment}</TooltipContent>
-            </Tooltip>
-          </span>
-        </>
-      )}
-    </span>
+    </>
   );
   // With no session to open, the row opens the member in the full editor, where it starts.
   if (!sessionId) {

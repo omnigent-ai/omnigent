@@ -828,6 +828,14 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   const harnessIcon = within(lead).getByRole("img", {
     name: "Harness: Claude Code · claude-opus-4-8",
   });
+  const metadataLine = harnessIcon.parentElement!;
+  expect(within(metadataLine).getByText("Claude Code")).toBeVisible();
+  expect(metadataLine).toHaveClass("text-xs", "text-muted-foreground");
+  expect(within(lead).getByText("Lead").parentElement).toBe(metadataLine.parentElement);
+  expect(metadataLine.parentElement).toHaveClass("flex", "flex-col");
+  expect(
+    within(metadataLine).getByRole("img", { name: "Environment: Developer laptop" }),
+  ).toBeVisible();
   await user.hover(harnessIcon);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Claude Code · claude-opus-4-8");
   await user.keyboard("{Escape}");
