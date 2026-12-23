@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { factoryKeys, startIdentitySession } from "@/lib/factoryApi";
+import { factoryKeys, previousSessionHref, startIdentitySession } from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
@@ -2197,15 +2197,27 @@ describe("the Factory Team", () => {
         },
       });
       await startIdentitySession(PROJECT_ID, "orchestrator");
-      expect(info).toHaveBeenCalledWith(
-        previous ? notice : "Started a new session.",
-        previous
-          ? { action: { label: "Open previous session", onClick: expect.any(Function) } }
-          : {},
-      );
+      if (previous) {
+        expect(info).toHaveBeenCalledWith(notice, {
+          action: { label: "Open previous session", onClick: expect.any(Function) },
+        });
+      } else {
+        // A plain first start needs no notice.
+        expect(info).not.toHaveBeenCalled();
+      }
     } finally {
       info.mockRestore();
     }
+  });
+
+  it("links the previous session under the deployment base path", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    try {
+      expect(previousSessionHref("conv 1")).toBe("/proxy/6767/c/conv%201");
+    } finally {
+      delete window.__OMNIGENT_BASE_PATH__;
+    }
+    expect(previousSessionHref("conv 1")).toBe("/c/conv%201");
   });
 
   it.each(["owner-host", null])(

@@ -3,7 +3,7 @@
 import { toast } from "sonner";
 import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
 import { managerSetupFetch } from "./managerRouting";
-import { getApiBasePath } from "./basePath";
+import { getApiBasePath, withBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
@@ -1642,17 +1642,22 @@ export async function startIdentitySession(
     true,
   );
   const previousSessionId = started.previous_session_id;
-  if (started.session_notice || started.created) {
-    toast.info(started.session_notice ?? "Started a new session.", {
+  if (started.session_notice) {
+    toast.info(started.session_notice, {
       ...(previousSessionId && {
         action: {
           label: "Open previous session",
-          onClick: () => window.location.assign(`/c/${encodeURIComponent(previousSessionId)}`),
+          onClick: () => window.location.assign(previousSessionHref(previousSessionId)),
         },
       }),
     });
   }
   return started;
+}
+
+/** The previous session's page, under the deployment's base path. */
+export function previousSessionHref(sessionId: string): string {
+  return withBasePath(`/c/${encodeURIComponent(sessionId)}`);
 }
 
 export function stopIdentitySession(
