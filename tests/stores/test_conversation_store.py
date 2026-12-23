@@ -15,7 +15,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import bindparam, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
@@ -243,6 +243,56 @@ def test_replace_label_if_can_require_the_label_to_be_absent(
     assert conversation_store.get_conversation(source.id).labels["k"] == "first"
     with pytest.raises(ValueError, match="expected value or a new value"):
         conversation_store.replace_label_if(source.id, "other", expected=None, value=None)
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("legacy_bytes", [False, True], ids=["legacy-text", "legacy-bytes"])
+def test_role_init_compares_decoded_legacy_launch_args(
+    request: pytest.FixtureRequest, store_fixture: str, legacy_bytes: bool
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    store = request.getfixturevalue(store_fixture)
+    original_args = ["--permission-mode", "auto"]
+    narrowed_args = ["--permission-mode", "plan"]
+    source = store.create_conversation(labels={"mode": "old"})
+    legacy = json.dumps(original_args, separators=(",", ":"))
+    # Untyped SQL preserves the historical value without CompressedText framing.
+    with store._engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE omnigent_conversation_metadata SET terminal_launch_args = :args "
+                "WHERE workspace_id = :workspace AND id = :id"
+            ).bindparams(bindparam("id", type_=SqlConversationMetadata.id.type)),
+            {
+                "args": legacy.encode("utf-8") if legacy_bytes else legacy,
+                "workspace": current_workspace_id(),
+                "id": source.id,
+            },
+        )
+
+    assert not store.set_labels_if_match(
+        source.id,
+        {"mode": "old"},
+        {"mode": "init"},
+        terminal_launch_args=narrowed_args,
+        expected_terminal_launch_args=narrowed_args,
+    )
+    unchanged = store.get_conversation(source.id)
+    assert unchanged is not None
+    assert unchanged.terminal_launch_args == original_args
+    assert unchanged.labels["mode"] == "old"
+    assert store.set_labels_if_match(
+        source.id,
+        {"mode": "old"},
+        {"mode": "init"},
+        terminal_launch_args=narrowed_args,
+        expected_terminal_launch_args=original_args,
+    )
+    saved = store.get_conversation(source.id)
+    assert saved is not None
+    assert saved.terminal_launch_args == narrowed_args
+    assert saved.labels["mode"] == "init"
 
 
 @pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])

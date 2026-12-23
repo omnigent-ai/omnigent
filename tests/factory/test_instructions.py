@@ -614,6 +614,31 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
             role_permission_args(harness, changed)
         )
 
+        if configuration_source == "project":
+            rejected_modes = (
+                ("bypassPermissions", "dontAsk")
+                if harness == "claude-native"
+                else ("full-access",)
+            )
+            for rejected_mode in rejected_modes:
+                project = projects.get(project_id, user_id=None)
+                assert project is not None
+                projects.update(
+                    project_id,
+                    user_id=None,
+                    config={**project.config, "permission_mode": rejected_mode},
+                )
+                # Check both changed configuration and its recorded matching baseline.
+                for _ in range(2):
+                    sent = await initialize()
+                    assert _factory_launch_args(
+                        sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness
+                    ) == role_permission_args(harness, changed)
+                    saved = store.get_conversation(session.id)
+                    assert saved is not None
+                    assert saved.terminal_launch_args == role_permission_args(harness, changed)
+                    assert saved.labels[mode_label] == changed
+
         # The read-back label cannot turn malformed persisted flags into a valid launch.
         store.update_conversation(session.id, terminal_launch_args=["--plugin-dir", "/tmp/plugin"])
         with pytest.raises(OmnigentError, match="launch args"):

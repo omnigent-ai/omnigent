@@ -3237,24 +3237,24 @@ class SqlAlchemyConversationStore(ConversationStore):
         stamp = now_epoch()
 
         if terminal_launch_args is not None:
-            expected_args = (
-                json.dumps(expected_terminal_launch_args)
-                if expected_terminal_launch_args is not None
-                else None
-            )
 
             def write_metadata(session: Session) -> bool:
-                result = session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                        SqlConversationMetadata.terminal_launch_args == expected_args,
-                    )
-                    .values(terminal_launch_args=json.dumps(terminal_launch_args))
-                    .execution_options(synchronize_session=False)
+                meta = session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update=self._meta_supports_for_update,
                 )
-                return cast("CursorResult[Any]", result).rowcount > 0
+                if meta is None:
+                    return False
+                current_args = (
+                    json.loads(meta.terminal_launch_args)
+                    if meta.terminal_launch_args is not None
+                    else None
+                )
+                if current_args != expected_terminal_launch_args:
+                    return False
+                meta.terminal_launch_args = json.dumps(terminal_launch_args)
+                return True
 
             # Commit arguments first; labels never authorize a launch. A later
             # label conflict leaves the validated arguments available for retry.

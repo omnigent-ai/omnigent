@@ -218,10 +218,13 @@ def role_permission_launch_labels(
     if harness not in ROLE_PERMISSION_MODE_LABELS:
         return {}
     stored_args = role_relaunch_args(harness, labels, conversation.terminal_launch_args)
-    # Settings for another harness do not apply to this session.
+    # Foreign or rejected settings do not apply to an existing safe session.
     applicable = configured_mode is None or configured_mode in PERMISSION_LAUNCH_ARGS[harness]
     if applicable and configured_mode is not None:
-        role_create_permission_args(harness, configured_mode)
+        try:
+            role_create_permission_args(harness, configured_mode)
+        except OmnigentError:
+            applicable = False
     raw_record = labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY)
     try:
         record = json.loads(raw_record) if raw_record is not None else None
