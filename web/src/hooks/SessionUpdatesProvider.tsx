@@ -23,16 +23,31 @@ import {
 // HTTP reconciliation so new sessions from other tabs / CLIs are still
 // discovered while the socket handles watched-row freshness.
 
-import { type ReactNode, useCallback, useContext, useEffect, useRef } from "react";
+import {
+  type ReactNode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
+import {
+  childSessionsQueryKey,
+  refreshChildSessions,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import {
   isSessionArchiving,
   isSessionDeleting,
   markRecentlyCreated,
   withMoveTombstone,
+  withPendingTitle,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
 import {
@@ -47,7 +62,6 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -60,13 +74,25 @@ import {
 } from "@/lib/listReconcileTargets";
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
-import { type SessionUpdatesFrame, sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
+import { forgetStreamLiveness, noteStreamLiveness } from "@/lib/livenessLedger";
+import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
 // Coalesce bursts of watch-set recomputes into one push. 250 ms is short
 // enough to feel live, long enough to batch the flurry of cache writes a
 // single frame can trigger.
 const DEBOUNCE_MS = 250;
+
+/** Rows in the current connection's latest snapshot, after the server's watch cap. */
+export const StreamedSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
+
+/**
+ * How long an unchanged sub-agent row stops snapshots from refetching its
+ * parent's child list, which bounds how long a missed new sibling stays hidden.
+ */
+export const CHILD_ROW_RECHECK_MS = 5 * 60_000;
 
 /** Query hash of the Archived view's project-picker scan. */
 const ARCHIVED_PROJECT_NAMES_HASH = hashKey(ARCHIVED_PROJECT_NAMES_KEY);
@@ -94,6 +120,8 @@ function applyItemsToCache(
   activeId: string | undefined,
   viewerId: string | null | undefined,
   snapshotArchived: Map<string, boolean>,
+  ticketOnlyIds: ReadonlySet<string>,
+  discoveredIds: ReadonlySet<string>,
 ): Set<string> {
   // Frames are full rows with explicit nulls; convert null → undefined so a
   // cleared field overlays the cache in the same shape GET /v1/sessions
@@ -107,7 +135,9 @@ function applyItemsToCache(
       item.id,
       nullsToUndefined(
         reconcileMuteLabel(
-          withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          withPendingTitle(
+            withMoveTombstone(isSessionArchiving(item.id) ? { ...item, archived: true } : item),
+          ),
           readMarker,
         ),
       ),
@@ -119,7 +149,9 @@ function applyItemsToCache(
   // membership is the server's call, re-read on an access_changed frame or when
   // the session's permission changes.
   const activeItem = activeId === undefined ? undefined : itemsById.get(activeId);
+  const excludedFromDiscovery = (id: string) => ticketOnlyIds.has(id) && !discoveredIds.has(id);
   const skipInsert = (id: string) =>
+    excludedFromDiscovery(id) ||
     isSessionDeleting(id) ||
     (id === activeId &&
       activeItem !== undefined &&
@@ -152,7 +184,7 @@ function applyItemsToCache(
     queryKey: ["conversations"],
   });
   for (const [key, data] of entries) {
-    const filters = filtersFromConversationQueryKey(key);
+    const filters = filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"]));
     const snapshot =
       queryClient.getQueryCache().find({ queryKey: key, exact: true })?.meta?.snapshot === true;
     const {
@@ -189,7 +221,7 @@ function applyItemsToCache(
       viewerId,
     );
     for (const row of inserted) {
-      if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
+      if (row.project_id == null) foundAnywhere.add(row.id);
       // Keep the new row in the list-fetch until the search index catches up,
       // so the create-path refetch (or any reconcile) can't drop it before it's
       // queryable — otherwise it flashes in and out. Mirrors the delete tombstone.
@@ -263,7 +295,12 @@ function applyItemsToCache(
   // being new; useSession covers it and ActiveChatOverride keeps it listed.
   const newRows = new Map<string, Conversation>();
   for (const item of itemsById.values()) {
-    if (item.parent_session_id != null || foundAnywhere.has(item.id) || item.id === activeId) {
+    if (
+      excludedFromDiscovery(item.id) ||
+      item.parent_session_id != null ||
+      foundAnywhere.has(item.id) ||
+      item.id === activeId
+    ) {
       continue;
     }
     newRows.set(item.id, {
@@ -354,10 +391,20 @@ function removeIdsFromCache(queryClient: QueryClient, ids: string[]): Set<string
  * @param children - The app subtree.
  */
 export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
+  const reducedPolling = useReducedUiPolling();
+  const reducedPollingRef = useRef(reducedPolling);
+  reducedPollingRef.current = reducedPolling;
   const queryClient = useQueryClient();
+  const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
+  // Retain card-only exclusions until a local list, route or child list names the id.
+  const ticketOnlyIdsRef = useRef(new Set<string>());
   const sidebarData = useContext(SidebarDataContext);
   const identityReady = sidebarData?.identityReady ?? true;
   const sidebarIds = sidebarData?.watchedIds;
+  const summarySessionIds = sidebarData?.summarySessionIds;
+  const summarySessionIdsRef = useRef(summarySessionIds);
+  summarySessionIdsRef.current = summarySessionIds;
+  const summaryOnlyIdsRef = useRef(new Set<string>());
   const sidebarIdsRef = useRef(sidebarIds);
   sidebarIdsRef.current = sidebarIds;
 
@@ -368,11 +415,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // First sight of a session also invalidates: a mutation landing between
   // the comments query's fetch and the socket's first frame would otherwise
   // be swallowed as "baseline" and never surface (a real race on page load
-  // when the WS connects slowly). With no comments query mounted the
-  // invalidation is a no-op, so the extra firing is free. The map survives
-  // socket reconnects, so changes missed while disconnected are caught by
-  // the post-reconnect snapshot.
+  // when the WS connects slowly). The map survives reconnects so the next
+  // snapshot catches changes missed while disconnected.
   const commentsFingerprintsRef = useRef(new Map<string, string>());
+
+  // Last streamed row (as JSON) per sub-agent and when it was recorded; snapshots
+  // refetch a parent's child list only for new, changed or expired rows.
+  // Cleared on disconnect, so the snapshot after a reconnect refetches every list.
+  const childRowFingerprintsRef = useRef(new Map<string, { row: string; at: number }>());
 
   // Last streamed archived flag per session, for the frozen Archived snapshot.
   const snapshotArchivedRef = useRef(new Map<string, boolean>());
@@ -414,6 +464,24 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     // the open session even when it's off-sidebar.
     const active = activeIdRef.current;
     if (active && !ids.includes(active)) ids.push(active);
+    for (const id of ids) ticketOnlyIdsRef.current.delete(id);
+    // Mounted ticket cards and readable checks share fetched session rows.
+    // Ignore inactive queries so leaving the board also releases its watches.
+    for (const query of queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ["conversation-backfill"] })) {
+      const id = query.queryKey[1];
+      if (
+        reducedPollingRef.current &&
+        query.meta?.sessionUpdates &&
+        query.isActive() &&
+        typeof id === "string" &&
+        !ids.includes(id)
+      ) {
+        ids.push(id);
+        ticketOnlyIdsRef.current.add(id);
+      }
+    }
     // Include all child session ids from the sub-agent tree caches so the
     // server streams status changes for them. When a child's changed frame
     // arrives below, we invalidate its parent's child_sessions query key,
@@ -425,11 +493,27 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       // Only ["conversation", <id>, "child_sessions"] entries carry child lists.
       if (Array.isArray(key) && key[2] === "child_sessions" && Array.isArray(childSessions)) {
         for (const child of childSessions) {
+          ticketOnlyIdsRef.current.delete(child.id);
           if (!ids.includes(child.id)) ids.push(child.id);
         }
       }
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    // Roster-only rows receive updates without being discovered as new list members.
+    if (summarySessionIdsRef.current?.length) {
+      const listed = new Set(ids);
+      summaryOnlyIdsRef.current = new Set(
+        summarySessionIdsRef.current.filter((id) => !listed.has(id)),
+      );
+      ids.push(...summaryOnlyIdsRef.current);
+    } else {
+      summaryOnlyIdsRef.current.clear();
+    }
+    const prioritized = [
+      ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
+    ];
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    );
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -438,26 +522,11 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // watch-set (and an already-watched id no-ops via setWatched).
   useEffect(() => {
     pushWatched();
-  }, [pushWatched, activeId, sidebarIds]);
+  }, [pushWatched, activeId, sidebarIds, summarySessionIds, reducedPolling]);
 
-  // Freeze the fallback slice key (the modal host over all seen sessions) once
-  // the session list first loads, then start the updates socket — which keys
-  // its `?omnigent_slice_key=` off that frozen value. Gating start() on the
-  // latch (rather than starting eagerly) matters ONLY for this WS: it's a
-  // persistent connection, so starting pre-latch (empty map → no key) and then
-  // re-keying would force a reconnect. Ordinary `authenticatedFetch` fallback
-  // routes (e.g. /v1/hosts) don't gate — they just read the frozen value and a
-  // pre-latch miss self-corrects on their next refetch.
-  //
-  // Latch on the first SUCCESSFUL conversations query, not merely a settled one:
-  // the queryFn seeds `_sessionHosts` from every row before it resolves, so a
-  // success means the map already reflects this user's hosts (an empty map is
-  // then a genuinely zero-session user → null fallback, gate still releases). An
-  // error settle is NOT latched — freezing a null key there would pin the page
-  // even after a retry loads real hosts; react-query retries the list, and the
-  // socket starts on that first success (nothing to stream before the list loads
-  // anyway). The session list itself is NOT gated on the modal (it populates the
-  // map the modal reads; gating it on the modal would deadlock).
+  // Start on identity alone so a slow or failing list cannot delay pushes. The
+  // first successful own list latches the modal host; routing refreshes only if
+  // its key changes. An error settle must not latch (it would pin a null key).
   useEffect(() => {
     if (!identityReady) return;
     let cacheUnsub: (() => void) | null = null;
@@ -489,12 +558,15 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         );
       });
       resolveModalHost(ownHostIds.filter((id): id is string => id !== null));
-      sessionUpdatesSocket.start();
+      sessionUpdatesSocket.refreshRouting();
       return true;
     };
-    // Already succeeded (cache warm from a prior mount)? Start immediately.
-    // Otherwise wait for the first success, then start once and unsubscribe.
-    if (!tryResolveAndStart()) {
+    // Already succeeded (cache warm from a prior mount)? Latch immediately.
+    // Otherwise wait for the first success, then latch once and unsubscribe.
+    const latched = tryResolveAndStart();
+    // After the latch attempt, so a warm cache opens the socket on the final key.
+    sessionUpdatesSocket.start();
+    if (!latched) {
       cacheUnsub = queryClient.getQueryCache().subscribe(() => {
         if (tryResolveAndStart()) cacheUnsub?.();
       });
@@ -524,19 +596,37 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             predicate: (query) => scope.has(query.queryHash) && query.meta?.snapshot !== true,
           }),
     );
+    // Unlike query intervals, stream frames keep arriving in background tabs.
+    const syncActivityPause = () =>
+      reconciler.setActivityPaused(
+        reducedUiPollingEnabled() && document.visibilityState === "hidden",
+      );
+    syncActivityPause();
+    document.addEventListener("visibilitychange", syncActivityPause);
+    const unsubscribePolling = subscribeServerInfo(syncActivityPause);
 
     // See commentsFingerprintsRef: invalidate `["comments", id]` (prefix —
     // covers the per-file variants too) when a session's fingerprint moves.
     const syncCommentsFingerprints = (items: SessionListWireItem[]) => {
+      const changedIds = new Set<string>();
       for (const item of items) {
         // `?? 0` folds the wire `null` (no comments) and an older server's
         // absent field into the same baseline shape.
         const fingerprint = `${item.comments_count ?? 0}:${item.comments_updated_at ?? 0}`;
         const previous = commentsFingerprintsRef.current.get(item.id);
         commentsFingerprintsRef.current.set(item.id, fingerprint);
-        if (previous !== fingerprint) {
-          void queryClient.invalidateQueries({ queryKey: ["comments", item.id] });
-        }
+        if (previous !== fingerprint) changedIds.add(item.id);
+      }
+      // Each invalidation scans the cache, even for sessions with no comments.
+      if (changedIds.size === 1) {
+        const [id] = changedIds;
+        void queryClient.invalidateQueries({ queryKey: ["comments", id] });
+      } else if (changedIds.size > 1) {
+        void queryClient.invalidateQueries({
+          queryKey: ["comments"],
+          predicate: ({ queryKey }) =>
+            typeof queryKey[1] === "string" && changedIds.has(queryKey[1]),
+        });
       }
     };
 
@@ -555,12 +645,20 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       if (targets.size > 0) reconciler.schedule(targets);
     });
 
-    const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame: SessionUpdatesFrame) => {
+    const unsubscribeStatus = sessionUpdatesSocket.subscribeStatus(() => {
+      if (!sessionUpdatesSocket.isConnected()) {
+        childRowFingerprintsRef.current.clear();
+        setStreamedIds(new Set());
+      }
+    });
+
+    const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered = []) => {
       switch (frame.type) {
         case "heartbeat":
           return;
         case "hosts_changed":
           void queryClient.invalidateQueries({ queryKey: ["hosts"] });
+          void queryClient.invalidateQueries({ queryKey: ["host-file-mentions"] });
           void queryClient.invalidateQueries({ queryKey: ["session-agent"] });
           return;
         case "projects_changed":
@@ -576,8 +674,13 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
+          forgetStreamLiveness(frame.ids);
+          setStreamedIds(
+            (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
+          );
           for (const id of frame.ids) {
             commentsFingerprintsRef.current.delete(id);
+            childRowFingerprintsRef.current.delete(id);
             snapshotArchivedRef.current.delete(id);
             // A revoked share or a deletion must not be re-injected by the
             // keep-alive once the refetch correctly leaves it out.
@@ -607,34 +710,85 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "snapshot":
         case "changed": {
-          syncCommentsFingerprints(frame.items);
+          const items = summaryOnlyIdsRef.current.size
+            ? frame.items.filter(
+                (item) => !summaryOnlyIdsRef.current.has(item.id) || discovered.includes(item.id),
+              )
+            : frame.items;
+          noteStreamPendingState(items);
+          noteStreamLiveness(items);
+          syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
             // keep the map bounded. A pruned session that re-enters the
             // watch-set re-baselines via the first-sight invalidation.
             const watchedIds = new Set(frame.items.map((item) => item.id));
+            setStreamedIds((previous) =>
+              watchedIds.size === previous.size && [...watchedIds].every((id) => previous.has(id))
+                ? previous
+                : watchedIds,
+            );
             for (const id of commentsFingerprintsRef.current.keys()) {
               if (!watchedIds.has(id)) commentsFingerprintsRef.current.delete(id);
             }
+            for (const id of childRowFingerprintsRef.current.keys()) {
+              if (!watchedIds.has(id)) childRowFingerprintsRef.current.delete(id);
+            }
           }
-          // For child sessions the server includes parent_session_id in the
-          // wire item. Invalidate the parent's child_sessions cache so tree
-          // views (SubagentsPanel, SubagentsGraphView) pick up status changes
-          // without polling.
+          // Child rows carry parent_session_id; refetch the parent's child list
+          // when a row changed so tree views pick up status without polling.
           const parentIds = new Set<string>();
-          for (const item of frame.items) {
-            if (item.parent_session_id) parentIds.add(item.parent_session_id);
+          const now = Date.now();
+          const fingerprints = new Map<string, string>();
+          const findParentList = (parentId: string) =>
+            queryClient
+              .getQueryCache()
+              .find({ queryKey: childSessionsQueryKey(parentId), exact: true });
+          for (const item of items) {
+            if (!item.parent_session_id) continue;
+            const fingerprint = JSON.stringify(item);
+            fingerprints.set(item.id, fingerprint);
+            const parentList = findParentList(item.parent_session_id);
+            const seen = childRowFingerprintsRef.current.get(item.id);
+            // Expiry re-reads membership a discovery push may have missed. A list not
+            // mounted with data is never skipped (see below), and a failed list retries
+            // on later frames without restarting a retry in flight.
+            const retrying = parentList?.state.status === "error";
+            if (
+              seen?.row === fingerprint &&
+              now - seen.at < CHILD_ROW_RECHECK_MS &&
+              parentList?.isActive() &&
+              parentList.state.data !== undefined &&
+              (!retrying || parentList.state.fetchStatus === "fetching")
+            ) {
+              continue;
+            }
+            parentIds.add(item.parent_session_id);
           }
-          for (const parentId of parentIds) {
-            void queryClient.invalidateQueries({ queryKey: childSessionsQueryKey(parentId) });
+          // A refetched list re-reads all its rows, so restamp them together. Invalidation
+          // only marks an unmounted list stale and joins a first fetch, so wait for data.
+          for (const item of items) {
+            if (!item.parent_session_id || !parentIds.has(item.parent_session_id)) continue;
+            const parentList = findParentList(item.parent_session_id);
+            if (parentList?.isActive() && parentList.state.data !== undefined) {
+              childRowFingerprintsRef.current.set(item.id, {
+                row: fingerprints.get(item.id)!,
+                at: now,
+              });
+            } else {
+              childRowFingerprintsRef.current.delete(item.id);
+            }
           }
+          for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
           const targets = applyItemsToCache(
             queryClient,
-            frame.items,
+            items,
             activeIdRef.current,
             getCurrentUserId(),
             snapshotArchivedRef.current,
+            ticketOnlyIdsRef.current,
+            new Set(discovered),
           );
           // Reconcile list membership when the open session's permission
           // changes (e.g. its owner shares it with the viewer directly, or
@@ -642,7 +796,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           // activity update. The refetch is authoritative, so the keep-alive
           // must not re-inject the row over it.
           const active = activeIdRef.current;
-          const activeItem = active ? frame.items.find((item) => item.id === active) : undefined;
+          const activeItem = active ? items.find((item) => item.id === active) : undefined;
           let activePermissionChanged = false;
           if (active && activeItem) {
             const level = activeItem.permission_level ?? null;
@@ -686,18 +840,28 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       if (Array.isArray(key) && key[0] === "conversation" && key[2] === "child_sessions") {
         scheduleWatch();
       }
+      if (key[0] === "conversation-backfill" && event.query.meta?.sessionUpdates) {
+        scheduleWatch();
+      }
     });
 
     return () => {
+      unsubscribeStatus();
       unsubscribeFrames();
       unsubscribeMutations();
       unsubscribeMuteRecheck();
       unsubscribeCache();
+      unsubscribePolling();
+      document.removeEventListener("visibilitychange", syncActivityPause);
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
       sessionUpdatesSocket.stop();
     };
   }, [identityReady, queryClient, pushWatched]);
 
-  return children;
+  return (
+    <StreamedSessionIdsContext.Provider value={streamedIds}>
+      {children}
+    </StreamedSessionIdsContext.Provider>
+  );
 }

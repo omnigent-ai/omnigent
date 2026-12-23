@@ -1,14 +1,429 @@
-import { cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
-import { MemoryRouter, type To, useLocation, useNavigate } from "react-router-dom";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import {
+  createContext,
+  createRef,
+  memo,
+  startTransition,
+  StrictMode,
+  Suspense,
+  useCallback,
+  useContext,
+  useState,
+} from "react";
+import { MemoryRouter, Route, Routes, type To, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   basenamedRouting,
+  InitialNavigationProvider,
   Link as RoutingLink,
   reactRouterRouting,
   RoutingProvider,
+  ScopedStableNavigation,
+  useNavigate as useAppNavigate,
+  useLocation as useAppLocation,
   useReplaceSearchParams,
+  useIsInitialNavigation,
 } from "./routing";
 import { setOmnigentHostConfig } from "@/lib/host";
+
+describe("scoped event navigation", () => {
+  afterEach(cleanup);
+
+  it.each([false, true])("distinguishes initial arrival from Back (remount=%s)", (remount) => {
+    const scope = { hasMounted: false };
+    function Arrival() {
+      const location = useLocation();
+      const initial = useIsInitialNavigation();
+      const navigate = useNavigate();
+      return (
+        <>
+          <output data-testid="arrival" data-initial={initial}>
+            {location.pathname}
+          </output>
+          <RoutingLink to="/other">Leave</RoutingLink>
+          <button type="button" onClick={() => navigate(-1)}>
+            Back
+          </button>
+        </>
+      );
+    }
+    function AppLifetime() {
+      const location = useLocation();
+      return (
+        <InitialNavigationProvider key={remount ? location.pathname : "app"} scope={scope}>
+          <Arrival />
+        </InitialNavigationProvider>
+      );
+    }
+    render(
+      <MemoryRouter>
+        <AppLifetime />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+    fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+    expect(screen.getByTestId("arrival")).toHaveTextContent("/other");
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByTestId("arrival")).toHaveTextContent(/^\/$/);
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+  });
+
+  it.each(["/other", "?other=1", "#other"])(
+    "ends initial arrival across %s with constant host keys, retaining REPLACE carry",
+    (target) => {
+      const hostRouting = {
+        ...reactRouterRouting,
+        useLocation: () => ({ ...useLocation(), key: "default", state: null }),
+      };
+      function Arrival() {
+        const location = useAppLocation();
+        const navigate = useNavigate();
+        return (
+          <>
+            <output data-testid="arrival" data-initial={useIsInitialNavigation()}>
+              {location.pathname}
+              {location.search}
+              {location.hash}
+            </output>
+            <button type="button" onClick={() => navigate("/canonical", { replace: true })}>
+              Canonicalize
+            </button>
+            <RoutingLink to={target}>Leave</RoutingLink>
+            <button type="button" onClick={() => navigate(-1)}>
+              Back
+            </button>
+          </>
+        );
+      }
+      render(
+        <MemoryRouter>
+          <RoutingProvider value={hostRouting}>
+            <InitialNavigationProvider>
+              <Arrival />
+            </InitialNavigationProvider>
+          </RoutingProvider>
+        </MemoryRouter>,
+      );
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      fireEvent.click(screen.getByRole("button", { name: "Canonicalize" }));
+      expect(screen.getByTestId("arrival")).toHaveTextContent("/canonical");
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+      fireEvent.click(screen.getByRole("button", { name: "Back" }));
+      expect(screen.getByTestId("arrival")).toHaveTextContent(/^\/canonical$/);
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+    },
+  );
+
+  it.each([false, true])(
+    "carries REPLACE on the first instance but ends initial arrival on remount (replace=%s)",
+    (replace) => {
+      const scope = { hasMounted: false };
+      function Arrival() {
+        const initial = useIsInitialNavigation();
+        const navigate = useNavigate();
+        return (
+          <>
+            <output data-testid="arrival" data-initial={initial} />
+            <button type="button" onClick={() => navigate("/canonical", { replace: true })}>
+              Canonicalize
+            </button>
+            <RoutingLink to="/other">Leave</RoutingLink>
+          </>
+        );
+      }
+      function Host() {
+        const [mount, setMount] = useState(0);
+        return (
+          <>
+            <button type="button" onClick={() => setMount((value) => value + 1)}>
+              Remount
+            </button>
+            <InitialNavigationProvider key={mount} scope={scope}>
+              <Arrival />
+            </InitialNavigationProvider>
+          </>
+        );
+      }
+      render(
+        <MemoryRouter>
+          <Host />
+        </MemoryRouter>,
+      );
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      if (replace) {
+        fireEvent.click(screen.getByRole("button", { name: "Canonicalize" }));
+        expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Remount" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+      fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+      fireEvent.click(screen.getByRole("button", { name: "Canonicalize" }));
+      fireEvent.click(screen.getByRole("button", { name: "Remount" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+    },
+  );
+
+  it("does not treat Back to the first key after an unmounted host visit as initial", () => {
+    const scope = { hasMounted: false };
+    function Arrival() {
+      return <output data-testid="arrival" data-initial={useIsInitialNavigation()} />;
+    }
+    function Host() {
+      const [mounted, setMounted] = useState(true);
+      const location = useLocation();
+      const navigate = useNavigate();
+      return (
+        <>
+          <output data-testid="host-location">{location.key}</output>
+          <button type="button" onClick={() => setMounted((value) => !value)}>
+            Toggle app
+          </button>
+          <button type="button" onClick={() => navigate("/host")}>
+            Visit host
+          </button>
+          <button type="button" onClick={() => navigate(-1)}>
+            Back
+          </button>
+          {mounted && (
+            <InitialNavigationProvider scope={scope}>
+              <Arrival />
+            </InitialNavigationProvider>
+          )}
+        </>
+      );
+    }
+    render(
+      <MemoryRouter>
+        <Host />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+    const initialKey = screen.getByTestId("host-location").textContent;
+    fireEvent.click(screen.getByRole("button", { name: "Toggle app" }));
+    expect(screen.queryByTestId("arrival")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Visit host" }));
+    expect(screen.getByTestId("host-location").textContent).not.toBe(initialKey);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByTestId("host-location").textContent).toBe(initialKey);
+    fireEvent.click(screen.getByRole("button", { name: "Toggle app" }));
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+  });
+
+  it("keeps the first arrival initial under StrictMode", () => {
+    const scope = { hasMounted: false };
+    function Arrival() {
+      return <output data-testid="arrival" data-initial={useIsInitialNavigation()} />;
+    }
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <InitialNavigationProvider scope={scope}>
+            <Arrival />
+          </InitialNavigationProvider>
+        </MemoryRouter>
+      </StrictMode>,
+    );
+    expect(scope.hasMounted).toBe(true);
+    expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+  });
+
+  it.each(["back_forward", "navigate", "reload"])(
+    "classifies a document reached by %s at the browser boundary",
+    (type) => {
+      const navigation = vi
+        .spyOn(performance, "getEntriesByType")
+        .mockReturnValue([{ type } as PerformanceNavigationTiming]);
+      try {
+        function Arrival() {
+          return <output data-testid="arrival" data-initial={useIsInitialNavigation()} />;
+        }
+        render(
+          <MemoryRouter>
+            <InitialNavigationProvider>
+              <Arrival />
+            </InitialNavigationProvider>
+          </MemoryRouter>,
+        );
+        expect(screen.getByTestId("arrival")).toHaveAttribute(
+          "data-initial",
+          String(type !== "back_forward"),
+        );
+        expect(navigation).toHaveBeenCalledWith("navigation");
+      } finally {
+        navigation.mockRestore();
+      }
+    },
+  );
+
+  it.each(["", "/mount"])("keeps consumers idle and navigation current under '%s'", (basename) => {
+    const renders = vi.fn();
+    const anchor = createRef<HTMLAnchorElement>();
+    const Consumer = memo(function Consumer() {
+      renders();
+      const navigate = useAppNavigate();
+      return (
+        <>
+          <RoutingLink ref={anchor} to="/c/linked/view">
+            Linked session
+          </RoutingLink>
+          <button type="button" onClick={() => navigate("../relative")}>
+            Relative
+          </button>
+          <button type="button" onClick={() => navigate("../peer", { relative: "path" })}>
+            Path relative
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate({ search: "?latest=1" }, { replace: true, state: "kept" })}
+          >
+            Query
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate({ pathname: "/c/object/view", hash: "#reply" })}
+          >
+            Absolute object
+          </button>
+          <button type="button" onClick={() => navigate(-1)}>
+            Back
+          </button>
+          <button type="button" onClick={() => navigate(1)}>
+            Forward
+          </button>
+        </>
+      );
+    });
+    function LocationAndSwitch() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      return (
+        <>
+          <output>
+            {location.pathname}
+            {location.search}
+            {location.hash}|{location.state}
+          </output>
+          <button type="button" onClick={() => navigate(`${basename}/c/second/view`)}>
+            Switch
+          </button>
+        </>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={[`${basename}/c/first/view`]}>
+        <LocationAndSwitch />
+        <RoutingProvider value={basename ? basenamedRouting(basename) : reactRouterRouting}>
+          <Routes>
+            <Route path={`${basename}/c/:conversationId`}>
+              <Route
+                path="*"
+                element={
+                  <ScopedStableNavigation>
+                    <Consumer />
+                  </ScopedStableNavigation>
+                }
+              />
+            </Route>
+          </Routes>
+        </RoutingProvider>
+      </MemoryRouter>,
+    );
+    const expectLocation = (suffix: string) =>
+      expect(screen.getByRole("status").textContent).toBe(`${basename}${suffix}`);
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    expect(anchor.current).toBe(screen.getByRole("link", { name: "Linked session" }));
+    expect(anchor.current).toHaveAttribute("href", `${basename}/c/linked/view`);
+    click("Switch");
+    expectLocation("/c/second/view|");
+    click("Relative");
+    expectLocation("/c/second/relative|");
+    click("Path relative");
+    expectLocation("/c/second/peer|");
+    click("Query");
+    expectLocation("/c/second/peer?latest=1|kept");
+    click("Back");
+    expectLocation("/c/second/relative|");
+    click("Forward");
+    expectLocation("/c/second/peer?latest=1|kept");
+    click("Absolute object");
+    expectLocation("/c/object/view#reply|");
+    fireEvent.click(anchor.current!);
+    expectLocation("/c/linked/view|");
+    expect(renders).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the latest committed injected callback without leaking suspended renders", () => {
+    const Version = createContext("committed");
+    const calls = vi.fn();
+    const suspended = vi.fn();
+    const pending = new Promise<never>(() => {});
+    const routing = {
+      ...reactRouterRouting,
+      useNavigate: () => {
+        const version = useContext(Version);
+        return useCallback(
+          (to: To | number) => {
+            calls(version, to);
+          },
+          [version],
+        );
+      },
+    };
+    let retainedNavigate: ReturnType<typeof useAppNavigate>;
+    const Consumer = memo(function Consumer() {
+      retainedNavigate = useAppNavigate();
+      return null;
+    });
+    function SuspendPending() {
+      if (useContext(Version) === "pending") {
+        suspended();
+        throw pending;
+      }
+      return null;
+    }
+    function Host() {
+      const [version, setVersion] = useState("committed");
+      return (
+        <>
+          <button type="button" onClick={() => startTransition(() => setVersion("pending"))}>
+            Suspend
+          </button>
+          <button type="button" onClick={() => setVersion("latest")}>
+            Commit
+          </button>
+          <Suspense fallback="Waiting">
+            <Version.Provider value={version}>
+              <RoutingProvider value={routing}>
+                <ScopedStableNavigation>
+                  <Consumer />
+                  <SuspendPending />
+                </ScopedStableNavigation>
+              </RoutingProvider>
+            </Version.Provider>
+          </Suspense>
+        </>
+      );
+    }
+    render(<Host />);
+    const navigate = retainedNavigate!;
+    fireEvent.click(screen.getByRole("button", { name: "Suspend" }));
+    expect(suspended).toHaveBeenCalled();
+    act(() => {
+      navigate("/c/first");
+    });
+    expect(calls).toHaveBeenLastCalledWith("committed", "/c/first");
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    expect(retainedNavigate!).toBe(navigate);
+    act(() => {
+      navigate(-1);
+    });
+    expect(calls).toHaveBeenLastCalledWith("latest", -1);
+  });
+});
 
 // `basenamedRouting` is the embed seam: it rebases web's absolute
 // navigation targets under the host mount path so links land under
@@ -107,6 +522,9 @@ describe("local query replacement", () => {
           <button type="button" onClick={() => replaceSearch(new URLSearchParams({ o: "123" }))}>
             Consume prompt
           </button>
+          <button type="button" onClick={() => replaceSearch(location.search, { noted: true })}>
+            Note state
+          </button>
           <button type="button" onClick={() => navigate(-1)}>
             Back
           </button>
@@ -136,6 +554,13 @@ describe("local query replacement", () => {
       search: "?o=123",
       hash: "#composer",
       state: { context: "retained" },
+    });
+    // A given state replaces the entry's, again without host navigation.
+    fireEvent.click(screen.getByRole("button", { name: "Note state" }));
+    expect(JSON.parse(view.getByRole("status").textContent!)).toMatchObject({
+      search: "?o=123",
+      hash: "#composer",
+      state: { noted: true },
     });
     expect(hostNavigate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));

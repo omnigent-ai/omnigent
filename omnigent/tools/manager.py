@@ -13,6 +13,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
+from omnigent.server.feature_flags import host_tools_isolated_for_spec
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -41,7 +42,9 @@ from omnigent.tools.builtins import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysSessionAnswerQuestionTool,
     SysSessionCloseTool,
+    SysSessionCompactTool,
     SysSessionCreateTool,
     SysSessionGetHistoryTool,
     SysSessionGetInfoTool,
@@ -53,8 +56,11 @@ from omnigent.tools.builtins import (
     SysSessionUpdateTool,
     SysTimerCancelTool,
     SysTimerSetTool,
+    SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
+    SysWatchCancelTool,
+    SysWatchSetTool,
     UpdateCommentTool,
     any_skill_has_resources,
     get_builtin_tool,
@@ -186,12 +192,8 @@ class ToolManager:
         # registration only cares about the gate — no
         # construction-time wiring.
         self._register_async_inbox_tools()
-        # Step 10: register sys_timer_set / sys_timer_cancel when
-        # the spec opts in via ``timers: true``. Defaults off
-        # (matches the inner stack's ``AgentDef.timers`` default).
-        # Firings ride the same ``async_work_complete`` drain path
-        # as ``sys_call_async``, but with ``kind="timer"`` so they
-        # don't block end-of-turn auto-collect.
+        # Step 10: register sys_timer_set / sys_timer_cancel unless
+        # the spec turns them off with ``timers: false``.
         self._register_timer_tools()
         # Task lifecycle builtin (sys_cancel_task) is auto-enabled
         # at the end so any AP-created background handle can point
@@ -206,6 +208,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
+        self._register_space_tools()
         self._register_browser_tools()
 
     def _register_policy_tools(self) -> None:
@@ -243,6 +246,7 @@ class ToolManager:
             SysScheduledTaskUpdateTool(),
             SysScheduledTaskDeleteTool(),
             SysReminderSetTool(),
+            SysTriggerSubscriptionUpdateTool(),
         ):
             self._tools[tool.name()] = tool
 
@@ -259,6 +263,15 @@ class ToolManager:
         from omnigent.tools.builtins.journal import JOURNAL_TOOLS
 
         for tool_class in JOURNAL_TOOLS:
+            self._tools[tool_class.name()] = tool_class()
+
+    def _register_space_tools(self) -> None:
+        """Register the runner-dispatched space tools when enabled."""
+        if not self._spec.tool_groups.spaces:
+            return
+        from omnigent.tools.builtins.spaces import SPACE_TOOLS
+
+        for tool_class in SPACE_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:
@@ -324,12 +337,11 @@ class ToolManager:
 
     def _register_timer_tools(self) -> None:
         """
-        Register the timer builtins when the agent spec opts in.
+        Register the timer builtins unless the agent spec turns them off.
 
-        Gated on :attr:`AgentSpec.timers` (defaults to ``False`` to
-        match ``omnigent/inner/datamodel.py::AgentDef.timers``).
-        Agents that want timer scheduling declare ``timers: true``
-        at the top level of their YAML.
+        Gated on :attr:`AgentSpec.timers`, which defaults to ``True``
+        like ``omnigent/inner/datamodel.py::AgentDef.timers``. An agent
+        drops them with ``timers: false`` at the top level of its YAML.
 
         Registers (in order):
 
@@ -350,10 +362,13 @@ class ToolManager:
         """
         if not self._spec.timers:
             return
-        for tool in (SysTimerSetTool(), SysTimerCancelTool()):
+        tools: list[Tool] = [SysTimerSetTool(), SysTimerCancelTool()]
+        if self._spec.async_enabled:
+            tools.extend((SysWatchSetTool(), SysWatchCancelTool()))
+        for tool in tools:
             if tool.name() in self._tools:
                 raise ValueError(
-                    f"sys_timer_* tool {tool.name()!r} collides with an already-registered tool"
+                    f"timer/watch tool {tool.name()!r} collides with an already-registered tool"
                 )
             self._tools[tool.name()] = tool
 
@@ -367,13 +382,18 @@ class ToolManager:
         Registers ``read_skill_file`` only when at least one skill
         has bundled resource files.
         """
+        from omnigent.spec.skill_sources import framework_skills
+
+        # The same registry the runner's execution uses, so a framework skill with
+        # references (e.g. space) gets its reader advertised and granted.
         load_tool = LoadSkillTool(
             self._spec.skills,
             agent_root=self._workdir,
             skills_filter=self._spec.skills_filter,
+            fallback_skills=framework_skills(self._spec),
         )
         self._tools[load_tool.name()] = load_tool
-        # Combine bundled + discovered skills for resource check.
+        # Combine bundled, discovered and framework skills for the resource check.
         all_skills = load_tool.skills
         if any_skill_has_resources(all_skills):
             read_tool = ReadSkillFileTool(all_skills)
@@ -521,6 +541,7 @@ class ToolManager:
 
         if peer_session_messaging_enabled():
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
+        self._tools[SysSessionAnswerQuestionTool.name()] = SysSessionAnswerQuestionTool()
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
@@ -571,6 +592,7 @@ class ToolManager:
         """Register framework-owned tools for the current session."""
         from omnigent.tools.builtins.ui import UiOpenFileTool
 
+        self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
 
@@ -659,13 +681,24 @@ class ToolManager:
         ``/v1/sessions/{id}/resources/files`` routes, and uploads only read
         files inside the session workspace.
         """
-        if not self._spec.tool_groups.files:
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        factory = any(
+            server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+            for server in self._spec.mcp_servers
+        )
+        if not self._spec.tool_groups.files and not factory:
             return
         from omnigent.tools.builtins.download_file import DownloadFileTool
         from omnigent.tools.builtins.list_files import ListFilesTool
         from omnigent.tools.builtins.upload_file import UploadFileTool
 
-        for tool in (UploadFileTool(), ListFilesTool(), DownloadFileTool()):
+        self._tools[UploadFileTool.name()] = UploadFileTool(
+            factory=factory, factory_only=not self._spec.tool_groups.files
+        )
+        if not self._spec.tool_groups.files:
+            return
+        for tool in (ListFilesTool(), DownloadFileTool()):
             self._tools[tool.name()] = tool
 
     def _register_browser_tools(self) -> None:
@@ -921,6 +954,7 @@ class ToolManager:
                 # at this point) so the loader can detect collisions
                 # at G27 strictness — fail loud, not silent shadowing.
                 builtin_tool_names=frozenset(self._tools.keys()),
+                isolate_from_workspace=host_tools_isolated_for_spec(self._spec),
             ):
                 if not is_valid_tool_name(tool.name()):
                     _logger.warning(
@@ -1024,7 +1058,7 @@ class ToolManager:
         :returns: Tool names, e.g. ``["sys_session_send",
             "load_skill", "web_search"]``.
         """
-        return list(self._tools.keys())
+        return [name for name in self._tools if self.get_tool(name) is not None]
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """
@@ -1044,6 +1078,8 @@ class ToolManager:
         """
         schemas: list[dict[str, Any]] = []
         for name, tool in self._tools.items():
+            if self.get_tool(name) is None:
+                continue
             try:
                 schemas.append(tool.get_schema())
             except Exception:
@@ -1062,6 +1098,11 @@ class ToolManager:
         :returns: The :class:`Tool` instance, or ``None`` if not
             registered.
         """
+        if name == SysSessionAnswerQuestionTool.name():
+            from omnigent.runtime import child_questions_stamp
+
+            if not child_questions_stamp():
+                return None
         return self._tools.get(name)
 
     def call_tool(
@@ -1082,9 +1123,9 @@ class ToolManager:
         :returns: The tool's string result, or an error
             message if the tool is not registered.
         """
-        tool = self._tools.get(name)
+        tool = self.get_tool(name)
         if tool is None:
-            return f"Error: tool {name!r} not found. Registered tools: {list(self._tools.keys())}"
+            return f"Error: tool {name!r} not found. Registered tools: {self.get_tool_names()}"
         return tool.invoke(arguments, ctx)
 
     def get_client_tool_schemas(self) -> list[dict[str, Any]]:

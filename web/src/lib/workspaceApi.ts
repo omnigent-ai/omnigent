@@ -10,6 +10,8 @@ import {
   ContentEncoding,
   EntryType,
   FileSearchMode,
+  FileSearchSource,
+  NestedRepositoryHandling,
   SearchOrder,
   WorkspaceService,
   type ComparisonSchema,
@@ -20,17 +22,20 @@ import {
   type ListWorkingCopyChangesResponse,
   type ResolveRepositoryContextResponse,
   type WorkingCopyBase,
+  PullRequestFailureSchema,
 } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type { ContentSearchResult } from "@/lib/contentSearch";
+import type { RevisionSpec } from "@/lib/customComparison";
 import { getCachedServerInfo, isFeatureEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { splitGlobList } from "@/lib/globList";
 import { workspaceSocketBridge, type WorkspaceSocketRequest } from "@/lib/nativeBridge";
+import { type Route, workspaceRoutesFor } from "@/lib/workspaceRoutes";
 
-type WorkspaceClient = Client<typeof WorkspaceService>;
-type Route = "direct" | "server";
-type Method = keyof typeof WorkspaceService.method;
+export type WorkspaceClient = Client<typeof WorkspaceService>;
+export type { Route };
+export type Method = keyof typeof WorkspaceService.method;
 /** What a Git comparison compares; see `Comparison` in workspace.proto. */
 export type ComparisonInit = MessageInitShape<typeof ComparisonSchema>;
 
@@ -93,13 +98,7 @@ function routeKey(route: Route, sessionId: string, sshTarget?: string | null): s
 }
 
 function routesFor(sessionId: string, sshTarget?: string | null): Route[] {
-  const info = getCachedServerInfo() ?? "loading";
-  const routes: Route[] = [];
-  if (workspaceSocketBridge() && isFeatureEnabled(info, "workspace_direct_access")) {
-    routes.push("direct");
-  }
-  if (isFeatureEnabled(info, "workspace_api_server_access")) routes.push("server");
-  return routes.filter(
+  return enabledWorkspaceRoutes().filter(
     (route) => (failedUntil.get(routeKey(route, sessionId, sshTarget)) ?? 0) <= Date.now(),
   );
 }
@@ -225,10 +224,12 @@ async function callOn<T>(
     const grant = await abortable(pending, signal);
     return await call(directClient(grant, send, sshTarget));
   } catch (error) {
-    // The host accepted the token if it answered about the request or method.
+    // The host accepted the token if it answered about the request or method, unless
+    // the token predates a pull request the session has linked since.
     const answered =
       error instanceof ConnectError &&
-      (answerCodes.has(error.code) || error.code === Code.Unimplemented);
+      (answerCodes.has(error.code) || error.code === Code.Unimplemented) &&
+      !pullRequestNotGranted(error);
     // Drop only the grant this read used; a parallel read may have renewed it.
     if (!answered && !signal?.aborted && grants.get(sessionId)?.pending === pending) {
       grants.delete(sessionId);
@@ -396,10 +397,15 @@ async function listDirectory(
   { signal, hideIgnored = false, collapseSingleChildDirectories = false }: ListDirectoryOptions,
 ): Promise<{ data: ListedEntry[]; hasMore: boolean }> {
   const data: ListedEntry[] = [];
+  // A host whose token's entry was deleted starts its listing over, resending what it gave.
+  const held = new Set<string>();
   let pageToken = "";
+  // A host that hands back a token already asked for is cycling; stop before asking again.
+  const requested = new Set<string>();
   // Each page needs the token the previous one returned.
   /* oxlint-disable no-await-in-loop */
   do {
+    requested.add(pageToken);
     const page = await client.listDirectory(
       {
         path,
@@ -410,15 +416,20 @@ async function listDirectory(
       },
       { signal },
     );
-    // A host that hands back the token it was given is resending a page; stop before keeping it.
-    if (pageToken && page.nextPageToken === pageToken) break;
-    data.push(...page.entries.map(listedEntry));
+    // A page ending on a token already asked for resends one the listing holds; stop before keeping it.
+    if (page.nextPageToken && requested.has(page.nextPageToken)) break;
+    const fresh = page.entries.filter((entry) => !held.has(entry.path));
+    for (const entry of fresh) held.add(entry.path);
+    data.push(...fresh.map(listedEntry));
     pageToken = page.nextPageToken;
     // A page that adds nothing would never end the listing; report the rest as more.
-    if (page.entries.length === 0) break;
+    if (fresh.length === 0) break;
   } while (pageToken && data.length < maxEntries);
   /* oxlint-enable no-await-in-loop */
-  return { data, hasMore: pageToken !== "" };
+  // A host may ignore the page size; keep to the caller's limit and report the rest as more.
+  const overLimit = data.length > maxEntries;
+  if (overLimit) data.length = maxEntries;
+  return { data, hasMore: overLimit || pageToken !== "" };
 }
 
 interface CallOptions {
@@ -432,6 +443,11 @@ interface CallOptions {
   answerCodes?: ReadonlySet<Code>;
   /** Throw an answer to the caller, for methods REST can't answer instead. */
   throwAnswers?: boolean;
+  /**
+   * A failure sets only this method aside on the route, for an optional method whose caller
+   * reads another way, so a slow or failed answer doesn't stop the route's other reads.
+   */
+  setsAsideOnly?: boolean;
 }
 
 /**
@@ -457,6 +473,7 @@ async function viaWorkspaceApi<T>(
     usesFeatures = [],
     answerCodes = ANSWER_CODES,
     throwAnswers = false,
+    setsAsideOnly = false,
   }: CallOptions = {},
 ): Promise<T | null> {
   const checked = !BASELINE_METHODS.has(method) || features.length > 0;
@@ -502,7 +519,7 @@ async function viaWorkspaceApi<T>(
         continue;
       }
       // The host listed a method it doesn't serve, e.g. one the server turned off.
-      if (checked && code === Code.Unimplemented) {
+      if ((checked && code === Code.Unimplemented) || setsAsideOnly) {
         unsupportedUntil.set(unsupportedKey, Date.now() + ROUTE_RETRY_MS);
         continue;
       }
@@ -602,6 +619,19 @@ export interface FoundEntries {
   truncated: boolean;
 }
 
+/**
+ * Whether a search left out files its source covers. Git's index never lists untracked files,
+ * so an index-only search leaving them out is complete; a failed untracked listing isn't.
+ */
+function leftFilesOut(response: {
+  indexIncomplete: boolean;
+  untrackedUnavailable: boolean;
+  source: FileSearchSource;
+}): boolean {
+  const untrackedLeftOutByChoice = response.source === FileSearchSource.GIT_INDEX;
+  return response.indexIncomplete || (response.untrackedUnavailable && !untrackedLeftOutByChoice);
+}
+
 export interface FileSearchOptions {
   /** Workspace-relative directory to search under, ``""`` for the root. */
   path: string;
@@ -610,8 +640,14 @@ export interface FileSearchOptions {
   exclude: string;
   /** Maximum entries, 1 to 500. */
   limit: number;
-  /** Search what Git ignores too, as REST does; otherwise only what Git lists. */
+  /** Search what Git ignores too, as REST does; only when searching the working tree. */
   includeGitIgnored?: boolean;
+  /**
+   * Search only Git's index, never walking the disk, so a large checkout answers at once:
+   * untracked and ignored files are left out, and the result says files may be missing.
+   * Otherwise the working tree is searched, untracked files included.
+   */
+  indexedOnly?: boolean;
 }
 
 /**
@@ -625,7 +661,14 @@ export interface FileSearchOptions {
 export function searchFilesViaWorkspaceApi(
   sessionId: string,
   query: string,
-  { path, include, exclude, limit, includeGitIgnored = true }: FileSearchOptions,
+  {
+    path,
+    include,
+    exclude,
+    limit,
+    includeGitIgnored = true,
+    indexedOnly = false,
+  }: FileSearchOptions,
   signal?: AbortSignal,
 ): Promise<FoundEntries | null> {
   return viaWorkspaceApi(
@@ -640,6 +683,8 @@ export function searchFilesViaWorkspaceApi(
           path,
           include: splitGlobList(include),
           exclude: splitGlobList(exclude),
+          // Named either way: a host's default is Git's index alone.
+          source: indexedOnly ? FileSearchSource.GIT_INDEX : FileSearchSource.WORKING_TREE,
           // The REST search walks ignored files too, so by default they stay findable.
           includeGitIgnored,
         },
@@ -652,7 +697,7 @@ export function searchFilesViaWorkspaceApi(
           result.entry ? [listedEntry(result.entry)] : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     { signal, features: ["search_files.substring"] },
@@ -705,7 +750,15 @@ export function rankFilesViaWorkspaceApi(
     "searchFiles",
     async (client) => {
       const response = await client.searchFiles(
-        { query, mode: FileSearchMode.FUZZY, maximumResults: limit, path, includeGitIgnored },
+        {
+          query,
+          mode: FileSearchMode.FUZZY,
+          maximumResults: limit,
+          path,
+          includeGitIgnored,
+          // Ranking is for typing, so it never waits on walking the disk.
+          source: FileSearchSource.GIT_INDEX,
+        },
         { signal },
       );
       if (response.refreshing) return null;
@@ -722,7 +775,7 @@ export function rankFilesViaWorkspaceApi(
             : [],
         ),
         hasMore: response.truncated,
-        truncated: response.indexIncomplete || response.untrackedUnavailable,
+        truncated: leftFilesOut(response),
       };
     },
     {
@@ -822,40 +875,154 @@ export function searchTextViaWorkspaceApi(
 // request the host rejects throws its ConnectError, whose message says why.
 const GIT_OPTIONS = { throwAnswers: true } as const;
 
-/** The optional features a comparison relies on: a host may serve the method without them. */
-function comparisonFeatures(comparison: ComparisonInit): string[] {
-  return comparison.kind === ComparisonKind.REVISIONS ? ["revision_comparison"] : [];
+/** The feature a request naming a repository folder needs; an older host would answer for the workspace. */
+const REPOSITORY_FEATURE = "comparison.repository";
+
+function repositoryFeatures(repository: string): string[] {
+  return repository ? [REPOSITORY_FEATURE] : [];
 }
 
-/** Resolve a comparison's base and head commits. */
+/** The optional features a comparison relies on: a host may serve the method without them. */
+function comparisonFeatures(comparison: ComparisonInit, repository: string): string[] {
+  return [
+    ...(comparison.kind === ComparisonKind.REVISIONS ? ["revision_comparison"] : []),
+    ...repositoryFeatures(repository),
+  ];
+}
+
+/**
+ * Resolve a comparison's base and head commits. `repository`, a folder relative to the
+ * workspace such as a worktree inside it, compares that repository; empty for the workspace.
+ */
 export function resolveWorkingCopyBaseViaWorkspaceApi(
   sessionId: string,
   comparison: ComparisonInit,
   signal?: AbortSignal,
+  repository = "",
 ): Promise<WorkingCopyBase | null> {
   return viaWorkspaceApi(
     sessionId,
     "resolveWorkingCopyBase",
     async (client) => {
-      const response = await client.resolveWorkingCopyBase({ comparison }, { signal });
+      const response = await client.resolveWorkingCopyBase({ comparison, repository }, { signal });
       if (!response.base) throw new UnusableAnswerError("The workspace API sent no base");
       return response.base;
     },
-    { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison) },
+    { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
   );
 }
 
-/** List the files a comparison changes, with its resolved base. */
+/** List the files a comparison changes, with its resolved base; paths are `repository`'s. */
 export function listWorkingCopyChangesViaWorkspaceApi(
   sessionId: string,
   comparison: ComparisonInit,
   signal?: AbortSignal,
+  repository = "",
+  nestedRepositories = NestedRepositoryHandling.AS_GITLINK,
 ): Promise<ListWorkingCopyChangesResponse | null> {
   return viaWorkspaceApi(
     sessionId,
     "listWorkingCopyChanges",
-    (client) => client.listWorkingCopyChanges({ comparison }, { signal }),
-    { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison) },
+    // Every reader of this listing reads a snapshot's head side from the snapshot, so it
+    // asks for one; a host without snapshots ignores the field and lists the working tree.
+    // Only a caller that can list a nested repository another way asks to be told of one.
+    (client) =>
+      client.listWorkingCopyChanges(
+        { comparison, repository, fromSnapshot: true, nestedRepositories },
+        { signal },
+      ),
+    { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
+  );
+}
+
+/** Lists working-copy comparisons from a snapshot commit instead of the working tree. */
+export const WORKING_COPY_SNAPSHOT_FEATURE = "comparison.working_copy_snapshot";
+
+/**
+ * Whether the session's host lists the working copy from snapshot commits, so its
+ * uncommitted changes come from the host rather than the runner's walk of the working tree.
+ */
+export async function servesWorkingCopySnapshotsViaWorkspaceApi(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const served = await viaWorkspaceApi(sessionId, "listWorkingCopyChanges", async () => true, {
+    ...GIT_OPTIONS,
+    signal,
+    features: [WORKING_COPY_SNAPSHOT_FEATURE],
+  });
+  return served === true;
+}
+
+/** One file of a comparison's patch: its `diff --git` text, or none when over the host's limit. */
+export interface ComparisonFilePatch {
+  path: string;
+  /** Null when the patch isn't UTF-8, or the file's patch is over the host's limit. */
+  patch: string | null;
+}
+
+/** One page of a comparison's patch, and where the next one starts; empty when it's the last. */
+export interface ComparisonPatchPage {
+  files: ComparisonFilePatch[];
+  nextStartAfter: string;
+}
+
+const patchText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Read one page of the patch between two commits of a listed comparison.
+ *
+ * :returns: Null when no route's host serves the method, or the host refused this
+ *     comparison, e.g. a snapshot no longer kept; the caller then reads files one by one.
+ */
+export function readComparisonPatchViaWorkspaceApi(
+  sessionId: string,
+  request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+  signal?: AbortSignal,
+  repository = "",
+): Promise<ComparisonPatchPage | null> {
+  return viaWorkspaceApi(
+    sessionId,
+    "readComparisonPatch",
+    async (client) => {
+      const files: ComparisonFilePatch[] = [];
+      let nextStartAfter: string | null = null;
+      for await (const message of client.readComparisonPatch(
+        { ...request, repository },
+        { signal },
+      )) {
+        // Parts after the page's end, or a second end, make the page unusable.
+        if (nextStartAfter !== null) throw new UnusableAnswerError("The patch page went on");
+        if (message.part.case === "file") {
+          const { path, patch, tooLarge } = message.part.value;
+          let text: string | null = null;
+          if (!tooLarge) {
+            try {
+              text = patchText.decode(patch);
+            } catch {
+              text = null; // not UTF-8: that file is read whole instead
+            }
+          }
+          files.push({ path, patch: text });
+        } else if (message.part.case === "page") {
+          nextStartAfter = message.part.value.nextStartAfter;
+        }
+      }
+      // Skips this method on the route only; its other reads keep it.
+      if (nextStartAfter === null) throw new UnusableAnswerError("The patch page ended early");
+      // The next page starts after this one's last file, or the caller could ask without end.
+      if (nextStartAfter && nextStartAfter !== files.at(-1)?.path) {
+        throw new UnusableAnswerError("The patch page's cursor isn't its last file");
+      }
+      return { files, nextStartAfter };
+    },
+    {
+      signal,
+      answerCodes: FILE_STATE_ANSWER_CODES,
+      features: repositoryFeatures(repository),
+      // A patch past the host's deadline leaves the route to read the files whole.
+      setsAsideOnly: true,
+    },
   );
 }
 
@@ -870,12 +1037,18 @@ export function readBaseFileViaWorkspaceApi(
   sessionId: string,
   file: { commit: string; path: string; object: string },
   signal?: AbortSignal,
+  repository = "",
 ): Promise<FileContentResponse | null> {
   return viaWorkspaceApi(
     sessionId,
     "readBaseFile",
-    (client) => collectFile(file.path, client.readBaseFile(file, { signal })),
-    { ...GIT_OPTIONS, signal, answerCodes: FILE_STATE_ANSWER_CODES },
+    (client) => collectFile(file.path, client.readBaseFile({ ...file, repository }, { signal })),
+    {
+      ...GIT_OPTIONS,
+      signal,
+      answerCodes: FILE_STATE_ANSWER_CODES,
+      features: repositoryFeatures(repository),
+    },
   );
 }
 
@@ -901,26 +1074,48 @@ export function readLinkTextViaWorkspaceApi(
 export function listRepositoryRefsViaWorkspaceApi(
   sessionId: string,
   signal?: AbortSignal,
+  repository = "",
 ): Promise<ListRepositoryRefsResponse | null> {
   return viaWorkspaceApi(
     sessionId,
     "listRepositoryRefs",
-    (client) => client.listRepositoryRefs({}, { signal }),
-    { ...GIT_OPTIONS, signal },
+    (client) => client.listRepositoryRefs({ repository }, { signal }),
+    { ...GIT_OPTIONS, signal, features: repositoryFeatures(repository) },
   );
 }
 
-/** The commits HEAD has beyond its merge base with `baseRevision`, newest first. */
+/**
+ * The commits `range.head` (HEAD when empty) has beyond its merge base with `range.base`, newest
+ * first. A named head is asked of a host that lists one; an older one would list HEAD's.
+ */
 export function listBranchCommitsViaWorkspaceApi(
   sessionId: string,
-  baseRevision: string,
+  range: RevisionSpec,
   signal?: AbortSignal,
+  repository = "",
 ): Promise<ListBranchCommitsResponse | null> {
   return viaWorkspaceApi(
     sessionId,
     "listBranchCommits",
-    (client) => client.listBranchCommits({ baseRevision }, { signal }),
-    { ...GIT_OPTIONS, signal, features: ["branch_commits"] },
+    (client) =>
+      client.listBranchCommits(
+        // The Commits list shows the working copy's snapshot, where the host keeps one.
+        {
+          baseRevision: range.base,
+          headRevision: range.head,
+          repository,
+          includeWorkingCopy: true,
+        },
+        { signal },
+      ),
+    {
+      ...GIT_OPTIONS,
+      signal,
+      features: [
+        ...(range.head ? ["branch_commits", "branch_commits.head"] : ["branch_commits"]),
+        ...repositoryFeatures(repository),
+      ],
+    },
   );
 }
 
@@ -935,4 +1130,203 @@ export function resolveRepositoryContextViaWorkspaceApi(
     (client) => client.resolveRepositoryContext({}, { signal }),
     { ...GIT_OPTIONS, signal },
   );
+}
+
+// A pull request call's refusals are its answer: a denied caller, a moved head or bad
+// input is shown as is, never retried on another route or through REST.
+const PULL_REQUEST_ANSWER_CODES: ReadonlySet<Code> = new Set([
+  ...ANSWER_CODES,
+  Code.FailedPrecondition,
+  Code.PermissionDenied,
+]);
+/** The routes this app's flags and shell turn on, most direct first, whatever has failed. */
+export function enabledWorkspaceRoutes(): Route[] {
+  return workspaceRoutesFor(getCachedServerInfo() ?? "loading");
+}
+/** The machine-readable reason a refused pull request call carries, e.g. "pull_request_changed". */
+export function pullRequestFailureReason(error: unknown): string | null {
+  if (!(error instanceof ConnectError)) return null;
+  return error.findDetails(PullRequestFailureSchema)[0]?.reason ?? null;
+}
+/**
+ * The direct host refused a pull request its token doesn't list, e.g. one linked
+ * after the token was signed. The host checks this before it acts.
+ */
+function pullRequestNotGranted(error: unknown): boolean {
+  return (
+    error instanceof ConnectError &&
+    error.code === Code.FailedPrecondition &&
+    pullRequestFailureReason(error) === "pull_request_not_granted"
+  );
+}
+/**
+ * Read through a pull request method of the workspace API, on the first route whose
+ * host lists it for this caller.
+ *
+ * Resolves `null` when no route serves the method, or the route is away, so the
+ * caller reads through REST. A refusal (see `PULL_REQUEST_ANSWER_CODES`) is thrown,
+ * and no other route is tried. Only for reads: a read is safe to repeat elsewhere.
+ * A pull request the direct token doesn't list gets one fresh token and one retry.
+ */
+export async function callPullRequestMethod<T>(
+  sessionId: string,
+  method: Method,
+  call: (client: WorkspaceClient) => Promise<T>,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<T | null> {
+  const options = { signal, answerCodes: PULL_REQUEST_ANSWER_CODES, throwAnswers: true };
+  try {
+    return await viaWorkspaceApi(sessionId, method, call, options);
+  } catch (error) {
+    // The refusal dropped the token, so the same route is tried with a fresh one.
+    if (!pullRequestNotGranted(error)) throw error;
+    return viaWorkspaceApi(sessionId, method, call, options);
+  }
+}
+/** A route of the session whose host answered its capability check. */
+export interface ServingRoute {
+  route: Route;
+  /** Names this route for the session; it stays the same when the session moves to another host. */
+  key: string;
+  served: ReadonlySet<string>;
+}
+/** The session's routes that answered their capability check, and why the rest didn't. */
+export interface RouteAnswers {
+  /** In the order calls try them. */
+  serving: ServingRoute[];
+  /** One per route that couldn't say what it serves, such as one that's away. */
+  failures: unknown[];
+}
+/**
+ * Whether no route answered because the session's host isn't connected, e.g. a stopped
+ * sandbox, as the last route tried says. A refusal, such as a confined session's, isn't.
+ */
+export function hostOffline({ serving, failures }: RouteAnswers): boolean {
+  const failure = failures.at(-1);
+  return (
+    serving.length === 0 && failure instanceof ConnectError && failure.code === Code.Unavailable
+  );
+}
+/**
+ * Ask each of the session's routes what its host serves, sharing the cached capability
+ * checks that calls make. With `enough`, the answers stop at the first route, in call order,
+ * that it accepts: a later route's check isn't waited for.
+ */
+export async function servingRoutes(
+  sessionId: string,
+  signal?: AbortSignal,
+  enough?: (route: ServingRoute) => boolean,
+): Promise<RouteAnswers> {
+  const pending = routesFor(sessionId).map(async (route) => {
+    try {
+      const served = await abortable(routeCapabilities(route, sessionId), signal);
+      return { route, key: routeKey(route, sessionId), served };
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { error };
+    }
+  });
+  // A check left unawaited after an early answer may still throw its cancel.
+  for (const answer of pending) answer.catch(() => {});
+  const answers: RouteAnswers = { serving: [], failures: [] };
+  // In call order: a route is taken only once every route before it has answered.
+  const take = async (index: number): Promise<RouteAnswers> => {
+    if (index === pending.length) return answers;
+    const settled = await pending[index];
+    if ("error" in settled) answers.failures.push(settled.error);
+    else {
+      answers.serving.push(settled);
+      if (enough?.(settled)) return answers;
+    }
+    return take(index + 1);
+  };
+  return take(0);
+}
+/** The name `GetCapabilities` lists `method` by, e.g. "GetPullRequest". */
+export function workspaceMethodName(method: Method): string {
+  return capabilityName(method);
+}
+/**
+ * A write whose route failed after the request left, so the host may have acted on it.
+ * It's never sent again: the caller re-reads to see whether it landed.
+ */
+export class PullRequestMaybeSentError extends Error {
+  constructor(cause: unknown) {
+    super("This may have been sent. Refresh to check.", { cause });
+    this.name = "PullRequestMaybeSentError";
+  }
+}
+/**
+ * Send a pull request write through the workspace API, at most once.
+ *
+ * The route is the first whose host lists `method` for this caller. A failure before
+ * the request is sent, such as a route that can't say what it serves, moves on to the
+ * next route. The same goes for an answer that the host didn't act on: `UNIMPLEMENTED`,
+ * or a direct token the host refused before dispatch (expired, or not listing the pull
+ * request), which gets one fresh grant on the same route. A refusal is thrown as is.
+ * Any other failure, a cancel after the request left included, is thrown as
+ * {@link PullRequestMaybeSentError}, and the write isn't
+ * retried anywhere, REST included, since many writes (comments, reactions) would land
+ * twice. That includes a connection refused after the capability check: neither route
+ * tells it apart from one dropped mid-call, so it stays on the safe side.
+ *
+ * Resolves `null` only when no route served the method and nothing was sent, so the
+ * caller writes through REST.
+ */
+export async function callPullRequestWrite<T>(
+  sessionId: string,
+  method: Method,
+  call: (client: WorkspaceClient) => Promise<T>,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<T | null> {
+  // Each route's attempt must settle before the next is tried.
+  /* oxlint-disable no-await-in-loop */
+  for (const route of routesFor(sessionId)) {
+    const key = routeKey(route, sessionId);
+    if ((unsupportedUntil.get(`${key}:${method}`) ?? 0) > Date.now()) continue;
+    let served: ReadonlySet<string>;
+    try {
+      served = await abortable(routeCapabilities(route, sessionId), signal);
+    } catch {
+      signal?.throwIfAborted();
+      continue; // nothing was sent
+    }
+    if (!served.has(capabilityName(method))) continue;
+    for (let attempt = 0; ; attempt++) {
+      // Set once the request is handed to the route; before that, nothing was sent.
+      let sent = false;
+      const send = (client: WorkspaceClient) => {
+        sent = true;
+        return call(client);
+      };
+      try {
+        return await callOn(route, sessionId, send, signal, null, PULL_REQUEST_ANSWER_CODES);
+      } catch (error) {
+        if (!sent) {
+          signal?.throwIfAborted();
+          break; // no grant or no shell, so nothing was sent
+        }
+        // Cancelling stops the wait, not the host, which may still act on the request.
+        if (signal?.aborted) throw new PullRequestMaybeSentError(error);
+        const code = error instanceof ConnectError ? error.code : null;
+        // Refused before dispatch, and the refusal dropped the token: one fresh one.
+        if (route === "direct" && pullRequestNotGranted(error) && attempt === 0) continue;
+        if (code !== null && PULL_REQUEST_ANSWER_CODES.has(code)) throw error;
+        if (code === Code.Unimplemented) {
+          unsupportedUntil.set(`${key}:${method}`, Date.now() + ROUTE_RETRY_MS);
+          break; // the host answered without acting
+        }
+        // The host checks a direct token before it dispatches, so a refused one sent nothing.
+        if (route === "direct" && code === Code.Unauthenticated && attempt === 0) {
+          // A restarted host may serve other methods, so its capabilities are read again.
+          capabilities.delete(key);
+          continue;
+        }
+        if (code === Code.Unauthenticated) throw error;
+        throw new PullRequestMaybeSentError(error);
+      }
+    }
+  }
+  /* oxlint-enable no-await-in-loop */
+  return null;
 }

@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Conversation } from "@/hooks/useConversations";
+import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
+import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
   type ActiveChatOverride,
   appendPinWrites,
@@ -19,6 +20,7 @@ import {
   moveCustomOrder,
   orderByPinnedTimestamp,
   pinOrderWrites,
+  placeForksBelowSources,
   resolveSidebarDrop,
   sessionInSidebarFolder,
   sessionsListAcceptsDrop,
@@ -950,6 +952,37 @@ it("keeps nested drafts at the representative's active or frozen sort position",
   ).toEqual(["conv_b", "conv_a", "temp:draft"]);
 });
 
+it("orders nested sessions by the selected ordering beneath their head and drafts", () => {
+  const family = { id: "family", representative_id: "parent", pinned: false };
+  const row = (id: string, createdAt: number, updatedAt: number, extra = {}): Conversation => ({
+    ...conversation(id, id, new Date(0)),
+    created_at: createdAt,
+    updated_at: updatedAt,
+    family,
+    ...extra,
+  });
+  const rows = [
+    row("parent", 10, 20),
+    row("older", 20, 50),
+    row("newer", 30, 40),
+    row("temp:draft", 60, 20, { provisional: true }),
+    row("other", 25, 45, { family: undefined }),
+  ];
+  const order = (sortBy: SessionSortBy, activeOverride: ActiveChatOverride | null = null) =>
+    orderSessionFamilies(sortConversations(rows, activeOverride, null, sortBy)).map((c) => c.id);
+
+  expect(order("updated_at")).toEqual(["parent", "temp:draft", "older", "newer", "other"]);
+  expect(order("created_at")).toEqual(["parent", "temp:draft", "newer", "older", "other"]);
+  // The open nested session holds its slot until you navigate away.
+  expect(order("updated_at", { id: "older", updatedAt: 35 })).toEqual([
+    "other",
+    "parent",
+    "temp:draft",
+    "newer",
+    "older",
+  ]);
+});
+
 describe("Custom order", () => {
   // Whole-second server timestamps, as the API returns them.
   const row = (id: string, createdAt: number, updatedAt = createdAt): Conversation => ({
@@ -1058,6 +1091,114 @@ describe("Custom order", () => {
     expect(moveCustomOrder(order, rows, "s1", "s1", null, null)).toBeNull();
     expect(moveCustomOrder(order, rows, "s1", "deleted", null, null)).toBeNull();
   });
+
+  it("saves a fork right below its source when both share a list and group", () => {
+    const order = { base: "updated" as const, since: 100, ids: ["s1", "s2"] };
+    const rows = [row("fork", 200), row("s1", 1), row("s2", 2), row("h1", 50)];
+    const listed = (saved: SidebarCustomOrder) =>
+      sortConversations(rows, null, null, "updated_at", customSortOrder(saved));
+    const list = listed(order);
+    const place = (
+      sources: Record<string, string>,
+      lists = [list],
+      groups: ReadonlyMap<string, string> | null = null,
+    ) =>
+      placeForksBelowSources(
+        order,
+        rows,
+        lists,
+        groups,
+        new Map(Object.entries(sources)),
+        null,
+        null,
+      );
+
+    const placed = place({ fork: "s1" })!;
+    expect(placed.ids).toEqual(["s1", "fork", "s2"]);
+    expect(ids(listed(placed))).toEqual(["s1", "fork", "s2", "h1"]);
+    // Below unsaved history, positions are saved through the fork.
+    expect(place({ fork: "h1" })?.ids).toEqual(["s1", "s2", "h1", "fork"]);
+    // A source in another list or group, or a fork already below it, keeps the slot.
+    expect(place({ fork: "s2" }, [list.slice(0, 2), list.slice(2)])).toBeNull();
+    expect(
+      place(
+        { fork: "s1" },
+        [list],
+        new Map([
+          ["fork", "Working"],
+          ["s1", "Done"],
+        ]),
+      ),
+    ).toBeNull();
+    expect(
+      placeForksBelowSources(
+        placed,
+        rows,
+        [listed(placed)],
+        null,
+        new Map([["fork", "s1"]]),
+        null,
+        null,
+      ),
+    ).toBeNull();
+    expect(place({ unlisted: "s1" })).toBeNull();
+    const placeOne = (fork: Conversation, ...listedRows: Conversation[]) =>
+      placeForksBelowSources(
+        order,
+        [fork, ...listedRows],
+        [[fork, ...listedRows]],
+        null,
+        new Map([[fork.id, listedRows[0].id]]),
+        null,
+        null,
+      );
+    // Best effort: a fork created in Custom's cutoff second keeps its slot, as
+    // does one already below its source, behind a row from the same second.
+    expect(placeOne(row("fork", 100), row("s1", 1))).toBeNull();
+    expect(placeOne(row("fork", 300), row("n1", 300))).toBeNull();
+    // One from that second sorting above its source still moves below it.
+    expect(placeOne(row("z_fork", 300), row("n1", 300))?.ids).toEqual(["n1", "z_fork", "s1", "s2"]);
+    // An unsaved nest sorts by its newest member, so one from the fork's second
+    // can already put the fork below the nest, where it stays.
+    const newFamily = { id: "new_origin", representative_id: "m1", pinned: false };
+    expect(
+      placeOne(
+        row("fork", 200),
+        { ...row("m2", 150), family: newFamily },
+        { ...row("m1", 120), family: newFamily },
+        { ...row("m3", 200), family: newFamily },
+      ),
+    ).toBeNull();
+
+    // A nested source puts the fork below its whole nest.
+    const family = { id: "origin", representative_id: "n1", pinned: false };
+    const nestOrder = { base: "updated" as const, since: 100, ids: ["s1", "origin"] };
+    const nestRows = [
+      row("fork", 200),
+      row("s1", 1),
+      { ...row("n1", 2), family },
+      { ...row("n2", 3), family },
+    ];
+    const nestList = orderSessionFamilies(
+      sortConversations(nestRows, null, null, "updated_at", customSortOrder(nestOrder)),
+    );
+    const nested = placeForksBelowSources(
+      nestOrder,
+      nestRows,
+      [nestList],
+      null,
+      new Map([["fork", "n2"]]),
+      null,
+      null,
+    )!;
+    expect(
+      ids(
+        orderSessionFamilies(
+          sortConversations(nestRows, null, null, "updated_at", customSortOrder(nested)),
+        ),
+      ),
+    ).toEqual(["s1", "n1", "n2", "fork"]);
+  });
 });
 
 describe("automation runs shared with the viewer", () => {
@@ -1086,14 +1227,14 @@ describe("automation runs shared with the viewer", () => {
   });
 
   it("files a shared run only in the default automation folder, when asked", () => {
-    const run = session({ [LAUNCH]: "st_1", omni_project: "Alpha" });
+    const run = { ...session({ [LAUNCH]: "st_1" }), project_id: "Alpha" };
     const automation = { id: "p_1", name: "Omnigent Automation" };
     expect(sessionInSidebarFolder(run, automation, "bob@example.com", true)).toBe(true);
     expect(sessionInSidebarFolder(run, automation, "bob@example.com", false)).toBe(false);
     // Not where its owner filed it.
-    expect(sessionInSidebarFolder(run, { id: null, name: "Alpha" }, "bob@example.com", true)).toBe(
-      false,
-    );
+    expect(
+      sessionInSidebarFolder(run, { id: "Alpha", name: "Alpha" }, "bob@example.com", true),
+    ).toBe(false);
   });
 
   it("places the default automation folder where a new project would go", () => {
@@ -1101,7 +1242,11 @@ describe("automation runs shared with the viewer", () => {
       { id: "p_a", name: "Alpha" },
       { id: "p_z", name: "Zeta" },
     ];
-    const placeholder = { id: null, name: "Omnigent Automation", placeholder: true };
+    const placeholder = {
+      id: null,
+      name: "Omnigent Automation",
+      placeholder: true,
+    };
     expect(withAutomationFolder(projects, true, false)).toEqual([
       projects[0],
       placeholder,
@@ -1115,7 +1260,7 @@ describe("automation runs shared with the viewer", () => {
     // A manual order puts unranked projects last.
     expect(withAutomationFolder(projects, true, true)).toEqual([...projects, placeholder]);
     expect(withAutomationFolder(projects, false, false)).toBe(projects);
-    const existing = [{ id: null, name: "Omnigent Automation" }];
+    const existing = [{ id: "Omnigent Automation", name: "Omnigent Automation" }];
     expect(withAutomationFolder(existing, true, false)).toBe(existing);
   });
 });

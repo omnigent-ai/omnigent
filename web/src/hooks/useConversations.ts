@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 import { useViewerId } from "./useViewerId";
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { revokePermission } from "@/lib/permissionsApi";
@@ -24,12 +24,17 @@ import { revokePermission } from "@/lib/permissionsApi";
 import {
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
   type QueryClient,
+  type MutationKey,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentLivenessOrder, streamLiveness } from "@/lib/livenessLedger";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import {
@@ -47,7 +52,6 @@ import {
   PINNED_LABEL_KEY,
   filtersFromProjectQueryKey,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
@@ -56,6 +60,7 @@ import {
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import {
   beginMuteSave,
   clearSessionMuteState,
@@ -73,16 +78,17 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
-  ProjectMembersNotMovedError,
   type ProjectConfig,
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
@@ -96,6 +102,7 @@ import { isSessionWorking } from "./useSessionState";
 
 export const CONNECTED_STREAM_REFETCH_INTERVAL_MS = 60_000;
 export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
+export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
 
 /**
  * Client-side deadline for a *search* page fetch (`?search_query=`). Content
@@ -110,6 +117,69 @@ export const DISCONNECTED_STREAM_REFETCH_INTERVAL_MS = 45_000;
  * untouched.
  */
 export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Client-side deadline for an ordinary session-list page fetch — plain
+ * `?after=` pagination, the pinned scopes, per page. These requests are
+ * indexed server-side and normally answer in well under a second, but a slow
+ * or stalled backend could otherwise hold the sidebar's spinner open for
+ * minutes (the fetch has no timeout of its own). Matches the search deadline:
+ * 10 s is generous headroom over the happy path while still ending a hung
+ * request, and combined with `retryListFetch`'s ≤3 retries the whole failure
+ * window stays bounded — at most four requests times the deadline plus the
+ * retry backoff, then the query settles into its normal error/retry UI.
+ * Unlike a search timeout, which is terminal (see
+ * {@link SEARCH_FETCH_TIMEOUT_MS}), a list timeout surfaces as a retryable
+ * gateway-timeout `ApiError` so a transient stall recovers through the
+ * existing retry policy.
+ */
+export const LIST_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Deadline signal for one list page fetch, layered on the query's cancellation
+ * signal: the deadline ends a hung request while the query signal still
+ * aborts a superseded or unmounted page walk. (Search pages replace the query
+ * signal with their own timeout instead, see `fetchConversationsPage`.)
+ */
+function listDeadlineSignal(requestSignal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS);
+  if (!requestSignal) return deadline;
+  // AbortSignal.any is missing on older Safari and iOS, so forward both aborts
+  // by hand (same workaround as the sign-in probe in chatStore).
+  const combined = new AbortController();
+  const forwardRequestAbort = () => combined.abort(requestSignal.reason);
+  const forwardDeadline = () => combined.abort(deadline.reason);
+  if (requestSignal.aborted) forwardRequestAbort();
+  else requestSignal.addEventListener("abort", forwardRequestAbort, { once: true });
+  deadline.addEventListener("abort", forwardDeadline, { once: true });
+  return combined.signal;
+}
+
+/**
+ * Re-raise a list page's deadline abort as a gateway-timeout `ApiError`.
+ * `retryListFetch` treats the search timeout's `TimeoutError` as terminal, but
+ * a list page that blows its deadline is an ordinary transient failure and
+ * must go through the same retry policy as a 5xx.
+ */
+function listTimeoutError(): ApiError {
+  return new ApiError(
+    `Session list request timed out after ${LIST_FETCH_TIMEOUT_MS / 1000}s`,
+    504,
+    null,
+  );
+}
+
+/**
+ * Convert a list page's deadline aborts into the retryable `ApiError`. Applied
+ * to both halves of a page read — the fetch (headers) and the `res.json()`
+ * body stream: the deadline signal governs both, so a deadline that fires
+ * while a slow body is still streaming must surface the same way as one that
+ * fires on the headers. The search path never converts — its TimeoutError is
+ * terminal.
+ */
+function rethrowListTimeout(error: unknown, convert: boolean): void {
+  if (convert && isAbortTimeout(error)) throw listTimeoutError();
+}
 
 /**
  * True for the DOMException a fetch raises when its `AbortSignal.timeout`
@@ -143,7 +213,7 @@ export function retryListFetch(failureCount: number, error: unknown): boolean {
  * archived session list, so a shared prefix would re-run it on every
  * `invalidateQueries(["projects"])` — including project moves/deletes of
  * *non-archived* sessions that can't change the archived-project set. The
- * mutations that actually change archived membership or a project label
+ * mutations that actually change archived project membership
  * invalidate this key explicitly instead.
  */
 export const ARCHIVED_PROJECT_NAMES_KEY = ["archived-project-names"] as const;
@@ -190,7 +260,8 @@ export class BulkConversationMutationError extends Error {
 export interface Conversation {
   family?: SessionFamily | null;
   id: string;
-  object: "conversation";
+  /** Set on rows the client builds; `GET /v1/sessions` rows don't carry it. */
+  object?: "conversation";
   title: string | null;
   created_at: number;
   updated_at: number;
@@ -215,6 +286,11 @@ export interface Conversation {
   harness?: string | null;
   /** Outstanding approval prompts — powers the sidebar "needs attention" badge. */
   pending_elicitations_count?: number;
+  /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
   /**
    * Work outlives the session's ended turn, such as a background shell or a
    * Codex goal. The sidebar shows the session as working; `status` stays as
@@ -243,9 +319,10 @@ export interface Conversation {
    * `runner_online: false`, `host_online: true`. `null` when the session
    * has no `host_id` (not host-bound). Emitted alongside `runner_online`
    * by `GET /v1/sessions`, `GET /v1/sessions/{id}`, the
-   * `WS /v1/sessions/updates` stream, and `GET /health`. Used only by the
+   * `WS /v1/sessions/updates` stream, and `GET /health`. Used by the
    * open-session view to pick the right message when `runner_online` is
-   * false (host up vs. host down); absent (`undefined`) on older servers.
+   * false (host up vs. host down), and by the background queue flush to
+   * release sends held for an offline host; absent (`undefined`) on older servers.
    */
   host_online?: boolean | null;
   /**
@@ -291,6 +368,8 @@ export interface Conversation {
    * list surfaces show it while the host is offline. Absent on older servers.
    */
   pull_request?: SessionPullRequestSummary | null;
+  /** The remaining linked PR numbers in display order. Absent on older servers. */
+  additional_pull_request_numbers?: number[] | null;
   /**
    * Whether the server has imported the session's PRs from its host, so a
    * missing `pull_request` means "none" rather than "not known yet". Absent on
@@ -316,6 +395,12 @@ export interface Conversation {
    */
   viewer_unread?: boolean;
   /**
+   * Epoch-microsecond revision of the requesting user's latest read-state
+   * write, so the read-state mirror can apply a newer read or "Mark as
+   * unread" from another device and ignore an older value.
+   */
+  viewer_read_state_revision?: number | null;
+  /**
    * Excerpt of the chat content that matched the current `search_query`,
    * centered on the match with `…` marking elided ends. Present only on
    * search responses where the query hit a message body rather than the
@@ -330,12 +415,7 @@ export interface Conversation {
    * invalidate the parent's child-sessions cache when the child changes.
    */
   parent_session_id?: string | null;
-  /**
-   * First-class project this session is filed under (`projects.id`), or
-   * `null`/absent when unfiled. Distinct from the legacy `omni_project`
-   * label in `labels`; the sidebar groups a folder's members by EITHER this
-   * id OR the label during the dual-read transition.
-   */
+  /** Project row id, or null/absent when unfiled. */
   project_id?: string | null;
 }
 
@@ -451,8 +531,6 @@ interface MoveTombstone {
   /** Target folder name; `null` unfiles. */
   project: string | null;
   projectId: string | null;
-  /** Legacy label a label-only target is shown through until the PATCH lands. */
-  projectLabel?: string;
 }
 
 const movingSessions = new Map<string, MoveTombstone>();
@@ -476,23 +554,29 @@ export function withMoveTombstone<
 >(row: T): T {
   const entry = movingSessions.get(row.id);
   if (entry === undefined) return row;
-  const label = row.labels?.[PROJECT_LABEL_KEY] || undefined;
   if (
     (row.project_id ?? null) === entry.projectId &&
-    label === entry.projectLabel &&
     (entry.family === undefined || row.family === entry.family)
   )
     return row;
-  const labels = Object.fromEntries(
-    Object.entries(row.labels ?? {}).filter(([key]) => key !== PROJECT_LABEL_KEY),
-  );
-  if (entry.projectLabel !== undefined) labels[PROJECT_LABEL_KEY] = entry.projectLabel;
   return {
     ...row,
     project_id: entry.projectId,
-    labels,
     ...(entry.family !== undefined ? { family: entry.family } : {}),
   };
+}
+
+// ── Pending-rename titles ─────────────────────────────────────────────
+//
+// A rename refused with 429 waits out the limit for up to a minute. A list fetch
+// or streamed row meanwhile still carries the server's old title; show the newest
+// pending one over it until the rename settles.
+const pendingTitles = new Map<string, { title: string; seq: number }>();
+
+/** Give a fetched or streamed row the title of its newest rename still pending. */
+export function withPendingTitle<T extends { id: string; title?: string | null }>(row: T): T {
+  const title = pendingTitles.get(row.id)?.title;
+  return title === undefined || row.title === title ? row : { ...row, title };
 }
 
 /** Wipe module-level tombstones between tests. */
@@ -500,6 +584,7 @@ export function clearSessionTombstones(): void {
   unmarkSessionsDeleting();
   unmarkSessionsArchiving();
   for (const id of [...movingSessions.keys()]) unmarkSessionMoving(id);
+  pendingTitles.clear();
   clearSessionMuteState();
 }
 
@@ -521,6 +606,7 @@ function applySessionTombstones(
     deletingSessionIds.size === 0 &&
     archivingSessions.size === 0 &&
     movingSessions.size === 0 &&
+    pendingTitles.size === 0 &&
     !hasMuteEntries()
   )
     return page;
@@ -532,7 +618,7 @@ function applySessionTombstones(
       changed = true;
       continue;
     }
-    const conv = reconcileMuteLabel(withMoveTombstone(fetched), readMarker);
+    const conv = reconcileMuteLabel(withPendingTitle(withMoveTombstone(fetched)), readMarker);
     if (conv !== fetched) changed = true;
     const move = movingSessions.get(conv.id);
     if (project && move !== undefined && move.project !== project) {
@@ -661,17 +747,49 @@ export async function fetchConversationsPage({
   // query key (which drops `project`) and the cache-membership check. This
   // list never requests the server's "unfiled" (`project=`) slice.
   if (project) params.set("project", project);
-  // Bound search fetches with a client-side deadline (see
-  // SEARCH_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
-  // hang, and the palette shows "Searching…" for the whole in-flight window.
-  // Plain list pagination is indexed/fast, so it keeps no timeout.
-  const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own, shorter-than-server timeout
+  // (terminal on expiry, so the abort re-raises untouched); plain list
+  // pagination layers the list deadline on the query's cancellation signal and
+  // retries a timeout like any other transient failure.
+  const url = `/v1/sessions?${params.toString()}`;
   const readMarker = muteReadMarker();
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sincePendingOrder = currentPendingOrder();
+  const sinceLivenessOrder = currentLivenessOrder();
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own timeout (terminal on expiry);
+  // plain list pagination layers the list deadline on the query's cancellation
+  // signal and converts an expiry into a retryable gateway-timeout error.
+  let res: Response;
+  try {
+    res = await authenticatedFetch(url, {
+      signal: searchQuery
+        ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS)
+        : listDeadlineSignal(requestSignal),
+    });
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // The deadline signal also governs the body stream; a mid-body expiry is
+  // converted the same way as the headers.
+  let wirePage: ConversationsPage;
+  try {
+    wirePage = (await res.json()) as ConversationsPage;
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
+  const page = applyStreamedListState(wirePage, sincePendingOrder, sinceLivenessOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -725,6 +843,87 @@ export async function fetchConversationsPage({
 // none of which are the user "open the list" action. A module-scoped flag times
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
+
+/**
+ * Keep the newer pending state of rows a list read returned.
+ *
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
+ *
+ * @param page - The page a list read just returned.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
+ */
+export function keepNewerPendingState(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
+
+/**
+ * Fill omitted `runner_online` / `host_online` fields from the updates stream's
+ * liveness ledger, and let reports arriving after the read started win over
+ * fields an HTTP response did include.
+ */
+export function keepStreamedLiveness(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const streamed = streamLiveness(row.id);
+    if (streamed === undefined) return row;
+    const newerThanRead = streamed.order > sinceOrder;
+    let nextRunner = row.runner_online;
+    if (streamed.runnerOnline !== undefined) {
+      const sameRunner =
+        streamed.runnerId === undefined || (row.runner_id ?? null) === streamed.runnerId;
+      if (newerThanRead || (row.runner_online === undefined && sameRunner)) {
+        nextRunner = streamed.runnerOnline;
+      }
+    }
+    let nextHost = row.host_online;
+    if (streamed.hasHostOnline) {
+      const sameHost = streamed.hostId === undefined || (row.host_id ?? null) === streamed.hostId;
+      if (newerThanRead || (row.host_online === undefined && sameHost)) {
+        nextHost = streamed.hostOnline;
+      }
+    }
+    if (nextRunner === row.runner_online && nextHost === row.host_online) return row;
+    changed = true;
+    return {
+      ...row,
+      ...(nextRunner !== undefined ? { runner_online: nextRunner } : {}),
+      ...(nextHost !== undefined ? { host_online: nextHost } : {}),
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
+
+/** Reconcile an HTTP list page with streamed pending and liveness state. */
+function applyStreamedListState(
+  page: ConversationsPage,
+  sincePendingOrder: number,
+  sinceLivenessOrder: number,
+): ConversationsPage {
+  return keepStreamedLiveness(keepNewerPendingState(page, sincePendingOrder), sinceLivenessOrder);
+}
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,
@@ -890,6 +1089,9 @@ export function useSessionSearch(
 export async function renameConversation(id: string, title: string): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
+    replaces: `session:${id}:title`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
@@ -915,6 +1117,10 @@ export async function archiveConversation(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
+    // which would otherwise archive the session again after it.
+    retryRateLimited: true,
+    replaces: `session:${id}:archived`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(
       archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
@@ -935,6 +1141,7 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
   const query = deleteBranch ? "?delete_branch=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   // Prefer the server's `error.message` (e.g. runner-offline worktree
   // cleanup) over the bare status line so the delete-failed toast is
@@ -967,6 +1174,40 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
  * polls. Callers (the sidebar row) trigger this on blur / Enter in
  * the inline-edit input.
  */
+/** The title a session's caches held, by source, for a rename to roll back to. */
+interface TitleSnapshot {
+  list: string | null | undefined;
+  session: string | null | undefined;
+  backfill: string | null | undefined;
+}
+
+/**
+ * Per session, the title before its oldest rename still pending, and how many are pending. A
+ * rename that replaced one refused with 429 rolls back past it to this title, since the one it
+ * replaced never reached the server. A rename that lands moves it to the server's title, unless
+ * a newer rename already landed (`confirmedSeq`, from the order renames were made).
+ */
+const renameBaselines = new Map<
+  string,
+  {
+    previous: TitleSnapshot;
+    pending: number;
+    confirmedSeq: number;
+    landedAt: number;
+    landedSeq: number;
+  }
+>();
+let renameSeq = 0;
+
+/** Record that rename *seq* landed with *title*; false when a newer one already had. */
+function confirmRename(id: string, seq: number, title: string | null): boolean {
+  const chain = renameBaselines.get(id);
+  if (chain === undefined || seq <= chain.confirmedSeq) return false;
+  chain.previous = { list: title, session: title, backfill: title };
+  chain.confirmedSeq = seq;
+  return true;
+}
+
 export function useRenameConversation() {
   const queryClient = useQueryClient();
 
@@ -1005,19 +1246,45 @@ export function useRenameConversation() {
         }
         if (listTitle !== undefined) break;
       }
-      const previous = {
+      const previous: TitleSnapshot = {
         list: listTitle,
         session: queryClient.getQueryData<Session>(["session", id])?.title,
         backfill: queryClient.getQueryData<Conversation | null>(["conversation-backfill", id])
           ?.title,
       };
+      const chain = renameBaselines.get(id);
+      renameBaselines.set(id, {
+        previous: chain?.previous ?? previous,
+        pending: (chain?.pending ?? 0) + 1,
+        confirmedSeq: chain?.confirmedSeq ?? 0,
+        landedAt: chain?.landedAt ?? 0,
+        landedSeq: chain?.landedSeq ?? 0,
+      });
       overlayTitle(id, title);
-      return previous;
+      renameSeq += 1;
+      // A list fetch while this waits out a 429 would bring the old title back.
+      pendingTitles.set(id, { title, seq: renameSeq });
+      return { snapshot: previous, seq: renameSeq };
     },
-    onError: (err, { id, title }, previous) => {
-      // Restore the first title we managed to snapshot. A snapshotted null
-      // (previously-untitled row) is a real value to restore; only skip
-      // when we never captured a title at all (all sources undefined).
+    onError: (err, { id, title }, context) => {
+      // Superseded by a newer rename, which has painted its title and reports for itself. If
+      // this one landed anyway, the server holds its title, so that's what to roll back to,
+      // and what to show if the newer ones have all failed already.
+      if (isSupersededWrite(err)) {
+        if (
+          context &&
+          supersededWriteLanded(err) &&
+          confirmRename(id, context.seq, title) &&
+          renameBaselines.get(id)?.pending === 1
+        ) {
+          overlayTitle(id, title);
+        }
+        return;
+      }
+      // Restore the first title we managed to snapshot, from before any rename this one
+      // replaced. A snapshotted null (previously-untitled row) is a real value to restore;
+      // only skip when we never captured a title at all (all sources undefined).
+      const previous = renameBaselines.get(id)?.previous ?? context?.snapshot;
       const restored =
         previous?.list !== undefined
           ? previous.list
@@ -1025,20 +1292,45 @@ export function useRenameConversation() {
             ? previous.session
             : previous?.backfill;
       if (restored !== undefined) overlayTitle(id, restored);
+      // Rolled back: a refresh before an older rename settles mustn't paint this title again.
+      if (context && pendingTitles.get(id)?.seq === context.seq) pendingTitles.delete(id);
       // The inline editor has unmounted by the time the PATCH settles, so
       // (like a failed delete) the toast is the only failure signal — without
       // it the row just flickers back to the old name. Keep it until dismiss
       // and carry the server's reason so the user knows what to change.
       showToast(renameFailedToast(title, err), { duration: 0 });
     },
-    onSuccess: (updated) => {
+    onSuccess: (updated, _variables, context) => {
       // The PATCH bumps server `updated_at`, which the unseen tracker
       // would otherwise read as new messages even though the user
       // initiated this themselves. Anchor the seen-baseline to the
       // server's new updated_at so the next refetch reports not unseen.
       markConversationSeen(updated.id, updated.updated_at);
+      // An answer the server wrote before one already shown arrived late: its title is stale.
+      // `updated_at` is in seconds, so within one second the order renames were made decides.
+      const chain = renameBaselines.get(updated.id);
+      const seq = context?.seq ?? Number.MAX_SAFE_INTEGER;
+      if (
+        chain !== undefined &&
+        (updated.updated_at < chain.landedAt ||
+          (updated.updated_at === chain.landedAt && seq < chain.landedSeq))
+      ) {
+        return;
+      }
+      if (chain !== undefined) {
+        chain.landedAt = updated.updated_at;
+        chain.landedSeq = seq;
+      }
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
+      if (context) confirmRename(updated.id, context.seq, updated.title);
+    },
+    onSettled: (_data, _error, { id }) => {
+      const chain = renameBaselines.get(id);
+      if (chain !== undefined && --chain.pending === 0) {
+        renameBaselines.delete(id);
+        pendingTitles.delete(id);
+      }
     },
   });
 }
@@ -1161,13 +1453,15 @@ export function useArchiveConversation() {
       deleteWorktree?: boolean;
     }) => archiveConversation(id, archived, deleteWorktree),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
-    onError: (_err, { id, archived }, context) => {
+    onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         const marked = context.marked.get(id);
         const live = archivingSessions.get(id);
         if (live !== undefined && live !== marked) return;
         unmarkSessionsArchiving([id], context.marked);
       }
+      // Superseded by a newer archive or unarchive (Undo), which has painted its own state.
+      if (isSupersededWrite(err)) return;
       // Roll back to exactly the pre-archive caches, synchronously — so the
       // row (and any dropped pin) returns at once, rather than waiting on a
       // search-indexed refetch that lags the write.
@@ -1519,8 +1813,11 @@ export function useBulkArchiveConversations() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
-        else
+        const result = results[i];
+        // A row an Undo superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected") {
+          if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
+        } else
           markConversationSeen(
             ids[i],
             (results[i] as PromiseFulfilledResult<Conversation>).value.updated_at,
@@ -1553,11 +1850,13 @@ export function useBulkArchiveConversations() {
       }
       reapplyLiveSessionTombstones(queryClient);
     },
-    onSuccess: (_data, { ids, archived }, context) => {
+    onSuccess: (data, { ids, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
-      for (const id of ids) settleOpenSessionRow(queryClient, id, { archived });
+      // A row an Undo superseded is the Undo's to settle; settling it here would undo the Undo.
+      const done = new Set(data.map((row) => row.id));
+      for (const id of ids) if (done.has(id)) settleOpenSessionRow(queryClient, id, { archived });
     },
     onSettled: (_data, _error, _variables, context) => {
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);
@@ -1618,7 +1917,7 @@ export async function undoArchiveConversations(
     const { data: next } = insertNewRowsIntoPages(
       data,
       candidates,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
       undefined,
       getCurrentUserId(),
     );
@@ -1634,7 +1933,8 @@ export async function undoArchiveConversations(
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
       if (result.status === "fulfilled") markConversationSeen(ids[i], result.value.updated_at);
-      else failed.push(ids[i]);
+      // A newer archive replaced this Undo while it waited out a 429; that archive owns the row.
+      else if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
     }
     if (failed.length > 0) {
       // The ids that stayed archived: drop them from the keep-alive so they stop
@@ -1777,7 +2077,9 @@ export function useBulkMoveToProject() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
+        const result = results[i];
+        // A row a newer move superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected" && !isSupersededWrite(result.reason)) failed.push(ids[i]);
       }
       if (failed.length > 0) {
         throw new BulkConversationMutationError("move", { failed, total: ids.length });
@@ -1828,6 +2130,17 @@ export interface PinnedConversationsResult {
    */
   filterHonored: boolean;
   filterHonoredByScope?: { mine: boolean; shared?: boolean };
+  /**
+   * True when at least one requested scope failed (its fetch errored or blew
+   * its deadline). The rows from the scope that succeeded are still returned —
+   * a failed scope is never reported as an empty pin list. Consumers that
+   * act on the whole set destructively (the one-time localStorage pin
+   * migration, pin reorder) must stay inert while this is set, and the query
+   * keeps refetching until a complete result lands. Absent on a fully
+   * successful result; when every requested scope fails, the promise rejects
+   * instead so the query's retry policy and error UI apply.
+   */
+  partial?: boolean;
 }
 
 /**
@@ -1861,18 +2174,29 @@ async function fetchPinnedScope(
   let after: string | undefined;
   for (;;) {
     if (after) params.set("after", after);
-    // Each page advances the raw session cursor, including members of large families.
+    // Each page advances the raw session cursor, including members of large
+    // families. Bounded by the list deadline like the sidebar's pages (see
+    // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
+    // pinned query.
     const readMarker = muteReadMarker();
-    // eslint-disable-next-line no-await-in-loop
-    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
-    // eslint-disable-next-line no-await-in-loop
-    if (!res.ok) throw await apiErrorFromResponse(res);
-    const page = applySessionTombstones(
+    const sincePendingOrder = currentPendingOrder();
+    const sinceLivenessOrder = currentLivenessOrder();
+    let wirePage: ConversationsPage;
+    try {
       // eslint-disable-next-line no-await-in-loop
-      (await res.json()) as ConversationsPage,
-      readMarker,
-      true,
-    );
+      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        signal: listDeadlineSignal(),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      // eslint-disable-next-line no-await-in-loop
+      wirePage = (await res.json()) as ConversationsPage;
+    } catch (error) {
+      rethrowListTimeout(error, true);
+      throw error;
+    }
+    const reconciled = applyStreamedListState(wirePage, sincePendingOrder, sinceLivenessOrder);
+    const page = applySessionTombstones(reconciled, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
     if (
       !page.has_more ||
@@ -1912,12 +2236,28 @@ export async function fetchPinnedConversations(
   sharedEnabled = true,
   limit = sidebarConfig.pinCap,
 ): Promise<PinnedConversationsResult> {
-  const [mine, shared] = await Promise.all([
+  // The scopes settle independently: one slow or failed scope must not hide or
+  // delay the other scope's pins. A rejected scope's rows are unknown — never
+  // an empty pin list — so the surviving scope's rows are returned with
+  // `partial: true`. Only when every requested scope fails does this reject,
+  // leaving the query's retry policy and error state in charge.
+  const [mineSettled, sharedSettled] = await Promise.allSettled([
     fetchPinnedScope("mine", limit),
     sharedEnabled ? fetchPinnedScope("shared", limit) : Promise.resolve(undefined),
   ]);
+  // Nothing succeeded — reject with the mine scope's failure (the shared scope's,
+  // if any, is equally terminal).
+  if (
+    mineSettled.status === "rejected" &&
+    (sharedSettled.status === "rejected" || !sharedEnabled)
+  ) {
+    throw mineSettled.reason;
+  }
+  const mine = mineSettled.status === "fulfilled" ? mineSettled.value : undefined;
+  const shared = sharedSettled.status === "fulfilled" ? sharedSettled.value : undefined;
+  const partial = mine === undefined || (sharedEnabled && shared === undefined);
   const byId = new Map(
-    [...mine.conversations, ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
+    [...(mine?.conversations ?? []), ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
   );
   return {
     conversations: [...byId.values()].sort(
@@ -1926,11 +2266,19 @@ export async function fetchPinnedConversations(
           Number(a.family?.pinned_at ?? a.labels[PINNED_LABEL_KEY] ?? 0) ||
         b.id.localeCompare(a.id),
     ),
-    filterHonored: mine.filterHonored && (shared?.filterHonored ?? true),
+    // `filterHonored` means "the server applies the pinned filter" — a
+    // capability question, not a completeness one — so it is computed from the
+    // scopes that answered and assumed for a scope that failed (the caller
+    // gates the destructive localStorage migration and pin reorder on
+    // `partial` instead; a genuinely old server shows up in the scopes that
+    // DID answer).
+    filterHonored:
+      (mine?.filterHonored ?? true) && (sharedEnabled ? (shared?.filterHonored ?? true) : true),
     filterHonoredByScope: {
-      mine: mine.filterHonored,
-      ...(shared ? { shared: shared.filterHonored } : {}),
+      mine: mine?.filterHonored ?? true,
+      ...(sharedEnabled ? { shared: shared?.filterHonored ?? true } : {}),
     },
+    ...(partial ? { partial: true } : {}),
   };
 }
 
@@ -1949,6 +2297,10 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
             conversations: filterSessionScope(data.conversations, "mine", viewerId),
           },
     staleTime: 30_000,
+    // A partial result is a success with a scope missing, so the retry policy
+    // never ran for the failed scope — keep refetching (briefly paused) until
+    // the full set lands, instead of silently hiding that scope's pins.
+    refetchInterval: (q) => (q.state.data?.partial ? 5_000 : false),
   });
   const { refetch } = query;
   const previousSharedEnabled = useRef(sharedEnabled);
@@ -1973,6 +2325,8 @@ export async function setConversationPinned(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    retryRateLimited: true,
+    replaces: `session:${id}:label:${PINNED_LABEL_KEY}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       labels: { [PINNED_LABEL_KEY]: pinned ? String(pinnedAt) : "" },
@@ -2050,7 +2404,7 @@ function patchPinnedCaches(
     const { data: next } = mergeItemsIntoPages(
       data,
       itemsById,
-      filtersFromConversationQueryKey(key),
+      filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
     );
     if (next !== data) queryClient.setQueryData(key, next);
   }
@@ -2229,15 +2583,8 @@ export function useTogglePinnedConversation() {
       // it and need the anchor to suppress that self-bump). Anchoring here would
       // instead mark a session with genuine unread activity as read on pin.
       //
-      // Reconcile only the pin label (authoritative timestamp) onto the
-      // currently cached labels. Don't invalidate the pinned query — the
-      // `?pinned=true` label index lags the write, so a refetch would
-      // momentarily revert the toggle; the query's `staleTime` converges it
-      // later. And don't write this PATCH snapshot's labels wholesale: a
-      // drag-drop files the row and unpins it in one gesture, and the unpin
-      // usually resolves first — its snapshot predates the move's optimistic
-      // project label, so wholesale it would erase that label and bounce the
-      // row into the flat list until the move landed.
+      // Keep concurrent label edits while applying the authoritative pin timestamp.
+      // The pinned index can lag the write, so its query converges on staleTime.
       const base = findRow(updated.id)?.labels ?? updated.labels;
       const pinValue = updated.labels[PINNED_LABEL_KEY] ?? base[PINNED_LABEL_KEY];
       const labels = pinned
@@ -2378,6 +2725,8 @@ export function useSetConversationMuted() {
     mutationFn: async ({ id, muted }: { id: string; muted: boolean }) => {
       const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
         method: "PATCH",
+        retryRateLimited: true,
+        replaces: `session:${id}:label:${MUTED_LABEL_KEY}`,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ labels: { [MUTED_LABEL_KEY]: muted ? "1" : "" } }),
       });
@@ -2417,28 +2766,18 @@ export function useSetConversationMuted() {
 
 // ── Project hooks ─────────────────────────────────────────────────────────────
 
-// The reserved `conversation_labels` project key lives in the leaf cache
-// module (see sessionListCache) so the cache membership checks can read it
-// without a value import cycle; re-exported here for the existing consumers.
-export { PROJECT_LABEL_KEY };
-
 /** Whether automations are enabled for the caller; false while server info loads. */
 export function useAutomationsEnabled(): boolean {
   const serverInfo = useServerInfo();
   return serverInfo !== "loading" && serverInfo.automations_enabled !== false;
 }
 
-/**
- * A sidebar project folder. During the label→first-class transition a folder
- * is keyed by `name` (the union key that merges a first-class project and a
- * legacy label-project of the same name into one folder). `id` is the
- * first-class project id when one exists, or `null` for a label-only project
- * (which has no `projects` row yet). Operations that need an id
- * (rename/delete/file) use it, promoting label-only projects on demand.
- */
+/** A first-class sidebar project folder. */
 export interface ProjectSummary {
-  id: string | null;
+  id: string;
   name: string;
+  /** Whether the project's config enables Factory; absent from older servers. */
+  factory_enabled?: boolean;
   /** Chosen emoji icon (a unicode grapheme), or null/absent for the default
       folder glyph. Sourced from the project's `config.icon`. */
   icon?: string | null;
@@ -2446,21 +2785,27 @@ export interface ProjectSummary {
   muted?: boolean;
 }
 
-/**
- * Fetch the caller's projects from `GET /v1/sessions/projects`, which
- * dual-reads first-class projects (with id, incl. empty ones) and legacy
- * label-projects (id=null), unioned by name and sorted.
- */
-export function useProjects({ enabled = true }: { enabled?: boolean } = {}) {
+/** Fetch the caller's first-class projects, including empty folders. */
+export function useProjects({
+  enabled = true,
+  subscribed = true,
+}: { enabled?: boolean; subscribed?: boolean } = {}) {
   return useQuery<ProjectSummary[]>({
     queryKey: ["projects"],
     queryFn: async ({ signal }) => {
       const res = await authenticatedFetch("/v1/sessions/projects", { signal });
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-      return (await res.json()) as ProjectSummary[];
+      const projects = (await res.json()) as ProjectSummary[];
+      return Array.isArray(projects)
+        ? projects.filter((project) => typeof project.id === "string")
+        : projects;
     },
     staleTime: 30_000,
+    // A `projects_changed` push reaches only the updates streams on the replica
+    // that handled the write, so this poll picks up projects made elsewhere.
+    refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
     enabled,
+    subscribed,
   });
 }
 
@@ -2474,22 +2819,7 @@ export function useSyncMutedProjects(): void {
   }, [data, viewerId]);
 }
 
-/**
- * Fetch the names of every project that has at least one ARCHIVED session,
- * paging through all archived sessions server-side.
- *
- * The Archived settings picker can't source options from `useProjects()`:
- * `list_projects` (GET /v1/sessions/projects) omits projects whose every
- * session is archived — exactly the population this page filters. And deriving
- * options from only the archived list's loaded first page would miss
- * archived-only projects whose sessions sit on later pages. So page through the
- * whole archived set (a larger page size keeps the request count low) and
- * collect the distinct `omni_project` labels present on archived rows.
- *
- * Exported for direct unit testing.
- *
- * @param signal - Aborts the walk, e.g. when a newer reconcile supersedes it.
- */
+/** Collect project names from every page of archived first-class memberships. */
 export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promise<string[]> {
   const names = new Set<string>();
   // First-class memberships to resolve to names once the scan is done.
@@ -2515,10 +2845,6 @@ export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promis
     for (const conv of page.data) {
       // Keep active rows out even if a server ignores the visibility filter.
       if (conv.archived !== true) continue;
-      const name = conv.labels?.[PROJECT_LABEL_KEY];
-      if (name) names.add(name);
-      // Dual-read, like the sidebar's grouping: a session born filed (or
-      // moved) carries first-class `project_id` and no legacy label.
       if (conv.project_id) memberProjectIds.add(conv.project_id);
     }
     if (!page.has_more || !page.last_id) break;
@@ -2542,7 +2868,7 @@ export async function fetchAllArchivedProjectNames(signal?: AbortSignal): Promis
  * Deliberately a standalone key (`ARCHIVED_PROJECT_NAMES_KEY`), NOT under the
  * `["projects"]` prefix, so the expensive full-list scan isn't dragged along
  * by unrelated `invalidateQueries(["projects"])` calls. The mutations that actually change
- * archived membership or a project label invalidate this key explicitly to keep
+ * archived project membership invalidate this key explicitly to keep
  * the picker in sync. Only fetched while the Archived settings view is mounted
  * (its sole caller), so the scan never runs for users who don't open it.
  */
@@ -2554,76 +2880,37 @@ export function useArchivedProjectNames() {
   });
 }
 
-/**
- * Resolve a project NAME to its first-class id, creating the `projects` row on
- * demand when only a legacy label-project of that name exists (or nothing does).
- * This is how filing/renaming a label-only folder promotes it to first-class.
- *
- * Create-on-demand races: two concurrent moves to the same new name can both
- * see no existing project and both POST; the second gets a 409. Treat that as
- * benign — re-list and return the id the winner created.
- */
-export async function resolveOrCreateProjectId(name: string): Promise<string> {
-  const projects = await apiListProjects();
-  const existing = projects.find((p) => p.name === name);
-  if (existing) return existing.id;
-  try {
-    return (await apiCreateProject(name)).id;
-  } catch (err) {
-    // The create may have lost a race (a concurrent move created the same
-    // name → 409) or genuinely failed (500 / network). Distinguish the two by
-    // re-listing: if the row now exists, a racer won — use it. Otherwise the
-    // create really failed, so rethrow the ORIGINAL error rather than a generic
-    // message, so the true cause (status, network) isn't masked.
-    const after = await apiListProjects();
-    const created = after.find((p) => p.name === name);
-    if (created) return created.id;
-    throw err;
-  }
+// Cleared on every project change so pre-0.27 servers drop legacy membership; remove in 0.29.0.
+const RETIRED_PROJECT_LABEL_KEY = "omni_project";
+
+/** Resolve an existing project name without creating a container during filing. */
+export async function resolveProjectId(name: string): Promise<string> {
+  const project = (await apiListProjects()).find((candidate) => candidate.name === name);
+  if (!project) throw new Error(`Project ${name} no longer exists`);
+  return project.id;
 }
 
-/**
- * {@link resolveOrCreateProjectId}, then refresh the cached project list so
- * pickers and the sidebar show a project it just created.
- */
-export function useResolveOrCreateProjectId(): (name: string) => Promise<string> {
-  const queryClient = useQueryClient();
-  return useCallback(
-    async (name: string) => {
-      const id = await resolveOrCreateProjectId(name);
-      void queryClient.invalidateQueries({ queryKey: ["projects"] });
-      return id;
-    },
-    [queryClient],
-  );
-}
-
-/**
- * File a session into a project (by name) or unfile it (`project === ""`), via
- * the first-class `project_id` membership on `PATCH /v1/sessions/{id}`. A
- * non-empty name is resolved to its project id (creating the row on demand for
- * a label-only folder); `""` clears membership. Exported for the new-session
- * flow, which files a freshly created session under the picked project name.
- *
- * The legacy `omni_project` label is cleared in the same PATCH: during the
- * dual-read transition the sidebar groups a folder by `project_id` OR that
- * label, so leaving a stale label would keep the session in its old
- * label-folder (and make it match two folders at once). First-class
- * `project_id` is the single source of truth after a move.
- */
+/** File by project id, or clear membership with an empty string. */
 export async function moveConversationToProject(
   id: string,
   project: string,
+  projectId?: string,
 ): Promise<Conversation> {
-  const projectId = project === "" ? "" : await resolveOrCreateProjectId(project);
+  const targetProjectId = project === "" ? "" : (projectId ?? (await resolveProjectId(project)));
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer move supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
+    replaces: `session:${id}:project`,
     headers: { "Content-Type": "application/json" },
     // "" clears membership (unfile); a non-empty id files into that project.
-    // Clear the legacy label either way so the two representations don't diverge.
-    body: JSON.stringify({ project_id: projectId, labels: { [PROJECT_LABEL_KEY]: "" } }),
+    body: JSON.stringify({
+      project_id: targetProjectId,
+      labels: { [RETIRED_PROJECT_LABEL_KEY]: "" },
+    }),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  // Typed, so a failure message can tell a rate limit from other refusals.
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }
 
@@ -2649,16 +2936,12 @@ export function useMoveToNest() {
       const row = findCachedConversationRow(queryClient, id);
       if (!row) return;
       const projectId = destination ? (destination.project_id ?? null) : (row.project_id ?? null);
-      const projectLabel = (destination ?? row).labels[PROJECT_LABEL_KEY];
       const project =
         queryClient.getQueryData<ProjectSummary[]>(["projects"])?.find((p) => p.id === projectId)
-          ?.name ??
-        projectLabel ??
-        null;
+          ?.name ?? null;
       const move: MoveTombstone = {
         project,
         projectId,
-        projectLabel,
         family: destination?.family ?? null,
       };
       markSessionMoving(id, move);
@@ -2716,13 +2999,10 @@ export function useMoveToNest() {
       if (!previous) return;
       previous.move.family = updated.family ?? null;
       previous.move.projectId = updated.project_id ?? null;
-      previous.move.projectLabel = updated.labels?.[PROJECT_LABEL_KEY] || undefined;
       previous.move.project =
         queryClient
           .getQueryData<ProjectSummary[]>(["projects"])
-          ?.find((project) => project.id === updated.project_id)?.name ??
-        previous.move.projectLabel ??
-        null;
+          ?.find((project) => project.id === updated.project_id)?.name ?? null;
     },
     onSettled: async (_data, _error, { id }, previous) => {
       await Promise.all(
@@ -2739,26 +3019,8 @@ export function useMoveToNest() {
   });
 }
 
-/**
- * Move a session to a project (or remove it from all projects when `project=""`).
- *
- * Optimistic: the sidebar derives folder grouping from each row's `project_id`
- * (or legacy `omni_project` label), so `onMutate` overlays the new membership
- * onto every cached copy of the row and it regroups on the next frame — rather
- * than after the PATCH + list refetches round-trip, which parked the row in
- * its old section for the whole request (multi-second against a slow server).
- * The target is read from the cached `["projects"]` list, the same data the
- * move UI rendered its targets from: a first-class target overlays its id, and
- * a label-only folder (cached with a null id — its first-class row is created
- * over the network inside the mutation) overlays the legacy label instead,
- * which the sidebar dual-reads into the same folder. Only a name absent from
- * the cache (a brand-new project) skips the overlay and regroups on the
- * reconcile below — there is no folder to regroup into yet.
- *
- * `onSuccess` still invalidates: membership pagination, project counts, and
- * ordering are server-owned, and those refetches start after the PATCH commits
- * so they confirm (not clobber) the overlay. `onError` restores the snapshot.
- */
+/** Move cached rows immediately, retaining membership until the server confirms it.
+ * Failed writes restore the previous cached placement. */
 export function useMoveToProject() {
   const queryClient = useQueryClient();
 
@@ -2788,7 +3050,7 @@ export function useMoveToProject() {
       const { data: next, found } = mergeItemsIntoPages(
         data,
         itemsById,
-        filtersFromConversationQueryKey(key),
+        filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"])),
       );
       if (found.has(id) && next?.pages.some((page) => page.data.some((c) => c.id === id))) {
         windowScopes.add(
@@ -2843,8 +3105,8 @@ export function useMoveToProject() {
   };
 
   return useMutation({
-    mutationFn: ({ id, project }: { id: string; project: string }) =>
-      moveConversationToProject(id, project),
+    mutationFn: ({ id, project, projectId }: { id: string; project: string; projectId?: string }) =>
+      moveConversationToProject(id, project, projectId),
     onMutate: async ({ id, project }) => {
       // `""` unfiles (no id needed); a file target must exist in the cached
       // projects list for the overlay to be truthful about the outcome — an
@@ -2875,26 +3137,26 @@ export function useMoveToProject() {
         }),
         backfill: queryClient.getQueryData<Conversation | null>(["conversation-backfill", id]),
       };
-      const baseLabels = Object.fromEntries(
-        Object.entries(row.labels).filter(([labelKey]) => labelKey !== PROJECT_LABEL_KEY),
-      );
-      // A label-only folder has no first-class id to overlay yet, so its
-      // membership is written through the legacy label — the sidebar
-      // dual-reads it into the same folder the eventual PATCH files into.
-      const labels =
-        target !== null && target.id === null
-          ? { ...baseLabels, [PROJECT_LABEL_KEY]: project }
-          : baseLabels;
+      const labels = row.labels;
       overlayMembership(row, target?.id ?? null, labels, project === "" ? null : project);
       const move: MoveTombstone = {
         project: project === "" ? null : project,
         projectId: target?.id ?? null,
-        projectLabel: labels[PROJECT_LABEL_KEY],
       };
       markSessionMoving(id, move);
       return { ...previous, move };
     },
-    onError: (_err, { id }, previous) => {
+    onError: (err, { id, project }, previous) => {
+      // Superseded by a newer move, which has painted its own placement.
+      if (isSupersededWrite(err)) {
+        if (previous !== undefined) unmarkSessionMoving(id, previous.move);
+        return;
+      }
+      // No caller shows its own failure, and the session snaps back to where it was.
+      showActionFailed(
+        project === "" ? "remove the session from its project" : `move the session to ${project}`,
+        err,
+      );
       if (previous === undefined) return;
       unmarkSessionMoving(id, previous.move);
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {
@@ -2902,25 +3164,13 @@ export function useMoveToProject() {
       }
       restoreOpenSessionRow(queryClient, id, previous.backfill);
     },
-    onSuccess: (updated, { id, project }, previous) => {
+    onSuccess: (updated, { id }, previous) => {
       markConversationSeen(updated.id, updated.updated_at);
-      // Filing can promote a label-only folder to first-class inside the
-      // mutation. Seed the confirmed id into the cached projects list before
-      // the refetches race: a conversations refetch can land first with the
-      // row's legacy label already cleared, and an id-less cached folder
-      // couldn't claim that row by `project_id` — it would flash into the
-      // flat list until the projects refetch landed.
       const confirmedId = updated.project_id;
-      if (project !== "" && confirmedId != null) {
-        queryClient.setQueryData<ProjectSummary[]>(["projects"], (old) =>
-          old?.map((p) => (p.name === project && p.id === null ? { ...p, id: confirmedId } : p)),
-        );
-      }
       // Reads issued from here on postdate the commit, so the guard holds the
       // confirmed membership only until the lists below have refetched.
       if (previous !== undefined) {
         previous.move.projectId = confirmedId ?? null;
-        previous.move.projectLabel = undefined;
       }
       void Promise.all([
         queryClient.invalidateQueries({ queryKey: ["conversations"] }),
@@ -2992,7 +3242,7 @@ export async function fetchProjectSessionIds(project: string, limit = 2): Promis
 }
 
 /** One page of the viewer's sessions in a project, newest-first. */
-async function fetchProjectSessionsPage(
+export async function fetchProjectSessionsPage(
   project: string,
   after?: string,
   limit = 20,
@@ -3014,6 +3264,8 @@ async function fetchProjectSessionsPage(
   // Requests are sequential because each page supplies the next cursor.
   for (;;) {
     const readMarker = muteReadMarker();
+    const sincePendingOrder = currentPendingOrder();
+    const sinceLivenessOrder = currentLivenessOrder();
     // eslint-disable-next-line no-await-in-loop
     const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
     // Carries the server's code, so a dead cursor stays recognizable.
@@ -3021,7 +3273,8 @@ async function fetchProjectSessionsPage(
     if (!res.ok) throw await apiErrorFromResponse(res);
     // eslint-disable-next-line no-await-in-loop
     const fetched = (await res.json()) as ConversationsPage;
-    const page = applySessionTombstones(fetched, readMarker, !archived, fetched, project);
+    const reconciled = applyStreamedListState(fetched, sincePendingOrder, sinceLivenessOrder);
+    const page = applySessionTombstones(reconciled, readMarker, !archived, reconciled, project);
     if (!archived) return page;
     const data = page.data.filter((row) => row.archived === true);
     if (data.length || !page.has_more || !page.last_id) return { ...page, data };
@@ -3072,15 +3325,16 @@ export function useProjectSessions(
   return query;
 }
 
-/** Archive a session AND detach it from its project (clear project_id + the
- * legacy omni_project label) in a single PATCH — used by "Delete project". */
+/** Archive and unfile a session in one PATCH. */
 async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    // project_id="" clears first-class membership; the empty omni_project label
-    // value removes the legacy label row, so the session is fully detached.
-    body: JSON.stringify({ archived: true, project_id: "", labels: { [PROJECT_LABEL_KEY]: "" } }),
+    body: JSON.stringify({
+      archived: true,
+      project_id: "",
+      labels: { [RETIRED_PROJECT_LABEL_KEY]: "" },
+    }),
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return (await res.json()) as Conversation;
@@ -3088,23 +3342,11 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number }
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
-/**
- * Delete a project: archive AND unfile every member session, then delete the
- * first-class `projects` row (when the folder has one). Sessions are never
- * deleted — they are detached (project_id + omni_project label cleared) and
- * archived, so they leave the sidebar but keep their history. Accepts the
- * folder's `{ id, name }`: `name` drives the member sweep (dual-read
- * `?project=`), `id` deletes the container (skipped for a label-only folder,
- * which has none). Throws a `BulkConversationMutationError` if any member
- * failed (e.g. a shared session the user can't modify), leaving those in place.
- *
- * Archiving a working member stops its agent, so unless `stopRunning` is set
- * a project with working members is left untouched and the result reports how
- * many are working, for the caller to confirm (as every other archive path
- * does through `useArchivePrompt`).
- */
+/** Archive and unfile every member before deleting its project container.
+ * Running agents and Factory tickets require confirmation before any writes. */
 export function useDeleteProject() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -3112,13 +3354,21 @@ export function useDeleteProject() {
       id,
       name,
       stopRunning = false,
+      deleteTickets = false,
+      onTicketProgress,
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
+      deleteTickets?: boolean;
+      onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
+      }
+      const preview = await deleteProjectTickets(id, true);
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
       const representatives = new Map(
@@ -3160,15 +3410,22 @@ export function useDeleteProject() {
           total: ids.length,
         });
       }
-      // All members detached — remove the first-class container if present.
-      // (A label-only folder has no row; clearing the labels above already
-      // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
+      if (deleteTickets && preview.remaining !== "unknown" && preview.remaining > 0) {
+        await clearProjectTickets(id, onTicketProgress);
+      }
+      await apiDeleteProject(id);
       return { status: "deleted", succeeded, failed };
     },
-    onSettled: (result) => {
+    onSettled: (result, _error, variables) => {
       // Nothing was written while the caller is still confirming.
-      if (result?.status === "needs_running_confirmation") return;
+      if (
+        result?.status === "needs_running_confirmation" ||
+        result?.status === "needs_ticket_confirmation"
+      )
+        return;
+      if (variables.deleteTickets) {
+        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -3180,94 +3437,105 @@ export function useDeleteProject() {
   });
 }
 
-/**
- * Create an empty first-class project (`POST /v1/projects`). This is the
- * capability the label model can't express — a project with no members. The
- * server rejects a duplicate name (409); the error message is surfaced to the
- * caller for inline display.
- */
-export function useCreateProject() {
+/** Create an empty project; duplicate names are rejected by the server. */
+export function useCreateProject({ retryRateLimited = true }: { retryRateLimited?: boolean } = {}) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ name, config }: { name: string; config?: ProjectConfig }) =>
-      apiCreateProject(name, config),
+    mutationFn: ({
+      name,
+      config,
+      factoryEnabled = false,
+    }: {
+      name: string;
+      config?: ProjectConfig;
+      factoryEnabled?: boolean;
+    }) => apiCreateProject(name, config, factoryEnabled, { retryRateLimited }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },
   });
 }
 
-/**
- * Rename a project. A first-class project renames its row via
- * `PATCH /v1/projects/{id}`; a label-only folder (`id === null`) is promoted on
- * demand — a row created under the new name.
- *
- * Either way, the folder's members are swept via the dual-read
- * `?project=<oldName>` and re-filed onto the target `project_id` with their
- * legacy `omni_project` label cleared. That keeps the rename coherent across
- * both membership representations during the transition: a first-class row's
- * members that were still matched by the legacy label don't get stranded in an
- * `oldName` folder, and nothing ends up matching two folders at once.
- */
-export function useRenameProject() {
+export const PROJECT_HEADER_RENAME_KEY = ["project-rename", "header"] as const;
+
+// Consumed navigation stays consumed across title remounts and expires with the mutation.
+const handledProjectRenameNavigation = new WeakMap<object, { current: boolean }>();
+
+// Attempts keep invocation order; only successful saves can own cache updates.
+let projectRenameAttempt = 0;
+const successfulProjectRenameVersions = new Map<string, number>();
+
+interface ProjectRenameVariables {
+  id: string;
+  oldName: string;
+  newName: string;
+}
+
+/** Header rename outcomes stay with the query client when its title unmounts. */
+export function useProjectRenames() {
+  return useMutationState({
+    filters: { mutationKey: PROJECT_HEADER_RENAME_KEY, exact: true },
+    select: (mutation) => {
+      const { state } = mutation;
+      let navigationHandled = handledProjectRenameNavigation.get(mutation);
+      if (!navigationHandled) {
+        navigationHandled = { current: false };
+        handledProjectRenameNavigation.set(mutation, navigationHandled);
+      }
+      const target = state.variables as ProjectRenameVariables | undefined;
+      return {
+        target,
+        status: state.status,
+        projectId: (state.data as string | undefined) ?? target?.id ?? null,
+        error: state.error,
+        navigationHandled,
+      };
+    },
+  });
+}
+
+/** Resolve this tab's unfinished header rename by id while its old route is still open. */
+export function useProjectNameResolution(
+  projectName: string,
+  projects: ProjectSummary[] | undefined,
+): ProjectSummary | undefined {
+  const renames = useProjectRenames();
+  const namedProject = projects?.find((project) => project.name === projectName);
+  if (namedProject) return namedProject;
+  const rename = renames
+    .filter(
+      (operation) =>
+        !operation.navigationHandled.current &&
+        operation.target?.oldName === projectName &&
+        (operation.status === "pending" || operation.status === "success"),
+    )
+    .at(-1);
+  if (!rename) return namedProject;
+  return projects?.find((project) => project.id === rename.projectId) ?? namedProject;
+}
+
+/** Rename the project row; membership stays attached to its id. */
+export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } = {}) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      id,
-      oldName,
-      newName,
-    }: {
-      id: string | null;
-      oldName: string;
-      newName: string;
-    }) => {
-      // The target project id: rename the existing row (first-class), or
-      // create one on demand (label-only folder being promoted).
-      let projectId: string;
-      if (id !== null) {
-        await apiRenameProject(id, newName);
-        projectId = id;
-      } else {
-        projectId = (await apiCreateProject(newName)).id;
-      }
-      // Reconcile the folder's members either way. During the dual-read
-      // transition a member can still sit in the oldName folder via the legacy
-      // omni_project label; re-file each onto project_id and clear that label so
-      // the rename is coherent for both membership representations and nothing
-      // is left behind in an oldName folder.
-      // The name is saved by now, so callers can tell this failure from a refused rename.
-      const membersNotMoved = (error: unknown): never => {
-        throw new ProjectMembersNotMovedError(
-          error instanceof Error ? error.message : String(error),
+    mutationKey,
+    mutationFn: async ({ id, newName }: ProjectRenameVariables) => {
+      projectRenameAttempt += 1;
+      const version = projectRenameAttempt;
+      await apiRenameProject(id, newName);
+      successfulProjectRenameVersions.set(
+        id,
+        Math.max(successfulProjectRenameVersions.get(id) ?? 0, version),
+      );
+      const cacheSavedName = () => {
+        if (successfulProjectRenameVersions.get(id) !== version) return;
+        queryClient.setQueryData<ProjectSummary[]>(["projects"], (projects) =>
+          projects?.map((project) => (project.id === id ? { ...project, name: newName } : project)),
         );
       };
-      const members = await fetchAllProjectSessions(oldName).catch(membersNotMoved);
-      await Promise.all(
-        members
-          .filter(
-            (member) =>
-              !member.family?.representative_id || member.family.representative_id === member.id,
-          )
-          .map(async ({ id: sid }) => {
-            const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                project_id: projectId,
-                labels: { [PROJECT_LABEL_KEY]: "" },
-              }),
-            });
-            // Surface a failed re-file: a resolved-but-4xx/5xx response would
-            // otherwise report success while leaving members behind.
-            if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-          }),
-      ).catch(membersNotMoved);
-      // Return the resolved id so a caller promoting a label-only folder can
-      // target the just-created row for a follow-up write instead of passing
-      // the stale `null` and re-creating it (which 409s on the duplicate name).
-      return projectId;
+      cacheSavedName();
+      return id;
     },
-    // A failed re-file can follow a successful rename, so refetch either way.
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
@@ -3281,7 +3549,7 @@ export function useRenameProject() {
  * Fetch one project's full record (including its `config`) from
  * `GET /v1/projects/{id}`. Used by the settings editor to seed its fields, and
  * by the composer to read a project's stored session defaults. Disabled when
- * `id` is `null` (a label-only folder has no first-class row to read).
+ * no project is selected (`id` is `null`).
  */
 export function useProjectConfig(id: string | null) {
   return useQuery<ProjectConfig>({
@@ -3294,24 +3562,13 @@ export function useProjectConfig(id: string | null) {
 
 /**
  * Replace a project's stored `config` defaults (`PATCH /v1/projects/{id}`).
- * A label-only folder (`id === null`) is promoted on demand — a row created
- * under its name — so its defaults can be stored, mirroring `useRenameProject`.
  * Passing `config: {}` clears the stored defaults.
  */
 export function useUpdateProjectConfig() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({
-      id,
-      name,
-      config,
-    }: {
-      id: string | null;
-      name: string;
-      config: ProjectConfig;
-    }) => {
-      const projectId = id ?? (await apiCreateProject(name)).id;
-      return apiUpdateProjectConfig(projectId, config);
+    mutationFn: async ({ id, config }: { id: string; name: string; config: ProjectConfig }) => {
+      return apiUpdateProjectConfig(id, config);
     },
     onSuccess: (project) => {
       // Seed the fresh config into the cache (not just invalidate) so the
@@ -3320,10 +3577,7 @@ export function useUpdateProjectConfig() {
       // cached value during the 30s staleTime window while a refetch is still
       // in flight.
       queryClient.setQueryData<ProjectConfig>(["project-config", project.id], project.config ?? {});
-      // Upsert the projects list too, so a just-promoted label-only folder
-      // resolves to its NEW first-class id immediately (name → id is how the
-      // composer keys the config lookup); a stale `id: null` would resolve the
-      // config to `{}` and drop the saved defaults on that first visit.
+      // Keep cached project icons and mute settings current immediately.
       queryClient.setQueryData<ProjectSummary[]>(["projects"], (prev) => {
         if (!prev) return prev;
         const summary = {

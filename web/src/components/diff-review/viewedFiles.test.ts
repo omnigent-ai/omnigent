@@ -13,6 +13,7 @@ import {
   viewedBatch,
   viewedFingerprint,
   viewedMarkCovers,
+  viewedProgress,
   viewedUnavailableReason,
 } from "./viewedFiles";
 
@@ -177,6 +178,74 @@ describe("viewedBatch", () => {
     const binary = { ...reviewFile("logo.png", "modified", counts), isBinary: true };
     const binaryLoading = new Map<string, DiffReviewContent>([["logo.png", { status: "loading" }]]);
     expect(viewedBatch([binary], new Set(), binaryLoading).loading).toBe(false);
+  });
+});
+
+describe("viewedProgress", () => {
+  const counts = { additions: 1, deletions: 1 };
+  const files = [
+    reviewFile("viewed.ts", "modified", counts),
+    reviewFile("loading.ts", "modified", counts),
+    reviewFile("failed.ts", "modified", counts),
+    reviewFile("named.bin", "modified", counts),
+    reviewFile("gone.ts", "modified", counts),
+  ];
+  const contents = new Map<string, DiffReviewContent>([
+    ["loading.ts", { status: "loading" }],
+    ["failed.ts", { status: "failed", message: "boom" }],
+    ["named.bin", { status: "unavailable", message: "binary", revision: "r1" }],
+    ["gone.ts", { status: "unavailable", message: "gone" }],
+  ]);
+
+  it("counts every file that can be marked, loading or failed ones too, but not the uncomparable", () => {
+    expect(viewedProgress(files, new Set(["viewed.ts"]), contents)).toEqual({
+      viewed: 1,
+      total: 4,
+    });
+  });
+
+  it("counts a viewed file even when its content can't be compared now", () => {
+    expect(viewedProgress(files, new Set(["viewed.ts", "gone.ts"]), contents)).toEqual({
+      viewed: 2,
+      total: 5,
+    });
+  });
+
+  it("leaves out a binary file with no content to mark, but counts the binaries that can be", () => {
+    const binary = (path: string) => ({ ...reviewFile(path, "modified", counts), isBinary: true });
+    const withBinaries = [
+      reviewFile("a.ts", "modified", counts),
+      reviewFile("pending.ts", "modified", counts),
+      binary("logo.png"),
+      binary("named.png"),
+      binary("viewed.png"),
+    ];
+    const binaryContents = new Map<string, DiffReviewContent>([
+      ["named.png", { status: "unavailable", message: "binary", revision: "r1" }],
+    ]);
+    // logo.png and viewed.png have no content and never will: they can't be marked, so they
+    // aren't counted. A text file with no content yet is only pending, and counts.
+    expect(viewedProgress(withBinaries, new Set(), binaryContents)).toEqual({
+      viewed: 0,
+      total: 3,
+    });
+    // One viewed already counts, as every viewed file does.
+    expect(viewedProgress(withBinaries, new Set(["viewed.png"]), binaryContents)).toEqual({
+      viewed: 1,
+      total: 4,
+    });
+    // With both text files and the markable binary viewed, the review reads as all viewed.
+    expect(
+      viewedProgress(
+        withBinaries.filter((file) => file.path !== "viewed.png"),
+        new Set(["a.ts", "pending.ts", "named.png"]),
+        binaryContents,
+      ),
+    ).toEqual({ viewed: 3, total: 3 });
+  });
+
+  it("has nothing to count in an empty review", () => {
+    expect(viewedProgress([], new Set(), new Map())).toEqual({ viewed: 0, total: 0 });
   });
 });
 

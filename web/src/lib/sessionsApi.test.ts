@@ -22,8 +22,11 @@ import {
   fetchSessionRepositoryBranches,
   forkSession,
   getSession,
+  getSessionContextBreakdown,
   getSessionSlim,
   getSessionUsage,
+  importCodeIsRetryable,
+  importErrorFromException,
   importLocalSessions,
   interrupt,
   launchManagedHost,
@@ -32,8 +35,10 @@ import {
   postEvent,
   continueFailedTurn,
   SESSION_HISTORY_PAGE_SIZE,
+  retrySession,
   stopSession,
   updateSession,
+  validationDetailMessage,
 } from "./sessionsApi";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "./backgroundSessionTitlesPreferences";
 import { getSessionHost, setSessionHost } from "./sessionHost";
@@ -60,6 +65,36 @@ function mockNdjsonResponse(lines: string[]): Response {
       if (i < lines.length) {
         controller.enqueue(encoder.encode(lines[i] + "\n"));
         i += 1;
+      } else {
+        controller.close();
+      }
+    },
+  });
+  return { ok: true, status: 200, statusText: "OK", body } as unknown as Response;
+}
+
+// An NDJSON body whose reader rejects (fetch's mid-body "network error"
+// TypeError) after the given lines, or — with `rejectWith: null` — closes
+// mid-line, as a proxy cutting the connection would leave it. `partialTail` is
+// enqueued after the lines and before the rejection; it may be a complete
+// object that just lacks its newline.
+function mockBrokenNdjsonResponse(
+  lines: string[],
+  { partialTail = "", rejectWith = new TypeError("network error") as Error | null } = {},
+): Response {
+  const encoder = new TextEncoder();
+  let i = 0;
+  let tail = partialTail;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (i < lines.length) {
+        controller.enqueue(encoder.encode(lines[i] + "\n"));
+        i += 1;
+      } else if (tail) {
+        controller.enqueue(encoder.encode(tail));
+        tail = "";
+      } else if (rejectWith !== null) {
+        controller.error(rejectWith);
       } else {
         controller.close();
       }
@@ -163,6 +198,111 @@ describe("apiErrorFromResponse", () => {
     expect(err.message).toBe("Workspace items cannot contain the '/' character");
     expect(err.code).toBe("INVALID_PARAMETER_VALUE");
     expect(err.status).toBe(400);
+  });
+
+  it("reads a structured FastAPI `detail` object's message and code", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        {
+          detail: {
+            code: "agent_config_not_editable",
+            message: "Ambiguous MCP declarations cannot be edited",
+          },
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+    expect(err.message).toBe("Ambiguous MCP declarations cannot be edited");
+    expect(err.code).toBe("agent_config_not_editable");
+    expect(err.status).toBe(409);
+  });
+
+  it("keeps FastAPI string details readable", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse({ detail: "Upload too large" }, { ok: false, status: 413 }),
+    );
+    expect(err.message).toBe("Upload too large");
+    expect(err.code).toBeNull();
+  });
+
+  it.each([null, [], [{ msg: "invalid" }], { code: 123, message: ["invalid"] }])(
+    "ignores malformed structured details: %j",
+    async (detail) => {
+      const err = await apiErrorFromResponse(
+        mockJsonResponse({ detail }, { ok: false, status: 400, statusText: "Bad Request" }),
+      );
+      expect(err.message).toBe("400 Bad Request");
+      expect(err.code).toBeNull();
+    },
+  );
+
+  it("reads a FastAPI 422 validation list as its first readable message", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        {
+          detail: [
+            { type: "missing", loc: ["body", "host_id"], msg: "Field required" },
+            { type: "int_parsing", loc: ["body", "limit"], msg: "Input should be an integer" },
+          ],
+        },
+        { ok: false, status: 422, statusText: "Unprocessable Entity" },
+      ),
+    );
+    expect(err.message).toBe("host_id: Field required");
+    expect(err.code).toBeNull();
+    expect(err.status).toBe(422);
+  });
+
+  it("keeps the AP error envelope ahead of a 422 detail list", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        { error: { code: "invalid_input", message: "Too many items." }, detail: [{ msg: "x" }] },
+        { ok: false, status: 422 },
+      ),
+    );
+    expect(err.message).toBe("Too many items.");
+  });
+
+  it("falls back to the status line for a 422 list with no readable message", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        { detail: [{ loc: ["body"] }, null, { msg: "  " }] },
+        { ok: false, status: 422, statusText: "Unprocessable Entity" },
+      ),
+    );
+    expect(err.message).toBe("422 Unprocessable Entity");
+  });
+
+  it("exposes the remaining error-envelope fields as errorFields", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        {
+          error: {
+            code: "conflict",
+            message: "Already imported.",
+            import_code: "already_imported",
+            retryable: false,
+            session_id: "conv_1",
+          },
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+    expect(err.importCode).toBe("already_imported");
+    expect(err.retryable).toBe(false);
+    expect(err.errorFields).toEqual({ session_id: "conv_1" });
+  });
+
+  it("leaves import fields null for an error without them", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        { error: { code: "conflict", message: "Busy." } },
+        { ok: false, status: 409 },
+      ),
+    );
+    expect(err.importCode).toBeNull();
+    expect(err.retryable).toBeNull();
+    expect(err.errorFields).toEqual({});
   });
 
   it("falls back to the status line when the body is not an error shape", async () => {
@@ -486,28 +626,46 @@ describe("createSession", () => {
         created_at: 1704067200,
         items: [],
         pending_inputs: [
-          { pending_id: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+          {
+            pending_id: "pending_1",
+            content: [{ type: "input_text", text: "queued" }],
+            origin: "loop",
+          },
         ],
         failed_inputs: [
           {
             pending_id: "pending_2",
             content: [{ type: "input_text", text: "lost" }],
             created_by: "alice@example.com",
+            preceding_item_ids: ["msg_reply", "msg_first"],
+            following_item_ids: ["msg_notice"],
           },
+          // The first input in a session names no earlier items, an older server neither list.
+          {
+            pending_id: "pending_3",
+            content: [],
+            preceding_item_ids: [],
+            following_item_ids: [],
+          },
+          { pending_id: "pending_4", content: [] },
         ],
       }),
     );
 
     const session = await createSession("agent_xyz");
     expect(session.pendingInputs).toEqual([
-      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }], origin: "loop" },
     ]);
     expect(session.failedInputs).toEqual([
       {
         pendingId: "pending_2",
         content: [{ type: "input_text", text: "lost" }],
         createdBy: "alice@example.com",
+        precedingItemIds: ["msg_reply", "msg_first"],
+        followingItemIds: ["msg_notice"],
       },
+      { pendingId: "pending_3", content: [], precedingItemIds: [], followingItemIds: [] },
+      { pendingId: "pending_4", content: [] },
     ]);
   });
 
@@ -841,13 +999,15 @@ describe("launchManagedHost", () => {
     expect(session.id).toBe("conv_1");
   });
 
-  it("sends the provider, repository and new host id", async () => {
+  it("sends the provider, repository, new host id and sandbox profile", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse(moved));
 
-    await launchManagedHost("conv_1", {
+    const session = await launchManagedHost("conv_1", {
       provider: "modal",
       workspace: "https://github.com/org/repo#main",
       hostId: "0123456789abcdef0123456789abcdef",
+      profileId: "long-running",
+      profileRevision: "r7",
     });
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -855,7 +1015,10 @@ describe("launchManagedHost", () => {
       sandbox_provider: "modal",
       workspace: "https://github.com/org/repo#main",
       host_id: "0123456789abcdef0123456789abcdef",
+      sandbox_profile_id: "long-running",
+      sandbox_profile_revision: "r7",
     });
+    expect(session.id).toBe("conv_1");
   });
 
   it("rejects with the server's reason", async () => {
@@ -915,6 +1078,26 @@ describe("createSideChat", () => {
       expect(fetchMock.mock.calls[2][0]).toBe(`/v1/sessions/${fork.id}`);
     },
   );
+
+  it("forks from a chosen response, still as a runner-bound side chat", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockJsonResponse(source))
+      .mockResolvedValueOnce(mockJsonResponse(fork))
+      .mockResolvedValueOnce(mockJsonResponse({ ...fork, runner_id: source.runner_id }));
+
+    await createSideChat(source.id, undefined, { upToResponseId: "resp_anchor" });
+
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(url).toBe(`/v1/sessions/${source.id}/fork`);
+    expect(JSON.parse(init.body as string)).toEqual({
+      title: "Side chat",
+      side_chat: true,
+      up_to_response_id: "resp_anchor",
+    });
+    expect(
+      JSON.parse((fetchMock.mock.calls[2] as [string, RequestInit])[1].body as string),
+    ).toEqual({ runner_id: source.runner_id });
+  });
 
   it.each(["worktree-from-another-machine", "main", null])(
     "relaunches a stopped parent and reuses its runner without requiring saved branch %s",
@@ -1362,17 +1545,21 @@ describe("getSession", () => {
     expect(session.sideChatAllowed).toBe(false);
   });
 
-  // The server keeps a background-agent wait at "running" for released headless
-  // clients and names the agents beside it; the web reads that pair as waiting.
+  // The server keeps a waiting turn at "running" for released headless clients and marks
+  // it beside the status (claude-native also names its agents); the web reads it as waiting.
+  // An older server sends no `waiting` field, which leaves today's reading.
   it.each([
-    ["running", [{ id: "a1", type: "subagent", description: "Audit" }], "waiting"],
-    ["running", [], "running"],
-    ["running", undefined, "running"],
-    ["idle", [{ id: "a1" }], "idle"],
-    ["waiting", undefined, "waiting"],
+    ["running", [{ id: "a1", type: "subagent", description: "Audit" }], undefined, "waiting"],
+    ["running", [], undefined, "running"],
+    ["running", undefined, undefined, "running"],
+    ["running", undefined, true, "waiting"],
+    ["running", undefined, false, "running"],
+    ["idle", [{ id: "a1" }], undefined, "idle"],
+    ["idle", undefined, true, "idle"],
+    ["waiting", undefined, undefined, "waiting"],
   ] as const)(
-    "reads status %s with background agents %j as %s",
-    async (status, backgroundAgents, expected) => {
+    "reads status %s with background agents %j and waiting %s as %s",
+    async (status, backgroundAgents, waiting, expected) => {
       fetchMock.mockResolvedValueOnce(
         mockJsonResponse({
           id: "conv_abc",
@@ -1380,6 +1567,7 @@ describe("getSession", () => {
           status,
           created_at: 0,
           background_agents: backgroundAgents,
+          ...(waiting !== undefined ? { waiting } : {}),
         }),
       );
       const session = await getSession("conv_abc");
@@ -1899,6 +2087,114 @@ describe("exportSessionTranscript", () => {
   });
 });
 
+describe("getSessionContextBreakdown", () => {
+  it("encodes the session ID, forwards the signal, and maps the response", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        measured: { total_tokens: 300, context_window: 1000 },
+        categories: [
+          {
+            kind: "history",
+            source: "estimated",
+            tokens: 0,
+            origin: "runner",
+            count: 0,
+            detail: "Empty",
+          },
+          { kind: "tools", source: "unknown" },
+        ],
+        attachments: [
+          {
+            file_id: "file_1",
+            filename: "example.txt",
+            content_type: "text/plain",
+            bytes: 40,
+            delivery: "inline",
+            estimated_tokens: 10,
+          },
+          { delivery: "missing" },
+        ],
+        estimates_exceed_measured: true,
+        bytes_per_token: 5,
+      }),
+    );
+    const { signal } = new AbortController();
+
+    expect(await getSessionContextBreakdown("session/with space", { signal })).toEqual({
+      measured: { totalTokens: 300, contextWindow: 1000 },
+      categories: [
+        {
+          kind: "history",
+          source: "estimated",
+          tokens: 0,
+          origin: "runner",
+          count: 0,
+          detail: "Empty",
+        },
+        {
+          kind: "tools",
+          source: "unknown",
+          tokens: null,
+          origin: "server",
+          count: null,
+          detail: null,
+        },
+      ],
+      attachments: [
+        {
+          fileId: "file_1",
+          filename: "example.txt",
+          contentType: "text/plain",
+          bytes: 40,
+          delivery: "inline",
+          estimatedTokens: 10,
+        },
+        {
+          fileId: null,
+          filename: null,
+          contentType: null,
+          bytes: null,
+          delivery: "missing",
+          estimatedTokens: null,
+        },
+      ],
+      estimatesExceedMeasured: true,
+      bytesPerToken: 5,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/sessions/session%2Fwith%20space/context-breakdown",
+      expect.objectContaining({ signal }),
+    );
+  });
+
+  it("defaults missing totals, rows, and estimate metadata", async () => {
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+    expect(await getSessionContextBreakdown("conv_1")).toEqual({
+      measured: null,
+      categories: [],
+      attachments: [],
+      estimatesExceedMeasured: false,
+      bytesPerToken: 4,
+    });
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({ measured: { total_tokens: 0 } }));
+    expect((await getSessionContextBreakdown("conv_1")).measured).toEqual({
+      totalTokens: 0,
+      contextWindow: null,
+    });
+  });
+
+  it("propagates a 404 when the server lacks the endpoint", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({ detail: "Not Found" }, { ok: false, status: 404 }),
+    );
+    await expect(getSessionContextBreakdown("conv_1")).rejects.toMatchObject({
+      name: "ApiError",
+      status: 404,
+      message: "Not Found",
+    });
+  });
+});
+
 describe("fetchSessionItemsPage", () => {
   it("requests the newest page (order=desc) and returns items oldest-to-newest", async () => {
     // Server returns newest-first; the helper must reverse to chronological
@@ -2079,6 +2375,46 @@ describe("interrupt", () => {
       expect(out.queued).toBe(false);
     },
   );
+});
+
+describe("control events under a rate limit", () => {
+  it.each([
+    ["stop_session", () => stopSession("conv_abc")],
+    ["retry_session", () => retrySession("conv_abc")],
+  ])(
+    "doesn't resend a refused %s, since a late one could act on newer work",
+    async (_type, call) => {
+      fetchMock.mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          },
+        ),
+      );
+
+      await expect(call()).rejects.toMatchObject({ status: 429 });
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("doesn't resend an interrupt the limiter refused, since a late one could stop a newer turn", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      ),
+    );
+
+    await expect(interrupt("conv_abc")).rejects.toMatchObject({ status: 429 });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
 });
 
 describe("stopSession", () => {
@@ -2295,6 +2631,12 @@ describe("importLocalSessions", () => {
         { id: "c2", title: null },
       ],
       failures: [],
+      skipped: 0,
+      skippedSessions: [],
+      // An older server's `done` (no total / complete) still reads as complete.
+      total: null,
+      complete: true,
+      error: null,
     });
     // Hits the streaming endpoint with the snake_case body.
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -2332,12 +2674,20 @@ describe("importLocalSessions", () => {
 
     expect(result.imported).toBe(1);
     expect(result.failed).toBe(1);
+    // A failure from a server that predates codes: no code, offered for retry.
     expect(result.failures).toEqual([
-      { externalSessionId: "bad-1", source: "codex", reason: "No visible messages to import." },
+      {
+        externalSessionId: "bad-1",
+        source: "codex",
+        reason: "No visible messages to import.",
+        code: null,
+        retryable: true,
+        errorId: null,
+      },
     ]);
   });
 
-  it("throws the server's message on a mid-stream error, keeping delivered sessions", async () => {
+  it("keeps the tally and sessions when an error event arrives (old server: no code)", async () => {
     fetchMock.mockResolvedValueOnce(
       mockNdjsonResponse([
         JSON.stringify({ event: "session", session_id: "c1", title: "First" }),
@@ -2347,16 +2697,484 @@ describe("importLocalSessions", () => {
     );
 
     const seen: string[] = [];
-    await expect(importLocalSessions("h", "claude", 10, (s) => seen.push(s.id))).rejects.toThrow(
-      "host stalled mid-import",
-    );
+    const result = await importLocalSessions("h", "claude", 10, (s) => seen.push(s.id));
+
     // The session that streamed before the error was still handed to the caller.
     expect(seen).toEqual(["c1"]);
+    expect(result.imported).toBe(1);
+    expect(result.sessions).toEqual([{ id: "c1", title: "First" }]);
+    expect(result.complete).toBe(false);
+    expect(result.error).toEqual({
+      code: null,
+      message: "host stalled mid-import",
+      retryable: true,
+      errorId: null,
+      fixCommands: [],
+      hostName: null,
+    });
   });
 
-  it("throws with the delivered count when the stream closes before done", async () => {
-    // A proxy ending the body early drops the terminal tally. Resolving would
-    // report "Imported 0" beside sessions that did import.
+  it("reads code, retryable, error id and error fields from the error event", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({ event: "progress", done: 3, total: 10 }),
+        JSON.stringify({ event: "session", session_id: "c1", title: "One" }),
+        JSON.stringify({
+          event: "failed",
+          external_session_id: "big-1",
+          source: "claude",
+          reason: "This session is too large to import.",
+          code: "session_too_large",
+          retryable: false,
+        }),
+        JSON.stringify({
+          event: "error",
+          error_id: "err_abc",
+          message: "mac-laptop disconnected after 3 of 10 sessions.",
+          code: "host_disconnected",
+          retryable: true,
+          host_name: "mac-laptop",
+          processed: 3,
+          total: 10,
+        }),
+        JSON.stringify({
+          event: "done",
+          imported: 1,
+          already_imported: 1,
+          failed: 1,
+          failures: [],
+          total: 10,
+          complete: false,
+        }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result).toMatchObject({
+      imported: 1,
+      alreadyImported: 1,
+      failed: 1,
+      total: 10,
+      complete: false,
+      error: {
+        code: "host_disconnected",
+        message: "mac-laptop disconnected after 3 of 10 sessions.",
+        retryable: true,
+        errorId: "err_abc",
+        hostName: "mac-laptop",
+      },
+    });
+    expect(result.failures).toEqual([
+      {
+        externalSessionId: "big-1",
+        source: "claude",
+        reason: "This session is too large to import.",
+        code: "session_too_large",
+        retryable: false,
+        errorId: null,
+      },
+    ]);
+  });
+
+  it("passes fix_commands through for the missing-SQLite error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "error",
+          error_id: "err_sql",
+          message: "Your machine's Python was built without SQLite.",
+          code: "host_python_missing_sqlite",
+          retryable: false,
+          fix_commands: [
+            { label: "macOS", command: "brew install sqlite && pyenv install --force 3.12" },
+            "sudo apt-get install libsqlite3-dev",
+            { label: "no command" },
+            { label: "blank", command: " " },
+            7,
+            "",
+          ],
+        }),
+        JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 0 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.error).toMatchObject({
+      code: "host_python_missing_sqlite",
+      retryable: false,
+      // {label, command} entries; an older server's bare strings have no label;
+      // entries without a command are dropped rather than rendered.
+      fixCommands: [
+        { label: "macOS", command: "brew install sqlite && pyenv install --force 3.12" },
+        { label: null, command: "sudo apt-get install libsqlite3-dev" },
+      ],
+    });
+  });
+
+  it("moves an inline error id out of the reason and message", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "failed",
+          external_session_id: "s1",
+          source: "claude",
+          reason:
+            "This session couldn't be saved because of an internal error. Error ID: err_0a1b.",
+          code: "internal",
+          retryable: true,
+        }),
+        JSON.stringify({
+          event: "error",
+          error_id: "err_ffee",
+          message: "The local session import stopped unexpectedly. Error ID: err_ffee.",
+          code: "internal",
+          retryable: true,
+        }),
+        JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 1 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failures[0]).toMatchObject({
+      reason: "This session couldn't be saved because of an internal error.",
+      errorId: "err_0a1b",
+    });
+    expect(result.error).toMatchObject({
+      message: "The local session import stopped unexpectedly.",
+      errorId: "err_ffee",
+    });
+  });
+
+  it("keeps a reason whose trailing id differs from the error_id field", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "failed",
+          reason: "Failed. Error ID: err_aaaa.",
+          error_id: "err_bbbb",
+          code: "internal",
+        }),
+        JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 1 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failures[0]).toMatchObject({
+      reason: "Failed. Error ID: err_aaaa.",
+      errorId: "err_bbbb",
+    });
+  });
+
+  it.each([
+    ["session_too_large", false],
+    ["session_unreadable", false],
+    ["session_save_timeout", true],
+    ["encryption_unavailable", true],
+    ["host_python_missing_sqlite", false],
+    ["internal", true],
+    ["some_future_code", true],
+  ])("derives retryable for a failed %s event without the flag", async (code, retryable) => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({ event: "failed", external_session_id: "s1", reason: "Nope.", code }),
+        JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 1 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failures[0]).toMatchObject({ code, retryable, reason: "Nope." });
+  });
+
+  it.each([
+    ["host_offline", true],
+    ["host_unreachable", true],
+    ["host_disconnected", true],
+    ["host_unresponsive", true],
+    ["time_limit_reached", true],
+    ["host_python_missing_sqlite", false],
+    ["import_incomplete", false],
+    ["host_not_connected", false],
+    ["session_save_denied", false],
+    ["invalid_request", false],
+    ["internal", true],
+  ])("derives retryable for a %s error event without the flag", async (code, retryable) => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({ event: "error", message: "Stopped.", code }),
+        JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 0 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.error).toMatchObject({ code, retryable, message: "Stopped." });
+    expect(result.complete).toBe(false);
+  });
+
+  it("reports progress events and keeps the host's total", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({ event: "progress", done: 0, total: 20 }),
+        JSON.stringify({ event: "session", session_id: "c1", title: "One" }),
+        JSON.stringify({ event: "progress", done: 7, total: 20 }),
+        JSON.stringify({ event: "progress", done: "bad" }),
+        JSON.stringify({ event: "progress", done: 8, total: null }),
+        JSON.stringify({ event: "done", imported: 1, already_imported: 7, failed: 0 }),
+      ]),
+    );
+
+    const onProgress = vi.fn();
+    const result = await importLocalSessions("host_1", "all", 25, undefined, undefined, {
+      onProgress,
+    });
+
+    expect(onProgress.mock.calls.map((c) => c[0])).toEqual([
+      { done: 0, total: 20 },
+      { done: 7, total: 20 },
+      { done: 8, total: null },
+    ]);
+    // `done` carried no total, so the last progress event's (null) stands.
+    expect(result.total).toBeNull();
+    expect(result.complete).toBe(true);
+  });
+
+  it("maps a body whose reader rejects mid-stream to stream_interrupted, keeping results", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse([
+        JSON.stringify({ event: "progress", done: 2, total: 9 }),
+        JSON.stringify({ event: "session", session_id: "c1", title: "One" }),
+        JSON.stringify({ event: "session", session_id: "c2", title: "Two" }),
+        JSON.stringify({ event: "progress", done: 3, total: 9 }),
+      ]),
+    );
+
+    const seen: string[] = [];
+    const result = await importLocalSessions("host_1", "all", 25, (s) => seen.push(s.id));
+
+    expect(seen).toEqual(["c1", "c2"]);
+    expect(result).toMatchObject({
+      imported: 2,
+      alreadyImported: 0,
+      failed: 0,
+      total: 9,
+      complete: false,
+      error: {
+        code: "stream_interrupted",
+        retryable: true,
+        message:
+          "The connection to Omnigent dropped after 3 sessions. Import again to continue — sessions already imported are skipped.",
+      },
+    });
+  });
+
+  it("maps truncated NDJSON (cut mid-line, no done) to stream_interrupted", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse(
+        [
+          JSON.stringify({ event: "session", session_id: "c1", title: "One" }),
+          JSON.stringify({ event: "failed", external_session_id: "x", reason: "Unreadable." }),
+        ],
+        { partialTail: '{"event":"session","session_id":"c2","ti', rejectWith: null },
+      ),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    // The half line is dropped; what arrived intact is kept.
+    expect(result.sessions).toEqual([{ id: "c1", title: "One" }]);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failed).toBe(1);
+    expect(result.error?.code).toBe("stream_interrupted");
+    expect(result.error?.message).toContain("dropped after 2 sessions");
+  });
+
+  it("maps a stream that ends cleanly but without done to stream_interrupted", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([JSON.stringify({ event: "session", session_id: "c1", title: "One" })]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.error?.code).toBe("stream_interrupted");
+    expect(result.error?.message).toContain("dropped after 1 session.");
+    expect(result.complete).toBe(false);
+  });
+
+  it("keeps a complete session delivered without its newline before a read error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse(
+        [JSON.stringify({ event: "session", session_id: "c1", title: "One" })],
+        {
+          partialTail: JSON.stringify({ event: "session", session_id: "c2", title: "Two" }),
+        },
+      ),
+    );
+
+    const seen: string[] = [];
+    const result = await importLocalSessions("host_1", "all", 25, (s) => seen.push(s.id));
+
+    expect(seen).toEqual(["c1", "c2"]);
+    expect(result.sessions).toEqual([
+      { id: "c1", title: "One" },
+      { id: "c2", title: "Two" },
+    ]);
+    expect(result.error?.code).toBe("stream_interrupted");
+    expect(result.error?.message).toContain("dropped after 2 sessions");
+  });
+
+  it("keeps a complete done delivered without its newline before a read error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse(
+        [JSON.stringify({ event: "session", session_id: "c1", title: "One" })],
+        {
+          partialTail: JSON.stringify({
+            event: "done",
+            imported: 1,
+            already_imported: 0,
+            failed: 0,
+          }),
+        },
+      ),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.imported).toBe(1);
+    expect(result.complete).toBe(true);
+    expect(result.error).toBeNull();
+  });
+
+  it("keeps a complete error delivered without its newline before a read error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse([], {
+        partialTail: JSON.stringify({
+          event: "error",
+          message: "Imported 4 of 9 before the time limit.",
+          code: "time_limit_reached",
+          retryable: true,
+        }),
+      }),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.error).toMatchObject({
+      code: "time_limit_reached",
+      message: "Imported 4 of 9 before the time limit.",
+      retryable: true,
+    });
+    expect(result.complete).toBe(false);
+  });
+
+  it("prefers the server's error over stream_interrupted when the body breaks after it", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse([
+        JSON.stringify({
+          event: "error",
+          message: "Imported 4 of 9 before the time limit.",
+          code: "time_limit_reached",
+          retryable: true,
+        }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.error?.code).toBe("time_limit_reached");
+  });
+
+  it("reports a fetch that never got a response as stream_interrupted, not a raw TypeError", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.complete).toBe(false);
+    expect(result.error).toMatchObject({ code: "stream_interrupted", retryable: true });
+    expect(result.error?.message).toContain("before any sessions were imported");
+    expect(result.error?.message).not.toContain("Failed to fetch");
+  });
+
+  it("falls back to done.failures when no failed events streamed", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "done",
+          imported: 0,
+          already_imported: 0,
+          failed: 1,
+          failures: [
+            {
+              external_session_id: "s9",
+              source: "pi",
+              reason: "Saving this session timed out.",
+              code: "session_save_timeout",
+              retryable: true,
+            },
+            "junk",
+          ],
+          complete: true,
+        }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failures).toEqual([
+      {
+        externalSessionId: "s9",
+        source: "pi",
+        reason: "Saving this session timed out.",
+        code: "session_save_timeout",
+        retryable: true,
+        errorId: null,
+      },
+    ]);
+  });
+
+  it("throws an ApiError carrying import_code, retryable and error fields for a pre-stream 409", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse(
+        {
+          error: {
+            code: "conflict",
+            message: "mac-laptop is offline (last seen 5 minutes ago).",
+            import_code: "host_offline",
+            retryable: true,
+            host_name: "mac-laptop",
+            last_seen_seconds: 300,
+          },
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+
+    const err = await importLocalSessions("host_1", "all", 25).catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      status: 409,
+      code: "conflict",
+      importCode: "host_offline",
+      retryable: true,
+      errorFields: { host_name: "mac-laptop", last_seen_seconds: 300 },
+    });
+    expect(importErrorFromException(err)).toEqual({
+      code: "host_offline",
+      message: "mac-laptop is offline (last seen 5 minutes ago).",
+      retryable: true,
+      errorId: null,
+      fixCommands: [],
+      hostName: "mac-laptop",
+    });
+  });
+
+  it("keeps the delivered sessions when the stream closes before done", async () => {
+    // A proxy ending the body early drops the terminal tally. The result still
+    // counts what landed instead of reporting "Imported 0" beside them.
     fetchMock.mockResolvedValueOnce(
       mockNdjsonResponse([
         JSON.stringify({ event: "session", session_id: "c1", title: "First" }),
@@ -2365,19 +3183,23 @@ describe("importLocalSessions", () => {
     );
 
     const seen: string[] = [];
-    await expect(importLocalSessions("h", "all", 25, (s) => seen.push(s.id))).rejects.toThrow(
-      "The import stopped before it could finish. 2 sessions were imported. " +
-        "Import again to pick up the rest.",
-    );
+    const result = await importLocalSessions("h", "all", 25, (s) => seen.push(s.id));
+
     expect(seen).toEqual(["c1", "c2"]);
+    expect(result.imported).toBe(2);
+    expect(result.complete).toBe(false);
+    expect(result.error?.code).toBe("stream_interrupted");
+    expect(result.error?.message).toContain("dropped after 2 sessions.");
   });
 
-  it("throws when the stream closes before done with nothing delivered", async () => {
+  it("reports stream_interrupted when the stream closes before done with nothing delivered", async () => {
     fetchMock.mockResolvedValueOnce(mockNdjsonResponse([]));
 
-    await expect(importLocalSessions("h", "claude", 10)).rejects.toThrow(
-      "The import stopped before it could finish. 0 sessions were imported.",
-    );
+    const result = await importLocalSessions("h", "claude", 10);
+
+    expect(result.imported).toBe(0);
+    expect(result.complete).toBe(false);
+    expect(result.error?.code).toBe("stream_interrupted");
   });
 
   it("resolves a by-ID import whose session arrived even without done", async () => {
@@ -2388,21 +3210,24 @@ describe("importLocalSessions", () => {
 
     const result = await importLocalSessions("h", "codex", 25, undefined, "session-exact");
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       imported: 1,
       alreadyImported: 0,
       failed: 0,
       sessions: [{ id: "c1", title: "Exact" }],
       failures: [],
+      complete: true,
+      error: null,
     });
   });
 
-  it("throws a retry message when a by-ID import ends before done with nothing delivered", async () => {
+  it("reports stream_interrupted when a by-ID import ends before done with nothing delivered", async () => {
     fetchMock.mockResolvedValueOnce(mockNdjsonResponse([]));
 
-    await expect(importLocalSessions("h", "codex", 25, undefined, "session-exact")).rejects.toThrow(
-      "The import stopped before it could finish. Try importing it again.",
-    );
+    const result = await importLocalSessions("h", "codex", 25, undefined, "session-exact");
+
+    expect(result.complete).toBe(false);
+    expect(result.error?.code).toBe("stream_interrupted");
   });
 
   it("sends an exact session ID with its harness", async () => {
@@ -2462,9 +3287,340 @@ describe("importLocalSessions", () => {
         { id: "c2", title: null },
       ],
       failures: [],
+      skipped: 0,
+      skippedSessions: [],
+      total: null,
+      complete: true,
+      error: null,
     });
     // First the stream endpoint (404), then the buffered fallback.
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/imports/local/stream");
     expect(fetchMock.mock.calls[1][0]).toBe("/v1/imports/local");
+  });
+});
+
+describe("importLocalSessions skipped (empty) sessions", () => {
+  const emptyWire = (id: string) => ({
+    external_session_id: id,
+    source: "codex",
+    reason: `Codex session '${id}' has no importable history`,
+    code: "session_empty",
+    retryable: false,
+    error_id: null,
+  });
+  const emptyRef = (id: string) => ({
+    externalSessionId: id,
+    source: "codex",
+    reason: `Codex session '${id}' has no importable history`,
+    code: "session_empty",
+    retryable: false,
+    errorId: null,
+  });
+
+  it("reports skipped events apart from failures", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({ event: "session", session_id: "c1", title: "Good" }),
+        JSON.stringify({
+          event: "failed",
+          external_session_id: "bad-1",
+          source: "codex",
+          reason: "This session's transcript could not be read.",
+          code: "session_unreadable",
+          retryable: false,
+        }),
+        JSON.stringify({ event: "skipped", ...emptyWire("empty-1") }),
+        JSON.stringify({ event: "skipped", ...emptyWire("empty-2") }),
+        JSON.stringify({
+          event: "done",
+          imported: 1,
+          already_imported: 0,
+          failed: 1,
+          failures: [],
+          skipped: 2,
+          skipped_sessions: [emptyWire("empty-1"), emptyWire("empty-2")],
+          total: 4,
+          complete: true,
+        }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failed).toBe(1);
+    expect(result.failures.map((f) => f.externalSessionId)).toEqual(["bad-1"]);
+    expect(result.skipped).toBe(2);
+    expect(result.skippedSessions).toEqual([emptyRef("empty-1"), emptyRef("empty-2")]);
+    expect(result.complete).toBe(true);
+  });
+
+  it("reads skipped sessions from done when no skipped events were streamed", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "done",
+          imported: 0,
+          already_imported: 3,
+          failed: 0,
+          failures: [],
+          skipped: 1,
+          skipped_sessions: [emptyWire("empty-1")],
+        }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "codex", 25);
+
+    expect(result.skipped).toBe(1);
+    expect(result.skippedSessions).toEqual([emptyRef("empty-1")]);
+    expect(result.failed).toBe(0);
+  });
+
+  it("moves session_empty failures out of failed for a server without skipped", async () => {
+    // A server that predates `skipped` lists an empty session as a failure
+    // (and, not knowing the code, as retryable).
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({ event: "failed", ...emptyWire("empty-1"), retryable: true }),
+        JSON.stringify({
+          event: "failed",
+          external_session_id: "big-1",
+          source: "claude",
+          reason: "too large",
+          code: "session_too_large",
+          retryable: false,
+        }),
+        JSON.stringify({ event: "done", imported: 2, already_imported: 0, failed: 2 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failed).toBe(1);
+    expect(result.failures.map((f) => f.code)).toEqual(["session_too_large"]);
+    expect(result.skipped).toBe(1);
+    expect(result.skippedSessions.map((f) => f.externalSessionId)).toEqual(["empty-1"]);
+  });
+
+  it("keeps an old server's uncoded failures as failures", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "failed",
+          external_session_id: "empty-1",
+          source: "codex",
+          reason: "Codex session 'empty-1' has no importable history",
+        }),
+        JSON.stringify({ event: "done", imported: 0, already_imported: 0, failed: 1 }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.failed).toBe(1);
+    expect(result.skipped).toBe(0);
+    expect(result.skippedSessions).toEqual([]);
+  });
+
+  it("reads skipped sessions from the buffered fallback", async () => {
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({}, { ok: false, status: 404 }));
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        imported: 1,
+        already_imported: 0,
+        failed: 0,
+        sessions: [{ session_id: "c1", title: "One" }],
+        failures: [],
+        skipped: 1,
+        skipped_sessions: [emptyWire("empty-1")],
+      }),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.imported).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(result.skippedSessions).toEqual([emptyRef("empty-1")]);
+  });
+});
+
+describe("importLocalSessions host read failures", () => {
+  it("treats host_read_failed as not retryable and keeps the host's message", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockNdjsonResponse([
+        JSON.stringify({
+          event: "error",
+          code: "host_read_failed",
+          message: "Codex sessions could not be listed on this machine.",
+          error_id: "err_1",
+        }),
+        JSON.stringify({
+          event: "done",
+          imported: 0,
+          already_imported: 0,
+          failed: 0,
+          complete: false,
+        }),
+      ]),
+    );
+
+    const result = await importLocalSessions("host_1", "codex", 25);
+
+    expect(result.complete).toBe(false);
+    expect(result.error).toMatchObject({
+      code: "host_read_failed",
+      message: "Codex sessions could not be listed on this machine.",
+      retryable: false,
+    });
+  });
+});
+
+describe("importErrorFromException", () => {
+  function apiError(body: unknown, status: number): Promise<unknown> {
+    return apiErrorFromResponse(mockJsonResponse(body, { ok: false, status, statusText: "Error" }));
+  }
+
+  it("maps a 422 validation error to a non-retryable invalid_request", async () => {
+    const err = await apiError(
+      {
+        detail: [
+          {
+            type: "less_than_equal",
+            loc: ["body", "limit"],
+            msg: "Input should be less than or equal to 100",
+          },
+        ],
+      },
+      422,
+    );
+    expect(importErrorFromException(err)).toMatchObject({
+      code: "invalid_request",
+      message: "limit: Input should be less than or equal to 100",
+      retryable: false,
+    });
+  });
+
+  it("reads error_id and fix_commands from the HTTP error body", async () => {
+    const err = await apiError(
+      {
+        error: {
+          code: "internal_error",
+          message: "Import stopped because of an internal error.",
+          import_code: "internal",
+          retryable: true,
+          error_id: "err_123",
+          fix_commands: [{ label: "Restart the host", command: "omnigent host" }],
+        },
+      },
+      500,
+    );
+    expect(importErrorFromException(err)).toMatchObject({
+      code: "internal",
+      retryable: true,
+      errorId: "err_123",
+      fixCommands: [{ label: "Restart the host", command: "omnigent host" }],
+    });
+  });
+
+  it("gives a wrong_replica from an older server a readable message", async () => {
+    const err = await apiError(
+      { error: { code: "wrong_replica", message: "host is on another replica" } },
+      400,
+    );
+    expect(importErrorFromException(err, { hostName: "studio-mac" })).toMatchObject({
+      code: "host_unreachable",
+      retryable: true,
+      message: "Couldn't reach “studio-mac”'s connection. Try again in a few seconds.",
+      hostName: "studio-mac",
+    });
+    expect(importErrorFromException(err).message).toBe(
+      "Couldn't reach your machine's connection. Try again in a few seconds.",
+    );
+  });
+
+  it("uses a newer server's wrong_replica message and import code", async () => {
+    const err = await apiError(
+      {
+        error: {
+          code: "wrong_replica",
+          message: "Couldn't reach “laptop”'s connection. Try again in a few seconds.",
+          import_code: "host_unreachable",
+          retryable: true,
+          host_name: "laptop",
+        },
+      },
+      400,
+    );
+    expect(importErrorFromException(err, { hostName: "other" })).toMatchObject({
+      code: "host_unreachable",
+      retryable: true,
+      message: "Couldn't reach “laptop”'s connection. Try again in a few seconds.",
+      hostName: "laptop",
+    });
+  });
+
+  it.each([
+    [409, true],
+    [500, true],
+    [503, true],
+    [400, false],
+    [403, false],
+  ])("treats a code-less (old server) %i as retryable=%s", async (status, retryable) => {
+    const err = await apiError(
+      { error: { code: "conflict", message: "Host is offline." } },
+      status,
+    );
+    expect(importErrorFromException(err)).toMatchObject({
+      code: null,
+      message: "Host is offline.",
+      retryable,
+    });
+  });
+
+  it("keeps an unexpected error's message", () => {
+    expect(importErrorFromException(new Error("boom"))).toMatchObject({
+      code: null,
+      message: "boom",
+      retryable: true,
+    });
+    expect(importErrorFromException("nope").message).toBe("Import failed. Try again.");
+  });
+
+  it("knows each import code's retry semantics", () => {
+    expect(importCodeIsRetryable("session_too_large")).toBe(false);
+    expect(importCodeIsRetryable("already_imported")).toBe(false);
+    expect(importCodeIsRetryable("stream_interrupted")).toBe(true);
+    expect(importCodeIsRetryable(null)).toBe(true);
+  });
+});
+
+describe("validationDetailMessage", () => {
+  it.each([
+    [
+      [{ loc: ["body", "limit"], msg: "Input should be less than or equal to 100" }],
+      "limit: Input should be less than or equal to 100",
+    ],
+    // A model-level validator has no field: no prefix, and pydantic's kind prefix is dropped.
+    [
+      [{ loc: ["body"], msg: "Value error, an exact session import requires a specific harness" }],
+      "an exact session import requires a specific harness",
+    ],
+    [
+      [{ loc: ["query", "source"], msg: "Input should be 'claude' or 'codex'" }],
+      "source: Input should be 'claude' or 'codex'",
+    ],
+    // Nested paths join with dots; an overlong one is dropped rather than shown.
+    [
+      [{ loc: ["body", "items", 3, "type"], msg: "Field required" }],
+      "items.3.type: Field required",
+    ],
+    [[{ loc: ["body", "a_very_long_field_name", "another_long_segment"], msg: "Bad" }], "Bad"],
+    [[{ msg: "No location" }], "No location"],
+  ])("formats %j", (detail, expected) => {
+    expect(validationDetailMessage(detail)).toBe(expected);
+  });
+
+  it.each([null, "text", {}, [], [{ loc: ["body"] }]])("returns null for %j", (detail) => {
+    expect(validationDetailMessage(detail)).toBeNull();
   });
 });

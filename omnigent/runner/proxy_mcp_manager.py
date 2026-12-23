@@ -25,15 +25,25 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass
 from time import monotonic
 from typing import cast
 
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.mcp_selection import mcp_service_path
+from omnigent.native.input_diagnostics import input_attributes
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.runner import pending_approvals
+from omnigent.runner.identity import (
+    GUARDED_TASK_CHANGE_HEADER,
+    GUARDED_TASK_CHANGE_SDK_V1,
+    GUARDED_TASK_CHANGE_V1,
+    ORCHESTRATION_SOURCE_HEADER,
+)
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -41,7 +51,10 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX, ask_only_mcp_path
+from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.spec.types import AgentSpec
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -138,6 +151,35 @@ def _json_object_list(value: object) -> list[_JsonObject]:
     return [item for raw in value if (item := _json_object(raw)) is not None]
 
 
+# How long a proxied call waits out a 429 before failing; an interactive turn is waiting.
+_PROXY_RATE_LIMIT_BUDGET_S = 60.0
+
+
+@dataclass(frozen=True)
+class McpTurnContext:
+    """The response and persisted input that opened it, captured before dispatch."""
+
+    response_id: str
+    opening_item_id: str
+
+    @classmethod
+    def from_input(
+        cls, response_id: str | None, source: Mapping[str, object]
+    ) -> McpTurnContext | None:
+        """Leave turns without a persisted opener on the server's legacy fallback."""
+        item_id = input_attributes(source).get("persisted_item_id")
+        if not response_id or not isinstance(item_id, str):
+            return None
+        return cls(response_id, item_id)
+
+    def headers(self) -> dict[str, str]:
+        """Carry identifiers only; the server resolves and authorizes their author."""
+        return {
+            "X-Omnigent-Turn-Id": self.response_id,
+            "X-Omnigent-Turn-Item-Id": self.opening_item_id,
+        }
+
+
 class ProxyMcpManager:
     """Routes runner-side MCP calls through the Omnigent server MCP proxy endpoint.
 
@@ -161,6 +203,10 @@ class ProxyMcpManager:
         publish_event: _EventPublisher | None = None,
         execution_registry: McpExecutionRegistry | None = None,
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        compaction_admission_guard: Callable[[], bool] | None = None,
+        turn_context: McpTurnContext | None = None,
+        claude_sdk_preapproved: Callable[[], bool] | None = None,
+        factory_role_automation: bool = False,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -176,12 +222,22 @@ class ProxyMcpManager:
             server generation can reattach to after a tunnel replacement.
         :param reattach_client_factory: Open an isolated server connection for
             reattachment without disturbing requests on the shared client.
+        :param compaction_admission_guard: Check the originating request after policy
+            evaluation, before a deferred self-compaction request is admitted.
+        :param turn_context: Immutable opening input identity, retained across retries.
+        :param claude_sdk_preapproved: Check that this call's original worker still
+            runs with Omnigent tools preapproved, including on an approval retry.
+        :param factory_role_automation: Server-resolved active Factory role signal.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
         self._publish_event = publish_event
         self._execution_registry = execution_registry
         self._reattach_client_factory = reattach_client_factory
+        self._compaction_admission_guard = compaction_admission_guard
+        self._turn_context = turn_context
+        self._claude_sdk_preapproved = claude_sdk_preapproved
+        self._factory_role_automation = factory_role_automation
         self._registry_services: set[str] = set()
 
     @property
@@ -202,8 +258,11 @@ class ProxyMcpManager:
         routes.extend(sorted(self._registry_services))
         if any(c.transport != "registry" for c in spec.mcp_servers):
             routes.insert(0, None)
+        # The whole pass waits out a rate limit for one budget, so a sustained limit can't
+        # hold up turn start once per service. Past it, a refused list fails open at once.
+        deadline = monotonic() + _PROXY_RATE_LIMIT_BUDGET_S
         for service in routes:
-            result = await self._schemas_at(service)
+            result = await self._schemas_at(service, budget_s=deadline - monotonic())
             for schema in result.schemas:
                 name = schema.get("name")
                 if not isinstance(name, str):
@@ -215,10 +274,12 @@ class ProxyMcpManager:
             failures.update(result.failures)
         return McpSchemasResult(schemas=schemas, tool_names=names, failures=failures)
 
-    async def _schemas_at(self, service: str | None) -> McpSchemasResult:
+    async def _schemas_at(self, service: str | None, *, budget_s: float) -> McpSchemasResult:
         """Discover one service, adding its namespace for the harness.
 
         ``None`` selects the existing session proxy for runner-local tools.
+
+        :param budget_s: Seconds left to wait out a rate limit; at 0 or less, sent once.
         """
         payload: _JsonObject = {
             "jsonrpc": "2.0",
@@ -226,12 +287,19 @@ class ProxyMcpManager:
             "method": "tools/list",
             "params": {} if service else {"_omnigent_skip_registry": True},
         }
-        try:
-            resp = await self._omnigent_client.post(
-                f"/v1/mcp/{service}" if service else self._mcp_url,
+
+        async def send() -> httpx.Response:
+            return await self._omnigent_client.post(
+                mcp_service_path(service) if service else self._mcp_url,
                 json=payload,
                 headers={"X-Omnigent-Session-Id": self._session_id} if service else {},
                 timeout=30.0,
+            )
+
+        try:
+            # A rate limiter refuses before the server reads the request, so wait it out.
+            resp = await (
+                wait_out_rate_limits(send, budget_s=budget_s) if budget_s > 0 else send()
             )
             resp.raise_for_status()
             data = _response_json_object(resp)
@@ -341,11 +409,25 @@ class ProxyMcpManager:
             self._registry_services = {
                 c.name for c in spec.mcp_servers if c.transport == "registry"
             }
+            # Same owner as runner routing: the longest matching ``<server>__`` prefix.
+            owner = max(
+                (c for c in spec.mcp_servers if tool_name.startswith(f"{c.name}__")),
+                key=lambda c: len(c.name),
+                default=None,
+            )
+            if owner is not None and owner.timeout is not None:
+                cover_tool_call_deadline(owner.timeout)
 
         operation_id = f"mcpop_{uuid.uuid4().hex}"
         registry = self._execution_registry
         if registry is not None:
-            registry.retain_operation(self._session_id, operation_id)
+            registry.retain_operation(
+                self._session_id,
+                operation_id,
+                can_execute=self._compaction_admission_guard
+                if tool_name == "sys_session_compact"
+                else None,
+            )
         try:
             return await self._call_tool_with_operation(tool_name, arguments, operation_id)
         finally:
@@ -363,7 +445,28 @@ class ProxyMcpManager:
         service, separator, upstream_name = tool_name.partition("__")
         managed = bool(separator and service in self._registry_services)
         wire_name = upstream_name if managed else tool_name
-        url = f"/v1/mcp/{service}" if managed else self._mcp_url
+        url = ask_only_mcp_path(mcp_service_path(service) if managed else self._mcp_url)
+        headers = self._turn_context.headers() if self._turn_context is not None else {}
+        if self._factory_role_automation and tool_name in POLICY_REVIEWED_AUTOMATION_TOOLS:
+            headers[ORCHESTRATION_SOURCE_HEADER] = self._session_id
+        if managed:
+            headers["X-Omnigent-Session-Id"] = self._session_id
+
+        def request_headers() -> dict[str, str]:
+            if not managed and tool_name in (
+                "sys_scheduled_task_create",
+                "sys_scheduled_task_update",
+            ):
+                sdk = self._claude_sdk_preapproved
+                return {
+                    **headers,
+                    # Send the same bound origin as the scheduled-task write for Manager checks.
+                    ORCHESTRATION_SOURCE_HEADER: self._session_id,
+                    GUARDED_TASK_CHANGE_HEADER: GUARDED_TASK_CHANGE_SDK_V1
+                    if sdk and sdk()
+                    else GUARDED_TASK_CHANGE_V1,
+                }
+            return headers
 
         def _record_failure(
             exc: BaseException | None,
@@ -484,20 +587,25 @@ class ProxyMcpManager:
                     else nullcontext(self._omnigent_client)
                 )
                 async with client_context as request_client:
-                    resp = await request_client.post(
-                        url,
-                        json=payload,
-                        headers={"X-Omnigent-Session-Id": self._session_id} if managed else {},
-                        # Short connect timeout still fails fast on an unreachable
-                        # server; the read timeout covers ordinary proxy request
-                        # hangs. Sub-agent dispatch returns an async handle
-                        # immediately and no longer holds this call for a child turn.
-                        timeout=httpx.Timeout(
-                            connect=10.0,
-                            read=MCP_PROXY_CALL_TIMEOUT_S,
-                            write=10.0,
-                            pool=10.0,
+                    # A rate limiter refuses before the server takes the call, so waiting
+                    # it out can't run the tool twice.
+                    resp = await wait_out_rate_limits(
+                        lambda client=request_client, body=payload: client.post(
+                            url,
+                            json=body,
+                            headers=request_headers(),
+                            # Short connect timeout still fails fast on an unreachable
+                            # server; the read timeout covers ordinary proxy request
+                            # hangs. Sub-agent dispatch returns an async handle
+                            # immediately and no longer holds this call for a child turn.
+                            timeout=httpx.Timeout(
+                                connect=10.0,
+                                read=MCP_PROXY_CALL_TIMEOUT_S,
+                                write=10.0,
+                                pool=10.0,
+                            ),
                         ),
+                        budget_s=_PROXY_RATE_LIMIT_BUDGET_S,
                     )
                 failure_phase = "http_status"
                 resp.raise_for_status()
@@ -530,6 +638,23 @@ class ProxyMcpManager:
                     started=started,
                     response=resp,
                 )
+                # Only a first send's refusal proves the tool didn't run; a reattach
+                # follows a send whose outcome is unknown.
+                if resp is not None and resp.status_code == 429 and not reattaching:
+                    raise RuntimeError(
+                        f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
+                        "session. Try again shortly."
+                    ) from exc
+                if (
+                    resp is not None
+                    and resp.status_code == 404
+                    and url.endswith(PI_ASK_MCP_PATH_SUFFIX)
+                    and not reattaching
+                ):
+                    raise RuntimeError(
+                        f"Tool {tool_name!r} wasn't run: this Omnigent server can't ask "
+                        "before it in Pi's ask mode. Update the server."
+                    ) from exc
                 raise RuntimeError(
                     f"MCP proxy call failed for tool {tool_name!r} in session "
                     f"{self._session_id!r}: {exc}"

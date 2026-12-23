@@ -143,7 +143,7 @@ jobs:
 
       - name: Set up Python
         if: steps.guard.outputs.proceed == 'true'
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -201,17 +201,38 @@ jobs:
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # The prompt also lists the release flags that are off by default and the
+      # PRs whose docs doc-sync held back behind one (label docs-on-flag), so a
+      # highlight for such a feature says it's off by default and how to turn it
+      # on. Both lists are best effort and empty on failure.
       - name: Build drafter prompt
         if: steps.guard.outputs.proceed == 'true' && steps.creds.outputs.available == 'true'
         env:
           TAG: ${{ steps.guard.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -u <<'PYEOF'
-          import os, pathlib, sys
+          import os, pathlib, re, subprocess, sys
           sys.path.insert(0, str(pathlib.Path(".github/scripts/changelog").resolve()))
           from generate import truncate_pr_list
+          from release_post_docs import snapshot_flags
           tag = os.environ["TAG"]
+          try:
+              flags = snapshot_flags(pathlib.Path("omnigent/server/feature_flags.py"))
+          except Exception as e:
+              print(f"::warning::Could not read the release flags: {e}")
+              flags = {}
+          off = [f"{k}\t{v['description']}" for k, v in sorted(flags.items()) if not v["on_by_default"]]
+          flags_block = "\n".join(off) if off else "(none)"
+          try:
+              labeled = subprocess.run(
+                  ["gh", "pr", "list", "--repo", os.environ["SOURCE_REPO"], "--label", "docs-on-flag",
+                   "--state", "merged", "--limit", "500", "--json", "number", "--jq", ".[].number"],
+                  capture_output=True, text=True, timeout=120, check=True).stdout
+          except Exception as e:
+              print(f"::warning::Could not list docs-on-flag PRs: {e}")
+              labeled = ""
           # The agent is tools-less, so its input must be inline — but `omnigent run
           # -p` passes the whole prompt as one argv string, capped at ~128 KiB on
           # Linux (MAX_ARG_STRLEN). Cap the PR list well under that; the mechanical
@@ -220,12 +241,21 @@ jobs:
           pr_list = pathlib.Path("/tmp/pr_list.txt").read_text(encoding="utf-8", errors="replace")
           truncated = len(pr_list.encode("utf-8")) > MAX
           pr_list = truncate_pr_list(pr_list, MAX)
+          in_release = {int(n) for n in re.findall(r"(?m)^#(\d+):", pr_list)}
+          held = sorted(in_release & {int(n) for n in labeled.split()})
+          held_block = ", ".join(f"#{n}" for n in held) if held else "(none)"
           note = ("\n> NOTE: the PR list was truncated. Summarize visible highlights; "
                   "the full contribution list remains in CHANGELOG.md.\n" if truncated else "")
           prompt = f"""Draft the release highlights for {tag}.
           {note}
           ## Merged PRs (number, title, author handle, and changelog entries)
           {pr_list}
+
+          ## Release flags that are off by default (key <TAB> description)
+          {flags_block}
+
+          ## PRs whose feature is behind an off-by-default release flag
+          {held_block}
 
           Produce the RELEASE_NOTES block per your instructions."""
           pathlib.Path("/tmp/draft_prompt.txt").write_text(prompt)
@@ -386,6 +416,7 @@ jobs:
 
       - name: Upload logs on failure
         if: always() && steps.guard.outputs.proceed == 'true'
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: draft-release-notes-${{ steps.guard.outputs.tag }}-${{ github.run_id }}

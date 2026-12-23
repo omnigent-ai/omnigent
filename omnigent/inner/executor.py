@@ -38,6 +38,9 @@ ToolArgs: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ToolResult: TypeAlias = Any  # type: ignore[explicit-any]
 ToolCallMetadata: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 ExecutorExtra: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
+# ``ExecutorConfig.extra`` key carrying the server conversation id, for executors that
+# expose it to a child process.
+CONVERSATION_ID_EXTRA_KEY = "conversation_id"
 ExecutorUsage: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 CompactedMessages: TypeAlias = list[Message]
 
@@ -100,12 +103,16 @@ class ExecutorConfig:
         model response.
     :param extra: Arbitrary executor-specific kwargs merged into the
         underlying SDK call, e.g. ``{"stepwise_internal_turns": True}``.
+    :param factory_role_automation: Server-resolved active Factory role signal, or
+        ``None`` to keep the executor's last value. Kept out of ``extra`` so it never
+        reaches a provider request.
     """
 
     model: str | None = None
     temperature: float = 0.0
     max_tokens: int = 100000
     extra: ExecutorExtra = field(default_factory=dict)
+    factory_role_automation: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +131,8 @@ class ExecutorWait(ExecutorEvent):
 
     Yield after each successful prerequisite check to refresh only the idle
     watchdog. This is neither model progress nor user-visible output, and must
-    not extend the absolute turn limit or acknowledge delivery.
+    not extend the absolute turn limit or acknowledge delivery. The next turn
+    heartbeat reports the input held, so the server's receipt deadline waits.
     """
 
 
@@ -177,6 +185,15 @@ class ToolCallRequest(ExecutorEvent):
 
 
 @dataclass(frozen=True)
+class ExecutorRuntimeConnection:
+    """A connected client lifetime, separate from provider attestation and admission."""
+
+    id: str
+    harness: str
+    session_key: str
+
+
+@dataclass(frozen=True)
 class NativeTurnAcceptance:
     """Native RPC acceptance, scoped to the real session and thread.
 
@@ -217,6 +234,9 @@ class TurnComplete(ExecutorEvent):
     continue_turn: bool = False
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 class ToolCallStatus(str, enum.Enum):
@@ -285,6 +305,17 @@ class CompactionComplete(ExecutorEvent):
     token_count: int
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
+
+
+@dataclass
+class ModelOptionsReported(ExecutorEvent):
+    """The models the agent itself offers in this session, for the model picker.
+
+    :param models: One row per model, ``{"id", "displayName", "isDefault"}``;
+        ``isDefault`` marks the model a reset returns to.
+    """
+
+    models: list[dict[str, object]]
 
 
 @dataclass
@@ -357,6 +388,7 @@ class TurnCancelled(ExecutorEvent):
     reason: str = "user_cancelled"
     phase: str = "model"
     usage: ExecutorUsage | None = None
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 @dataclass
@@ -393,6 +425,8 @@ class ExecutorError(ExecutorEvent):
         prompt that never rendered), so the message never reached the
         transcript and its sender's queued copy is the only record of it.
         ``False`` (default) once the harness may have accepted it.
+    :param framework_context_injected: Acknowledged context insertion before a
+        later input failure. This does not confirm a successful model turn.
     """
 
     message: str
@@ -403,6 +437,8 @@ class ExecutorError(ExecutorEvent):
     title: str | None = None
     remediation: str | None = None
     undelivered: bool = False
+    runtime_connection: ExecutorRuntimeConnection | None = None
+    framework_context_injected: bool | None = None
 
 
 def _close_stream_quietly(stream: Iterator[ProviderStreamItem]) -> None:
