@@ -266,6 +266,41 @@ export const CMD_RIGHT_LINE_END = "\x05"; // Ctrl-E: cursor to line end
 export const OPTION_LEFT_WORD_BACK = "\x1bb"; // ESC b: back a word
 export const OPTION_RIGHT_WORD_FORWARD = "\x1bf"; // ESC f: forward a word
 
+/** A key that a phone's on-screen keyboard lacks, sent from the terminal's touch key bar. */
+export type TerminalTouchKey = "escape" | "tab" | "up" | "down" | "left" | "right";
+
+const CURSOR_KEY_FINAL = { up: "A", down: "B", right: "C", left: "D" } as const;
+
+/**
+ * The bytes a physical keyboard sends for *key*. Cursor keys follow the
+ * program's cursor key mode (DECCKM), as xterm's own key handling does.
+ */
+export function terminalTouchKeyBytes(
+  key: TerminalTouchKey,
+  applicationCursorKeys: boolean,
+): string {
+  if (key === "escape") return "\x1b";
+  if (key === "tab") return "\t";
+  return (applicationCursorKeys ? "\x1bO" : "\x1b[") + CURSOR_KEY_FINAL[key];
+}
+
+const CTRL_SYMBOL_CHORDS: Readonly<Record<string, string>> = {
+  " ": "\x00",
+  "@": "\x00",
+  "[": "\x1b",
+  "\\": "\x1c",
+  "]": "\x1d",
+  "^": "\x1e",
+  _: "\x1f",
+  "?": "\x7f",
+};
+
+/** The control character a keyboard sends for Ctrl plus *char* (``b`` → ``\x02``), or null. */
+export function ctrlChord(char: string): string | null {
+  if (/^[a-z]$/i.test(char)) return String.fromCharCode(char.toUpperCase().charCodeAt(0) & 0x1f);
+  return CTRL_SYMBOL_CHORDS[char] ?? null;
+}
+
 /**
  * Return the terminal bytes to send for a browser key event.
  *
@@ -703,6 +738,10 @@ export class TerminalSession implements DraftTerminal {
   private focusOnConnect: boolean;
   /** ``performance.now()`` of the last keystroke; gates clipboard writes. */
   private lastUserInputAt = 0;
+  /** Set while the touch key bar's Ctrl waits for the next typed character. */
+  private armedCtrl: (() => void) | null = null;
+  /** Set while a paste turns into input, which an armed Ctrl must leave alone. */
+  private pasting = false;
   /** ``performance.now()`` of the last output parsed onto the screen. */
   private lastOutputAt = 0;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
@@ -832,6 +871,21 @@ export class TerminalSession implements DraftTerminal {
       { capture: true, signal },
     );
 
+    // Bracket xterm's own paste listeners, on its element and textarea, so a
+    // one-character paste can't be taken for the letter of an armed Ctrl.
+    const endPaste = () => {
+      this.pasting = false;
+    };
+    this.term.element?.addEventListener(
+      "paste",
+      () => {
+        this.pasting = true;
+      },
+      { capture: true, signal },
+    );
+    this.term.element?.addEventListener("paste", endPaste, { signal });
+    this.term.textarea?.addEventListener("paste", endPaste, { signal });
+
     this.ws.addEventListener(
       "open",
       () => {
@@ -894,7 +948,8 @@ export class TerminalSession implements DraftTerminal {
       this.lastOutputAt = performance.now();
     });
 
-    this.dataDispose = this.term.onData((d) => {
+    this.dataDispose = this.term.onData((typed) => {
+      const d = this.applyArmedCtrl(typed);
       onInput?.();
       // Stamp before the readyState guard so clipboard trust still reflects
       // local input during a momentary WebSocket hiccup.
@@ -1097,6 +1152,29 @@ export class TerminalSession implements DraftTerminal {
     return { rows, typedRows };
   }
 
+  /**
+   * Make the next typed character its Ctrl chord, as a held Ctrl would, then
+   * call *onUsed*. Null disarms. Pastes and longer input pass unchanged.
+   */
+  armCtrl(onUsed: (() => void) | null): void {
+    this.armedCtrl = onUsed;
+  }
+
+  /** Type a key the on-screen keyboard lacks. It disarms Ctrl rather than combining with it. */
+  sendTouchKey(key: TerminalTouchKey): void {
+    if (this.disposed) return;
+    this.armedCtrl = null;
+    this.term.input(terminalTouchKeyBytes(key, this.term.modes.applicationCursorKeysMode), true);
+  }
+
+  private applyArmedCtrl(data: string): string {
+    const onUsed = this.armedCtrl;
+    if (onUsed === null || this.pasting || [...data].length !== 1) return data;
+    this.armedCtrl = null;
+    onUsed();
+    return ctrlChord(data) ?? data;
+  }
+
   /** Send *data* as typed input; false while disconnected. */
   sendInput(data: string): boolean {
     if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
@@ -1150,8 +1228,13 @@ export class TerminalSession implements DraftTerminal {
         onResult("The shell disconnected. Nothing was sent.");
         return;
       }
-      this.term.paste(command);
-      if (submit) this.term.input("\r", true);
+      this.pasting = true;
+      try {
+        this.term.paste(command);
+        if (submit) this.term.input("\r", true);
+      } finally {
+        this.pasting = false;
+      }
       onResult(null);
     };
     listener = this.term.onWriteParsed(tryPaste);

@@ -20,6 +20,9 @@ reattach when the session moves to another host.
   can use Claude inference automatically while parent credentials stay hidden.
 - `scrollback`: scroll back with the mouse wheel (including programs that track
   the mouse), by touch on phones, and by keyboard.
+- `touch-keys`: on a touch device, a key bar under a terminal sends the keys a
+  phone's keyboard lacks: Esc, Tab, the arrows, and a one-shot Ctrl that turns
+  the next typed letter into its chord (Ctrl, then B, sends Ctrl+B).
 - `find`: on macOS, ⌘F with focus in a terminal opens a find bar over it (⌘K
   **Find…** opens it on every platform; elsewhere Ctrl+F stays the shell's). It
   searches the scrollback newest match first, with case, whole-word and regular
@@ -80,6 +83,8 @@ with their own terminal retain the switcher.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
+- On a touch device, the terminal key bar (Esc, Tab, Ctrl, arrows) sits under
+  the agent terminal. It isn't shown with a mouse or to a read-only viewer.
 - Choose Resume when the terminal shows as stopped.
 - With Terminal selected, open a side chat (**+ → Start a new side chat**); its
   Workspace tab shows its terminal once the side chat starts. Switch to Chat and
@@ -117,6 +122,8 @@ with their own terminal retain the switcher.
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
   on a phone.
+- On a touch device, the same key bar sits under each shell. The `touch-keys`
+  e2e test opens a shell from the phone's header menu (**Shells → New shell**).
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.
@@ -272,6 +279,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_new_shell.py::test_shell_wheel_scroll_reaches_mouse_tracking_program`
 - **`scrollback`, touch:**
   `tests/e2e_ui/mobile/test_terminal_touch_scroll.py::test_terminal_touch_swipe_scrolls_back`
+- **`touch-keys`:**
+  `tests/e2e_ui/mobile/test_terminal_touch_keys.py::test_phone_sends_control_keys_to_terminal_program`
 - **`scrollback`, keyboard:** no e2e coverage. In a Codex terminal with more
   output than fits, press Page Up and expect older output; then check that the
   Codex terminal's other keys still behave as before.
