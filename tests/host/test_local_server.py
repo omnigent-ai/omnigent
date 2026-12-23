@@ -38,6 +38,13 @@ def test_local_server_url_if_healthy_returns_url_when_alive_and_healthy(
     pid_file.write_text("4242\n8123\n")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(local_server, "_pid_alive", lambda pid: pid == 4242)
+    # No real listener backs the faked /health; the owner check is covered by
+    # tests/host/test_local_server_reuse_owner.py.
+    monkeypatch.setattr(
+        local_server,
+        "_reused_server_listener_is_ours",
+        lambda port, pid: (port, pid) == (8123, 4242),
+    )
 
     health_targets: list[tuple[str, bool]] = []
 
@@ -133,6 +140,8 @@ def test_local_server_still_serves_trusts_only_this_data_dirs_record(
         pid_file.write_text(pidfile)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(local_server, "_pid_alive", lambda pid: alive and pid == 4242)
+    # The listener owner check has its own tests; this one covers the pidfile record.
+    monkeypatch.setattr(local_server, "_reused_server_listener_is_ours", lambda port, pid: True)
 
     def _must_not_probe(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("a foreign server's /health would look identical")
@@ -230,6 +239,12 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
 
     monkeypatch.setattr(subprocess, "Popen", must_not_spawn)
     monkeypatch.setattr(os, "kill", must_not_stop)
+    # No real listener backs the faked server.
+    monkeypatch.setattr(
+        local_server,
+        "_reused_server_listener_is_ours",
+        lambda port, pid: (port, pid) == (8123, os.getpid()),
+    )
     # HTTP and signals are outside boundaries; configuration and adoption remain real.
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
     with httpx.Client(transport=transport) as client:
@@ -489,6 +504,166 @@ def test_server_config_signature_changes_with_features(
 
     assert default_signature != overridden_signature
     assert overridden_signature == local_server.server_config_signature()
+
+
+@pytest.fixture
+def frame_ancestors_sidecar(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point the frame-ancestors sidecar at a temp file, never a real local server's."""
+    sidecar = tmp_path / "local_server.frame_ancestors"
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_FRAME_ANCESTORS_PATH", sidecar)
+    monkeypatch.delenv("OMNIGENT_FRAME_ANCESTORS", raising=False)
+    return sidecar
+
+
+def test_server_config_signature_changes_with_framing_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """The server reads the framing setting at boot, so a changed value must respawn it."""
+    before = local_server.server_config_signature(include_features=False)
+    monkeypatch.setenv("OMNIGENT_FRAME_ANCESTORS", "https://*.github.dev")
+    after = local_server.server_config_signature(include_features=False)
+    assert before != after
+
+
+def test_unset_framing_setting_keeps_a_running_servers_signature(
+    monkeypatch: pytest.MonkeyPatch,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """A later command that leaves the variable unset must not respawn a server started with it."""
+    monkeypatch.setenv("OMNIGENT_FRAME_ANCESTORS", "https://*.github.dev")
+    running = local_server.server_config_signature(include_features=False)
+    frame_ancestors_sidecar.write_text("https://*.github.dev\n")
+    monkeypatch.delenv("OMNIGENT_FRAME_ANCESTORS")
+    assert local_server.server_config_signature(include_features=False) == running
+
+
+def test_explicit_empty_framing_setting_is_a_change(
+    monkeypatch: pytest.MonkeyPatch,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """An explicitly empty framing value is a change from the running server's value."""
+    frame_ancestors_sidecar.write_text("https://*.github.dev\n")
+    monkeypatch.setenv("OMNIGENT_FRAME_ANCESTORS", "")
+    cleared = local_server.server_config_signature(include_features=False)
+    monkeypatch.delenv("OMNIGENT_FRAME_ANCESTORS")
+    assert cleared != local_server.server_config_signature(include_features=False)
+
+
+@pytest.mark.parametrize(
+    "padded", ["https://*.github.dev ", "https://*.github.dev\r", " https://*.github.dev"]
+)
+def test_padded_framing_setting_keeps_a_running_servers_signature(
+    monkeypatch: pytest.MonkeyPatch,
+    frame_ancestors_sidecar: Path,
+    padded: str,
+) -> None:
+    """The stored copy is read back stripped, so surrounding whitespace is not a change."""
+    frame_ancestors_sidecar.write_text("https://*.github.dev\n")
+    running = local_server.server_config_signature(include_features=False)
+    monkeypatch.setenv("OMNIGENT_FRAME_ANCESTORS", padded)
+    assert local_server.server_config_signature(include_features=False) == running
+
+
+def test_undecodable_framing_sidecar_reads_as_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """A sidecar that is not valid UTF-8 is treated as no recorded value."""
+    frame_ancestors_sidecar.write_bytes(b"\xff\xfe https://*.github.dev\n")
+    assert local_server.server_config_signature(include_features=False) == (
+        local_server.server_config_signature(include_features=False, frame_ancestors="")
+    )
+
+
+def test_foreground_server_records_its_own_framing_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """A foreground server without the variable records "", not a crashed server's sidecar."""
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "pid")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "sig")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_BASE_PATH_PATH", tmp_path / "base")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "logpath")
+    frame_ancestors_sidecar.write_text("https://*.github.dev\n")
+
+    local_server.register_local_server(8000)
+
+    assert frame_ancestors_sidecar.read_text().strip() == ""
+    recorded_sig = (tmp_path / "sig").read_text().strip()
+    assert recorded_sig == local_server.server_config_signature(frame_ancestors="")
+    # A later command that leaves the variable unset reuses the server.
+    assert recorded_sig == local_server.server_config_signature(include_features=True)
+
+
+def test_clear_local_server_record_removes_frame_ancestors_sidecar(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """Shutdown cleanup removes the framing sidecar together with the pidfile."""
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "pid")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "sig")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_BASE_PATH_PATH", tmp_path / "base")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "logpath")
+    monkeypatch.setenv("OMNIGENT_FRAME_ANCESTORS", "https://*.github.dev")
+    local_server.register_local_server(8000)
+    assert frame_ancestors_sidecar.read_text().strip() == "https://*.github.dev"
+
+    local_server.clear_local_server_record()
+
+    assert not frame_ancestors_sidecar.exists()
+
+
+def test_ensure_local_omnigent_server_respawn_injects_persisted_frame_ancestors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    frame_ancestors_sidecar: Path,
+) -> None:
+    """A respawn with no framing opinion boots the replacement under the persisted value.
+
+    Mirrors the base-path respawn guarantee: the child inherits only ``os.environ``, which lacks
+    the variable, so the resolved value must be injected explicitly.
+    """
+    monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
+    monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    monkeypatch.setattr(local_server, "pick_local_port", lambda preferred=8000: 8765)
+    frame_ancestors_sidecar.write_text("https://*.github.dev\n")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_BASE_PATH_PATH", tmp_path / "base")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "local_server.sig")
+    monkeypatch.setattr(
+        local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "local_server.logpath"
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+
+    captured: dict[str, object] = {}
+
+    class _Proc:
+        pid = 9001
+
+        def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
+            captured["env"] = env
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(local_server.subprocess, "Popen", _Proc)
+    monkeypatch.setattr(
+        local_server,
+        "_wait_for_local_omnigent_server",
+        lambda base_url, proc, log_path, timeout=45.0: None,
+    )
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: 9001)
+
+    result = local_server.ensure_local_omnigent_server()
+
+    assert result.spawned is True
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env["OMNIGENT_FRAME_ANCESTORS"] == "https://*.github.dev"
+    assert frame_ancestors_sidecar.read_text().strip() == "https://*.github.dev"
 
 
 def test_server_config_signature_changes_with_session_title_instructions(
@@ -813,6 +988,12 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
         monkeypatch.setattr(os, "kill", no_stop)
     # Ownership probe confirms our own child holds the port (no contention).
     monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: _Proc.pid)
+    # No real listener backs the faked server.
+    monkeypatch.setattr(
+        local_server,
+        "_reused_server_listener_is_ours",
+        lambda port, pid: (port, pid) == (8765, _Proc.pid),
+    )
 
     result = local_server.ensure_local_omnigent_server(two_process=two_process)
     if two_process:
@@ -1836,6 +2017,10 @@ def _patch_spawn_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :param tmp_path: The test's tmp dir standing in for ``$HOME``.
     """
     monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    # Keep the parent from binding real loopback ports: with the listener handoff
+    # on, the spawn binds the port it was given, so the fake ports these tests
+    # assert on (6767, 9111) would be replaced by whatever the OS hands out.
+    monkeypatch.setattr(local_server, "listen_fd_handoff_enabled", lambda: False)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", tmp_path / "local_server.sig")
     monkeypatch.setattr(

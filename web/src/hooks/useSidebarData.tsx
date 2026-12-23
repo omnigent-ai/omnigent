@@ -165,6 +165,22 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
       return next;
     });
   }, []);
+  const [summaryWatches, setSummaryWatches] = useState<Map<string, string[]>>(() => new Map());
+  const registerSummarySessions = useCallback((key: string, ids: string[] | null) => {
+    setSummaryWatches((previous) => {
+      if (ids === null && !previous.has(key)) return previous;
+      if (ids !== null && replaceEqualDeep(previous.get(key), ids) === previous.get(key))
+        return previous;
+      const next = new Map(previous);
+      if (ids === null) next.delete(key);
+      else next.set(key, ids);
+      return next;
+    });
+  }, []);
+  const summarySessionIds = useMemo(
+    () => [...new Set([...summaryWatches.values()].flat())].sort(),
+    [summaryWatches],
+  );
   const rawMineRows = useMemo(() => mine.data?.pages.flatMap((p) => p.data) ?? [], [mine.data]);
   const rawSharedRows = useMemo(
     () => (sharedActive ? (shared.data?.pages.flatMap((p) => p.data) ?? []) : []),
@@ -416,6 +432,8 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     interruptedRuns,
     proactiveInbox,
     watchedIds,
+    summarySessionIds,
+    registerSummarySessions,
     registerFolder,
     applyLocalResolutions,
     watermark: merged.watermark,

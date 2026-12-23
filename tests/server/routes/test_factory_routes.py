@@ -1,4 +1,4 @@
-"""Factory's routes: one gate for every route, the opt-in, settings and stage edits."""
+"""Factory routes guard rollout, settings permissions and owner-scoped reader validation."""
 
 from __future__ import annotations
 
@@ -25,11 +25,17 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_CEILING
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
-from omnigent.factory.work_rules import default_work_rules
+from omnigent.factory.work_rules import (
+    default_work_rules,
+    software_template,
+    work_rules_fingerprint,
+)
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -101,6 +107,12 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
     client, _provider, _app = await server("factory")
     project = await _project(client, db_uri)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project,
+        actor_user_id=ALICE,
+        changes={"work_rules": software_template().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
+    )
     _share(db_uri, project, LEVEL_MANAGE)
     path = f"/v1/projects/{project}/tickets"
     created = await client.post(
@@ -133,6 +145,207 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    settings = root + "/factory/settings"
+    opened = await _view(client, project)
+    assert opened["approval_delegation"]
+    assert opened["approval_label_filters"]
+    rules = opened["work_rules"]
+    assert not rules["kinds"] and not rules["approvals"]
+    rules = opened["software_template"]
+    rules["approvals"] = [
+        {"name": "Legal", "when": [{"risk": True, "kinds": ["feature"], "requester": "owner"}]},
+        {"name": "Editorial", "when": [{}], "required": True, "ask_at": "start"},
+    ]
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str] = AS_ALICE) -> httpx.Response:
+        return await client.patch(
+            settings,
+            headers={**headers, "If-Match": f'"{opened["work_rules_fingerprint"]}"'},
+            json={"work_rules": rules},
+        )
+
+    for headers in (AS_BOB, agent):
+        assert (await save(headers)).status_code == 403
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    assert (await save()).status_code == 409
+    opened = saved.json()
+    rules = opened["work_rules"]
+    created = await client.post(
+        root + "/tickets",
+        headers=AS_ALICE,
+        json={"title": "Launch", "labels": [{"key": "kind", "value": "feature"}, {"key": "risk"}]},
+    )
+    ticket = root + "/tickets/" + created.json()["id"]
+    url = ticket + "/sign-offs"
+
+    async def view() -> dict[str, Any]:
+        response = await client.get(url, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    state = await view()
+    assert [r["name"] for r in state["approvals"]] == ["Legal", "Editorial"]
+    assert [r["name"] for r in state["pending"]] == ["Editorial"]
+    assert state["pending"][0]["ask_at"] == "start"
+    legal = rules["approvals"][0]
+    decision = {"key": legal["key"], "snapshot": state["snapshot"]}
+    for headers in (AS_BOB, agent):
+        assert (await client.post(url, json=decision, headers=headers)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    manager_rules = opened["work_rules"]
+    manager_rules["kinds"][0]["start"]["instructions"] = "Read the brief"
+    assert (await save(AS_BOB)).status_code == 200
+    assert (await save()).status_code == 409
+    opened = await _view(client, project)
+    assert opened["work_rules"]["approvals"] == rules["approvals"]
+    rules = opened["work_rules"]
+    assert rules["kinds"][0]["start"]["instructions"] == "Read the brief"
+    assert (await view())["approvals"][0]["recorded"]
+    legal = rules["approvals"][0]
+    moved = await client.patch(
+        ticket,
+        headers=AS_ALICE,
+        json={"title": "New launch", "remove_labels": ["risk"], "stage_id": "done"},
+    )
+    assert moved.status_code == 200, moved.text
+    state = await view()
+    assert state["approvals"][0]["recorded"] and not state["approvals"][0]["applies"]
+    legal["name"] = "Counsel"
+    renamed = await save()
+    assert renamed.status_code == 200, renamed.text
+    opened = renamed.json()
+    decision.update(withdraw=True, snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    state = await view()
+    assert state["approvals"][0]["name"] == "Counsel"
+    decision.update(snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_BOB)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert [row["name"] for row in (await view())["approvals"]] == ["Editorial"]
+    restored = await client.patch(ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]})
+    assert restored.status_code == 200
+    assert not (await view())["approvals"][0]["recorded"]
+    rules["approvals"] = []
+    cleared = await save()
+    assert cleared.status_code == 200
+    assert (await view())["approvals"] == []
+    opened = cleared.json()
+    rules["approvals"] = [legal]
+    assert (await save()).status_code == 400
+    # Restored built-ins use their existing signer policy and audit label changes.
+    risk = next(
+        item for item in opened["software_template"]["approvals"] if item["key"] == "risk-ok"
+    )
+    rules["approvals"] = [{**risk, "required": False}]
+    assert (await save()).status_code == 200
+    for withdraw in (False, True):
+        state = await view()
+        assert not state["pending"]
+        action = {"key": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
+        response = await client.post(url, json=action, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        events = (await client.get(ticket + "/events", headers=AS_ALICE)).json()["data"]
+        payload = events[-1]["payload"]
+        assert payload["sign_off"]["key"] == "risk-ok"
+        assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
+
+    opened = await _view(client, project)
+    rules = {"action": "add", "value": "Incident"}
+    added = await save(AS_BOB)
+    assert added.status_code == 200, added.text
+    assert (await save()).status_code == 409
+    opened = added.json()
+    kind_id = opened["work_rules"]["kinds"][-1]["id"]
+    assert kind_id.startswith("kind-") and "incident" not in kind_id
+    rules = opened["work_rules"]
+    assert rules["kinds"][-1]["id"] == kind_id
+    rules["kinds"][-1]["name"] = "Outage"
+    rules["approvals"][0]["when"] = [{"kinds": [kind_id]}]
+    opened = (await save()).json()
+    # An Editor can select an existing kind at filing, without reclassification rights.
+    _share(db_uri, project, LEVEL_EDIT)
+    filing = {"title": "Investigate outage", "labels": [{"key": "kind", "value": kind_id}]}
+    filed = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
+    assert filed.is_success, filed.text
+    path = root + "/tickets/" + filed.json()["id"]
+    matched = (await client.get(path + "/sign-offs", headers=AS_BOB)).json()
+    assert [rule["key"] for rule in matched["approvals"]] == ["risk-ok"]
+    assert (
+        await client.patch(path, headers=AS_BOB, json={"remove_labels": ["kind"]})
+    ).status_code == 403
+    _share(db_uri, project, LEVEL_MANAGE)
+    rules = {"action": "remove", "value": kind_id}
+    refused = await save()
+    assert refused.status_code == 409 and risk["name"] in refused.text
+    assert (await _view(client, project))["work_rules"] == opened["work_rules"]
+    rules = opened["work_rules"]
+    rules["approvals"][0]["when"] = [{}]
+    opened = (await save()).json()
+    for value in ("feature", kind_id):
+        rules = {"action": "remove", "value": value}
+        removed = await save(AS_BOB)
+        assert removed.status_code == 200, removed.text
+        opened = removed.json()
+        assert all(kind["id"] != value for kind in opened["work_rules"]["kinds"])
+        assert opened["work_rules"]["approvals"][0]["key"] == "risk-ok"
+    _share(db_uri, project, LEVEL_EDIT)
+    stale = await client.post(root + "/tickets", headers=AS_BOB, json=filing)
+    assert stale.status_code == 400 and "ticket kind" in stale.text
+
+    # A named Editor signs via the action, never through a Manager label or an agent.
+    rules = opened["work_rules"]
+    filters = [{"key": "draft", "exclude": True}]
+    rules["approvals"][0]["when"][0]["labels"] = filters
+    rules["approvals"][0]["approvers"] = {"members": [BOB]}
+    assert (await save(AS_BOB)).status_code == 403
+    rules["approvals"][0]["when"][0]["labels"] = [{"key": "waiting"}]
+    invalid = await save()
+    assert invalid.status_code == 422, invalid.text
+    rules["approvals"][0]["when"][0]["labels"] = filters
+    configured = await save()
+    assert configured.status_code == 200, configured.text
+    opened = configured.json()
+    rules = opened["work_rules"]
+    del rules["approvals"][0]["when"][0]["labels"]
+    assert (await save()).status_code == 409
+    rules["approvals"][0]["when"][0]["labels"] = []
+    cleared = await save()
+    assert cleared.status_code == 200, cleared.text
+    opened = cleared.json()
+    assert "labels" not in opened["work_rules"]["approvals"][0]["when"][0]
+    state = (await client.get(url, headers=AS_BOB)).json()
+    delegated = {"key": "risk-ok", "snapshot": state["snapshot"]}
+    assert (
+        await client.post(url, json=delegated, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    recorded = await client.post(url, json=delegated, headers=AS_BOB)
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()["approvals"][0]["approved_by"] == BOB
+    assert (await view())["approvals"][0]["recorded"]
+
+    # Simulate a pre-delegation writer removing the share without rotating the revision.
+    from omnigent.db.db_models import SqlProjectShare, current_workspace_id
+
+    with Session(get_or_create_engine(db_uri)) as session, session.begin():
+        share = session.get(SqlProjectShare, (current_workspace_id(), project, BOB))
+        assert share
+        session.delete(share)
+    refreshed = await view()
+    assert refreshed["membership"] == recorded.json()["membership"]
+    assert not refreshed["approvals"][0]["recorded"]
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
@@ -160,8 +373,9 @@ def _factory_routes(app: FastAPI) -> list[tuple[str, str]]:
     """Every route Factory mounts, as ``(method, path)``."""
     return sorted(
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.endpoint.__module__.startswith("omnigent.factory")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and original_route(route).endpoint.__module__.startswith("omnigent.factory")
         for method in route.methods
     )
 
@@ -183,7 +397,10 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
     SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id=ALICE, changes={"work_rules": default_work_rules().document()}
+        project_id,
+        actor_user_id=ALICE,
+        changes={"work_rules": default_work_rules().document()},
+        expected_config='"' + work_rules_fingerprint({}) + '"',
     )
     assert OPT_IN in routes and len(routes) >= 5
     for method, path in routes:
@@ -269,10 +486,8 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     assert "shared_next_cursor" not in own and len(own["data"]) == 3
     assert {entry.get("permission_level") for entry in listing["shared_projects"]} == {LEVEL_READ}
 
-    # Legacy clients resolve a label-only folder by name from the owned data field.
+    # An owned project can share a name with a project shared to its owner.
     name = listing["shared_projects"][0]["name"]
-    session_id = _seed_session(db_uri, BOB)
-    SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"omni_project": name})
     assert not any(entry["name"] == name for entry in listing["data"])
     promoted = await client.post("/v1/projects", json={"name": name}, headers=AS_BOB)
     assert promoted.status_code == 200, promoted.text
@@ -713,6 +928,42 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
 
 
 @pytest.mark.asyncio
+async def test_board_readers_refuse_plain_additions_but_keep_saved_readers(
+    server: Any, db_uri: str
+) -> None:
+    """Only newly added projects owned by the caller must have Factory enabled."""
+    client, _, app = await server("factory")
+    project = await _project(client, db_uri)
+    reader = await _project(client, db_uri, opted_in=False)
+    url = f"/v1/projects/{project}/factory/settings"
+    reader_name = (await client.get(f"/v1/projects/{reader}", headers=AS_ALICE)).json()["name"]
+    refused = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "invalid_input"
+    assert refused.json()["error"]["message"] == (
+        f"{reader_name} isn't a Factory project, so it has no Lead to read this board"
+    )
+    settings = app.state.factory.settings
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": True})
+    missing = uuid.uuid4().hex
+    saved = await client.patch(url, json={"board_readers": [reader, missing]}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    settings.update(reader, actor_user_id=ALICE, changes={"enabled": False})
+    retained = await client.patch(url, json={"board_readers": [reader]}, headers=AS_ALICE)
+    assert retained.status_code == 200, retained.text
+    assert retained.json()["board_readers"] == [reader]
+    summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
+    markers = {item["id"]: item["factory_enabled"] for item in summaries}
+    assert markers[project] is True and markers[reader] is False
+    other = await client.post("/v1/projects", json={"name": "Other reader"}, headers=AS_BOB)
+    assert other.status_code == 200, other.text
+    readers = [reader, other.json()["id"]]
+    accepted = await client.patch(url, json={"board_readers": readers}, headers=AS_ALICE)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["board_readers"] == readers
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("level", "status"),
     [(LEVEL_READ, 403), (LEVEL_EDIT, 403), (LEVEL_MANAGE, 200)],
@@ -742,6 +993,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         {"board_readers": [other]},
         {"review_stage": "review"},
         {"home_space_id": "overview_1"},
+        {"home_space_id": None, "expected_home_space_id": "overview_1"},
     ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
@@ -759,7 +1011,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
     limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
     assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
-    for refused_limit in (0, 21):
+    for refused_limit in (0, MAX_CONCURRENT_HELPERS_CEILING + 1):
         out_of_range = await client.patch(
             url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
         )
@@ -774,6 +1026,45 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_id", "expectation", "status", "remaining_id"),
+    [
+        ("overview_1", {"expected_home_space_id": "overview_1"}, 200, None),
+        ("ops_2", {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
+        (None, {"expected_home_space_id": "overview_1"}, 409, None),
+        ("overview_1", {}, 200, None),
+    ],
+)
+async def test_home_space_unlink_compares_the_expected_id(
+    server: Any,
+    db_uri: str,
+    current_id: str | None,
+    expectation: dict[str, str],
+    status: int,
+    remaining_id: str | None,
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/settings"
+    linked = await client.patch(url, json={"home_space_id": current_id}, headers=AS_ALICE)
+    assert linked.status_code == 200, linked.text
+
+    unlinked = await client.patch(
+        url, json={"home_space_id": None, **expectation}, headers=AS_ALICE
+    )
+    assert unlinked.status_code == status, unlinked.text
+    if status == 409:
+        error = unlinked.json()["error"]
+        assert error["code"] == "conflict"
+        assert error["message"] == "The Home space changed."
+        assert error["details"] == {"home_space_id": current_id}
+    else:
+        assert unlinked.json()["home_space_id"] is None
+    settings = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert settings["home_space_id"] == remaining_id
 
 
 @pytest.mark.asyncio
@@ -889,86 +1180,83 @@ async def test_share_routes_apply_live_sharing_policy(server: Any, db_uri: str) 
 
 
 @pytest.mark.asyncio
-async def test_work_rules_settings_keep_authority_and_profile_history(
-    server: Any, db_uri: str
-) -> None:
-    # Guards policy adoption and downgrade history across real HTTP writes and locked storage.
+async def test_work_rules_settings_keep_approval_authority(server: Any, db_uri: str) -> None:
     client, _provider, _ = await server("factory")
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = default_work_rules().document()["kinds"]
-    document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
-    saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
-    assert saved.status_code == 200, saved.text
-    rules = saved.json()["work_rules"]
-    assert rules["kinds"][-1]["land"]["non_owner"] is None
-    assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
-        "work_rules"
-    ] == rules
-    chosen = {"allowed": True, "requires": ["approved", "product-ok"]}
-    rules["kinds"][-1]["land"]["non_owner"] = chosen
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
-        refused = await client.patch(url, json={"work_rules": rules}, headers=headers)
-        assert refused.status_code == 403, refused.text
-    selected = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert selected.status_code == 200, selected.text
-    rules["kinds"][-1]["land"]["non_owner"]["requires"] = ["approved"]
-    refused = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert refused.status_code == 409 and "incident" in refused.text and "reset" in refused.text
-    rules["kinds"][-1]["land"]["non_owner"] = {
-        "allowed": False,
-        "requires": ["approved", "product-ok", "risk-ok"],
-    }
-    stricter = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert stricter.status_code == 200, stricter.text
-    rules = stricter.json()["work_rules"]
-    for reset in (None, {"format": 1, "kinds": kinds}):
-        refused = await client.patch(url, json={"work_rules": reset}, headers=AS_ALICE)
-        assert refused.status_code == 409, refused.text
-    assert (await client.get(url.removesuffix("/settings"), headers=AS_ALICE)).json()[
-        "work_rules"
-    ] == rules
-
-    # Corrupt stored policy must stay readable and repairable without relaxing any gate.
-    from omnigent.db.db_models import SqlProject
-    from omnigent.stores.project_store.sqlalchemy_store import encode_config
-
-    projects = SqlAlchemyProjectStore(db_uri)
-    project = projects.get(project_id, user_id=ALICE)
-    assert project is not None
-    config = project.config
-    config["factory"]["work_rules"]["format"] = 99
-    with projects._session_immediate("seed_invalid_work_rules") as session:
-        row = session.get(SqlProject, (0, project_id))
-        row.config = encode_config(config)
-    for headers in (AS_ALICE, AS_BOB):
-        readable = await client.get(url.removesuffix("/settings"), headers=headers)
-        assert readable.status_code == 200, readable.text
-        assert readable.json()["work_rules_error"]
+    project_url = f"/v1/projects/{project_id}"
+    opened = await client.get(f"{project_url}/factory", headers=AS_ALICE)
+    assert opened.headers["ETag"] == f'"{opened.json()["work_rules_fingerprint"]}"'
+    defaults = opened.json()["work_rules"]
+    assert defaults == default_work_rules().document()
+    config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
+    assert "work_rules" not in config["factory"]
+    limits = opened.json()["approval_limits"]
+    assert limits["ordinary"] == 20 and limits["confirmation_key"]
+    rules = opened.json()["software_template"]
+    headers = {"If-Match": opened.headers["ETag"]}
     for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         _share(db_uri, project_id, level)
-        assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).status_code == 200
-        assert (
-            await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)
-        ).status_code == 403
-    assert (
-        await client.patch(url, json={"mandate": "Keep review."}, headers=AS_ALICE)
-    ).status_code == 200
-    assert (await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)).status_code == 403
-    assert (
-        await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    ).status_code == 409
-    for kind in rules["kinds"]:
-        kind["file_by"] = "owner"
-        for profile in ("owner", "non_owner"):
-            kind["land"][profile] = {
-                "allowed": False,
-                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
-            }
-    repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
-    assert repaired.status_code == 200, repaired.text
+        refused = await client.patch(
+            url, json={"work_rules": rules}, headers={**AS_BOB, **headers}
+        )
+        assert refused.status_code == 403
+    repaired = await client.patch(url, json={"work_rules": rules}, headers={**AS_ALICE, **headers})
+    assert repaired.status_code == 200
     assert repaired.json()["work_rules"] == rules
+    assert (
+        await client.patch(url, json={"work_rules": defaults}, headers={**AS_ALICE, **headers})
+    ).status_code == 409
+    add = {"work_rules": {"action": "add", "value": "Brief"}}
+    assert (await client.patch(url, json=add, headers=AS_ALICE)).status_code == 409
+    added = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{repaired.json()["work_rules_fingerprint"]}"'},
+    )
+    assert added.status_code == 200, added.text
+    assert added.json()["work_rules"]["kinds"][:-1] == rules["kinds"]
+    add["work_rules"]["value"] = " brief "
+    duplicate = await client.patch(
+        url,
+        json=add,
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert duplicate.status_code == 400, duplicate.text
+    kind_id = added.json()["work_rules"]["kinds"][-1]["id"]
+    removed = await client.patch(
+        url,
+        json={"work_rules": {"action": "remove", "value": kind_id}},
+        headers={**AS_ALICE, "If-Match": f'"{added.json()["work_rules_fingerprint"]}"'},
+    )
+    assert removed.status_code == 200, removed.text
+    reused = await client.patch(
+        url,
+        json={"work_rules": added.json()["work_rules"]},
+        headers={**AS_ALICE, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'},
+    )
+    assert reused.status_code == 400 and "Add a ticket kind by name" in reused.text
+
+    # A manager can import kinds in one revision without editing the owner's approvals.
+    manager = {**AS_BOB, "If-Match": f'"{removed.json()["work_rules_fingerprint"]}"'}
+    first = {"name": "Incident", "start": {"instructions": "Check impact first."}}
+    batch = {"action": "add_kinds", "kinds": [first, {"name": " incident "}]}
+    refused = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert refused.status_code == 400, refused.text
+    batch["kinds"] = [first, {"name": "Report"}]
+    imported = await client.patch(url, json={"work_rules": batch}, headers=manager)
+    assert imported.status_code == 200, imported.text
+    saved = imported.json()["work_rules"]
+    assert saved["approvals"] == rules["approvals"]
+    assert saved["kinds"][:-2] == rules["kinds"]
+    incident, report = saved["kinds"][-2:]
+    assert incident == {**first, "id": incident["id"]}
+    assert report["name"] == "Report" and report["id"] != incident["id"]
+    assert imported.json()["kind_slots_available"] == 32 - len(saved["kinds"])
+    assert (
+        await client.patch(url, json={"work_rules": batch}, headers=manager)
+    ).status_code == 409
 
 
 class _CountingKeyService:
@@ -1108,6 +1396,7 @@ async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
     assert _stored_config(db_uri, project_id)["factory"] == {
         "enabled": True,
         "mandate": "Plain mandate.",
+        "reviewer_choice_open": True,
     }
 
 
@@ -1439,7 +1728,9 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
     assert key_service.batch_sizes == batch_sizes
     factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
     expected = {
-        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        project_id: {"enabled": True}
+        if outage
+        else {"enabled": True, "mandate": mandate, "reviewer_choice_open": True}
         for project_id, mandate in mandates.items()
     }
     assert {project_id: factory[project_id] for project_id in mandates} == expected

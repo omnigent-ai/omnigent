@@ -640,10 +640,14 @@ async def test_relocated_unreadable_transcript_keeps_the_saved_cursor(tmp_path: 
 
 
 async def _run_forwarder_until_idle(
-    bridge_dir: Path, *, idle_count: int, checkpoint_byte_offset: int | None = None
+    bridge_dir: Path,
+    *,
+    idle_count: int,
+    checkpoint_byte_offset: int | None = None,
+    post_status: Callable[[dict[str, Any]], int] | None = None,
 ) -> list[dict[str, Any]]:
     """Wait for confirmed idle edges and an optional durable transcript checkpoint."""
-    server, thread, base_url = _start_recording_server()
+    server, thread, base_url = _start_recording_server(post_status)
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
             base_url=base_url,
@@ -901,6 +905,42 @@ def test_unusable_transcript_reaches_the_stop_edge_without_crash_or_chat_item(
     assert "output" not in edge
     assert [post for post in posts if _is_error_item_post(post)] == []
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_unusable_transcript_retries_a_failed_launch_model_report(tmp_path: Path) -> None:
+    """A launch model report that fails while the transcript is unusable is retried."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "claude-settings.json").write_text("{}", encoding="utf-8")
+    transcript = tmp_path / "projects" / "claude-session.jsonl"
+    transcript.mkdir(parents=True)
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript),
+            "model": "claude-haiku-4-5-20251001",
+        },
+    )
+    _record_turn(bridge_dir, transcript)
+    model_post_statuses = iter([503])
+
+    def post_status(body: dict[str, Any]) -> int:
+        if body.get("type") != "external_model_change":
+            return 202
+        return next(model_post_statuses, 202)
+
+    posts = asyncio.run(
+        _run_forwarder_until_idle(bridge_dir, idle_count=1, post_status=post_status)
+    )
+
+    assert [
+        post["body"]["data"]["model"]
+        for post in posts
+        if post["body"].get("type") == "external_model_change"
+    ] == ["claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"]
 
 
 @pytest.mark.asyncio
