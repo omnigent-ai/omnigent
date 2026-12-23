@@ -27,6 +27,9 @@ from typing import cast
 
 from omnigent.util.json_types import JsonObject as _JsonObject
 
+# Hello capability: native streams carrying context receipts recover before delivery.
+CAP_NATIVE_STREAM_RECOVERY = "native_stream_recovery_v1"
+
 
 class FrameKind(str, Enum):
     """All frame kinds; the value is the JSON wire string."""

@@ -122,12 +122,18 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     return origin
 
 
-def positive_seconds(value: object, default: float) -> float:
-    """*value* as a positive finite number of seconds, or *default*."""
+def seconds_or_off(value: object, default: float) -> float | None:
+    """*value* as a positive number of seconds, ``None`` (off) when negative, else *default*.
+
+    A deployment turns a loop off with a finite negative value. Zero, NaN, infinities and
+    non-numbers keep *default*, so an unset or malformed hook never stops the loop.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return default
     seconds = float(value)
-    return seconds if math.isfinite(seconds) and seconds > 0 else default
+    if not math.isfinite(seconds) or seconds == 0:
+        return default
+    return None if seconds < 0 else seconds
 
 
 class BoardScanDelivery(Protocol):
@@ -249,11 +255,12 @@ class BoardScan:
         self._owned_projects = owned_projects
         self._delivery = delivery
         self._clock = clock
+        runtime.backlog.enabled = self._open
         self._monotonic = monotonic
         self._holder = uuid.uuid4().hex
         self._next_at = 0.0
         self._project_after: tuple[int, str] | None = None
-        self._cycles: dict[tuple[int, str], tuple[str | None, str]] = {}
+        self._cycles: dict[tuple[int, str], tuple[str | None, str, set[str]]] = {}
         self._finished_after: dict[tuple[int, str], str | None] = {}
         self._github_transport = github_transport
         self._github_credential = github_credential or _public_credential
@@ -266,15 +273,27 @@ class BoardScan:
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
 
-    async def _seconds_between_scans(self) -> float:
-        """Read the scan interval off the event loop; a failed read keeps ``SCAN_SECONDS``."""
+    async def _seconds_between_scans(self) -> float | None:
+        """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
         if self._scan_interval is None:
             return SCAN_SECONDS
         try:
-            return positive_seconds(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
+            return seconds_or_off(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
         except Exception:
             _logger.warning("Could not read the Factory board scan interval", exc_info=True)
             return SCAN_SECONDS
+
+    async def _append_reminder(self, ticket: Ticket, **fields: Any) -> bool:
+        """Append a reminder off the event loop and, once saved, wake open panels on it."""
+
+        def append() -> bool:
+            saved = self._runtime.tickets.append_scan_reminder(ticket, **fields)
+            if saved:
+                # On the worker too: the hint takes the runtime's thread lock.
+                self._runtime.ticket_activity_hinted(ticket.project_id, (ticket.id,))
+            return saved
+
+        return await asyncio.to_thread(append)
 
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
@@ -289,7 +308,11 @@ class BoardScan:
         """Scan the pod's slice or use the existing election without project ownership."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
-        self._next_at = self._monotonic() + await self._seconds_between_scans()
+        seconds = await self._seconds_between_scans()
+        # Off: check the setting again after the built-in interval.
+        self._next_at = self._monotonic() + (SCAN_SECONDS if seconds is None else seconds)
+        if seconds is None:
+            return
         deadline = self._monotonic() + 90
         try:
             if self._owned_projects is not None:
@@ -378,7 +401,15 @@ class BoardScan:
             scan_stages = {stage.id: stage.name for stage in board if not stage.is_complete}
             finished_stages = [stage.id for stage in board if stage.is_complete]
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
-            after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
+            after, ceiling, unseen_stalls = self._cycles.get(
+                (workspace, project_id), (None, "", None)
+            )
+            if unseen_stalls is None:
+                unseen_stalls = {
+                    key[2]
+                    for key in self._runtime.backlog.stalls
+                    if key[:2] == (workspace, project_id)
+                }
             sessions = _ScanSessions(self._runtime, project, roles, self._router, self._delivery)
             deferred = untriageable = unwritten_waits = 0
             invalid_waits = 0
@@ -471,6 +502,17 @@ class BoardScan:
                         and wait[1] <= self._clock()
                     )
                 ]
+                eligible = {
+                    ticket.id
+                    for ticket in candidates
+                    if not finished and parse_wait(ticket.labels) is None
+                }
+                for ticket in page.items:
+                    unseen_stalls.discard(ticket.id)
+                    if ticket.id not in eligible:
+                        self._runtime.backlog.observe(
+                            project_id, ticket.id, None, "", False, self._clock()
+                        )
                 activity = (
                     await asyncio.to_thread(
                         self._runtime.tickets.scan_ticket_activity,
@@ -535,8 +577,7 @@ class BoardScan:
                             origin.actor.user_id if origin else "an unknown setter"
                         )
                         quoted_note = json.dumps(wait[2][:500], ensure_ascii=False)
-                        saved = await asyncio.to_thread(
-                            self._runtime.tickets.append_scan_reminder,
+                        saved = await self._append_reminder(
                             ticket,
                             event_id=reminder_id(
                                 workspace,
@@ -625,6 +666,15 @@ class BoardScan:
                     minutes = triage_minutes if triage else rules.minutes_for(ticket.stage_id)
                     minutes = positive_minutes(minutes, rules.default_minutes)
                     age = self._clock() - genuine.created_at
+                    noted_at = self._runtime.backlog.observe(
+                        project_id,
+                        ticket.id,
+                        roles.sessions.get(assignee_role(ticket.labels)),
+                        reminder_key,
+                        not triage
+                        and age >= max(minutes * 60, UNTIMED_WAIT_QUIET_SECONDS if quiet else 0),
+                        self._clock(),
+                    )
                     if quiet and age < UNTIMED_WAIT_QUIET_SECONDS:
                         continue
                     # Which key the first reminder used says whether a live role got it.
@@ -642,7 +692,7 @@ class BoardScan:
                     # after that reminder, not after the genuine activity.
                     if reminded and (
                         first_reminder is None
-                        or self._clock() - first_reminder.created_at < minutes * 60
+                        or self._clock() < max(first_reminder.created_at, noted_at) + minutes * 60
                     ):
                         continue
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
@@ -658,11 +708,18 @@ class BoardScan:
                             continue
                         event_id = follow_up_id
                     else:
-                        target = await sessions.role(assignee_role(ticket.labels))
+                        assignee = assignee_role(ticket.labels)
+                        # An unaddressed digest can expire and block the first real wake.
+                        if (
+                            not triage
+                            and prose_wait is None
+                            and not roles.sessions.get(assignee)
+                            and not roles.sessions.get(roles.router or "")
+                        ):
+                            continue
+                        target = await sessions.role(assignee)
                         # The router's own reminder stays in its digest key: it heard already.
-                        reached_role = (
-                            target is not None and assignee_role(ticket.labels) != roles.router
-                        )
+                        reached_role = target is not None and assignee != roles.router
                         event_id = role_id if reached_role else digest_id
                         # Remote reminders need a frozen recipient before the outbox sends them.
                         if self._delivery is not None and target is None:
@@ -691,8 +748,7 @@ class BoardScan:
                         )
                     if quiet:
                         text += " " + UNTIMED_WAIT_NOTE
-                    await asyncio.to_thread(
-                        self._runtime.tickets.append_scan_reminder,
+                    await self._append_reminder(
                         ticket,
                         event_id=event_id,
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
@@ -706,12 +762,18 @@ class BoardScan:
                     continue
                 after = page.next_cursor
                 if after is None:
+                    # A complete active-ticket traversal also proves cached deletions absent.
+                    for ticket_id in unseen_stalls:
+                        self._runtime.backlog.observe(
+                            project_id, ticket_id, None, "", False, self._clock()
+                        )
+                    unseen_stalls.clear()
                     self._cycles.pop((workspace, project_id), None)
                     break
-                self._cycles[(workspace, project_id)] = (after, ceiling)
+                self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
             if not budget.remaining and active_attempted:
                 after = resume_after
-                self._cycles[(workspace, project_id)] = (after, ceiling)
+                self._cycles[(workspace, project_id)] = (after, ceiling, unseen_stalls)
             if budget.remaining and scan_stages:
                 # Merge reminders share the tick's ten-write budget with stall reminders.
                 await self._merge_wakes(
@@ -917,8 +979,7 @@ class BoardScan:
                 if target is None:
                     continue
                 event_id = reminder_id(workspace, project.id, ticket.id, url, kind="merged")
-                saved = await asyncio.to_thread(
-                    self._runtime.tickets.append_scan_reminder,
+                saved = await self._append_reminder(
                     ticket,
                     event_id=event_id,
                     actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),

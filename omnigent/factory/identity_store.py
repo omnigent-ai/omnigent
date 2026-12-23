@@ -446,7 +446,7 @@ def reviewer_identities(
 
 def reviewer_identity(settings: Mapping[str, Any]) -> str | None:
     """The first of the project's reviewers, if any, for work that goes to just one,
-    such as handing over a ticket that moves into review."""
+    such as relaying a worker's comment on a ticket in review to the Reviewer."""
     reviewers = reviewer_identities(settings)
     return reviewers[0] if reviewers else None
 
@@ -1051,8 +1051,14 @@ class SqlAlchemyProjectIdentityStore:
                 identity,
                 [_identity(item, self._session_ids) for item in rows],
             )
-            if set(changes) - (placement_keys | {"agent_id"}):
+            if set(changes) - (placement_keys | {"agent_id", "harness"}):
                 raise _invalid("Only placement and agent choices can change on this route")
+            agent_changed = (
+                "agent_id" in changes
+                and _agent_reference(changes["agent_id"]) != identity.agent_id
+            )
+            if "harness" in changes and not agent_changed:
+                raise _invalid("A harness repair requires an agent change")
             _overrides(
                 {
                     field: value
@@ -1220,6 +1226,46 @@ class SqlAlchemyProjectIdentityStore:
         if identity is not None:
             log_stored_redactions(key[1], found)
         return identity
+
+    def claim_role_agent(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        expected_agent_id: str | None,
+        agent_id: str,
+    ) -> ProjectIdentity | None:
+        """Give the role *agent_id*, but only while it still runs *expected_agent_id*.
+
+        A session start claims its role's own copy of the host's native default
+        this way. The check and the write share the project-locked transaction, so
+        an agent the owner chose meanwhile stands: nothing is written, and the
+        role comes back as it is. A start is no person's choice, so no owner check.
+
+        :returns: The role as stored after the claim, or ``None`` when it doesn't exist.
+        """
+        key = self._key(project_id, identity_id)
+        if key is None:
+            return None
+        stored_claim = _agent_reference(agent_id)
+
+        def write(session: Session) -> ProjectIdentity | None:
+            _locked_project(session, key[1])
+            row = get_envelope_row(session, SqlProjectIdentity, key)
+            if row is None:
+                return None
+            current = _identity(row, self._session_ids)
+            if current.agent_id != expected_agent_id:
+                return current
+            row.agent_id = stored_claim
+            flush_envelope_rows(session)
+            return _identity(row, self._session_ids)
+
+        return _sized(
+            lambda: run_write_transaction(
+                self._session_immediate, "claim_project_identity_agent", write
+            )
+        )
 
     def prepare_session_start[T](
         self, project_id: str, identity_id: str, prepare: Callable[[ProjectIdentity], T]

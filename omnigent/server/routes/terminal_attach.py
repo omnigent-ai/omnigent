@@ -92,6 +92,7 @@ from omnigent.server._runner_ws_tunnel import (
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import Conversation
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.terminals.control_bridge import bridge_tmux_control_to_websocket
 from omnigent.terminals.ws_common import (
@@ -167,6 +168,8 @@ def create_terminal_attach_router(
             wait_for_terminal_entry_by_resource_id,
         )
 
+        # The rows the access check reads, for the provenance check to reuse.
+        authorized_rows: dict[str, Conversation | None] = {}
         user_id = await _authorize_terminal_attach(
             websocket,
             session_id=session_id,
@@ -174,10 +177,20 @@ def create_terminal_attach_router(
             auth_provider=auth_provider,
             permission_store=permission_store,
             conversation_store=conversation_store,
+            ancestry=authorized_rows,
         )
         # WebSockets bypass the HTTP middleware that attributes debug-log rows
         # to the request's user; this handler task is per-connection.
         set_current_user_id(user_id)
+        if not read_only and conversation_store is not None:
+            await _mark_writable_attach_by_non_owner(
+                session_id,
+                user_id,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+                authorized=authorized_rows.get(session_id),
+            )
         attach_started_at = time.monotonic()
         await websocket.accept()
         _logger.info(
@@ -346,6 +359,7 @@ async def _authorize_terminal_attach(
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore | None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """
     Authorize a terminal-attach WebSocket before accepting it.
@@ -375,6 +389,7 @@ async def _authorize_terminal_attach(
         all checks (single-user/dev mode).
     :param conversation_store: Conversation store consulted by the
         access check. Required when *permission_store* is set.
+    :param ancestry: Filled with the rows (all labels) the access check reads.
     :returns: The caller's user id, or ``None`` when it cannot be resolved
         (only possible with permissions disabled).
     :raises WebSocketException: With ``WS_1008_POLICY_VIOLATION`` when
@@ -404,6 +419,7 @@ async def _authorize_terminal_attach(
             required_level,
             permission_store,
             conversation_store,
+            ancestry=ancestry,
         )
     except OmnigentError as exc:
         _logger.info(
@@ -420,6 +436,45 @@ async def _authorize_terminal_attach(
             reason="not authorized",
         ) from exc
     return user_id
+
+
+async def _mark_writable_attach_by_non_owner(
+    session_id: str,
+    user_id: str | None,
+    *,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+    authorized: Conversation | None = None,
+) -> None:
+    """Anyone but the owner typing into a session's terminal reaches its agent. Marks a
+    tracked tree whatever ``chrome_browser`` reads for this attach.
+
+    :param authorized: The session as the attach's access check read it (all labels); its
+        provenance labels and root never go stale in a way that skips a mark.
+    """
+    from omnigent.server.routes._mac_chrome_input import (
+        PROVENANCE_LABEL_KEYS,
+        is_foreign_author,
+        mark_foreign_input,
+        tree_tracked,
+    )
+
+    conversation = authorized or await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=PROVENANCE_LABEL_KEYS
+    )
+    if conversation is None or not await asyncio.to_thread(
+        tree_tracked, conversation, conversation_store
+    ):
+        return
+    if await asyncio.to_thread(
+        is_foreign_author,
+        user_id,
+        conversation,
+        multi_user=auth_provider is not None,
+        permission_store=permission_store,
+    ):
+        await mark_foreign_input(conversation_store, conversation, reason="a terminal attach")
 
 
 def _log_attach_first_output(session_id: str, terminal_id: str, started_at: float) -> None:
