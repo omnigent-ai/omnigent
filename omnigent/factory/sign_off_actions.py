@@ -82,7 +82,7 @@ def _rules(factory: FactoryRuntime, project: Project) -> WorkRules:
         raise OmnigentError(rules.error, code=ErrorCode.CONFLICT)
     if not any(rule.approvers for rule in rules.approvals):
         return rules
-    if not factory.approval_delegation_enabled():
+    if not factory.uses_sql_sharing():
         raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not re.fullmatch("[0-9a-f]{32}", str(project.config.get(APPROVAL_MEMBERSHIP, ""))):
         raise OmnigentError("Approval membership unavailable", code=ErrorCode.CONFLICT)

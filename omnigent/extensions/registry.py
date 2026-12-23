@@ -423,6 +423,22 @@ def _entry_point_asset_package(entry_point: Any) -> str | None:
     return package if package in owned_packages else None
 
 
+def load_entry_point_manifest(entry_point: importlib.metadata.EntryPoint) -> ExtensionManifest:
+    """Load the manifest an ``omnigent.extensions`` entry point names: a factory or a manifest.
+
+    Runs the entry point's code.
+
+    :raises TypeError: If the entry point gives anything but an ``ExtensionManifest``.
+    """
+    loaded = entry_point.load()
+    manifest = loaded() if callable(loaded) else loaded
+    if not isinstance(manifest, ExtensionManifest):
+        raise TypeError(
+            f"entry point returned {type(manifest).__name__}, expected ExtensionManifest"
+        )
+    return manifest
+
+
 def _load_community_manifests() -> tuple[
     list[tuple[str, ExtensionManifest, str | None]], dict[str, str]
 ]:
@@ -432,12 +448,7 @@ def _load_community_manifests() -> tuple[
     for entry_point in _entry_points():
         key = _diagnostic_key(entry_point, used_keys)
         try:
-            loaded = entry_point.load()
-            manifest = loaded() if callable(loaded) else loaded
-            if not isinstance(manifest, ExtensionManifest):
-                raise TypeError(
-                    f"entry point returned {type(manifest).__name__}, expected ExtensionManifest"
-                )
+            manifest = load_entry_point_manifest(entry_point)
             validate_manifest(manifest)
             _validate_distribution_metadata(entry_point, manifest)
             candidates.append((key, manifest, _entry_point_asset_package(entry_point)))
