@@ -4986,7 +4986,7 @@ function ComposerImpl(
           : (sendDisabledReason ??
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
-  // "Use this" on the open question's card sends its suggestion and leaves the draft alone.
+  // "Use this" in the question's tray sends its suggestion and leaves the draft alone.
   const answerFactoryQuestion = (answer: string) => {
     const reason = blockedReasonFor("answer the Lead");
     if (reason) {
@@ -5478,7 +5478,11 @@ function ComposerImpl(
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
         {openQuestion !== null && (
-          <FactoryQuestionTray question={openQuestion.question} suggested={suggested} />
+          <FactoryQuestionTray
+            conversationId={conversationId ?? null}
+            question={openQuestion.question}
+            suggested={suggested}
+          />
         )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>

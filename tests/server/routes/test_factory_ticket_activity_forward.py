@@ -26,6 +26,7 @@ from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.planes.listeners import serve, wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
+from omnigent.server import shutdown_state
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from tests._helpers.polling import poll_until
@@ -275,6 +276,8 @@ def test_a_remotely_received_hint_is_not_forwarded_again(board: Any) -> None:
 async def test_cancelling_the_project_plane_closes_its_peer_off_the_loop(
     tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The in-process server's shutdown mark must not leak into later tests.
+    monkeypatch.setattr(shutdown_state, "_marked_at", None)
     loop_thread = threading.current_thread()
     closed_on: list[threading.Thread] = []
 

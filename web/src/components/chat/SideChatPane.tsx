@@ -2,6 +2,12 @@ import { isTempConvId } from "@/lib/tempConversationId";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
+import {
+  FactoryCardPinsProvider,
+  PinnedFactoryCards,
+  useFactoryCardPins,
+} from "@/components/blocks/FactoryCardPins";
+import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
 import { SideChatSettings } from "./SideChatSettings";
 import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
@@ -591,6 +597,13 @@ export function SideChatPane({
     subagentRoutingOverride,
     sessionStatus,
   ]);
+  // A composer-only pane shows no transcript to pin cards in, and a message still sending,
+  // failed or queued shows below the newest reply, so nothing pins under it.
+  const showsUncommitted = useMemo(() => showsUncommittedBelowReply(bubbles), [bubbles]);
+  const factoryPins = useFactoryCardPins(
+    visibleBlocks,
+    pending || composerOnly || showsUncommitted ? null : childId,
+  );
 
   const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
   const sourceChatId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels);
@@ -807,15 +820,19 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                {bubbles.map((bubble, index) => (
-                  <BubbleView
-                    key={bubbleKey(bubble)}
-                    bubble={bubble}
-                    isLastAssistant={index === lastAssistantIndex}
-                    showsWorking={showsWorking}
-                    recoveryDisabled={readOnly}
-                  />
-                ))}
+                <FactoryCardPinsProvider pins={factoryPins}>
+                  {bubbles.map((bubble, index) => (
+                    <BubbleView
+                      key={bubbleKey(bubble)}
+                      bubble={bubble}
+                      isLastAssistant={index === lastAssistantIndex}
+                      showsWorking={showsWorking}
+                      recoveryDisabled={readOnly}
+                    />
+                  ))}
+                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                  <PinnedFactoryCards pins={factoryPins} />
+                </FactoryCardPinsProvider>
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (
@@ -1668,7 +1685,7 @@ function SideChatComposer({
     return true;
   };
 
-  // "Use this" on the open question's card sends its suggestion and leaves any draft alone.
+  // "Use this" in the question's tray sends its suggestion and leaves any draft alone.
   const answerQuestion = (answer: string) =>
     !pending && agentId !== null && !settingsSavePending() && deliver(answer, agentId);
   const suggested = useFactoryQuestionComposer({
@@ -1798,7 +1815,11 @@ function SideChatComposer({
         </TooltipProvider>
       )}
       {openQuestion !== null && (
-        <FactoryQuestionTray question={openQuestion.question} suggested={suggested} />
+        <FactoryQuestionTray
+          conversationId={pending ? null : childId}
+          question={openQuestion.question}
+          suggested={suggested}
+        />
       )}
       <ChatComposer
         engine={composerEngine}
