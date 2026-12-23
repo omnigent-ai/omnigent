@@ -11,8 +11,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
-import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isNativeCodingAgent } from "@/lib/nativeCodingAgents";
+import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import { AgentHarnessPicker } from "./NewChatDialog";
 
@@ -90,8 +89,8 @@ export function ProjectAgentFields({
   modelCatalogEmptyHint = "No model catalog available — pick a Host default (or connect a host) to choose from its models",
 }: ProjectAgentFieldsProps) {
   const agentList = selectableSessionAgents(agents);
-  const harnessEntries = agentList.filter(isNativeCodingAgent);
-  const agentEntries = agentList.filter((agent) => !isNativeCodingAgent(agent));
+  // Same split as the composer's picker: harness-backed agents vs SDK / bundle agents.
+  const { harnesses: harnessEntries, agents: agentEntries } = partitionPickerEntries(agentList);
   const selectedAgent = agentList.find((agent) => agent.id === agentId) ?? null;
   const agentLabel = selectedAgent?.display_name ?? "No default";
   const permissionModes = supportsProjectModes
