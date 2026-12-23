@@ -5799,20 +5799,25 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
-    permissions.grant(BOB, session.id, LEVEL_EDIT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     runner = install_recording_runner(monkeypatch)
     try:
         url = f"/v1/sessions/{session.id}"
+        readable = await client.get(url, headers=AS_BOB)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["permission_level"] == LEVEL_EDIT
         refused = await client.patch(url, json={picker: selected}, headers=AS_BOB)
         assert refused.status_code == 403, refused.text
-        assert (
-            store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
-        )
+        unchanged = store.get_conversation(session.id)
+        assert unchanged is not None
+        assert unchanged.terminal_launch_args == session.terminal_launch_args
+        assert unchanged.labels == session.labels
         response = await client.patch(url, json={picker: selected}, headers=HEADERS)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert resumed.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
