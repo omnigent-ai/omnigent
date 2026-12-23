@@ -1417,7 +1417,20 @@ class FactoryRuntime:
         known = (
             conversation if conversation and conversation.id == router.active_session_id else None
         )
-        return self.live_identity_session(project, router, read_only=True, conversation=known)
+        session = self._active_identity_session(router, known)
+        return (
+            session if session and _live_for(project.id, router.id, session, now_epoch()) else None
+        )
+
+    def _active_identity_session(
+        self, identity: ProjectIdentity, conversation: Conversation | None
+    ) -> Conversation | None:
+        if identity.active_session_id is None or self._sessions is None:
+            return None
+        session = conversation or self._sessions.get_conversation(
+            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
+        )
+        return session if session and session.id == identity.active_session_id else None
 
     def live_identity_session(
         self,
@@ -1433,12 +1446,8 @@ class FactoryRuntime:
         A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
         Otherwise, read only those labels; other labels need a separate read.
         """
-        if identity.active_session_id is None or self._sessions is None:
-            return None
-        session = conversation or self._sessions.get_conversation(
-            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
-        )
-        if session is None or session.id != identity.active_session_id:
+        session = self._active_identity_session(identity, conversation)
+        if session is None or self._sessions is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if _session_ended(project.id, identity.id, session):
