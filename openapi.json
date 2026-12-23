@@ -8640,6 +8640,8 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
                   "type": "string"
                 },
                 "maxItems": 64,

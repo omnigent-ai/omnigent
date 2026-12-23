@@ -37,6 +37,7 @@ ALICE = SandboxProfileContext(user_id="alice", workspace_id=1)
         {"config": {}},
         {"users": ["alice"]},
         {"harnesses": ["h"] * 65},
+        {"harnesses": ["h" * 101]},
     ],
 )
 def test_public_profile_rejects_invalid_metadata(invalid: dict[str, object]) -> None:

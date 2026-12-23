@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
@@ -28,7 +29,10 @@ class ProviderSandboxProfile(BaseModel):
     revision: str = Field(min_length=1, max_length=64)
     # Harness ids the image ships; None = undeclared (no gating). Checked only at session
     # create; select_profile always receives None, so match on id and revision.
-    harnesses: tuple[str, ...] | None = Field(default=None, max_length=64)
+    # Each id is bounded too: the count alone would still let one provider send huge strings.
+    harnesses: tuple[Annotated[str, Field(min_length=1, max_length=100)], ...] | None = Field(
+        default=None, max_length=64
+    )
 
     @field_validator("harnesses", mode="before")
     @classmethod
