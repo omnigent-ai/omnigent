@@ -523,6 +523,9 @@ class FactoryRuntime:
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        from omnigent.factory.backlog import RoleBacklog
+
+        self.backlog = RoleBacklog()
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store

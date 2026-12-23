@@ -3229,6 +3229,94 @@ describe("Factory ticket board levels", () => {
     },
   );
 
+  it.each([
+    ["image/png", "chart.png"],
+    ["image/png", "inline.png"],
+    ["text/plain", "notes.txt"],
+    ["video/mp4", "clip.mp4"],
+  ])("opens activity %s in the project viewer", async (contentType, filename) => {
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fileId = "2".repeat(32);
+    const filePath = `/v1/projects/${PROJECT_ID}/files/${fileId}`;
+    const payload = {
+      type: "file",
+      kind: "artifact",
+      file_id: fileId,
+      filename,
+      content_type: contentType,
+    };
+    const preview = `![${filename}](${filePath}/content)`;
+    const output =
+      contentType === "video/mp4" || filename === "inline.png"
+        ? {
+            ...events[1],
+            payload: {
+              text:
+                filename === "inline.png"
+                  ? `${preview} [![linked](${filePath}/content)](https://example.test/report)`
+                  : preview,
+              audience: "human",
+            },
+          }
+        : { ...events[1], kind: "output", payload };
+    const missing = {
+      ...events[1],
+      kind: "output",
+      id: "event-2",
+      position: 2,
+      payload: {
+        ...payload,
+        file_id: "3".repeat(32),
+        filename: "gone.png",
+        content_type: "image/png",
+      },
+    };
+    serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_, path) => {
+        if (path.endsWith(`/tickets/${TICKET_ID}/events`))
+          return [200, { object: "list", data: [events[0], output, missing], next_cursor: null }];
+        if (path.endsWith(`/files/${"3".repeat(32)}`)) return [404, {}];
+        if (path === filePath)
+          return [
+            200,
+            {
+              id: fileId,
+              type: "artifact",
+              filename,
+              url: filePath + "/content",
+              content_type: contentType,
+              bytes: 4,
+            },
+          ];
+        if (path === filePath + "/content")
+          return [200, new Response("data", { headers: { "Content-Type": contentType } })];
+        if (path === filePath + "/comments")
+          return [200, { object: "list", data: [], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    const activity = within(await within(panel).findByRole("region", { name: "Ticket activity" }));
+    expect(
+      (await activity.findByText("Attachment unavailable: gone.png")).closest("button"),
+    ).toBeNull();
+    if (filename === "inline.png") {
+      const linked = await activity.findByRole("img", { name: "linked" });
+      expect(linked.closest("a")).toHaveAttribute("href", "https://example.test/report");
+      expect(linked.closest("button")).toBeNull();
+    }
+    fireEvent.click(
+      await activity.findByRole("button", {
+        name: contentType === "text/plain" ? filename : `Open ${filename}`,
+      }),
+    );
+    expect(await screen.findByRole("dialog", { name: filename })).toBeVisible();
+  });
+
   it("shows a pull request an agent links while the ticket is open", async () => {
     let activity: ((frame: SessionUpdatesFrame) => void) | undefined;
     vi.mocked(watchTicketActivity).mockImplementation((_ticket, listener) => {
