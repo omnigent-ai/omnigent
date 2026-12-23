@@ -813,6 +813,7 @@ async def _start_identity_session(
             prepared=prepared,
         )
         fields = dict(start.fields)
+        project_agents = dict(start.project_agents)
         if managed:
             # A sandbox clones the project's repository; it has no host path or worktree.
             for field in ("workspace", "git"):
@@ -840,9 +841,12 @@ async def _start_identity_session(
                     current_workspace_id(), project.id, identity.id, configured
                 )
                 if agent is not None and agent.id == configured:
-                    default = agent if usable_by_identities(agent, project) else None
-                else:
-                    default = default_role_agent(factory, project)
+                    project_agents[configured] = agent
+                elif configured not in project_agents:
+                    project_agents[configured] = default_role_agent(factory, project)
+                default = project_agents[configured]
+                if default is not None and not usable_by_identities(default, project):
+                    default = None
                 if default is not None:
                     # Run the default by reference until the start claims the role's copy of it.
                     fields["agent_id"] = default.id
@@ -873,7 +877,9 @@ async def _start_identity_session(
                 f"Choose an agent for the {identity.name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-        return _RoleSettings(replace(start, fields=fields), agent, claim)
+        return _RoleSettings(
+            replace(start, fields=fields, project_agents=project_agents), agent, claim
+        )
 
     from omnigent.planes.inprocess import InProcessRoleSessions, LocalManagedRoleSessionRequest
 

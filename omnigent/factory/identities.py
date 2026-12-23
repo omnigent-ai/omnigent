@@ -241,19 +241,10 @@ class _RoleAgents:
         agent = self.get(configured)
         if agent is None or not usable_by_identities(agent, self.project):
             return None
-        cache = self.factory.agent_cache
-        spec = None
-        if cache is not None:
-            try:
-                spec = (
-                    cache.peek_spec(agent.id, agent.bundle_location)
-                    if memory_only
-                    else cache.load_spec(
-                        agent.id, agent.bundle_location, expand_env=agent.operator_authored
-                    )
-                )
-            except (KeyError, ValueError, OSError):
-                _logger.warning("project agent %r spec failed to load", agent.id)
+        try:
+            spec = self.spec(agent, memory_only=memory_only, quiet=True)
+        except OmnigentError:
+            return None
         return resolve_launch_harness(agent, None, spec)
 
     def spec(

@@ -317,12 +317,14 @@ class IdentityStart:
     :param active_session_id: Its active session when this was read, so binding the
         new session can check that no other start bound one meanwhile.
     :param project_agent_harness: Project harness resolved during unlocked preflight.
+    :param project_agents: Project-agent lookups already resolved, including misses.
     """
 
     identity_id: str
     fields: dict[str, Any]
     active_session_id: str | None
     project_agent_harness: str | None = None
+    project_agents: dict[str, Agent | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1851,11 +1853,19 @@ class FactoryRuntime:
         )
         if prepared is not None:
             project_agent_harness = prepared.project_agent_harness
+            # Copy replacement must revalidate the agent row it will launch.
+            project_agents: dict[str, Agent | None] = {}
         else:
             role_agents = _RoleAgents(self, project, None)
             if agent is not None:
                 role_agents.agents[agent.id] = agent
             project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
+            configured = project.config.get("agent_id")
+            project_agents = (
+                {configured: role_agents.agents[configured]}
+                if isinstance(configured, str) and configured in role_agents.agents
+                else {}
+            )
         launch_settings = identity_launch_settings(
             project,
             identity,
@@ -1874,7 +1884,7 @@ class FactoryRuntime:
         if agent is not None and identity.agent_id == agent.id:
             fields["agent_id"] = agent.id
         return IdentityStart(
-            identity.id, fields, identity.active_session_id, project_agent_harness
+            identity.id, fields, identity.active_session_id, project_agent_harness, project_agents
         ), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:

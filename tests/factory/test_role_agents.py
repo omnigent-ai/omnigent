@@ -319,7 +319,50 @@ def test_project_harness_reads_use_cached_specs_or_native_agent_names(
         )
         assert factory.agent_cache.peek_spec(agent.id, agent.bundle_location) is None
         factory.agent_cache.load_spec(agent.id, agent.bundle_location, expand_env=True)
+        role_agents = identities._RoleAgents(factory, project, None)
         assert role_agents.project_harness() == "codex-native"
+
+
+@pytest.mark.parametrize("damage", ["yaml", "archive", "schema"])
+def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(
+    board: Any, db_uri: str, damage: str
+) -> None:
+    """Project metadata failures spare valid own agents while launch validation stays closed."""
+    factory, project_id, agents, artifacts, _default = board
+    broken_id = _agent(
+        agents,
+        artifacts,
+        "broken-project-agent",
+        spec=b"invalid: [" if damage == "yaml" else b"spec_version: 1\n",
+    )
+    if damage == "archive":
+        artifacts.put(f"{broken_id}/bundle", b"not an archive")
+    own_id = _agent(agents, artifacts, "valid-role-agent")
+    identity = factory.identities.create_identity(
+        project_id,
+        actor_user_id=OWNER,
+        name="Reviewer",
+        agent_id=own_id,
+        session_overrides={"model": "role-model", "effort": "low"},
+    )
+    project = SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=OWNER,
+        config={"agent_id": broken_id, "model": "project-model", "effort": "high"},
+    )
+    assert project is not None
+    start = factory.identity_session_fields(project, identity.id, explicit=set())
+    assert start.fields["agent_id"] == own_id
+    assert start.fields["model_override"] == "role-model"
+    assert start.fields["reasoning_effort"] == "low"
+    assert start.project_agent_harness is None
+    assert start.project_agents[broken_id] is not None
+
+    factory.identities.update_identity(
+        project_id, identity.id, actor_user_id=OWNER, agent_id=broken_id
+    )
+    with pytest.raises(OmnigentError, match="Couldn't read the agent"):
+        factory.identity_session_fields(project, identity.id, explicit=set())
 
 
 def test_broken_placement_specs_report_unavailable_without_tracebacks(

@@ -772,6 +772,50 @@ async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
     assert stored is not None and "harness" not in stored.session_overrides
 
 
+@pytest.mark.parametrize("entry", ["session-create", "role-start"])
+@pytest.mark.parametrize("damage", ["yaml", "archive"])
+async def test_a_broken_project_bundle_does_not_block_an_own_agent_start(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    damage: str,
+) -> None:
+    """A broken unused project bundle cannot prevent either path from launching a valid role."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={"agent_id": PROJECT_AGENT_ID, "host_id": _online_host(app, monkeypatch)},
+    )
+    app.state.factory.identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, agent_id=NATIVE_PARENT_AGENT_ID
+    )
+    project_agent = app.state.agent_store.get(PROJECT_AGENT_ID)
+    assert project_agent is not None
+    app.state.factory.artifact_store.put(
+        project_agent.bundle_location,
+        bundle_files({"config.yaml": b"invalid: ["}) if damage == "yaml" else b"not an archive",
+    )
+    app.state.factory.agent_cache.evict(PROJECT_AGENT_ID)
+    if entry == "role-start":
+        started = await _start(client, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+    else:
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": project_id, "project_identity_id": identity_id},
+        )
+        assert started.status_code == 201, started.text
+        session_id = started.json()["id"]
+    session = app.state.factory.conversation_store.get_conversation(session_id)
+    assert session is not None and session.agent_id == NATIVE_PARENT_AGENT_ID
+
+
 @pytest.mark.parametrize(
     ("name", "spec", "project", "role", "override", "expected"),
     [
@@ -7232,12 +7276,14 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
 
 
 async def test_a_reset_follows_the_current_default_not_the_old_copy(
-    client_for: Any, monkeypatch: pytest.MonkeyPatch
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """ "Project default" inherits what the project runs NOW: a reset after the
     default changed gives the role its own copy of the new default, and a reset
     after the default was removed means plain inheritance, where a fresh
     session resolves the native default — never a retained copy of the old."""
+    from omnigent.db.utils import get_or_create_engine
+
     client = client_for("factory")
     app = client._transport.app
     created = await client.post(
@@ -7353,13 +7399,38 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
         headers=HEADERS,
     )
     assert named.status_code == 200, named.text
-    started_named = await _start(client, pid, role.json()["id"])
+    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], IDENTITY_AGENT_ID)
+    project_agent_reads = []
+    claim_started = False
+
+    def record_preflight_agent_reads(_conn, _cursor, statement, parameters, *_args):
+        nonlocal claim_started
+        if "FROM agents" not in statement:
+            return
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        identifiers = {
+            bytes(value).hex()
+            if isinstance(value, (bytes, memoryview))
+            else str(value).replace("-", "")
+            for value in values
+        }
+        if named_copy in identifiers:
+            claim_started = True
+        elif not claim_started and IDENTITY_AGENT_ID in identifiers:
+            project_agent_reads.append(statement)
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_preflight_agent_reads)
+    try:
+        started_named = await _start(client, pid, role.json()["id"])
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_preflight_agent_reads)
     assert started_named.status_code == 200, started_named.text
+    assert claim_started and len(project_agent_reads) == 1
     session_named = app.state.factory.conversation_store.get_conversation(
         started_named.json()["session_id"]
     )
     assert session_named is not None
-    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], IDENTITY_AGENT_ID)
     assert session_named.agent_id == named_copy
     listed_named = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
     pm_named = next(item for item in listed_named.json()["data"] if item["name"] == "PM")
