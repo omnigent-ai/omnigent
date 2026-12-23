@@ -763,6 +763,7 @@ async def test_watch_on_change_repeat_updates_baseline(
     """With ``repeat=True``, each change updates the baseline and keeps watching."""
     _FastClock(monkeypatch, real_sleep_s=0.03)
     state_file = tmp_path / "repeat.txt"
+    next_state = state_file.with_suffix(".next")
     state_file.write_text("v1\n", encoding="utf-8")
     cmd = (
         f'{sys.executable} -c "from pathlib import Path; '
@@ -797,7 +798,9 @@ async def test_watch_on_change_repeat_updates_baseline(
             assert res["status"] == "watching"
             watch_id = res["watch_id"]
 
-            state_file.write_text("v2\n", encoding="utf-8")
+            # The polling subprocess must only see complete fixture states.
+            next_state.write_text("v2\n", encoding="utf-8")
+            next_state.replace(state_file)
             await asyncio.wait_for(recorder.post_seen.wait(), timeout=3.0)
             assert json.loads(inbox.get_nowait()["output"])["untrusted_stdout"] == "v2"
 
@@ -805,7 +808,8 @@ async def test_watch_on_change_repeat_updates_baseline(
             await asyncio.sleep(0.08)  # custom-lint: disable=sleep-then-assert -- verify no dupe
             assert len(recorder.posts) == 1
 
-            state_file.write_text("v3\n", encoding="utf-8")
+            next_state.write_text("v3\n", encoding="utf-8")
+            next_state.replace(state_file)
             await asyncio.wait_for(recorder.post_seen.wait(), timeout=3.0)
             assert len(recorder.posts) == 2
             assert json.loads(inbox.get_nowait()["output"])["untrusted_stdout"] == "v3"
