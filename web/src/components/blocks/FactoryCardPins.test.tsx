@@ -250,7 +250,7 @@ describe("the pinned Factory cards", () => {
 
   it.each([
     ["Accept", "Accepted"],
-    ["Dismiss", "Dismissed"],
+    ["Reject", "Rejected"],
   ])("unpin a proposal once %sed there, showing it in the reply again", async (button, status) => {
     serve();
     renderChat([said("u1"), replied("t1", proposalText())]);
@@ -263,9 +263,9 @@ describe("the pinned Factory cards", () => {
 
   it.each([
     ["older", "Accept", "Accepted"],
-    ["older", "Dismiss", "Dismissed"],
+    ["older", "Reject", "Rejected"],
     ["newer", "Accept", "Accepted"],
-    ["newer", "Dismiss", "Dismissed"],
+    ["newer", "Reject", "Rejected"],
   ])(
     "keep the %s inline copy's open edit to copy when the other is %sed",
     async (edited, button, status) => {

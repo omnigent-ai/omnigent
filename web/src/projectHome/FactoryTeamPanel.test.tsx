@@ -245,8 +245,10 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   expect(leadPin).toHaveClass("text-foreground");
   expect(reviewer()).toHaveClass("pointer-coarse:pr-9");
   expect(screen.getByRole("button", { name: "Lead" })).toHaveClass("pointer-coarse:pr-9");
-  expect(screen.queryByText("Idle")).toBeNull();
-  expect(screen.queryByText("No session")).toBeNull();
+  expect(within(reviewer()).getByText("Idle")).toHaveClass("sr-only");
+  for (const status of screen.getAllByText("No session")) {
+    expect(status).toHaveClass("sr-only");
+  }
   expect(screen.getByRole("button", { name: "Lead" })).toHaveAccessibleDescription("No session");
   for (const status of [reviewer().lastElementChild]) {
     expect(status).toHaveClass(
@@ -287,7 +289,7 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
   ).toContainElement(pin);
   await userEvent.click(leadPin);
   expect(screen.queryByRole("heading", { name: "Pinned" })).toBeNull();
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
   expect(screen.queryByRole("complementary", { name: "Role session" })).toBeNull();
   act(() => reviewer().focus());
   await userEvent.keyboard("{Enter}");
@@ -300,48 +302,50 @@ it("keeps focus on the same role pin after keyboard moves into and out of Pinned
 it("follows a listed role session through its states without any request", () => {
   setSession({ status: "running" });
   renderTeam(true);
-  expect(reviewer()).toHaveAccessibleDescription("Running");
-  expect(screen.queryByText("Running")).toBeNull();
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
+  expect(within(reviewer()).getByText("Running")).toHaveClass("sr-only");
   expect(within(reviewer()).getByTestId("running-dot")).toHaveClass("size-3");
   expect(within(reviewer()).getByRole("img", { name: "Session running" })).toBeVisible();
   expect(reviewer()).toHaveAttribute("title", "Open session");
 
   act(() => setSession({ status: "running", pending_elicitations_count: 1 }));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
-  expect(screen.getByText("Needs response")).toHaveAttribute("data-slot", "badge");
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
+  expect(
+    within(screen.getByTestId("session-state-badge")).getByText("Needs response"),
+  ).toHaveAttribute("data-slot", "badge");
   expect(within(reviewer()).getByRole("img", { name: "1 approval prompt waiting" })).toBeVisible();
   expect(screen.getByTestId("session-state-badge").parentElement).toHaveClass(
     "pointer-fine:group-hover/team-member:opacity-0",
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", pending_elicitations_count: 0 }));
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
-  expect(screen.queryByText("Idle")).toBeNull();
+  expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
+  expect(within(reviewer()).getByText("Idle")).toHaveClass("sr-only");
   expect(screen.queryByTestId("session-state-badge")).toBeNull();
   expect(screen.queryByTestId("running-dot")).toBeNull();
   act(() => setSession({ status: "running", blocked_on: "private permission prompt" }));
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
   expect(screen.queryByText(/private permission prompt/)).not.toBeInTheDocument();
   act(() => setSession({ status: "idle", background_work_running: true }));
-  expect(reviewer()).toHaveAccessibleDescription("Running in background");
-  expect(screen.queryByText("Running in background")).toBeNull();
+  expect(reviewer()).toHaveAccessibleDescription("Running in background Wire Agent");
+  expect(within(reviewer()).getByText("Running in background")).toHaveClass("sr-only");
   expect(within(reviewer()).getByTestId("running-dot")).toHaveClass("size-3");
   act(() => setSession({ status: "failed" }));
-  expect(reviewer()).toHaveAccessibleDescription("Failed");
-  expect(screen.queryByText("Failed")).toBeNull();
+  expect(reviewer()).toHaveAccessibleDescription("Failed Wire Agent");
+  expect(within(reviewer()).getByText("Failed")).toHaveClass("sr-only");
   expect(within(reviewer()).getByRole("img", { name: "Latest message is an error" })).toBeVisible();
   expect(screen.getByTestId("session-state-badge").parentElement).toHaveClass(
     "pointer-fine:group-hover/team-member:opacity-0",
     "pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
   );
   act(() => setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "error" } }));
-  expect(reviewer()).toHaveAccessibleDescription("Failed");
+  expect(reviewer()).toHaveAccessibleDescription("Failed Wire Agent");
   expect(within(reviewer()).getByRole("img", { name: "Latest message is an error" })).toBeVisible();
   act(() =>
     setSession({ status: "idle", labels: { "omnigent.latest_activity_error": "disconnected" } }),
   );
-  expect(reviewer()).toHaveAccessibleDescription("Disconnected");
-  expect(screen.queryByText("Disconnected")).toBeNull();
+  expect(reviewer()).toHaveAccessibleDescription("Disconnected Wire Agent");
+  expect(within(reviewer()).getByText("Disconnected")).toHaveClass("sr-only");
   expect(within(reviewer()).getByRole("img", { name: "Host disconnected" })).toBeVisible();
   expect(sessionReads).toEqual([]);
 });
@@ -363,8 +367,10 @@ it("reads global and pinned session caches for different team roles", () => {
   watch(["conversations", "", false, null]);
   watch(["pinned-conversations"]);
   renderTeam();
-  expect(screen.getByRole("link", { name: "Lead" })).toHaveAccessibleDescription("Running");
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(screen.getByRole("link", { name: "Lead" })).toHaveAccessibleDescription(
+    "Running Wire Agent",
+  );
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
   expect(sessionReads).toEqual([]);
 });
 
@@ -378,7 +384,7 @@ it("shows Unknown for a failed list or session read, and recovers when a list ho
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Unknown"));
   expect(sessionReads).toEqual(["reviewer-1"]);
   act(() => setSession({ status: "idle" }));
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
   await act(async () => {
     await client
       .fetchQuery({
@@ -390,7 +396,7 @@ it("shows Unknown for a failed list or session read, and recovers when a list ho
   });
   expect(reviewer()).toHaveAccessibleDescription("Unknown");
   act(() => setSession({ status: "running" }));
-  expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
 });
 
 it("reads a role session that no loaded list holds, then follows live updates without polling", async () => {
@@ -426,11 +432,11 @@ it("reads a role session that no loaded list holds, then follows live updates wi
     });
   }
   await emit({ status: "running", blocked_on: null }, "snapshot");
-  expect(reviewer()).toHaveAccessibleDescription("Running");
+  expect(reviewer()).toHaveAccessibleDescription("Running Wire Agent");
   await emit({ status: "idle", background_work_running: true });
-  expect(reviewer()).toHaveAccessibleDescription("Running in background");
+  expect(reviewer()).toHaveAccessibleDescription("Running in background Wire Agent");
   await emit({ status: "idle" });
-  expect(reviewer()).toHaveAccessibleDescription("Idle");
+  expect(reviewer()).toHaveAccessibleDescription("Idle Wire Agent");
 
   await act(async () => {
     await vi.advanceTimersByTimeAsync(120_000);
@@ -458,9 +464,25 @@ it("rebinds the status and session link when a role gets a replacement session",
   setSession({ status: "running", pending_elicitations_count: 1 });
   detail = (id) => new Response(JSON.stringify({ id, created_at: 1, status: "idle" }));
   renderTeam();
-  expect(reviewer()).toHaveAccessibleDescription("Needs response");
+  expect(reviewer()).toHaveAccessibleDescription("Needs response Wire Agent");
   act(() => setMembers([{ ...REVIEWER, active_session_id: "reviewer-2" }]));
   await waitFor(() => expect(reviewer()).toHaveAttribute("href", "/c/reviewer-2"));
   await waitFor(() => expect(reviewer()).toHaveAccessibleDescription("Idle"));
   expect(sessionReads).toEqual(["reviewer-2"]);
+});
+
+it("names the loaded harness with its icon and a readable hover without another read", () => {
+  setSession({ status: "running", agent_name: "claude-native-ui", harness: "claude-native" });
+  renderTeam();
+  expect(reviewer()).toHaveTextContent("Claude Code");
+  expect(reviewer()).toHaveAccessibleDescription("Running Claude Code");
+  expect(reviewer()).not.toHaveTextContent("claude-native-ui");
+  expect(reviewer().querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+  expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
+  act(() =>
+    setSession({ status: "running", agent_name: "custom_agent", harness: "future-harness" }),
+  );
+  expect(reviewer()).toHaveTextContent("Future Harness");
+  expect(reviewer()).not.toHaveTextContent("future-harness");
+  expect(sessionReads).toEqual([]);
 });

@@ -24,8 +24,10 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
+import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   askAttentionText,
@@ -358,7 +360,10 @@ function StalledNote({
 /** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
 function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
   // Older servers send no flag, so their null names stay hidden.
-  return row.name || (row.redacted === false ? "Untitled session" : null);
+  return (
+    nativeCodingAgentForAgentName(row.name)?.displayName ??
+    (row.name || (row.redacted === false ? "Untitled session" : null))
+  );
 }
 
 /**
@@ -382,7 +387,7 @@ function SessionPlaceholderAvatar() {
 export interface CardActivity {
   /** A session working, every working one gone quiet, or facts too old or unclear to tell. */
   kind: "running" | "stalled" | "unknown";
-  lines: { id: string; title: string; detail?: string }[];
+  lines: { id: string; title: string; detail?: string; stalled?: boolean }[];
 }
 
 /** What the card's corner mark says about its linked sessions, from recorded facts only. */
@@ -412,7 +417,7 @@ export function cardActivity(status: TicketCardStatus, now: number): CardActivit
     });
     return {
       kind: lines.every((line) => line.stalled) ? "stalled" : "running",
-      lines: lines.map(({ stalled: _stalled, ...line }) => line),
+      lines,
     };
   }
   if (
@@ -463,6 +468,20 @@ export function TicketCardActivity({ status }: { status: TicketCardStatus | null
             {activity.lines.map((line) => (
               <span key={line.id} className="flex flex-col">
                 <span className="font-medium">{line.title}</span>
+                <FactoryCachedHarnessLabel
+                  hideIfName={
+                    sessionName(
+                      status.agents?.find((agent) => agent.session_id === line.id) ?? {},
+                    ) ?? undefined
+                  }
+                  sessionId={
+                    status.agents?.some(
+                      (agent) => agent.session_id === line.id && sessionName(agent) !== null,
+                    )
+                      ? line.id
+                      : null
+                  }
+                />
                 {line.detail && <span className="text-muted-foreground">{line.detail}</span>}
               </span>
             ))}
@@ -499,55 +518,80 @@ export function TicketCardAgents({
     return name !== null ? [{ ...agent, name, roleless }] : [];
   });
   const stale = isStale(status, now);
+  const activity = cardActivity(status, now);
+  const working = named.find((agent) =>
+    activity?.lines.some((line) => line.id === agent.session_id && line.stalled === false),
+  );
   return (
-    <span className="flex shrink-0 items-center tabular-nums">
-      {named.length === 0 ? (
-        count
-      ) : (
-        <TooltipProvider delayDuration={0}>
-          {/* The screen reader text below names each agent and the count. */}
-          <AvatarStack
-            overlap
-            aria-hidden
-            data-testid="factory-card-agents"
-            overflowTestId="factory-card-agents-more"
-            countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
-            items={named.map((agent) => ({
-              id: agent.session_id,
-              name: agent.name,
-              avatar: agent.roleless ? (
-                <SessionPlaceholderAvatar />
-              ) : (
-                <FactoryAvatar
-                  name={agent.name}
-                  colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
-                />
-              ),
-            }))}
-            more={Math.max(0, total - named.length)}
-            tooltipProps={CARD_TOOLTIP_GUARDS}
-            tooltip={
-              <TicketAgentNames
-                projectId={projectId}
-                ticketId={ticketId}
-                count={count}
-                known={named}
-                total={total}
-                capped={capped}
-              />
-            }
-          />
-        </TooltipProvider>
+    <span className="flex min-w-0 items-center gap-1 tabular-nums">
+      {working && (
+        <span
+          aria-hidden
+          className="inline-flex min-w-0 items-center gap-1 truncate text-xs text-muted-foreground"
+        >
+          <FactoryCachedHarnessLabel sessionId={working.session_id} working />
+        </span>
       )}
+      <span className="inline-flex shrink-0 items-center">
+        {named.length === 0 ? (
+          count
+        ) : (
+          <TooltipProvider delayDuration={0}>
+            {/* The screen reader text below names each agent and the count. */}
+            <AvatarStack
+              overlap
+              aria-hidden
+              data-testid="factory-card-agents"
+              overflowTestId="factory-card-agents-more"
+              countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+              items={named.map((agent) => ({
+                id: agent.session_id,
+                name: agent.name,
+                avatar: agent.roleless ? (
+                  <SessionPlaceholderAvatar />
+                ) : (
+                  <FactoryAvatar
+                    name={agent.name}
+                    colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+                  />
+                ),
+              }))}
+              more={Math.max(0, total - named.length)}
+              tooltipProps={CARD_TOOLTIP_GUARDS}
+              tooltip={
+                <TicketAgentNames
+                  projectId={projectId}
+                  ticketId={ticketId}
+                  count={count}
+                  known={named}
+                  total={total}
+                  capped={capped}
+                />
+              }
+            />
+          </TooltipProvider>
+        )}
+      </span>
       <span className="sr-only">
         {named.length > 0 && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
           // The corner mark already names each working session and its last update.
-          if (activityMark && agent.state === "running" && !stale) return "";
+          const describedByMark = activityMark && agent.state === "running" && !stale;
+          if (describedByMark) return null;
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
-          return `${sessionName(agent) ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
+          const name = sessionName(agent);
+          return (
+            <span key={agent.session_id}>
+              {`${name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`}
+              <FactoryCachedHarnessLabel
+                sessionId={name === null ? null : agent.session_id}
+                hideIfName={name ?? undefined}
+                textOnly
+              />{" "}
+            </span>
+          );
         })}
       </span>
     </span>
@@ -632,8 +676,9 @@ function TicketAgentNames({
         <span className="font-medium">{names.map((agent) => agent.name).join(", ")}</span>
       ) : (
         names.map((agent) => (
-          <span key={agent.session_id} className="font-medium">
+          <span key={agent.session_id} className="flex flex-col font-medium">
             {agent.name}
+            <FactoryCachedHarnessLabel sessionId={agent.session_id} hideIfName={agent.name} />
           </span>
         ))
       )}

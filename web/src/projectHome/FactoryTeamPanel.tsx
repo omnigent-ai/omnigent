@@ -21,12 +21,13 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
-import { getSessionState, rowSessionState, type SessionState } from "@/hooks/useSessionState";
+import { getSessionState, rowSessionState } from "@/hooks/useSessionState";
 import type { ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { AttentionDot } from "./FactoryAttentionBadges";
+import { FactoryHarnessLabel, factorySessionHarness } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
@@ -212,30 +213,27 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
 }
 
 /**
- * A role session's status. A loaded session list's row is used when one holds it, with
- * no request; otherwise the session's own row, read and kept current as ticket cards
- * do. Empty until that read settles; "Unknown" when a read fails or finds no session.
+ * Reuses a listed role session or reads its row as ticket cards do.
+ * Undefined means not read yet; null means the read failed or found no session.
  */
-function useTeamSessionStatus(
-  sessionId: string | null,
-  listed: Conversation | null | undefined,
-): { status: string; state: SessionState | null } {
+function useTeamSessionRow(sessionId: string | null, listed: Conversation | null | undefined) {
   const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
-  if (listed === null) return { status: "Unknown", state: null };
-  let row = listed;
-  if (row === undefined) {
-    if (denied || (query.isError && query.dataUpdatedAt === 0))
-      return { status: "Unknown", state: null };
-    row = query.data ?? undefined;
-    if (!row) return { status: "", state: null };
-  }
+  if (listed !== undefined) return listed;
+  if (denied || (query.isError && query.dataUpdatedAt === 0)) return null;
+  return query.data;
+}
+
+/** Empty before a read settles; "Unknown" when no readable row is available. */
+function teamSessionStatus(row: Conversation | null | undefined): string {
+  if (row === null) return "Unknown";
+  if (!row) return "";
+
   const state = rowSessionState(row);
-  if (state?.kind === "awaiting") return { status: "Needs response", state };
-  if (state?.kind === "running")
-    return { status: state.background ? "Running in background" : "Running", state };
-  if (state?.kind === "error") return { status: "Failed", state };
-  if (state?.kind === "disconnected") return { status: "Disconnected", state };
-  return { status: row.status === "idle" ? "Idle" : "Unknown", state };
+  if (state?.kind === "awaiting") return "Needs response";
+  if (state?.kind === "running") return state.background ? "Running in background" : "Running";
+  if (state?.kind === "error") return "Failed";
+  if (state?.kind === "disconnected") return "Disconnected";
+  return row.status === "idle" ? "Idle" : "Unknown";
 }
 
 export function FactoryTeamPanel({
@@ -247,7 +245,7 @@ export function FactoryTeamPanel({
   onOpenSession,
 }: {
   projectId: string;
-  /** Whether tickets enter review with no reviewer set, which the panel points to fixing. */
+  /** Owner-only notice when required technical review has no configured reviewer. */
   reviewerSetupNeeded: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
@@ -313,10 +311,7 @@ export function FactoryTeamPanel({
             <AttentionDot className="mt-1.5" />
             <div className="flex min-w-0 flex-col items-start gap-2">
               <p>
-                <span className="font-medium">{reviewerEmptyStateText(true)}.</span>{" "}
-                <span className="text-muted-foreground">
-                  Reviews won’t be handed off until you pick a reviewer.
-                </span>
+                <span className="font-medium">{reviewerEmptyStateText(true)}</span>
               </p>
               <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
                 Choose reviewer
@@ -403,8 +398,12 @@ function TeamMemberRow({
   onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
-  const { status, state } = useTeamSessionStatus(sessionId, listed);
+  const row = useTeamSessionRow(sessionId, listed);
+  const status = teamSessionStatus(row);
+  const state = row ? rowSessionState(row) : null;
+  const harness = factorySessionHarness(row);
   const statusId = useId();
+  const harnessId = useId();
   const statusClassName = cn(
     "shrink-0",
     hasPinButton &&
@@ -419,7 +418,12 @@ function TeamMemberRow({
   const name = (
     <>
       <FactoryAvatar name={identity.name} colorKey={identity.id} />
-      <span className="min-w-0 flex-1 truncate">{identity.name}</span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{identity.name}</span>
+        <span id={harnessId} className="text-xs text-muted-foreground">
+          <FactoryHarnessLabel agent={harness} />
+        </span>
+      </span>
     </>
   );
   // With no session to open, the row opens the member in the full editor, where it starts.
@@ -429,16 +433,18 @@ function TeamMemberRow({
         type="button"
         className={`${rowClassName} text-left`}
         aria-label={identity.name}
-        aria-describedby={hasPinButton ? undefined : statusId}
-        aria-description={hasPinButton ? "No session" : undefined}
+        aria-describedby={harness ? `${statusId} ${harnessId}` : statusId}
         onClick={onOpenInTeam}
       >
         {name}
-        {!hasPinButton && (
-          <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
-            No session
-          </span>
-        )}
+        <span
+          id={statusId}
+          className={
+            hasPinButton ? "sr-only" : cn(statusClassName, "text-xs text-muted-foreground")
+          }
+        >
+          No session
+        </span>
       </button>
     );
   }
@@ -453,12 +459,16 @@ function TeamMemberRow({
       to={`/c/${encodeURIComponent(sessionId)}`}
       className={rowClassName}
       aria-label={identity.name}
-      aria-describedby={hasPinButton ? undefined : statusId}
-      aria-description={hasPinButton ? status : undefined}
+      aria-describedby={harness ? `${statusId} ${harnessId}` : statusId}
       title="Open session"
       onClick={openBesideBoard}
     >
       {name}
+      {hasPinButton && (
+        <span id={statusId} className="sr-only">
+          {status}
+        </span>
+      )}
       {hasPinButton ? (
         state ? (
           <span className={statusClassName}>
