@@ -14922,9 +14922,13 @@ assert workflow.default_provider_for_harness is original
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("role_model", [None, "system.ai.claude-sonnet-5"])
-def test_resolve_native_claude_config_connect_broker_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role_model: str | None
+@pytest.mark.parametrize(
+    ("role_model", "stale_catalog"),
+    [(None, False), ("system.ai.claude-sonnet-5", False), (None, True)],
+    ids=["no-model", "role-model", "stale-catalog"],
+)
+async def test_resolve_native_claude_config_connect_broker_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role_model: str | None, stale_catalog: bool
 ) -> None:
     """A managed connect host (host-only [omnigent] profile + broker sidecar) routes
     native Claude Code through the workspace gateway with a broker-minted apiKeyHelper."""
@@ -14934,7 +14938,10 @@ def test_resolve_native_claude_config_connect_broker_fallback(
     cfg = tmp_path / ".databrickscfg"
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
-    workspace_url = "https://example.com"
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.com",)
+    )
+    workspace_url = "https://workspace.example.com"
     dc._write_profile(cfg, workspace_url)
     dc._write_sidecar(cfg, "https://server.example.com", "host", "example-token", workspace_url)
 
@@ -14946,6 +14953,8 @@ def test_resolve_native_claude_config_connect_broker_fallback(
     assert config.env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] == "1"
     assert config.env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
         "x-databricks-use-coding-agent-mode: true",
+        "Databricks-Custom-Coding-Agent: claude-code",
+        "Databricks-Custom-Client-Surfaces: omnigent",
     ]
     assert config.api_key_helper is not None
     assert "omnigent.host.databricks_credential token" in config.api_key_helper
@@ -14954,6 +14963,57 @@ def test_resolve_native_claude_config_connect_broker_fallback(
 
     fields = identity_create_fields({"model": role_model} if role_model else {}, explicit=())
     bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
+    if stale_catalog:
+        from dataclasses import replace
+
+        from omnigent.runner.native.orchestration import (
+            _auto_create_claude_terminal,
+            _cancel_auto_forwarder_task,
+        )
+        from tests.runner.test_app_sessions_native_terminals_autocreate import (
+            _RecordingClaudeRegistry,
+            _seed_claude_catalog,
+        )
+
+        config = replace(
+            config,
+            env={**config.env, "ANTHROPIC_MODEL": "system.ai.claude-sonnet-5"},
+            catalog_stale=True,
+        )
+        assert config.require_model
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "catalog"))
+        # Failed discovery marks even a recently stored catalog stale.
+        _seed_claude_catalog(
+            [{"id": "opus", "model": "claude-opus-5", "isDefault": True}],
+            config,
+            stale=False,
+        )
+        monkeypatch.setenv("RUNNER_SERVER_URL", "https://server.example.com")
+        captured = {}
+
+        async def resolve_config():
+            return config
+
+        async with httpx.AsyncClient(
+            base_url="https://server.example.com",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"labels": {}})
+            ),
+        ) as client:
+            try:
+                await _auto_create_claude_terminal(
+                    "example-session",
+                    _RecordingClaudeRegistry(captured),
+                    lambda *_args: None,
+                    server_client=client,
+                    resolve_launch_config=resolve_config,
+                    auth_token_factory=lambda: None,
+                )
+            finally:
+                await _cancel_auto_forwarder_task("example-session")
+        assert "--model" not in captured["spec"].args
+        assert captured["spec"].env["ANTHROPIC_MODEL"] == "system.ai.claude-sonnet-5"
+        return
     args = _build_claude_native_base_args(
         reasoning_effort=None,
         model_override=fields.get("model_override"),

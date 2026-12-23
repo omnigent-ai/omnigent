@@ -10903,6 +10903,7 @@ async def _auto_create_claude_terminal(
     # Bound here so the vocabulary record below reads the same rows the
     # launch validated against, whether or not that validation ran.
     launch_catalog: list[dict[str, object]] | None = None
+    defer_to_cli_default = False
     if claude_binding is None and (session_model_override or launch_model is None):
         from omnigent.harnesses.claude_native.main import (
             claude_catalog_launch_spelling,
@@ -11120,6 +11121,7 @@ async def _auto_create_claude_terminal(
             # harness's ``reported_model`` records what it actually ran —
             # while the store's background re-probe converges the catalog.
             elif launch_catalog_was_stale:
+                defer_to_cli_default = True
                 _logger.info(
                     "claude catalog for session=%s is stale; deferring the Default "
                     "launch to the CLI's own default model",
@@ -11205,7 +11207,7 @@ async def _auto_create_claude_terminal(
             ),
         ),
     )
-    if claude_config is not None and claude_config.require_model:
+    if claude_config is not None and claude_config.require_model and not defer_to_cli_default:
         base_claude_args = _merge_default_model_arg(base_claude_args, model=None, required=True)
 
     # Pass ``ap_server_url`` so ``build_hook_settings`` registers the

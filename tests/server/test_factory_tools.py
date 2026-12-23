@@ -1542,9 +1542,8 @@ async def test_restart_uses_current_model(restart_case, model_source: str) -> No
         failed, result = await case.replace()
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
-        assert successor.model_override == (
-            "example-model-b" if model_source == "inherit" else "example-model-c"
-        )
+        expected_model = "example-model-b" if model_source == "inherit" else "example-model-c"
+        assert successor.model_override == expected_model
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
