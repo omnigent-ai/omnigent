@@ -31,6 +31,9 @@ from playwright.sync_api import Page, expect
 
 from tests.e2e_ui.conftest import _server_state
 
+# Well under the 60 s stream-covered poll, so only a push-driven refresh passes.
+OFFLINE_BANNER_BOUND_MS = 15_000
+
 
 def test_stopped_session_shows_reconnect_affordance(
     page: Page,
@@ -79,10 +82,10 @@ def test_stopped_session_shows_reconnect_affordance(
 
     os.kill(int(_server_state["runner_pid"]), signal.SIGKILL)
     try:
-        # The health poll fires every 10s; the banner flips on the next poll
-        # that reads runner_online=false. Budget generously past one interval.
+        # With the updates socket connected the /health poll slows to 60 s, so
+        # the banner must come from the socket's 4 s rescan, which re-polls.
         indicator = page.get_by_test_id("disconnected-indicator")
-        expect(indicator).to_be_visible(timeout=30_000)
+        expect(indicator).to_be_visible(timeout=OFFLINE_BANNER_BOUND_MS)
         expect(indicator).to_contain_text(re.compile("disconnected", re.IGNORECASE))
 
         # Clicking it opens the reconnect dialog with the resume command the

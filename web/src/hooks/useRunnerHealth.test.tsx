@@ -180,6 +180,27 @@ describe("useRunnerHealth", () => {
     },
   );
 
+  it("polls at the given interval and at once when the refresh key changes", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValue(mockHealth({ conv_a: { runner_online: true } }));
+    const sessions = [input("conv_a")];
+    const { rerender } = renderHook(
+      ({ refreshKey }) => useRunnerHealth(sessions, 60_000, refreshKey),
+      { initialProps: { refreshKey: "conv_a:true" } },
+    );
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    await act(() => vi.advanceTimersByTimeAsync(59_000));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    rerender({ refreshKey: "conv_a:false" });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it("retains an in-flight poll until the session IDs actually change", async () => {
     let finishHealth!: (response: Response) => void;
     fetchMock.mockReturnValueOnce(
