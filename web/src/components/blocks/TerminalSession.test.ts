@@ -932,7 +932,7 @@ describe("TerminalSession", () => {
 
   it("gives emoji the two columns tmux and the TUIs give them, so redraws line up", async () => {
     // tmux holds the pane at these widths and the TUI positions its redraws by them.
-    const { session } = makeSession();
+    const { socket, session } = makeSession();
     const term = (session as unknown as { term: Terminal }).term;
     const widths = (texts: string[]) =>
       Promise.all(
@@ -954,6 +954,18 @@ describe("TerminalSession", () => {
       term.write("\x1b[H\x1b[2K😀✅⚡ status: idle\x1b[1;16Hbusy", resolve);
     });
     expect(session.readScreen().rows[0].trimEnd()).toBe("😀✅⚡ status: busy");
+
+    // Pane output frames can end inside a cluster, so send one code point per frame.
+    for (const codePoint of "\x1b[H\x1b[2K⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: idle\x1b[1;20Hbusy") {
+      const bytes = new TextEncoder().encode(codePoint);
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      socket.emit("message", { data });
+    }
+    await new Promise<void>((resolve) => {
+      term.write("", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: busy");
     session.dispose();
   });
 
