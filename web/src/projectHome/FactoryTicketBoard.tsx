@@ -42,6 +42,7 @@ import {
 import { toast } from "sonner";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -104,6 +105,7 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
@@ -491,7 +493,7 @@ function FactoryProjectHome({
   >(null);
   if (
     rulesDialog !== null &&
-    (settings.data?.beta_available === false ||
+    ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||
       (rulesDialog === "settings" && !owner) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
@@ -761,11 +763,23 @@ function FactoryProjectHome({
     owner,
     hasReviewWorkflow(settings.data?.review_stage),
   );
-  // The setup prompt's proposals need the beta, and only the owner and Managers accept them.
-  const setupEligible =
-    settings.data?.beta_available === true &&
-    teamAccess(owner, settings.data.permission_level).canManage;
+  const canManageMandate =
+    settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
+  const mandateProposals = usePendingMandateProposalsState(
+    projectId,
+    canManageMandate,
+    settings.data?.beta_available === true,
+  );
+  // Team setup needs beta; writing a mandate does not.
+  const setupEligible = settings.data?.beta_available === true && canManageMandate;
   const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const mandateEmpty =
+    typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
+  const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
+  const mandateNotice =
+    canManageMandate &&
+    mandateProposals.known &&
+    (proposalWaiting || (setupVisible === false && mandateEmpty));
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
@@ -897,7 +911,26 @@ function FactoryProjectHome({
               projectName={projectName}
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
-                setupVisible && !sessionPanelIdentity?.is_lead ? (
+                mandateNotice ? (
+                  <div className="mx-4 mb-3">
+                    <Alert
+                      role="note"
+                      aria-label="Project mandate"
+                      className="flex flex-wrap items-center gap-3"
+                    >
+                      <AlertDescription className="min-w-0 flex-1">
+                        {proposalWaiting
+                          ? mandateProposals.count === 1
+                            ? "A mandate proposal is waiting."
+                            : `${mandateProposals.count} mandate proposals are waiting.`
+                          : "No mandate yet. The team has no instructions."}
+                      </AlertDescription>
+                      <Button size="sm" onClick={() => setRulesDialog("mandate")}>
+                        {proposalWaiting ? "Review" : "Write a mandate"}
+                      </Button>
+                    </Alert>
+                  </div>
+                ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
                 ) : null
               }
@@ -1125,16 +1158,14 @@ function FactoryProjectHome({
           onClose={() => setTeamDialogMember(null)}
         />
       )}
-      {rulesDialog === "mandate" &&
-        settings.data.beta_available === true &&
-        teamAccess(owner, level).canManage && (
-          <FactoryMandateDialog
-            projectId={projectId}
-            projectName={projectName}
-            owner={owner}
-            onClose={() => setRulesDialog(null)}
-          />
-        )}
+      {rulesDialog === "mandate" && teamAccess(owner, level).canManage && (
+        <FactoryMandateDialog
+          projectId={projectId}
+          projectName={projectName}
+          owner={owner}
+          onClose={() => setRulesDialog(null)}
+        />
+      )}
       {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
         <FactoryStagesDialog
           projectId={projectId}
