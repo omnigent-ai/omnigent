@@ -742,11 +742,9 @@ function FactoryProjectHome({
           )
           ?.focus();
       } else {
-        const links = boardRef.current?.querySelectorAll<HTMLAnchorElement>("a[href]");
-        const card = Array.from(links ?? []).find(
-          (link) =>
-            new URL(link.href).searchParams.get(PROJECT_PANEL_TICKET_PARAM) ===
-            previousTicket.current,
+        const cards = boardRef.current?.querySelectorAll<HTMLElement>("[data-ticket-id]");
+        const card = Array.from(cards ?? []).find(
+          (element) => element.dataset.ticketId === previousTicket.current,
         );
         card?.focus();
       }
@@ -1095,6 +1093,8 @@ function FactoryProjectHome({
             "home_space_id" in settings.data &&
             !settings.data.home_space_id
           }
+          // An owner's board keeps a settings connection, so a change made here is pushed.
+          watchSettings={owner}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard

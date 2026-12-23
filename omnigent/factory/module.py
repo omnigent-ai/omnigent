@@ -496,8 +496,11 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.session_defaults import create_session_defaults_router
     from omnigent.factory.ticket_routes import create_ticket_router
-    from omnigent.factory.ticket_updates import create_updates_router
+    from omnigent.factory.ticket_updates import create_updates_router, install_settings_dispatch
 
+    if app.state.factory is not None:
+        # The process's one settings listener, registered once here rather than per socket.
+        install_settings_dispatch(app.state)
     if app.state.factory is not None and app.state.factory.may_be_enabled():
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
