@@ -652,6 +652,18 @@ def _create_fork_replacement_session(
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
 
+    # The fork may carry no bridge id; without the live terminal's, binding the
+    # runner launches a second Claude beside it and the transfer is refused.
+    from omnigent.server_rejection import send_waiting_out_rate_limits
+
+    label_resp = send_waiting_out_rate_limits(
+        lambda: client.patch(
+            f"{ap_server_url}/v1/sessions/{url_component(new_session_id)}",
+            json={"labels": {BRIDGE_ID_LABEL_KEY: read_bridge_id(bridge_dir) or old_session_id}},
+        )
+    )
+    label_resp.raise_for_status()
+
     if isinstance(runner_id, str) and runner_id:
         bind_resp = client.patch(
             f"{ap_server_url}/v1/sessions/{url_component(new_session_id)}",
@@ -1292,6 +1304,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         fail_ask_hook_output,
         fail_closed_hook_output,
         hook_payload_to_evaluation_request,
+        is_request_encoding_failure,
         policy_hook_deadline,
         policy_hook_reauth,
         post_evaluate_with_retry,
@@ -1396,6 +1409,12 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         absolute_deadline=policy_hook_deadline(_CLAUDE_POLICY_HOOK_TIMEOUT_S, hook_started_at),
     )
     if resp is None:
+        if is_request_encoding_failure(api_error):
+            # Deny outright, as for an unencodable payload above.
+            out = fail_closed_hook_output(hook_event, api_error)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+            return 0
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
     if not resp.content:
         print("omnigent evaluate-policy hook: empty Omnigent response", file=sys.stderr)

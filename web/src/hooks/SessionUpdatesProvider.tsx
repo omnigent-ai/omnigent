@@ -33,6 +33,7 @@ import {
   useState,
 } from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
@@ -61,7 +62,6 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -75,6 +75,8 @@ import {
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
+import { forgetStreamLiveness, noteStreamLiveness } from "@/lib/livenessLedger";
 import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
@@ -190,7 +192,7 @@ function applyItemsToCache(
     queryKey: ["conversations"],
   });
   for (const [key, data] of entries) {
-    const filters = filtersFromConversationQueryKey(key);
+    const filters = filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"]));
     const snapshot =
       queryClient.getQueryCache().find({ queryKey: key, exact: true })?.meta?.snapshot === true;
     const {
@@ -227,7 +229,7 @@ function applyItemsToCache(
       viewerId,
     );
     for (const row of inserted) {
-      if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
+      if (row.project_id == null) foundAnywhere.add(row.id);
       // Keep the new row in the list-fetch until the search index catches up,
       // so the create-path refetch (or any reconcile) can't drop it before it's
       // queryable — otherwise it flashes in and out. Mirrors the delete tombstone.
@@ -407,6 +409,10 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const sidebarData = useContext(SidebarDataContext);
   const identityReady = sidebarData?.identityReady ?? true;
   const sidebarIds = sidebarData?.watchedIds;
+  const summarySessionIds = sidebarData?.summarySessionIds;
+  const summarySessionIdsRef = useRef(summarySessionIds);
+  summarySessionIdsRef.current = summarySessionIds;
+  const summaryOnlyIdsRef = useRef(new Set<string>());
   const sidebarIdsRef = useRef(sidebarIds);
   sidebarIdsRef.current = sidebarIds;
 
@@ -485,7 +491,21 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         }
       }
     }
-    sessionUpdatesSocket.setWatched([...ids].filter((id) => !isTempConvId(id)));
+    // Roster-only rows receive updates without being discovered as new list members.
+    if (summarySessionIdsRef.current?.length) {
+      summaryOnlyIdsRef.current = new Set(
+        summarySessionIdsRef.current.filter((id) => !ids.has(id)),
+      );
+      for (const id of summaryOnlyIdsRef.current) ids.add(id);
+    } else {
+      summaryOnlyIdsRef.current.clear();
+    }
+    const prioritized = [
+      ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
+    ];
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    );
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -494,7 +514,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // watch-set (and an already-watched id no-ops via setWatched).
   useEffect(() => {
     pushWatched();
-  }, [pushWatched, activeId, sidebarIds, reducedPolling]);
+  }, [pushWatched, activeId, sidebarIds, summarySessionIds, reducedPolling]);
 
   // Start on identity alone so a slow or failing list cannot delay pushes. The
   // first successful own list latches the modal host; routing refreshes only if
@@ -568,6 +588,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             predicate: (query) => scope.has(query.queryHash) && query.meta?.snapshot !== true,
           }),
     );
+    // Unlike query intervals, stream frames keep arriving in background tabs.
+    const syncActivityPause = () =>
+      reconciler.setActivityPaused(
+        reducedUiPollingEnabled() && document.visibilityState === "hidden",
+      );
+    syncActivityPause();
+    document.addEventListener("visibilitychange", syncActivityPause);
+    const unsubscribePolling = subscribeServerInfo(syncActivityPause);
 
     // See commentsFingerprintsRef: invalidate `["comments", id]` (prefix —
     // covers the per-file variants too) when a session's fingerprint moves.
@@ -638,6 +666,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
+          forgetStreamLiveness(frame.ids);
           setStreamedIds(
             (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
           );
@@ -673,8 +702,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "snapshot":
         case "changed": {
-          noteStreamPendingState(frame.items);
-          syncCommentsFingerprints(frame.items);
+          const items = summaryOnlyIdsRef.current.size
+            ? frame.items.filter(
+                (item) => !summaryOnlyIdsRef.current.has(item.id) || discovered.includes(item.id),
+              )
+            : frame.items;
+          noteStreamPendingState(items);
+          noteStreamLiveness(items);
+          syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for
             // sessions outside it are de-watched leftovers — prune them to
@@ -702,7 +737,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             queryClient
               .getQueryCache()
               .find({ queryKey: childSessionsQueryKey(parentId), exact: true });
-          for (const item of frame.items) {
+          for (const item of items) {
             if (!item.parent_session_id) continue;
             const fingerprint = JSON.stringify(item);
             fingerprints.set(item.id, fingerprint);
@@ -725,7 +760,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           }
           // A refetched list re-reads all its rows, so restamp them together. Invalidation
           // only marks an unmounted list stale and joins a first fetch, so wait for data.
-          for (const item of frame.items) {
+          for (const item of items) {
             if (!item.parent_session_id || !parentIds.has(item.parent_session_id)) continue;
             const parentList = findParentList(item.parent_session_id);
             if (parentList?.isActive() && parentList.state.data !== undefined) {
@@ -740,7 +775,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           for (const parentId of parentIds) refreshChildSessions(queryClient, parentId);
           const targets = applyItemsToCache(
             queryClient,
-            frame.items,
+            items,
             activeIdRef.current,
             getCurrentUserId(),
             snapshotArchivedRef.current,
@@ -753,7 +788,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           // activity update. The refetch is authoritative, so the keep-alive
           // must not re-inject the row over it.
           const active = activeIdRef.current;
-          const activeItem = active ? frame.items.find((item) => item.id === active) : undefined;
+          const activeItem = active ? items.find((item) => item.id === active) : undefined;
           let activePermissionChanged = false;
           if (active && activeItem) {
             const level = activeItem.permission_level ?? null;
@@ -808,6 +843,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       unsubscribeMutations();
       unsubscribeMuteRecheck();
       unsubscribeCache();
+      unsubscribePolling();
+      document.removeEventListener("visibilitychange", syncActivityPause);
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
       sessionUpdatesSocket.stop();

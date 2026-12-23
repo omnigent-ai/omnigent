@@ -59,6 +59,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -77,6 +78,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     is_placeholder_conversation_id,
     read_bridge_state,
     read_tmux_info,
+    record_completed_agy_turn,
     update_conversation_id,
     write_bridge_state,
 )
@@ -338,7 +340,7 @@ def _model_usage_from_step(step: dict[str, object]) -> dict[str, object] | None:
     if cache_read > 0:
         data["cumulative_cache_read_input_tokens"] = cache_read
     if isinstance(model_enum, str) and model_enum:
-        data["model"] = model_enum  # resolved to displayName by caller
+        data["model"] = model_enum  # resolved to a catalog id by caller
 
     if not data:
         return None
@@ -408,6 +410,29 @@ def _resolve_display_name(model_enum: str, catalog: dict[str, object]) -> str:
     return model_enum
 
 
+_MODEL_PAREN_GROUP_RE = re.compile(r"\s*\([^()]*\)\s*")
+
+
+def _catalog_model_id(display_name: str) -> str:
+    """Normalize an agy display name (``"Gemini 3.8 Flash (Medium)"``) to the id the
+    server prices with (``"gemini-3.8-flash"``): every parenthetical tier/qualifier
+    dropped, lowercased, hyphenated; Claude version dots become hyphens. An unresolved
+    raw enum (``MODEL_PLACEHOLDER_M20``) is returned unchanged, since it matches no
+    catalog id either way."""
+    label = _MODEL_PAREN_GROUP_RE.sub(" ", display_name).strip()
+    if not label:
+        return display_name
+    # An unresolved raw enum (UPPER_SNAKE, e.g. MODEL_PLACEHOLDER_M20) matches no
+    # catalog id, so report it verbatim rather than lowercasing it into a
+    # different non-id; a human label (even one word) is still normalized.
+    if label == display_name and not any(ch.isspace() for ch in label) and "_" in label:
+        return display_name
+    slug = "-".join(label.lower().split())
+    if slug.startswith("claude"):
+        slug = slug.replace(".", "-")
+    return slug
+
+
 def _parse_activity_timestamp(value: object) -> datetime | None:
     """
     Parse one ISO-8601 activity timestamp from a cascade summary, robustly.
@@ -456,6 +481,15 @@ def _summary_activity(summary: dict[str, object]) -> datetime | None:
     return _parse_activity_timestamp(
         summary.get("lastUserInputTime")
     ) or _parse_activity_timestamp(summary.get("lastModifiedTime"))
+
+
+def _user_input_step_created_at(step: dict[str, object]) -> str | None:
+    """Return the originating USER_INPUT step's timestamp for completion correlation."""
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("createdAt")
+    return value if isinstance(value, str) and _parse_activity_timestamp(value) else None
 
 
 def _cascade_is_idle(summaries: dict[str, object], bound_cascade_id: str) -> bool:
@@ -1215,10 +1249,19 @@ async def supervise_reader(
     # One set of cross-poll/cross-frame trackers per reader run, shared by BOTH
     # the stream path and the poll fallback so a fall-through after a partial
     # stream does not re-post already-mirrored steps or re-open turns.
+    def _record_turn_completion(completed_cascade_id: str, user_input_at: str) -> None:
+        record_completed_agy_turn(
+            bridge_dir,
+            cascade_id=completed_cascade_id,
+            last_user_input_time=user_input_at,
+        )
+
     state = _ReaderState(
         seen=set(),
         interacted=set(),
         port=port,
+        active_turn_cascade_id=cascade_id,
+        turn_completion_recorder=_record_turn_completion,
     )
 
     # Task T-G: the rotation detector records the new cascade id here and the
@@ -1259,12 +1302,16 @@ async def supervise_reader(
         if not state.turn_active:
             return
         state.turn_active = False
+        # The reader body may open a newer turn while the idle event is posted.
+        state.active_turn_cascade_id = None
+        state.active_turn_input_at = None
         _logger.info(
             "agy reader closing a turn agy reports finished but Omnigent still had "
             "open (step-based close was missed): session=%s cascade=%s",
             session_id,
             cascade_id,
         )
+        # Idle alone does not establish whether the terminal planner failed.
         await _post_event(client, session_id, _status_event(_STATUS_IDLE))
 
     def _body_should_stop() -> bool:
@@ -1466,6 +1513,9 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
+    :param active_turn_cascade_id: Cascade whose open user turn the reader is mirroring.
+    :param active_turn_input_at: Its USER_INPUT step's ``createdAt`` for completion correlation.
+    :param turn_completion_recorder: Callback that records a cleanly completed root turn.
     """
 
     seen: set[_StepKey]
@@ -1474,6 +1524,9 @@ class _ReaderState:
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
+    active_turn_cascade_id: str | None = None
+    active_turn_input_at: str | None = None
+    turn_completion_recorder: Callable[[str, str], None] | None = None
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1699,6 +1752,15 @@ async def _process_committed_step(
     """
     key = _step_key(step)
     if key not in state.seen:
+        was_turn_active = state.turn_active
+        if _is_user_turn_step(step):
+            input_at = _user_input_step_created_at(step)
+            if not was_turn_active:
+                state.active_turn_cascade_id = cascade_id
+                state.active_turn_input_at = input_at
+            elif input_at is not None:
+                # A steer into the open turn: the turn now finishes its latest input.
+                state.active_turn_input_at = input_at
         if _is_settled(step):
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done
@@ -1722,6 +1784,19 @@ async def _process_committed_step(
             turn_active=state.turn_active,
             close_on_reply=close_on_reply,
         )
+        if was_turn_active and not state.turn_active:
+            completion_cascade_id = state.active_turn_cascade_id or cascade_id
+            user_input_at = state.active_turn_input_at
+            if (
+                user_input_at is not None
+                and not _step_is_error_planner(step)
+                and state.turn_completion_recorder is not None
+            ):
+                await asyncio.to_thread(
+                    state.turn_completion_recorder, completion_cascade_id, user_input_at
+                )
+            state.active_turn_cascade_id = None
+            state.active_turn_input_at = None
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -2881,12 +2956,15 @@ async def _maybe_emit_session_usage(
     state.cumulative_cache_read_input_tokens += _int_field(
         per_call, "cumulative_cache_read_input_tokens"
     )
-    # Resolve the raw model enum to a displayName if the catalog is available.
+    # Resolve the raw model enum through the agy catalog and post the
+    # catalog-style id: the server prices and buckets usage by this string,
+    # and agy's spaced, tiered display name matches no catalog entry.
     model_enum = per_call.get("model")
-    display_name: str | None = None
+    model_id: str | None = None
     if isinstance(model_enum, str) and model_enum:
         catalog = await _ensure_catalog(state)
-        display_name = _resolve_display_name(model_enum, catalog)
+        model_id = _catalog_model_id(_resolve_display_name(model_enum, catalog))
+        _logger.debug("agy usage model enum=%r priced as id=%r", model_enum, model_id)
     # Build the cumulative payload (SET-semantics running totals).
     payload: dict[str, object] = {}
     if state.cumulative_input_tokens > 0:
@@ -2895,8 +2973,8 @@ async def _maybe_emit_session_usage(
         payload["cumulative_output_tokens"] = state.cumulative_output_tokens
     if state.cumulative_cache_read_input_tokens > 0:
         payload["cumulative_cache_read_input_tokens"] = state.cumulative_cache_read_input_tokens
-    if display_name is not None:
-        payload["model"] = display_name
+    if model_id is not None:
+        payload["model"] = model_id
     if not payload:
         return
     step_idx = _step_index(step) or 0
