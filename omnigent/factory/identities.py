@@ -274,8 +274,9 @@ class _RoleAgents:
                         _logger.warning("agent %r spec failed to load", agent.id)
                     else:
                         _logger.exception("agent %r spec failed to load", agent.id)
-            self.specs[agent.id] = spec
-        spec = self.specs[agent.id]
+            if spec is not None or (not memory_only and cache is not None):
+                self.specs[agent.id] = spec
+        spec = self.specs.get(agent.id)
         if spec is None:
             if memory_only and failures.get(failure_key) != revision:
                 return None
@@ -590,6 +591,7 @@ def identity_launch_settings(
     agent: Agent | None = None,
     spec: AgentSpec | None = None,
     project_agent_harness: str | None = None,
+    request_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge stored settings for both the permission display and session creation."""
     return with_project_defaults(
@@ -601,6 +603,7 @@ def identity_launch_settings(
         and (agent is None or agent.id == parse_id(identity.agent_id)),
         agent_harness=resolve_launch_harness(agent, None, spec) if agent is not None else None,
         project_agent_harness=project_agent_harness,
+        request_fields=request_fields,
     )
 
 

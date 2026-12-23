@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -1741,6 +1741,7 @@ class FactoryRuntime:
         identity_id: str,
         *,
         explicit: Collection[str],
+        request_fields: Mapping[str, Any] | None = None,
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
@@ -1757,6 +1758,7 @@ class FactoryRuntime:
             project,
             identity_id,
             explicit=explicit,
+            request_fields=request_fields,
             source_session_id=source_session_id,
             from_agent=from_agent,
             managed=managed,
@@ -1775,6 +1777,7 @@ class FactoryRuntime:
         identity_id: str,
         *,
         explicit: Collection[str],
+        request_fields: Mapping[str, Any] | None = None,
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
@@ -1794,6 +1797,7 @@ class FactoryRuntime:
 
         :param explicit: The create fields the request sets; the identity's overrides
             apply to the rest.
+        :param request_fields: Explicit launch values used to check inherited model compatibility.
         :param source_session_id: The verified agent session the start route passes
             for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
@@ -1888,6 +1892,7 @@ class FactoryRuntime:
             agent=agent,
             spec=spec,
             project_agent_harness=project_agent_harness,
+            request_fields=request_fields,
         )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)

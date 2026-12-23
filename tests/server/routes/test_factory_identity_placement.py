@@ -557,6 +557,9 @@ async def test_lead_starts_repaired_role_as_owner(
     if repair_agent:
         repaired = identities.get_identity(project_id, identity_id)
         assert repaired is not None
+        if reset_to_project:
+            assert repaired.agent_id is None
+            assert "harness" not in repaired.session_overrides
         expected_harness = (
             None if reset_to_project else replacement_harness if project_harness else None
         )

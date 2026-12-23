@@ -68,6 +68,7 @@ def with_project_defaults(
     has_own_agent: bool = False,
     agent_harness: str | None = None,
     project_agent_harness: str | None = None,
+    request_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """An identity's *overrides* over its project's saved launch settings in *config*.
 
@@ -97,6 +98,8 @@ def with_project_defaults(
     effective_harness = (
         overrides.get("harness", config.get("harness")) or agent_harness or project_harness
     )
+    if request_fields is not None and "harness_override" in request_fields:
+        effective_harness = request_fields["harness_override"] or agent_harness
     if (
         project_harness
         and project_harness != AUTO_HARNESS_SENTINEL

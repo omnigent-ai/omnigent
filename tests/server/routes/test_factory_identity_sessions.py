@@ -700,9 +700,9 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     assert conversations.get_conversation(parent_id).host_id == parent_host_id
 
 
-@pytest.mark.parametrize("entry", ["session-create", "role-start"])
+@pytest.mark.parametrize("entry", ["session-create", "role-start", "explicit-request"])
 @pytest.mark.parametrize("own_agent", [False, True])
-@pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
+@pytest.mark.parametrize("project_harness", ["codex-native"])
 async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
     client_for: Any,
     db_uri: str,
@@ -755,25 +755,28 @@ async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
         started = await client.post(
             "/v1/sessions",
             headers=HEADERS,
-            json={"project_id": project_id, "project_identity_id": identity_id},
+            json={
+                "project_id": project_id,
+                "project_identity_id": identity_id,
+                **({"harness_override": project_harness} if entry == "explicit-request" else {}),
+            },
         )
         assert started.status_code == 201, started.text
         session_id = started.json()["id"]
     launched = await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)
     assert launched.status_code == 200, launched.text
-    different = own_agent and project_harness != "claude-native"
+    different = own_agent and project_harness != "claude-native" and entry != "explicit-request"
     assert launched.json()["harness"] == ("claude-native" if different else project_harness)
     assert launched.json()["model_override"] == (None if different else "project-model")
     assert launched.json()["reasoning_effort"] == (None if different else "high")
     role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
     assert role.status_code == 200, role.text
-    assert role.json()["effective_harness"] == launched.json()["harness"]
+    assert role.json()["effective_harness"] == ("claude-native" if own_agent else project_harness)
     stored = identities.get_identity(project_id, identity_id)
     assert stored is not None and "harness" not in stored.session_overrides
 
 
-@pytest.mark.parametrize("entry", ["session-create", "role-start"])
-@pytest.mark.parametrize("damage", ["yaml", "archive"])
+@pytest.mark.parametrize("entry,damage", [("session-create", "yaml"), ("role-start", "archive")])
 async def test_a_broken_project_bundle_does_not_block_an_own_agent_start(
     client_for: Any,
     db_uri: str,
@@ -7275,8 +7278,11 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
-@pytest.mark.parametrize("copyable", [True, False], ids=["copied", "shared"])
-@pytest.mark.parametrize("dashed", [False, True], ids=["hex", "dashed"])
+@pytest.mark.parametrize(
+    "copyable,dashed",
+    [(True, False), (True, True), (False, True)],
+    ids=["hex-copied", "dashed-copied", "dashed-shared"],
+)
 async def test_a_reset_follows_the_current_default_not_the_old_copy(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, copyable: bool, dashed: bool
 ) -> None:

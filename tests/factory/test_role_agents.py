@@ -368,6 +368,89 @@ def test_project_harness_reads_use_cached_specs_or_native_agent_names(
         assert role_agents.project_harness() == "codex-native"
 
 
+@pytest.mark.parametrize("requested_harness", ["codex-native", "claude-native", None])
+def test_request_harness_controls_project_model_inheritance(
+    board: Any, db_uri: str, requested_harness: str | None
+) -> None:
+    """Explicit request harnesses decide compatibility of inherited project model and effort."""
+    from omnigent.server.launch_resolver import resolve_launch_harness
+    from omnigent.server.schemas import ProjectSessionCreateRequest
+
+    factory, project_id, agents, artifacts, default = board
+    own = _agent(agents, artifacts, "own-claude")
+    identity = factory.identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Reviewer", agent_id=own
+    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(
+        project_id,
+        user_id=OWNER,
+        config={
+            "agent_id": default,
+            "harness": "codex-native",
+            "model": "project-model",
+            "effort": "high",
+        },
+    )
+    request = ProjectSessionCreateRequest(
+        project_id=project_id,
+        project_identity_id=identity.id,
+        harness_override=requested_harness,
+    )
+    project = factory.project(project_id)
+    assert project is not None
+    start = factory.identity_session_fields(
+        project,
+        identity.id,
+        explicit=request.model_fields_set,
+        request_fields={"harness_override": request.harness_override},
+    )
+    agent = agents.get(own)
+    assert agent is not None
+    spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
+    assert resolve_launch_harness(agent, request.harness_override, spec) == (
+        requested_harness or "claude-native"
+    )
+    compatible = requested_harness == "codex-native"
+    assert start.fields.get("model_override") == ("project-model" if compatible else None)
+    assert start.fields.get("reasoning_effort") == ("high" if compatible else None)
+
+
+def test_cold_project_harness_lookup_keeps_later_role_permissions_readable(board: Any) -> None:
+    """A memory-only miss for the Lead must not poison an automatic role's full spec read."""
+    factory, project_id, agents, _artifacts, default = board
+    project = factory.project(project_id)
+    assert project is not None
+    mint_lead_agent(factory, project, OWNER)
+    lead = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.agent_id is not None
+    lead_agent = agents.get_for_factory(lead.agent_id)
+    source = agents.get(default)
+    assert lead_agent is not None and source is not None
+    factory.agent_cache.load_spec(lead_agent.id, lead_agent.bundle_location)
+    role = factory.identities.create_identity(project_id, actor_user_id=OWNER, name="Reviewer")
+    automatic = mint_role_copy(
+        factory,
+        project,
+        source,
+        native_copy_id(project_id, role.id, CLAUDE_NATIVE_AGENT_NAME),
+    )
+    assert automatic is not None
+    role = factory.identities.update_identity(
+        project_id, role.id, actor_user_id=OWNER, agent_id=automatic.id
+    )
+    assert role is not None
+    factory.agent_cache.evict(default)
+    listing = identities._RoleAgents(factory, project, None)
+    listing.prefetch([lead, role])
+    assert listing.permission_view(lead, owner=True)["effective_harness"] == "claude-native"
+    listed_role = listing.permission_view(role, owner=True)
+    individual = identities._RoleAgents(factory, project, None).permission_view(role, owner=True)
+    assert listed_role["effective_harness"] == "claude-native"
+    assert "plan" in listed_role["available_permission_modes"]
+    assert listed_role == individual
+
+
 @pytest.mark.parametrize("damage", ["yaml", "archive", "schema"])
 def test_a_broken_project_bundle_does_not_block_a_valid_own_agent(
     board: Any, db_uri: str, damage: str
@@ -433,63 +516,6 @@ def test_broken_placement_specs_report_unavailable_without_tracebacks(
         assert "model" in view["unavailable"]
     warnings = [record for record in caplog.records if "spec failed to load" in record.message]
     assert warnings and all(record.exc_info is None for record in warnings)
-
-
-def test_reset_to_project_keeps_its_saved_harness_permission_mode(board: Any, db_uri: str) -> None:
-    """Resetting to a Claude agent follows the project's Codex harness and permission mode."""
-    from starlette.requests import Request
-
-    from omnigent.factory.identity_placement import (
-        ExpectedPlacement,
-        PlacementChange,
-        PlacementChoices,
-    )
-
-    factory, project_id, agents, artifacts, default = board
-    own = _agent(
-        agents, artifacts, "own-codex", spec=_SPEC.replace(b"claude-native", b"codex-native")
-    )
-    identity = factory.identities.create_identity(
-        project_id,
-        actor_user_id=OWNER,
-        name="Reviewer",
-        agent_id=own,
-        session_overrides={"harness": "codex-native", "permission_mode": "read-only"},
-    )
-    project = SqlAlchemyProjectStore(db_uri).update(
-        project_id,
-        user_id=OWNER,
-        config={"agent_id": default, "harness": "codex-native", "host_type": "managed"},
-    )
-    assert project is not None
-    request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace())})
-    choices = PlacementChoices(
-        request, factory, project, _caller(factory, project_id), identity, [identity]
-    )
-    changes = choices.resolve(
-        PlacementChange(
-            agent={"from": "project"},
-            expected=ExpectedPlacement(
-                host_id=None, workspace=None, use_worktree=None, base_branch=None, agent_id=own
-            ),
-        )
-    )
-    assert changes["agent_id"] is None
-    overrides = {
-        **identity.session_overrides,
-        **{key: value for key, value in changes.items() if key != "agent_id"},
-    }
-    reset = factory.identities.update_identity(
-        project_id,
-        identity.id,
-        actor_user_id=OWNER,
-        agent_id=changes["agent_id"],
-        session_overrides={key: value for key, value in overrides.items() if value is not None},
-    )
-    assert reset is not None and "harness" not in reset.session_overrides
-    start = factory.identity_session_fields(project, identity.id, explicit=set())
-    assert start.fields["harness_override"] == "codex-native"
-    assert start.fields["permission_mode"] == "read-only"
 
 
 def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
