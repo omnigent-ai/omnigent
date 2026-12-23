@@ -38,6 +38,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
+from omnigent.git_providers import resolve_pr_url
 from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
@@ -243,3 +244,30 @@ def open_ask(
 
 def without_needs_human(labels: Iterable[Mapping[str, str]]) -> list[dict[str, str]]:
     return [dict(label) for label in labels if label.get("key") != NEEDS_HUMAN_LABEL]
+
+
+def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> bool:
+    """Match an explicit merge request; bare numbers need an unambiguous repository."""
+    reference = resolve_pr_url(url)
+    if ask.reason != QUESTION or ask.options or not ask.question or reference is None:
+        return False
+    repository = re.escape(reference.repository)
+    number = re.escape(str(reference.number))
+    targets = [
+        re.escape(reference.url) + r"(?=$|[\s)>`.,!?])",
+        rf"{repository}\s*#{number}\b",
+        rf"#{number}\s+(?:in|for|from)\s+{repository}(?![\w/.-])",
+    ]
+    if linked_urls and all(
+        (linked := resolve_pr_url(link)) is not None
+        and linked.host == reference.host
+        and linked.repository.lower() == reference.repository.lower()
+        for link in linked_urls
+    ):
+        targets.append(rf"#{number}(?=[\s?.!`>)]*$)")
+    request = (
+        r"(?:^|\n)\s*(?:@\S+\s+)?"
+        r"(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
+        r"merge\s+(?:(?:the|this|that|pr|pull\s+request)\s+)*[<`]*"
+    )
+    return re.search(request + "(?:" + "|".join(targets) + ")", ask.question, re.I) is not None

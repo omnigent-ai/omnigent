@@ -33,6 +33,8 @@ from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.responder import ticket_batch_turn
 from omnigent.factory.ticket_store import NOTIFICATION_QUEUED, EventActor
 from omnigent.factory.tickets import event_view
+from omnigent.factory.work_rules import software_template, work_rules_fingerprint
+from omnigent.git_providers import resolve_pr_url
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server import github_pr_status
@@ -1779,27 +1781,96 @@ def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str =
 
 
 @pytest.mark.asyncio
-async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(scan_board, github):
-    # A merge on GitHub leaves no ticket event, so only the scan's read can notice it.
+@pytest.mark.parametrize(
+    ("question", "sign_off", "cleared"),
+    [
+        (None, False, False),
+        ("Please merge {url}", False, True),
+        ("Can you merge PR #{number}?", False, True),
+        ("Please merge {repository}#{number}", False, True),
+        ("Please merge #{number} in {repository}", False, True),
+        ("Which release should include {url}?", False, False),
+        ("Please merge #{number} in another-owner/another-repo", False, False),
+        ("Please merge {url}0", False, False),
+        ("Please do not merge {url}", False, False),
+        ("Please merge {url}", True, False),
+    ],
+    ids=[
+        "no-ask",
+        "merge-url",
+        "merge-number",
+        "merge-qualified-number",
+        "merge-number-in-repository",
+        "unrelated-question",
+        "different-repository",
+        "different-number",
+        "negated-merge",
+        "sign-off",
+    ],
+)
+async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
+    scan_board, github, question, sign_off, cleared
+):
+    """External merges settle only their merge asks, atomically with a durable, deduped wake."""
     board, clock = scan_board
     project = board.project()
+    if sign_off:
+        project = board.factory.settings.update(
+            project.id,
+            actor_user_id=OWNER,
+            changes={"work_rules": software_template().document()},
+            expected_config='"' + work_rules_fingerprint({}) + '"',
+        )
+        assert project is not None
     role = board.role(project, "Engineer")
     ticket = _in_review(board, project, role, [7])
     fake = _GitHub({7: "merged"}, clock)
+    number = next(iter(fake.states))
+    url = _PR.format(number)
+    reference = resolve_pr_url(url)
+    assert reference is not None
+    repository = reference.repository
+    preserved = [
+        {"key": "approved", "value": "a" * 40},
+        {"key": "gate-ok", "value": "a" * 40},
+        {"key": "waiting", "value": datetime.fromtimestamp(clock() + 86_400, UTC).isoformat()},
+    ]
+    if sign_off:
+        preserved.append({"key": "risk", "value": "Check the release"})
+    tickets.update_ticket(board.factory, board.person(project), ticket["id"], add_labels=preserved)
+    asked = None
+    if question is not None:
+        asked = tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            add_labels=[{"key": "needs-human", "value": "Check the published change"}],
+            comment=question.format(url=url, number=number, repository=repository),
+        )["ask"]
+        assert asked is not None
+        assert asked["reason"] == ("risk-ok" if sign_off else "question")
     board.worker = _scanner(board, clock, fake)
     await board.worker._board_scan.maybe_scan(leased=False)
     reminders = _reminders(board, project, ticket)
     assert len(reminders) == 1
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None
+    current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])
+    assert current["ask"] == (None if cleared else asked), "merged PR left its merge ask open"
+    assert all(label in stored.labels for label in preserved)
     # Only the ticket's own number and title, the URL and that it merged; nothing else
     # read with the owner's token reaches project members.
-    assert reminders[0].payload["text"] == (
+    expected = (
         f'{SYSTEM_MESSAGE_PREFIX}T-{stored.number} "{stored.title}": '
         f"linked PR {_PR.format(7)} merged. Verify it delivers this ticket's approved change, "
         "then finish any duties still open on the ticket. This reminder doesn't move or "
         "accept the ticket."
     )
+    if cleared:
+        expected += " The merge ask was cleared because this PR has merged."
+        assert reminders[0].payload["cleared_by"] == "merge"
+        assert reminders[0].payload["changes"]["labels"] == stored.labels
+    assert reminders[0].payload["text"] == expected
     await board.worker.run_pass()
     woken = [turn for turn in board.sent.turns if _PR.format(7) in turn.text]
     assert [turn.session_id for turn in woken] == [role.active_session_id]
@@ -1813,6 +1884,11 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(sc
     assert len([turn for turn in board.sent.turns if _PR.format(7) in turn.text]) == 1
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None and stored.stage_id == "review"  # Only the role closes it.
+    current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])
+    assert current["ask"] == (None if cleared else asked)
+    events = board.factory.tickets.list_events(project.id, ticket["id"]).items
+    assert sum(event.kind == "ask" for event in events) == (question is not None)
+    assert fake.pull_reads == {number: 2}  # One existing read per scanner instance.
 
 
 @pytest.mark.asyncio
@@ -1928,7 +2004,7 @@ async def test_every_active_stage_hears_its_pr_merged(
             "key": "waiting",
             "value": datetime.fromtimestamp(clock() + 86_400, UTC).isoformat() + " CI",
         },
-        "needs-human": {"key": "needs-human", "value": "question"},
+        "needs-human": {"key": "needs-human", "value": f"Please merge {_PR.format(7)}"},
     }.get(hold)
     if label:
         tickets.update_ticket(
@@ -1941,7 +2017,10 @@ async def test_every_active_stage_hears_its_pr_merged(
     assert sum(_PR.format(7) in text for text in texts) == reminded
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None and stored.stage_id == stage_id
-    assert label is None or label in stored.labels
+    if hold == "needs-human":
+        assert all(label["key"] != "needs-human" for label in stored.labels)
+    else:
+        assert label is None or label in stored.labels
 
 
 @pytest.mark.asyncio
