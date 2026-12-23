@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
-
-from mcp.types import CallToolResult, Tool
+from typing import TYPE_CHECKING, Any, Protocol
 
 from omnigent.server.mcp_registry import McpRegistry, McpService
+
+if TYPE_CHECKING:
+    from mcp.types import CallToolResult, Tool
 
 
 class McpGatewayBackend(Protocol):

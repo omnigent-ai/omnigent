@@ -178,7 +178,7 @@ def patch_mcp_connection(
             return await conns[self._name].call_tool(name, arguments)
 
     monkeypatch.setattr(
-        "omnigent.server.mcp_pool.McpServerConnection",
+        "omnigent.tools.mcp.McpServerConnection",
         _FakeMcpServerConnection,
     )
     return conns

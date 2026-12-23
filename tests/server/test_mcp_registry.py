@@ -419,7 +419,7 @@ async def test_upstream_http_failures_are_classified_without_secrets(
         raise error
         yield  # pragma: no cover
 
-    monkeypatch.setattr("omnigent.server.mcp_registry.streamable_http_client", denied_transport)
+    monkeypatch.setattr("mcp.client.streamable_http.streamable_http_client", denied_transport)
     monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-token-secret"))
     with pytest.raises(McpUpstreamError, match=f"HTTP {status}") as failure:
         await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")
@@ -448,7 +448,7 @@ async def test_non_http_failures_are_safe(registry, monkeypatch, caplog, error, 
         raise ExceptionGroup("private-group-secret", [error])
         yield  # pragma: no cover
 
-    monkeypatch.setattr("omnigent.server.mcp_registry.streamable_http_client", failed_transport)
+    monkeypatch.setattr("mcp.client.streamable_http.streamable_http_client", failed_transport)
     monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-token-secret"))
     with pytest.raises(McpUpstreamError) as failure:
         await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")

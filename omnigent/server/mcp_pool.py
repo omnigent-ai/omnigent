@@ -16,20 +16,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from mcp.types import Tool as McpToolDef
-
-from omnigent.runner.mcp_manager import (  # noqa: F401 — McpSchemasResult re-exported for callers
-    McpSchemasResult,
-    compute_spec_hash,
-)
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.tools.base import is_valid_tool_name
-from omnigent.tools.mcp import McpServerConnection
+
+if TYPE_CHECKING:
+    from mcp.types import Tool as McpToolDef
+
+    from omnigent.tools.mcp import McpServerConnection
 
 _logger = logging.getLogger(__name__)
+
+
+def _load_compute_spec_hash() -> Callable[[list[MCPServerConfig]], str]:
+    """Import the runner MCP manager, which loads the MCP SDK, on first use."""
+    from omnigent.runner.mcp_manager import compute_spec_hash
+
+    return compute_spec_hash
+
 
 # Maximum number of distinct agents whose connections the pool keeps live.
 # When capacity is reached the least-recently-used agent's connections are
@@ -284,6 +291,8 @@ class ServerMcpPool:
         :param configs: The agent's MCP server configs (pre-extracted
             from ``spec.mcp_servers``).
         """
+        # The MCP SDK loads on first pool use, off the event loop, not at server boot.
+        compute_spec_hash = await asyncio.to_thread(_load_compute_spec_hash)
         spec_hash = compute_spec_hash(configs)
         prewarm: asyncio.Task[None] | None = None
 
@@ -353,6 +362,8 @@ class ServerMcpPool:
             sets ``connection``, ``tools``, and ``error``.
         """
         try:
+            from omnigent.tools.mcp import McpServerConnection
+
             conn = McpServerConnection(config=server.config)
             tools = await conn.connect()
             server.connection = conn
