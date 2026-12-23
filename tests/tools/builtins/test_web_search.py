@@ -601,6 +601,7 @@ def test_no_search_provider_fails_loudly(
     assert "nimble" in result.lower()
     assert "tavily" in result.lower()
     assert "keenable" in result.lower()
+    assert "webrouter" in result.lower()
 
 
 # ── search_provider: keenable ────────────────────────

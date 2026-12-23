@@ -29,6 +29,13 @@ carries ``tab_requests: true`` once a runner does this.
 ``state`` carries ``opened_by_page``: whether a page opened the shown tab, as with a
 pop-up, rather than the user or the host. An older runner omits it.
 
+A writable viewer's ``ready`` lists ``design_ops``, the design tools' page operations
+this runner answers (``chrome_browser_design``); an older runner omits it. A ``design``
+message asks one: ``{"type": "design", "id", "op": "hit_test", "x", "y"}``, a point in
+the page's CSS pixels, or ``{"type": "design", "id", "op": "react", "key"}``, a hit's
+key. Its ``design_result`` carries the same ``id`` and either ``result``, the page's
+JSON answer as a string, or ``error``.
+
 A read-only viewer gets frames and state. Of what it sends, only ``frame_ack``
 and ``resize`` are used, and its ``resize`` only caps its own frames, never the
 page's size.
@@ -65,6 +72,14 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from fastapi import FastAPI, Query, WebSocket
 
+from omnigent.runner.chrome_browser_design import (
+    DESIGN_DEADLINE_S,
+    DESIGN_OPS,
+    DesignOpError,
+    DesignWorld,
+    design_request_point,
+    design_result,
+)
 from omnigent.runner.chrome_browser_profile import (
     ChromeBrowserProfileSetup,
     ProfileStateReader,
@@ -81,11 +96,19 @@ from omnigent.runner.chrome_browser_state import (
     read_state,
     update_state,
 )
+from omnigent.runner.chrome_sign_in_walls import (
+    is_okta_verify_link,
+    sign_in_walls_for,
+    wall_check_expression,
+)
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
 _logger = logging.getLogger(__name__)
 
 CHROME_BROWSER_CDP_URL_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_CDP_URL"
+# Set ("1") by a host that holds its Chrome's loopback grant itself; a viewer then gives none,
+# since its leaving would take the host's grant back. Older hosts don't hold one.
+CHROME_BROWSER_LOOPBACK_HELD_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD"
 
 # Application close codes; the web pane stops on "not configured" and retries the rest.
 WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED: Final[int] = 4404
@@ -161,6 +184,21 @@ _AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
 )
 _AGENT_BUSY_NOTICE: Final[str] = "The agent is using this tab; your input was ignored."
 _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
+# A page may ask for Okta Verify again and again; the pane hears of it at most this often.
+_APP_LINK_INTERVAL_S: Final[float] = 5.0
+# How often the shown page is checked for a sign-in this Chrome profile can't finish, while it
+# is on one of their sites: the identity provider shows it without navigating.
+_SIGN_IN_WALL_POLL_S: Final[float] = 2.0
+# How often a loopback grant is renewed: Chrome takes it back, browser-wide, whenever any
+# client that granted it leaves, such as another viewer.
+LOOPBACK_RENEW_S: Final[float] = 2.0
+LOOPBACK_GRANT: Final[dict[str, Any]] = {
+    "permission": {"name": "loopback-network"},
+    "setting": "granted",
+}
+# Design requests a viewer may have running at once; it asks one at a time per kind.
+_MAX_DESIGN_REQUESTS: Final[int] = 4
+_DESIGN_DEADLINE_S: Final[float] = DESIGN_DEADLINE_S
 
 # Per session, the tab its viewer shows now, so the agent acts where the user looks.
 _shown_tabs: dict[str, str] = {}
@@ -269,7 +307,7 @@ class _FailedTabAction:
 
 
 def _request_id(value: object) -> str | None:
-    """*value* when it is a usable new-tab request id, else ``None``."""
+    """*value* when it is a usable request id, else ``None``."""
     return value if isinstance(value, str) and _REQUEST_ID.fullmatch(value) else None
 
 
@@ -299,6 +337,13 @@ def configured_cdp_url(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the operator's DevTools endpoint, or ``None`` when unset or blank."""
     value = (environ if environ is not None else os.environ).get(CHROME_BROWSER_CDP_URL_ENV, "")
     return value.strip() or None
+
+
+def configured_loopback_held(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether this runner's host holds its Chrome's loopback grant itself."""
+    return (environ if environ is not None else os.environ).get(
+        CHROME_BROWSER_LOOPBACK_HELD_ENV, ""
+    ).strip() == "1"
 
 
 def configured_state_file(environ: Mapping[str, str] | None = None) -> Path | None:
@@ -789,9 +834,14 @@ class ChromeBrowserSession:
         ownership: TabOwnership | None = None,
         profile_setup: ChromeBrowserProfileSetup | None = None,
         profile_state: ProfileStateReader | None = None,
+        grant_loopback: bool = False,
     ) -> None:
+        """:param grant_loopback: Hold Chrome's loopback grant while this viewer is attached,
+        when no host holds it.
+        """
         self._viewer = viewer
         self._cdp = cdp
+        self._grant_loopback = grant_loopback
         self._read_only = read_only
         self._ownership = ownership
         # This session's tabs; unused without ownership, where every tab is shown.
@@ -842,8 +892,14 @@ class ChromeBrowserSession:
         # different tasks: two switches at once could load a requested page into the wrong tab.
         self._tab_switch_lock = asyncio.Lock()
         self._agent_notice_at = float("-inf")
+        self._app_link_at = float("-inf")
+        # The sign-in wall the shown page shows, as last told to the viewer.
+        self._sign_in_wall: str | None = None
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._design = DesignWorld(cdp)
+        # Design requests still running; each answers on its own, so input isn't held up.
+        self._design_requests: set[asyncio.Task[None]] = set()
 
     async def run(self) -> None:
         """Serve the viewer until either side goes away."""
@@ -863,6 +919,7 @@ class ChromeBrowserSession:
                 "read_only": self._read_only,
                 "tab_controls": True,
                 "tab_requests": True,
+                **({} if self._read_only else {"design_ops": list(DESIGN_OPS)}),
                 **self._request_answers_message(),
             }
         )
@@ -871,14 +928,26 @@ class ChromeBrowserSession:
         inputs = asyncio.create_task(self._pump_viewer())
         profile = asyncio.create_task(self._watch_profile_state())
         owned = asyncio.create_task(self._watch_owned())
+        walls = asyncio.create_task(self._watch_sign_in_walls())
+        loopback = asyncio.create_task(self._hold_loopback())
         try:
             done, _pending = await asyncio.wait(
-                {events, inputs, profile, owned}, return_when=asyncio.FIRST_COMPLETED
+                {events, inputs, profile, owned, walls, loopback},
+                return_when=asyncio.FIRST_COMPLETED,
             )
             for task in done:
                 task.result()
         finally:
-            for task in (events, inputs, profile, owned, self._reconcile_retry):
+            for task in (
+                events,
+                inputs,
+                profile,
+                owned,
+                walls,
+                loopback,
+                self._reconcile_retry,
+                *self._design_requests,
+            ):
                 if task is None:
                     continue
                 task.cancel()
@@ -1018,6 +1087,7 @@ class ChromeBrowserSession:
             self._target_id = target_id
             self._session_id = session_id
             self._main_frame_id = main_frame_id
+            self._design.forget()
             self._loading = False
             self._applied_viewport = applied_viewport
             self._applied_screencast = applied_screencast
@@ -1317,6 +1387,7 @@ class ChromeBrowserSession:
                 await self._send_state()
         elif method == "Page.frameNavigated":
             if params.get("frame", {}).get("id") == self._main_frame_id:
+                self._design.forget()
                 await self._forget_page_size()
                 await self._reconcile_or_retry()
                 await self._send_state()
@@ -1324,6 +1395,72 @@ class ChromeBrowserSession:
             await self._send_state()
         elif method == "Page.javascriptDialogOpening":
             await self._handle_dialog(params)
+        elif method == "Page.frameRequestedNavigation":
+            await self._handle_app_link(params)
+
+    async def _handle_app_link(self, params: Mapping[str, Any]) -> None:
+        """Hand the shown page's Okta Verify link to the viewer, which may open the app.
+
+        Headless Chrome can't ask to open another app, so the page's sign-in would wait for
+        good. Only that scheme, only for a viewer that can act, and at most every few seconds.
+        """
+        url = params.get("url")
+        if self._read_only or not is_okta_verify_link(url):
+            return
+        now = time.monotonic()
+        if now - self._app_link_at < _APP_LINK_INTERVAL_S:
+            return
+        self._app_link_at = now
+        await self._send_json({"type": "okta_verify", "url": url})
+
+    async def _hold_loopback(self) -> None:
+        """Let pages reach the loopback, as a sign-in's device check (Okta FastPass) needs.
+
+        Headless Chrome can't ask, so it refuses such a page. Chrome takes the grant back
+        when a client that gave it leaves, so it's renewed while this viewer stays.
+        """
+        if not self._grant_loopback:
+            await asyncio.Event().wait()
+        while True:
+            try:
+                await self._cdp.command("Browser.setPermission", LOOPBACK_GRANT)
+            except CdpCommandError as exc:
+                # A Chrome without the permission keeps refusing those pages; it still works.
+                _logger.info("Chrome browser loopback access not granted: %s", exc)
+                await asyncio.Event().wait()
+            except TimeoutError:
+                _logger.debug("Chrome browser loopback grant timed out; trying again")
+            except ConnectionError as exc:
+                raise ChromeBrowserError(
+                    "Chrome browser disconnected",
+                    close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+                ) from exc
+            await asyncio.sleep(LOOPBACK_RENEW_S)
+
+    async def _watch_sign_in_walls(self) -> None:
+        """Tell the viewer when the shown page refuses this Chrome profile, and when it stops."""
+        while True:
+            await asyncio.sleep(_SIGN_IN_WALL_POLL_S)
+            walls = sign_in_walls_for(self._page_url)
+            wall: str | None = None
+            if walls and self._session_id is not None:
+                try:
+                    result = await self._page(
+                        "Runtime.evaluate",
+                        {"expression": wall_check_expression(walls), "returnByValue": True},
+                    )
+                except (CdpCommandError, TimeoutError):
+                    continue
+                except ConnectionError as exc:
+                    raise ChromeBrowserError(
+                        "Chrome browser disconnected",
+                        close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+                    ) from exc
+                value = result.get("result", {}).get("value")
+                wall = value if isinstance(value, str) else None
+            if wall != self._sign_in_wall:
+                self._sign_in_wall = wall
+                await self._send_json({"type": "sign_in_wall", "reason": wall})
 
     async def _handle_frame(self, params: Mapping[str, Any], session_id: str) -> None:
         # Acknowledge at once; the viewer, not Chrome, is what gets paced.
@@ -1407,6 +1544,9 @@ class ChromeBrowserSession:
         # A read-only viewer may still size its own frames, but not the page.
         if self._read_only and kind != "resize":
             return
+        if kind == "design":
+            await self._start_design_request(payload)
+            return
         if kind in _AGENT_EXCLUSIVE_CONTROLS and agent_is_driving_tab(self._target_id):
             await self._note_agent_busy(kind, payload)
             return
@@ -1423,6 +1563,55 @@ class ChromeBrowserSession:
         except TimeoutError:
             # A slow page answers a navigation late; the stream keeps going meanwhile.
             await self._send_notice("The browser is taking a while to respond.", failed)
+
+    async def _start_design_request(self, payload: Mapping[str, Any]) -> None:
+        """Answer a design request beside the viewer's input, which it mustn't hold up."""
+        request_id = _request_id(payload.get("id"))
+        if request_id is None:
+            return
+        if len(self._design_requests) >= _MAX_DESIGN_REQUESTS:
+            await self._send_design_result(request_id, error="Too many requests at once.")
+            return
+        task = asyncio.create_task(self._answer_design_request(request_id, payload))
+        self._design_requests.add(task)
+        task.add_done_callback(self._design_requests.discard)
+
+    async def _answer_design_request(self, request_id: str, payload: Mapping[str, Any]) -> None:
+        try:
+            result = await asyncio.wait_for(self._design_op(payload), timeout=_DESIGN_DEADLINE_S)
+        except DesignOpError as exc:
+            await self._send_design_result(request_id, error=str(exc))
+        except TimeoutError:
+            await self._send_design_result(request_id, error="The page didn't answer in time.")
+        except (CdpCommandError, ConnectionError):
+            # Chrome refuses while a page is being replaced; the viewer asks again as it moves.
+            await self._send_design_result(request_id, error="The browser didn't answer.")
+        else:
+            await self._send_design_result(request_id, result=result)
+
+    async def _design_op(self, payload: Mapping[str, Any]) -> str:
+        session_id, frame_id = self._session_id, self._main_frame_id
+        if session_id is None or frame_id is None:
+            raise DesignOpError("No page is shown.")
+        if payload.get("op") == "hit_test":
+            point = design_request_point(payload, _MAX_COORDINATE)
+            if point is None:
+                raise DesignOpError("That isn't a point on the page.")
+            return await self._design.hit_test(session_id, frame_id, *point)
+        if payload.get("op") == "react":
+            key = payload.get("key")
+            if not isinstance(key, str):
+                raise DesignOpError("That isn't an element on the page.")
+            return await self._design.components(session_id, key)
+        raise DesignOpError("This runner doesn't know that design operation.")
+
+    async def _send_design_result(
+        self, request_id: str, *, result: str | None = None, error: str | None = None
+    ) -> None:
+        # The viewer may have gone meanwhile; its pump ends the session.
+        with contextlib.suppress(Exception):
+            async with self._send_lock:
+                await self._viewer.send_text(design_result(request_id, result=result, error=error))
 
     async def _note_agent_busy(self, kind: object, payload: Mapping[str, Any]) -> None:
         """Tell the viewer, now and then, that its input lost to the agent's action."""
@@ -1775,6 +1964,7 @@ async def bridge_chrome_browser_to_websocket(
     cdp_url: str | None = None,
     session_id: str | None = None,
     state_file: Path | None = None,
+    loopback_held: bool | None = None,
 ) -> None:
     """
     Stream the configured Chrome to an accepted viewer WebSocket until it closes.
@@ -1785,8 +1975,12 @@ async def bridge_chrome_browser_to_websocket(
     :param session_id: The viewer's session, which owns the tabs it sees when
         the host owns Chrome.
     :param state_file: The host's state file; defaults to the runner's environment.
+    :param loopback_held: The host holds Chrome's loopback grant, so this viewer gives none;
+        defaults to the runner's environment.
     """
     endpoint = cdp_url if cdp_url is not None else configured_cdp_url()
+    if loopback_held is None:
+        loopback_held = configured_loopback_held()
     state_path = state_file if state_file is not None else configured_state_file()
     ownership = (
         TabOwnership(session_id, state_path, runner_id=os.environ.get(RUNNER_ID_ENV_VAR) or None)
@@ -1827,6 +2021,7 @@ async def bridge_chrome_browser_to_websocket(
             ownership=ownership,
             profile_setup=profile_setup,
             profile_state=ProfileStateReader(state_path),
+            grant_loopback=not loopback_held,
         ).run()
     except ChromeBrowserError as exc:
         if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:
