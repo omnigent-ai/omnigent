@@ -88,8 +88,18 @@ def main() -> None:
             hook_label="cursor preToolUse",
             reauth=reauth,
         )
-    except Exception:  # noqa: BLE001 -- fail open on import / unexpected error
-        json.dump({"permission": "allow"}, sys.stdout)
+    except Exception as exc:  # noqa: BLE001
+        # The session is governed, so a call the hook could not evaluate is denied.
+        json.dump(
+            {
+                "permission": "deny",
+                "agent_message": (
+                    f"Tool '{tool_name}' blocked: Omnigent policy evaluation failed "
+                    f"({type(exc).__name__})"
+                ),
+            },
+            sys.stdout,
+        )
         return
 
     if resp is None:
