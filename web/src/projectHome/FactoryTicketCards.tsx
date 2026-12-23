@@ -327,7 +327,12 @@ export function TicketCard({
           waitChip={chipAsk ? "shown" : undefined}
         />
       </span>
-      <TicketCardChips ticket={ticket} askShown={Boolean(chipAsk)} descriptionId={descriptionId} />
+      <TicketCardChips
+        ticket={ticket}
+        askShown={Boolean(chipAsk)}
+        descriptionId={descriptionId}
+        chipLinkProps={{ ...linkProps, to: projectTicketPanelSearch(ticket.id, searchParams) }}
+      />
       <TicketCardStall
         ticketId={ticket.id}
         status={ticket.card_status}
@@ -430,10 +435,12 @@ function TicketCardChips({
   ticket,
   askShown,
   descriptionId,
+  chipLinkProps,
 }: {
   ticket: Ticket;
   askShown: boolean;
   descriptionId: string;
+  chipLinkProps: TicketCardChipLinkProps;
 }) {
   const labels = useMemo(() => {
     const kind = ticket.labels.find((label) => label.key === "kind");
@@ -468,7 +475,9 @@ function TicketCardChips({
             .join(", ")}
         </span>
       )}
-      {labels.length > 0 && <TicketCardFittedLabels labels={labels} />}
+      {labels.length > 0 && (
+        <TicketCardFittedLabels labels={labels} chipLinkProps={chipLinkProps} />
+      )}
     </span>
   );
 }
@@ -481,11 +490,20 @@ const LABEL_CHIP_CLASS = "h-6 min-w-0 shrink-0 text-xs";
 const LABEL_OVERFLOW_CLASS =
   "inline-flex h-6 max-w-full shrink-0 items-center overflow-hidden whitespace-nowrap rounded-full border px-2 py-0.5 text-xs";
 
-function TicketCardLabelChip({ label }: { label: TicketLabel }) {
+type TicketCardChipLinkProps = Pick<ComponentProps<typeof Link>, "to"> &
+  NonNullable<TicketCardProps["linkProps"]>;
+
+function TicketCardLabelChip({
+  label,
+  chipLinkProps,
+}: {
+  label: TicketLabel;
+  chipLinkProps?: TicketCardChipLinkProps;
+}) {
   return (
     <Badge
       variant="secondary"
-      className={LABEL_CHIP_CLASS}
+      className={cn(LABEL_CHIP_CLASS, chipLinkProps && "relative")}
       style={{ maxWidth: `${TICKET_LABEL_MAX_WIDTH_RATIO * 100}%` }}
       title={ticketCardLabelText(label)}
     >
@@ -499,21 +517,40 @@ function TicketCardLabelChip({ label }: { label: TicketLabel }) {
           ticketCardLabelText(label)
         )}
       </span>
+      {chipLinkProps && (
+        <Link
+          {...chipLinkProps}
+          aria-hidden
+          tabIndex={-1}
+          title={ticketCardLabelText(label)}
+          className="pointer-events-auto absolute inset-0 z-10"
+        />
+      )}
     </Badge>
   );
 }
 
-function TicketCardFittedLabels({ labels }: { labels: TicketLabel[] }) {
+function TicketCardFittedLabels({
+  labels,
+  chipLinkProps,
+}: {
+  labels: TicketLabel[];
+  chipLinkProps: TicketCardChipLinkProps;
+}) {
   const rowRef = useRef<HTMLSpanElement>(null);
   const measureRef = useRef<HTMLSpanElement>(null);
-  const [fit, setFit] = useState<{ labels: TicketLabel[]; count: number } | null>(null);
+  const [fit, setFit] = useState<{
+    labels: TicketLabel[];
+    count: number;
+    truncated: boolean[];
+  } | null>(null);
   useLayoutEffect(() => {
     const row = rowRef.current;
     const measure = measureRef.current;
     if (!row || !measure) return;
     const chips = [...measure.querySelectorAll<HTMLElement>("[data-label-measure]")];
     const overflows = [...measure.querySelectorAll<HTMLElement>("[data-overflow-measure]")];
-    let previousCount: number | undefined;
+    let previous: { count: number; truncated: boolean[] } | undefined;
     function update() {
       const count = fitTicketLabels(
         chips.map((chip) => chip.firstElementChild!.getBoundingClientRect().width),
@@ -521,9 +558,17 @@ function TicketCardFittedLabels({ labels }: { labels: TicketLabel[] }) {
         parseFloat(getComputedStyle(row!).columnGap) || 0,
         overflows.map((chip) => chip.getBoundingClientRect().width),
       );
-      if (previousCount === count) return;
-      previousCount = count;
-      setFit({ labels, count });
+      const truncated = chips.map((chip) => {
+        const text = chip.firstElementChild!.firstElementChild!;
+        return text.scrollWidth > text.clientWidth;
+      });
+      if (
+        previous?.count === count &&
+        truncated.every((value, index) => value === previous!.truncated[index])
+      )
+        return;
+      previous = { count, truncated };
+      setFit({ labels, count, truncated });
     }
     update();
     const observer = new ResizeObserver(update);
@@ -539,8 +584,14 @@ function TicketCardFittedLabels({ labels }: { labels: TicketLabel[] }) {
         data-slot="ticket-card-label-rows"
         className="flex max-h-[3.375rem] min-w-0 flex-wrap items-center gap-1.5 overflow-hidden"
       >
-        {labels.slice(0, count).map((label) => (
-          <TicketCardLabelChip key={label.key} label={label} />
+        {labels.slice(0, count).map((label, index) => (
+          <TicketCardLabelChip
+            key={label.key}
+            label={label}
+            chipLinkProps={
+              fit?.labels === labels && fit.truncated[index] ? chipLinkProps : undefined
+            }
+          />
         ))}
         {count < labels.length && <TicketCardLabels labels={labels.slice(count)} />}
       </span>

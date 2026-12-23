@@ -443,6 +443,47 @@ describe("ticket card metadata", () => {
     expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
   });
 
+  it("exposes a truncated visible chip's full title on hover and keeps ticket navigation", async () => {
+    const resize = installLabelWidths();
+    let textWidth = 30;
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.classList.contains("truncate") ? 80 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.classList.contains("truncate") ? textWidth : 0;
+    });
+    const user = userEvent.setup();
+    renderCard({
+      ...cardWith(null),
+      labels: [{ key: "context", value: "Full text of a long label" }],
+    });
+    const rows = document.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"]')!;
+    const chipLink = rows.querySelector("a")!;
+    expect(chipLink).not.toBeNull();
+    expect(chipLink).toHaveClass("pointer-events-auto", "absolute", "inset-0", "z-10");
+    expect(chipLink.parentElement).toHaveClass("relative");
+    await user.hover(chipLink);
+    expect(chipLink).toHaveAttribute("title", "context: Full text of a long label");
+    expect(chipLink).toHaveAttribute("href", "/?ticket=ticket-stuck");
+    expect(chipLink).toHaveAttribute("tabindex", "-1");
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    expect(screen.getByRole("link")).toHaveAccessibleDescription(
+      /1 label: context: Full text of a long label/,
+    );
+    await user.click(chipLink);
+    expect(screen.getByTestId("card-location")).toHaveTextContent("/?ticket=ticket-stuck");
+    textWidth = 100;
+    resize(500);
+    expect(rows.querySelector("a")).toBeNull();
+    textWidth = 30;
+    resize(90);
+    expect(rows.querySelector("a")).toHaveAttribute("title", "context: Full text of a long label");
+  });
+
   it.each(["hover", "focus", "tap"])(
     "shows fitting labels and opens the hidden labels by %s",
     async (input) => {
