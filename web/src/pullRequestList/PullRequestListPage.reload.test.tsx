@@ -13,10 +13,12 @@ vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({
   pullRequestMetadataScheduler: () => gate.scheduler,
   pullRequestMetadataClient: () => gate.client,
 }));
-// A reload: the session's capability probe hasn't answered.
+// A reload: the session's capability probe hasn't answered, until a test says it has.
+const route = vi.hoisted(() => ({ decided: false }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  usePullRequestPageRoute: () => "loading",
+  // Once it answers, the host doesn't serve the catalog.
+  usePullRequestPageRoute: () => (route.decided ? null : "loading"),
   usePullRequestCapabilityServed: () => false,
   usePullRequestMethodServed: () => false,
 }));
@@ -108,6 +110,7 @@ beforeEach(() => {
   setSessionHost(SESSION, READER.hostId);
   reads.listStats = 0;
   reads.readUrls = [];
+  route.decided = false;
 });
 
 afterEach(() => {
@@ -165,10 +168,9 @@ async function reloadWithKeptEntry(state: "OPEN" | "MERGED", sessionId = SESSION
   });
   const fetches = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
 
-  const view = render(
-    <QueryClientProvider
-      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-    >
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const tree = () => (
+    <QueryClientProvider client={queryClient}>
       <SidebarDataProvider>
         <TooltipProvider>
           <PullRequestListPage
@@ -183,9 +185,10 @@ async function reloadWithKeptEntry(state: "OPEN" | "MERGED", sessionId = SESSION
           />
         </TooltipProvider>
       </SidebarDataProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { view, fetches };
+  const view = render(tree());
+  return { view, fetches, tree };
 }
 
 /** Whether a render asked any row to read on its own. */
@@ -223,5 +226,22 @@ it("reads no row on its own on a reload until the session's snapshot names its h
   const row = view.container.querySelector(`[data-pull-request-row="${URL}"]`);
   expect(row?.querySelector(".pr-list-cell-diff")?.textContent).toContain("+12");
   setSessionHost(unread, null);
+  fetches.mockRestore();
+});
+
+it("reads nothing for a hostless session while the probe runs, then reads rows once it answers", async () => {
+  // The session's snapshot names no host.
+  const hostless = "session-hostless";
+  setSessionHost(hostless, null);
+  const { view, fetches, tree } = await reloadWithKeptEntry("OPEN", hostless);
+  await settle();
+  expect(reads.readUrls.some(readsAnyRow)).toBe(false);
+
+  // The probe answers: this host doesn't serve the catalog, so rows read as without it.
+  route.decided = true;
+  view.rerender(tree());
+  await settle();
+
+  expect(readsAnyRow(reads.readUrls.at(-1))).toBe(true);
   fetches.mockRestore();
 });

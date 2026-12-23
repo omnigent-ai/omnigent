@@ -401,10 +401,9 @@ export function usePullRequestListEntries(
         }
       : null,
   );
-  // Until the host serves the catalog, only what the session's current host read is shown. A
-  // session not read yet waits, reading and showing nothing; a hostless one reads as without it.
+  // Until the host serves the catalog, only what the session's current host read is shown. With
+  // no host known, a row shows and reads nothing until the probe answers, which bounds the wait.
   const metadataHostId = metadata?.hostId ?? null;
-  const hostless = !metadataAsks && !!metadata?.hostObserved && metadataHostId === null;
   const catalogEntries = useMemo(() => {
     if (metadataAsks) return keptEntries;
     const current = [...keptEntries].filter(
@@ -420,7 +419,7 @@ export function usePullRequestListEntries(
   );
   const exceptions = readWindow?.exceptions;
   const readUrls = useMemo(() => {
-    if (!metadata || hostless) return readWindow ? readTargets : undefined;
+    if (!metadata) return readWindow ? readTargets : undefined;
     const windowed = (url: string) => !readWindow || readTargets.has(url);
     return new Set(
       associations
@@ -437,7 +436,6 @@ export function usePullRequestListEntries(
   }, [
     metadata,
     metadataAsks,
-    hostless,
     keptKnown,
     readWindow,
     readTargets,
