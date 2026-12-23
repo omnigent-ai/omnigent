@@ -55,8 +55,9 @@ async function fetchReviewPage<T>(
 const THREAD_COMMENTS = /^review-threads\/([^/]+)\/comments$/;
 
 /**
- * Fetch and poll published threads only while the Diff view is active. With `github_read_budget`
- * on, they're read again when the PR's `updatedAt` moves, on focus, and on a slow backstop.
+ * Fetch and poll published threads while `enabled`: Changes, and the new page's Overview and
+ * Comments. With `github_read_budget` on, they're read again when the PR's `updatedAt` moves, on
+ * focus, and on a slow backstop.
  */
 export function usePullRequestReviewThreads(
   conversationId: string,
@@ -114,7 +115,7 @@ export function usePullRequestReviewThreads(
             : reviewThreadsPollInterval(current, readBudget, REVIEW_THREADS_BACKSTOP_MS)
       : false,
     refetchIntervalInBackground: false,
-    // Focused again, threads read once if their last read is older than the details' poll.
+    // Focused again, threads read once if their last read is at least 30 s old.
     ...(readBudget && {
       refetchOnWindowFocus: (current: { state: { dataUpdatedAt: number } }) =>
         Date.now() - current.state.dataUpdatedAt >= SELECTED_PULL_REQUEST_BUDGET_POLL_MS,

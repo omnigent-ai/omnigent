@@ -172,4 +172,27 @@ describe("reviewThreadsPollInterval", () => {
     expect(poll.readsAt).toHaveLength(beforeFocus + 1);
     poll.stop();
   });
+
+  it("turned off live while idle-paced in a focused window, reads nothing extra on input", async () => {
+    let budget = true;
+    const poll = pollThreads(() => budget);
+    // Focused and unused: idle pacing slows the 30 s poll 4 times.
+    await vi.advanceTimersByTimeAsync(IDLE_POLL_AFTER_MS + 6 * 60_000);
+    const gaps = poll.readsAt.slice(1).map((at, index) => at - poll.readsAt[index]!);
+    expect(gaps.at(-1)).toBe(30 * IDLE_POLL_FACTOR);
+    // At least 30 s past the last read, so an idle hold left over would read on input.
+    const sinceRead = poll.elapsed() - poll.readsAt.at(-1)!;
+    if (sinceRead < 31) await vi.advanceTimersByTimeAsync((31 - sinceRead) * 1000);
+
+    budget = false;
+    poll.rerender();
+    const beforeInput = poll.readsAt.length;
+    poll.input();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(poll.readsAt).toHaveLength(beforeInput);
+    // As with the flag off from the start, the next read is 10 s after the render.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(poll.readsAt).toHaveLength(beforeInput + 1);
+    poll.stop();
+  });
 });
