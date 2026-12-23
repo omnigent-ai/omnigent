@@ -3721,12 +3721,17 @@ def test_interrupt_cancels_latest_input_before_stop(
     assert isinstance(events[0], TurnCancelled)
 
 
-@pytest.mark.parametrize("same_executor", [True, False], ids=["same-executor", "other-executor"])
+@pytest.mark.parametrize(
+    ("same_executor", "expire_fence"),
+    [(True, False), (False, False), (True, True)],
+    ids=["same-executor", "other-executor", "stuck-same-executor"],
+)
 def test_timed_out_cancel_fences_later_delivery(
     tmp_path: Path,
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
     same_executor: bool,
+    expire_fence: bool,
 ) -> None:
     """A cancel stalled in transport must settle before another message is typed."""
     from omnigent.harnesses.antigravity_native import interrupt, rpc
@@ -3735,6 +3740,8 @@ def test_timed_out_cancel_fences_later_delivery(
     agy_status.entries = [_summary("RUNNING")]
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 10.0)
     monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.2)
+    if expire_fence:
+        monkeypatch.setattr(executor_mod, "_CANCEL_FENCE_TIMEOUT_S", 0.1)
     monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
     entered = threading.Event()
     release = threading.Event()
@@ -3774,16 +3781,27 @@ def test_timed_out_cancel_fences_later_delivery(
             assert await asyncio.to_thread(entered.wait, 5)
             assert not await asyncio.wait_for(stopping, 2)
             later = asyncio.create_task(next_executor._deliver("later", stop=threading.Event()))
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(asyncio.shield(later), timeout=0.1)
+            if expire_fence:
+                error, _ = await asyncio.wait_for(later, timeout=1)
+                assert isinstance(error, ExecutorError)
+                assert error.undelivered
+            else:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(later), timeout=0.1)
+                assert not later.done()
             assert typed == ["first"]
-            assert not later.done()
         finally:
             release.set()
             await asyncio.wait_for(turn, 5)
             if later is not None:
                 await asyncio.wait_for(later, 5)
-        assert typed == ["first", "later"]
+        assert typed == (["first"] if expire_fence else ["first", "later"])
+        if expire_fence:
+            error, _ = await asyncio.wait_for(
+                executor._deliver("after", stop=threading.Event()), timeout=2
+            )
+            assert error is None
+            assert typed == ["first", "after"]
 
     asyncio.run(drive())
 
