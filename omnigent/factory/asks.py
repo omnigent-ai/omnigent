@@ -26,7 +26,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.mentions import mentioned_people
 from omnigent.factory.signoffs import (
@@ -38,7 +37,6 @@ from omnigent.factory.signoffs import (
     label_values,
     pending_sign_offs,
 )
-from omnigent.factory.ticket_outputs import pull_request_url
 from omnigent.factory.ticket_store import TicketEvent
 from omnigent.git_providers import resolve_pr_url
 from omnigent.server.auth import LEVEL_MANAGE
@@ -249,40 +247,32 @@ def without_needs_human(labels: Iterable[Mapping[str, str]]) -> list[dict[str, s
 
 
 def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> bool:
-    """Match an explicit merge request; bare numbers need an unambiguous repository."""
+    """Match only a merge sentence for this PR, followed by text without other references."""
     reference = resolve_pr_url(url)
     if ask.reason != QUESTION or ask.options or not ask.question or reference is None:
         return False
-    mentioned_urls = []
-    for candidate in re.findall(r"""https?://[^\s<>`()\[\]"']+""", ask.question, re.I):
-        try:
-            mentioned_urls.append(pull_request_url(candidate.rstrip(".,;!?")))
-        except OmnigentError:
-            continue
-    mentioned_numbers = re.findall(r"(?:([\w.-]+/[\w.-]+)\s*)?#([1-9][0-9]*)\b", ask.question)
-    if any(mentioned.lower() != reference.url.lower() for mentioned in mentioned_urls) or any(
-        (mentioned_repository and mentioned_repository.lower() != reference.repository.lower())
-        or mentioned_number != str(reference.number)
-        for mentioned_repository, mentioned_number in mentioned_numbers
-    ):
-        return False
-    repository = re.escape(reference.repository)
-    number = re.escape(str(reference.number))
-    targets = [
-        re.escape(reference.url) + r"(?=$|[\s)>`.,!?])",
-        rf"{repository}\s*#{number}\b",
-        rf"#{number}\s+(?:in|for|from)\s+{repository}(?![\w/.-])",
-    ]
+    targets = [re.escape(reference.url), re.escape(f"{reference.repository}#{reference.number}")]
     if linked_urls and all(
         (linked := resolve_pr_url(link)) is not None
         and linked.host == reference.host
         and linked.repository.lower() == reference.repository.lower()
         for link in linked_urls
     ):
-        targets.append(rf"#{number}(?=[\s?.!`>)]*$)")
+        targets.append(re.escape(f"#{reference.number}"))
+    target = "(?:" + "|".join(targets) + ")"
+    wrapped_target = rf"(?:{target}|`{target}`|<{target}>|\*\*{target}\*\*)"
     request = (
-        r"(?:^|\n)\s*(?:@\S+\s+)?"
-        r"(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)?"
-        r"merge\s+(?:(?:the|this|that|pr|pull\s+request)\s+)*[<`]*"
+        r"(?:@\S+[ \t]+)?"
+        r"(?:(?:please|(?:can|could|would|will)[ \t]+you(?:[ \t]+please)?)[ \t]+)?"
+        r"merge[ \t]+(?:(?:the|this|that|pr|pull[ \t]+request)[ \t]+)?"
     )
-    return re.search(request + "(?:" + "|".join(targets) + ")", ask.question, re.I) is not None
+    matched = re.fullmatch(
+        request + wrapped_target + r"(?:[ \t]+at[ \t]+[0-9a-f]{7,40})?"
+        r"[ \t]*(?:[?.]|\r?\n|$)(?P<rest>.*)",
+        ask.question.strip(),
+        re.I | re.S,
+    )
+    return (
+        matched is not None
+        and re.search(r"://|www\.|#\d+|\bT-\d+\b|\?", matched["rest"], re.I) is None
+    )
