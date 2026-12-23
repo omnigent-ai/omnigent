@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -185,8 +185,9 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
     assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
+@pytest.mark.parametrize("provided_count", [0, 1, 4], ids=["no-rows", "partial-rows", "all-rows"])
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, provided_count: int
 ) -> None:
     workspaces = [SHAREABLE, "/home/alice", "/", None]
     project, sessions = _project_with_sessions(db_uri, workspaces)
@@ -197,16 +198,15 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
 
     conversations = restricted._conversations
     assert conversations is not None
-    hydrate = conversations.get_conversations
-    label_keys_seen: list[tuple[str, ...] | None] = []
-
-    def load(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
-        label_keys_seen.append(label_keys)
-        return hydrate(ids, label_keys=label_keys)
-
+    rows = conversations.get_conversations(sessions[:provided_count], label_keys=())
+    load = Mock(wraps=conversations.get_conversations)
     monkeypatch.setattr(conversations, "get_conversations", load)
-    assert restricted.session_levels(BOB, sessions) == {sessions[0]: LEVEL_READ}
-    assert label_keys_seen == [()]
+    assert restricted.session_levels(BOB, sessions, sessions=rows) == {sessions[0]: LEVEL_READ}
+    missing = sessions[provided_count:]
+    # One batched read of only the sessions not supplied, in any order.
+    assert [(sorted(args[0]), kwargs) for args, kwargs in load.call_args_list] == (
+        [(sorted(missing), {"label_keys": ()})] if missing else []
+    )
     assert read_only.session_levels(BOB, sessions) == dict.fromkeys(sessions, LEVEL_READ)
     # Grants carry no directory, so the rule doesn't block sharing the project.
     assert _granted(restricted, project, LEVEL_READ)
@@ -235,7 +235,13 @@ class _InjectedProvider(DefaultProjectAccessProvider):
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         self.granted.append(level)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         return dict.fromkeys(session_ids, LEVEL_EDIT)
 
 
@@ -248,7 +254,13 @@ class _UnknownLevelProvider(_InjectedProvider):
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         return dict.fromkeys(project_ids, LEGACY_COMMENT_LEVEL)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         return dict.fromkeys(session_ids, LEGACY_COMMENT_LEVEL)
 
 
