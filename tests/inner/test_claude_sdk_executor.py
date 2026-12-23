@@ -9365,6 +9365,196 @@ async def test_turn_options_expose_ask_user_question_only_with_its_hook(
     assert ("AskUserQuestion" in matchers) is bridge_wired
 
 
+@pytest.mark.parametrize("bridge_wired", [False, True], ids=["no-bridge", "bridge"])
+async def test_turn_options_expose_exit_plan_mode_only_with_plan_review(
+    bridge_wired: bool,
+) -> None:
+    # Without the plan card nothing could answer ExitPlanMode headless.
+    executor = _default_executor(permission_mode="plan")
+    if bridge_wired:
+        executor._plan_review_handler = AsyncMock()
+
+    options = await _turn_options(executor)
+
+    assert ("EnterPlanMode" in options.tools) is bridge_wired
+    assert ("ExitPlanMode" in options.tools) is bridge_wired
+    # Write saves the plan file the card reads, and comes only with its guard.
+    write_guards = [m for m in (options.hooks or {}).get("PreToolUse", []) if m.matcher == "Write"]
+    assert ("Write" in options.tools) is bridge_wired
+    assert bool(write_guards) is bridge_wired
+    assert (options.can_use_tool is not None) is bridge_wired
+
+
+@pytest.mark.parametrize("is_error", [False, True], ids=["entered", "refused"])
+async def test_entering_plan_mode_mid_session_is_remembered(is_error: bool) -> None:
+    from claude_agent_sdk.types import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
+
+    script = [
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_plan", name="EnterPlanMode", input={})],
+            model="claude-sonnet-4-5",
+        ),
+        UserMessage(
+            content=[ToolResultBlock(tool_use_id="toolu_plan", content="ok", is_error=is_error)]
+        ),
+        _sdk_result({"input_tokens": 1, "output_tokens": 1}, 1),
+    ]
+    executor = _default_executor(permission_mode="auto")
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk([script]),
+    ):
+        _ = [
+            event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+        ]
+    await executor.close()
+
+    # A client rebuilt later must start where the CLI left off.
+    assert executor._permission_mode == ("auto" if is_error else "plan")
+
+
+_PLAN_INPUT = {"plan": "# Plan\n1. Add the endpoint"}
+
+
+@pytest.mark.parametrize(
+    ("action", "content", "expected"),
+    [
+        ("accept", {"allow_all_edits": True}, ("allow", "auto")),
+        ("accept", None, ("allow", "default")),
+        ("decline", {"feedback": "Split step 1"}, ("deny", "Split step 1")),
+        (
+            "decline",
+            None,
+            ("deny", "The user rejected the plan. Stay in plan mode and ask what to change."),
+        ),
+        (
+            "cancel",
+            None,
+            ("deny", "The plan was not reviewed. Stay in plan mode and present it again."),
+        ),
+    ],
+    ids=["approve-auto", "approve-manual", "reject-feedback", "reject", "unanswered"],
+)
+async def test_exit_plan_mode_shows_the_plan_card_and_applies_its_verdict(
+    action: str, content: dict | None, expected: tuple[str, str]
+) -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationResult
+
+    executor = _default_executor(permission_mode="plan")
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    queue = asyncio.Queue()
+    ctx = TurnContext("resp_plan", queue, asyncio.Event())
+    adapter._current_ctx = ctx
+    executor._elicitation_handler = adapter._stable_elicitation_handler
+    executor._plan_review_handler = adapter._stable_plan_review_handler
+    gate = asyncio.create_task(executor._can_use_tool_gate("ExitPlanMode", _PLAN_INPUT, None))
+
+    event = await asyncio.wait_for(queue.get(), 5)
+    assert event.params.exit_plan_mode == _PLAN_INPUT
+    assert event.params.phase == "pre_tool_use"
+    ctx._pending_elicitations[event.elicitation_id].set_result(
+        ElicitationResult(action=action, content=content)
+    )
+    verdict = await asyncio.wait_for(gate, 5)
+
+    behavior, detail = expected
+    if behavior == "allow":
+        assert isinstance(verdict, sdk.PermissionResultAllow)
+        # Claude Code leaves plan mode only when the approval carries the plan.
+        assert verdict.updated_input == _PLAN_INPUT
+        assert [update.to_dict() for update in verdict.updated_permissions] == [
+            {"type": "setMode", "mode": detail, "destination": "session"}
+        ]
+        assert executor._permission_mode == detail
+    else:
+        assert isinstance(verdict, sdk.PermissionResultDeny)
+        assert verdict.message == detail
+        assert executor._permission_mode == "plan"
+    # Rejecting a plan is an answer: the turn continues so the model can revise.
+    assert not ctx.cancelled.is_set()
+
+
+@pytest.mark.parametrize(
+    ("permission_mode", "file_path", "policy", "allowed"),
+    [
+        ("plan", "/home/me/.claude/plans/tidy-otter.md", "POLICY_ACTION_ALLOW", True),
+        ("plan", "/home/me/.claude/plans/tidy-otter.md", "POLICY_ACTION_DENY", False),
+        ("default", "/home/me/.claude/plans/tidy-otter.md", "POLICY_ACTION_ALLOW", False),
+        (None, "/home/me/.claude/plans/tidy-otter.md", "POLICY_ACTION_ALLOW", False),
+        ("plan", "/repo/src/app.py", "POLICY_ACTION_ALLOW", False),
+        ("plan", "/repo/plans/notes.txt", "POLICY_ACTION_ALLOW", False),
+        ("plan", "/home/me/.claude/plans/../settings.md", "POLICY_ACTION_ALLOW", False),
+    ],
+    ids=[
+        "plan-file",
+        "policy-denies",
+        "outside-plan-mode",
+        "mode-unknown",
+        "source-file",
+        "not-markdown",
+        "escapes-plans",
+    ],
+)
+async def test_native_write_only_saves_the_plan_file_in_plan_mode(
+    permission_mode: str | None, file_path: str, policy: str, allowed: bool
+) -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    executor = _default_executor(permission_mode="plan")
+    executor._plan_review_handler = AsyncMock()
+    executor._policy_evaluator = AsyncMock(
+        return_value=PolicyVerdictPayload(action=policy, reason="")
+    )
+    options = await _turn_options(executor)
+    [guard] = [m for m in options.hooks["PreToolUse"] if m.matcher == "Write"]
+    payload = {"tool_input": {"file_path": file_path, "content": "# Plan"}}
+    if permission_mode is not None:
+        payload["permission_mode"] = permission_mode
+
+    output = await guard.hooks[0](payload, "toolu_write", {"signal": None})
+
+    if allowed:
+        # No opinion: Claude Code's own plan mode then admits only the plan file.
+        assert output == {}
+    else:
+        assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+    # Plan mode prompts for any Write but the plan file; that prompt is always refused.
+    verdict = await executor._can_use_tool_gate("Write", payload["tool_input"], None)
+    assert isinstance(verdict, sdk.PermissionResultDeny)
+
+
+@pytest.mark.parametrize("failure", ["policy-deny", "card-raises"])
+async def test_exit_plan_mode_fails_closed(failure: str) -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+    executor = _default_executor(permission_mode="plan")
+    executor._plan_review_handler = AsyncMock(side_effect=RuntimeError("bridge down"))
+    executor._policy_evaluator = AsyncMock(
+        return_value=PolicyVerdictPayload(
+            action="POLICY_ACTION_DENY" if failure == "policy-deny" else "POLICY_ACTION_ALLOW",
+            reason="no plans today",
+        )
+    )
+
+    verdict = await executor._can_use_tool_gate("ExitPlanMode", _PLAN_INPUT, None)
+
+    assert isinstance(verdict, sdk.PermissionResultDeny)
+    if failure == "policy-deny":
+        assert verdict.message == "no plans today"
+        executor._plan_review_handler.assert_not_awaited()
+    else:
+        assert "Present the plan in plain text" in verdict.message
+    assert executor._permission_mode == "plan"
+
+
 # The switch matrix, plus strict alone and strict beside an active disable.
 _HOOK_CASES = [
     *((active, saved, False) for active in (None, [], ["claude"]) for saved in (False, True)),
