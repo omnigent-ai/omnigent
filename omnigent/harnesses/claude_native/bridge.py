@@ -11305,6 +11305,35 @@ def read_pane_signals(bridge_dir: Path) -> PaneSignals:
     )
 
 
+def read_composer_draft(bridge_dir: Path) -> str | None:
+    """
+    Read the draft in Claude Code's input box from one pane capture.
+
+    Only a whole box (both rules on screen) with a ``❯`` row counts, so a
+    clipped draft, shell mode, a collapsed paste or a dialog is not read.
+
+    :param bridge_dir: Bridge directory path, e.g.
+        ``/tmp/omnigent/claude-native/<digest>``.
+    :returns: The draft as :func:`_comparable_draft_text` reduces it, e.g.
+        ``"fixthebug"``; ``""`` for an empty box; ``None`` when no such box
+        is on screen or the terminal isn't up.
+    """
+    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    if not isinstance(payload, dict):
+        return None
+    socket_path = payload.get("socket_path")
+    tmux_target = payload.get("tmux_target")
+    if not isinstance(socket_path, str) or not isinstance(tmux_target, str):
+        return None
+    box = _composer_box(_capture_pane(socket_path, tmux_target))
+    if box is None or not box.framed or _CLAUDE_PROMPT_GLYPH not in box.rows[0]:
+        return None
+    draft = "\n".join([box.rows[0].split(_CLAUDE_PROMPT_GLYPH, 1)[1], *box.rows[1:]])
+    if _PASTED_PLACEHOLDER_PREFIX in draft:
+        return None
+    return _comparable_draft_text(draft)
+
+
 def dismiss_btw_overlay(bridge_dir: Path) -> bool:
     """
     Close a visible ``/btw`` overlay in the pane by sending Escape.
@@ -11359,6 +11388,19 @@ def read_claude_status_model(bridge_dir: Path) -> str | None:
         return None
     model = parsed.get("model")
     return model if isinstance(model, str) and model else None
+
+
+def read_claude_status_prompt_id(bridge_dir: Path) -> str | None:
+    """
+    Read the prompt id the last statusLine render reported.
+
+    :param bridge_dir: Bridge directory shared with the statusLine wrapper.
+    :returns: Claude Code's prompt id, e.g.
+        ``"3c611ba9-1e11-447b-902b-86b556616e1b"``, or ``None`` when the
+        file is missing, unreadable or carries none.
+    """
+    prompt_id = _read_json_file(bridge_dir / _CONTEXT_FILE).get("prompt_id")
+    return prompt_id if isinstance(prompt_id, str) and prompt_id else None
 
 
 @dataclass(frozen=True)

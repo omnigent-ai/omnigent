@@ -37,6 +37,7 @@ from omnigent.harnesses.claude_native.bridge import (
     PaneSignals,
     ResumeCostBaseline,
     TranscriptReadResult,
+    _comparable_draft_text,
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
@@ -46,6 +47,8 @@ from omnigent.harnesses.claude_native.bridge import (
     read_bridge_id,
     read_claude_context_state,
     read_claude_session_id,
+    read_claude_status_prompt_id,
+    read_composer_draft,
     read_hook_events_from_offset,
     read_hook_events_since_with_position,
     read_message_deltas_from_offset,
@@ -81,6 +84,7 @@ from omnigent.native._native_post_delivery import (
 )
 from omnigent.native._native_supersession import (
     clear_replacement_create_body,
+    supersession_notice_text,
     unfiled_clear_replacement_body,
 )
 from omnigent.native._native_supersession import (
@@ -100,7 +104,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
-from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -113,6 +117,13 @@ _FORWARDER_RUN_ID = os.urandom(8).hex()
 _DELTA_STATE_FILE = "message_deltas_forwarder.json"
 _COMPACTION_STATE_FILE = "compaction_forwarder.json"
 _HOOKS_FILE = "hooks.jsonl"
+# Tail of hooks.jsonl searched for a prompt id; a submitted prompt's hooks are the newest.
+_REWIND_HOOK_TAIL_BYTES = 1024 * 1024
+_REWIND_SEARCH_PAGE_SIZE = 100
+_REWIND_SEARCH_PAGES = 10
+# How long a new, unsent prompt id waits for its draft: the statusLine can report
+# a restore before Claude Code refills the input box.
+_REWIND_DRAFT_WAIT_S = 5.0
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
 
 # Keep child-history requests below the server's 10 MiB API ceiling to bound
@@ -1602,6 +1613,7 @@ async def forward_claude_transcript_to_session(
     # (mtime_ns, size) of the statusLine shim's raw capture last normalized
     # into context.json (see claude_native_status.sync_raw_status_context).
     status_raw_sig: tuple[int, int] | None = None
+    rewind_watch = _TerminalRewindWatch()
     # Per-process latch: once we PATCH the conversation with the
     # Claude-native session id, never PATCH again. Persists for the
     # lifetime of the forwarder task; the server's idempotence handles
@@ -1746,19 +1758,34 @@ async def forward_claude_transcript_to_session(
                         bridge_dir=bridge_dir,
                         state=hook_state,
                     )
+                    claude_session_changed = rotation is not None
+                    if rotation is None:
+                        # Normalize the statusLine shim's raw capture into
+                        # context.json (one stat when nothing changed).
+                        previous_status_sig = status_raw_sig
+                        status_raw_sig = sync_raw_status_context(bridge_dir, status_raw_sig)
+                        if (
+                            status_raw_sig != previous_status_sig
+                            or rewind_watch.draft_wait_until is not None
+                        ):
+                            rotation = await _maybe_rotate_session_on_terminal_rewind(
+                                client=client,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                watch=rewind_watch,
+                                agent_name=agent_name,
+                            )
                     if rotation is not None:
                         await _cancel_subagent_forward_task(subagent_task)
                         subagent_task = None
                         session_id = rotation
                         state = None
                         hook_state = None
-                        # After a /clear or /fork the parent now resolves
-                        # to a new ``<session_uuid>/subagents/`` directory
-                        # on disk, so old sub-agent entries are dead. Drop
-                        # them; the watcher will rediscover any new ones
-                        # under the rotated session's dir.
-                        subagent_state = SubagentForwardState(subagents={})
-                        await _write_subagent_forward_state_async(bridge_dir, subagent_state)
+                        # /clear and /fork move Claude to a new subagents/ dir, so
+                        # drop old entries; a rewind keeps the dir.
+                        if claude_session_changed:
+                            subagent_state = SubagentForwardState(subagents={})
+                            await _write_subagent_forward_state_async(bridge_dir, subagent_state)
                         item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
@@ -1804,9 +1831,6 @@ async def forward_claude_transcript_to_session(
                                 * 2 ** min(external_session_id_failures - 1, 16),
                                 _EXTERNAL_SESSION_ID_RETRY_MAX_S,
                             )
-                    # Normalize the statusLine shim's raw capture into
-                    # context.json (one stat when nothing changed).
-                    status_raw_sig = sync_raw_status_context(bridge_dir, status_raw_sig)
                     transcript_path = read_transcript_path(bridge_dir)
                     _observe_transcript_discovery(
                         bridge_dir=bridge_dir,
@@ -4334,6 +4358,8 @@ async def _create_fork_replacement_session(
     client: httpx.AsyncClient,
     old_session_id: str,
     bridge_dir: Path,
+    before_item_id: str | None = None,
+    command: str = "/fork",
 ) -> str:
     """
     Create the forked Omnigent session for a Claude ``/fork``/``/branch``.
@@ -4342,24 +4368,40 @@ async def _create_fork_replacement_session(
     :param old_session_id: Session being forked away from, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
+    :param before_item_id: First item the fork drops, e.g. ``"msg_abc"``,
+        or ``None`` to copy the whole history.
+    :param command: Claude command being followed, e.g. ``"/rewind"``. A
+        rewind shares the fork as the old session and labels it with the live
+        bridge id before binding it.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
-        new-session binding, or terminal transfer. Clearing the old
+        labelling, new-session binding, or terminal transfer. Clearing the old
         runner binding is best-effort after the bridge has rotated.
     :raises RuntimeError: If the Omnigent fork response is malformed.
     """
     old = await _fetch_session_snapshot(client, old_session_id)
     runner_id = old.get("runner_id")
 
+    fork_body: dict[str, object] = {}
+    if before_item_id is not None:
+        fork_body["before_item_id"] = before_item_id
+    if command == "/rewind":
+        fork_body["share_as_source"] = True
     fork_resp = await client.post(
-        f"/v1/sessions/{url_component(old_session_id)}/fork",
-        json={},
+        f"/v1/sessions/{url_component(old_session_id)}/fork", json=fork_body
     )
     fork_resp.raise_for_status()
     forked = _parse_json_response(fork_resp, context=f"fork of session {old_session_id!r}")
     new_session_id = forked.get("id")
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
+    if command == "/rewind":
+        # Name the live bridge first so binding waits for the terminal transfer.
+        await _label_bridge_id(
+            client,
+            session_id=new_session_id,
+            bridge_id=read_bridge_id(bridge_dir) or old_session_id,
+        )
 
     if isinstance(runner_id, str) and runner_id:
         bind_resp = await client.patch(
@@ -4379,21 +4421,243 @@ async def _create_fork_replacement_session(
     transfer_resp.raise_for_status()
 
     write_active_session_id(bridge_dir, new_session_id)
-    clear_resp = await client.patch(
-        f"/v1/sessions/{url_component(old_session_id)}",
-        json={"runner_id": ""},
-    )
-    if clear_resp.status_code >= 400:
+    old_session_patch: dict[str, object] = {"runner_id": ""}
+    if command == "/rewind":
+        # Both sessions name the live Claude session, so the old one resumes in its own dir.
+        old_session_patch["labels"] = {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}
+    try:
+        clear_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(old_session_id)}",
+                json=old_session_patch,
+            )
+        )
+        clear_resp.raise_for_status()
+    except httpx.HTTPError:
+        # The terminal has moved, so the rotation stands and the caller still notifies.
         _logger.warning(
-            "Failed to clear old claude-native runner binding after /fork; "
-            "old_session=%s new_session=%s status=%s body=%s",
+            "Failed to clear old claude-native runner binding after %s; "
+            "old_session=%s new_session=%s",
+            command,
             old_session_id,
             new_session_id,
-            clear_resp.status_code,
-            clear_resp.text,
+            exc_info=True,
             extra={"session_id": old_session_id},
         )
     return new_session_id
+
+
+async def _label_bridge_id(client: httpx.AsyncClient, *, session_id: str, bridge_id: str) -> None:
+    """
+    Record which bridge dir a session's Claude terminal runs in.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Session to label, e.g. ``"conv_fork"``.
+    :param bridge_id: Bridge id of the live terminal, e.g. ``"conv_old"``.
+    :raises httpx.HTTPStatusError: If Omnigent rejects the update.
+    """
+    resp = await wait_out_rate_limits(
+        lambda: client.patch(
+            f"/v1/sessions/{url_component(session_id)}",
+            json={"labels": {BRIDGE_ID_LABEL_KEY: bridge_id}},
+        )
+    )
+    resp.raise_for_status()
+
+
+@dataclass
+class _TerminalRewindWatch:
+    """The statusLine prompt id the forwarder saw last, to notice a terminal ``/rewind``."""
+
+    prompt_id: str | None = None
+    #: Monotonic deadline for re-reading the input box while that prompt id has
+    #: no hook and no draft yet, or ``None`` once it is settled.
+    draft_wait_until: float | None = None
+
+
+async def _maybe_rotate_session_on_terminal_rewind(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    bridge_dir: Path,
+    watch: _TerminalRewindWatch,
+    agent_name: str,
+) -> str | None:
+    """
+    Follow a conversation restored with ``/rewind`` in Claude's terminal.
+
+    The restore writes no hook or transcript record. Claude Code starts a new
+    prompt id, which the statusLine reports, and puts the dropped prompt back
+    in the input box, sometimes after the statusLine reports the new id, so an
+    unsettled id is checked again on each poll for ``_REWIND_DRAFT_WAIT_S``.
+    When the chat holds that prompt, the chat moves to a fork cut just before
+    it and the old chat redirects there, as a web ``/rewind`` does.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Currently active Omnigent session id, e.g.
+        ``"conv_old"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param watch: Prompt id seen by the previous call and whether it still
+        waits for a draft; updated in place.
+    :param agent_name: Agent name stamped on the old session's notice.
+    :returns: The rewound session id, or ``None`` when nothing was rewound
+        or the rotation failed. Only a failed chat read is retried.
+    """
+    prompt_id = await asyncio.to_thread(read_claude_status_prompt_id, bridge_dir)
+    now = time.monotonic()
+    if watch.draft_wait_until is not None and now > watch.draft_wait_until:
+        watch.draft_wait_until = None
+    if prompt_id is None:
+        return None
+    if prompt_id != watch.prompt_id:
+        previous_prompt_id, watch.prompt_id = watch.prompt_id, prompt_id
+        watch.draft_wait_until = None if previous_prompt_id is None else now + _REWIND_DRAFT_WAIT_S
+    if watch.draft_wait_until is None:
+        return None
+    if await asyncio.to_thread(_recent_hooks_mention, bridge_dir, prompt_id):
+        watch.draft_wait_until = None
+        return None
+    draft = await asyncio.to_thread(read_composer_draft, bridge_dir)
+    if not draft:
+        return None
+    try:
+        prompt_item_id = await _terminal_rewind_prompt_id(
+            client, session_id=session_id, draft=draft
+        )
+    except (httpx.HTTPError, RuntimeError):
+        # Reading the chat changes nothing, so a later poll in the wait retries it.
+        _logger.warning(
+            "Could not read the chat after a Claude terminal /rewind. session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return None
+    watch.draft_wait_until = None
+    if prompt_item_id is None:
+        return None
+    try:
+        new_session_id = await _create_fork_replacement_session(
+            client=client,
+            old_session_id=session_id,
+            bridge_dir=bridge_dir,
+            before_item_id=prompt_item_id,
+            command="/rewind",
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.exception(
+            "Claude terminal /rewind rotation failed; the chat keeps its history. session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return None
+    await _post_clear_supersession(
+        client,
+        old_session_id=session_id,
+        new_session_id=new_session_id,
+        agent_name=agent_name,
+        notice=supersession_notice_text(
+            new_session_id,
+            outcome="This conversation was rewound with `/rewind` in the terminal.",
+            link_text="the rewound chat",
+        ),
+    )
+    return new_session_id
+
+
+def _recent_hooks_mention(bridge_dir: Path, text: str) -> bool:
+    """
+    Return whether the newest hook records contain *text*.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :param text: Text to look for, e.g. a prompt id.
+    :returns: ``True`` when the last ``_REWIND_HOOK_TAIL_BYTES`` contain it.
+    """
+    try:
+        with (bridge_dir / _HOOKS_FILE).open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - _REWIND_HOOK_TAIL_BYTES))
+            return text.encode("utf-8") in handle.read()
+    except OSError:
+        return False
+
+
+async def _terminal_rewind_prompt_id(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    draft: str,
+) -> str | None:
+    """
+    Find the chat's copy of the prompt a terminal ``/rewind`` restored.
+
+    It is the only user message whose text matches the draft. The draft cannot
+    tell repeated prompts apart, so a second match finds none, as does a chat
+    longer than ``_REWIND_SEARCH_PAGES`` pages of messages.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Omnigent session id, e.g. ``"conv_old"``.
+    :param draft: Input-box text from :func:`read_composer_draft`.
+    :returns: The prompt's item id, e.g. ``"msg_abc"``, or ``None`` when no
+        message, or more than one, matches, or the search stops before the
+        chat's first message.
+    :raises httpx.HTTPError: If Omnigent rejects an items read.
+    :raises RuntimeError: If an items page is not a JSON object.
+    """
+    items_path = f"/v1/sessions/{url_component(session_id)}/items"
+    params: dict[str, str | int] = {
+        "type": "message",
+        "order": "desc",
+        "limit": _REWIND_SEARCH_PAGE_SIZE,
+    }
+    matches: list[dict[str, object]] = []
+    read_all = False
+    for _ in range(_REWIND_SEARCH_PAGES):
+        resp = await client.get(items_path, params=params)
+        resp.raise_for_status()
+        page = _parse_json_response(resp, context=f"session {session_id!r} messages")
+        matches += [item for item in _page_items(page) if _message_matches_draft(item, draft)]
+        read_all = not page.get("has_more")
+        last_id = page.get("last_id")
+        if len(matches) > 1 or read_all or not isinstance(last_id, str):
+            break
+        params["after"] = last_id
+    prompt_item_id = matches[0].get("id") if read_all and len(matches) == 1 else None
+    return prompt_item_id if isinstance(prompt_item_id, str) and prompt_item_id else None
+
+
+def _page_items(page: dict[str, object]) -> list[dict[str, object]]:
+    """
+    Return the item objects of a Sessions API list page.
+
+    :param page: Parsed page, e.g. ``{"data": [{"id": "msg_1"}]}``.
+    :returns: Its ``data`` entries that are objects.
+    """
+    data = page.get("data")
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
+def _message_matches_draft(item: dict[str, object], draft: str) -> bool:
+    """
+    Return whether *item* is a user prompt whose text is *draft*.
+
+    :param item: Item from the Sessions API, e.g. ``{"role": "user", ...}``.
+    :param draft: Input-box text from :func:`read_composer_draft`.
+    :returns: ``True`` for a non-meta user message with the same text.
+    """
+    if item.get("role") != "user" or item.get("is_meta"):
+        return False
+    content = item.get("content")
+    if not isinstance(content, list):
+        return False
+    text = "".join(
+        part["text"]
+        for part in content
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    return _comparable_draft_text(text) == draft
 
 
 def _stop_failure_detail(

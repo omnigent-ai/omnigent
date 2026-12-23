@@ -433,6 +433,8 @@ _MAX_LABEL_KEYS = 16
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+# Most grants a fork shared as its source copies, one write each; more refuses the fork.
+_MAX_SHARE_AS_SOURCE_GRANTS = 100
 
 
 def _project_levels(
@@ -1147,19 +1149,24 @@ def register_core_routes(
         return {grant.user_id: grant.level for grant in grants}
 
     async def _copy_session_grants(
-        source_id: str, target_id: str, state: Any, workspace: str | None
+        source_id: str,
+        target_id: str,
+        state: Any,
+        workspace: str | None,
+        source_grants: dict[str, int] | None = None,
     ) -> None:
         """Give *target_id*, a session created with no grants, *source_id*'s allowed grants.
 
         :param state: ``app.state``, whose sharing policy each copied grant must pass.
         :param workspace: The session's working directory, for the sharing mode's checks.
+        :param source_grants: *source_id*'s grants, already read, as grantee to level.
         """
         if permission_store is None:
             return
         grants = await asyncio.to_thread(
             drop_disallowed_continuation_grants,
             state,
-            await _list_session_grants(source_id),
+            source_grants if source_grants is not None else await _list_session_grants(source_id),
             load_workspace=lambda: workspace,
         )
         for user_id, level in grants.items():
@@ -6386,16 +6393,18 @@ def register_core_routes(
         :raises OmnigentError: 404 if *source_id* does not exist or
             ``body.agent_id`` names no agent; 403/404 if the caller
             lacks read access on the source, or on the session that
-            owns a session-scoped ``body.agent_id``; 403 for a side chat
-            unless the caller owns the source's root session; 400 if the source
+            owns a session-scoped ``body.agent_id``; 403 for a side chat or
+            ``body.share_as_source`` unless the caller owns the source's root
+            session; 400 if the source
             has no agent binding, ``body.up_to_response_id`` names
-            no response in the source session, or a managed fork asks
+            no response or ``body.before_item_id`` no item in the source
+            session, or a managed fork asks
             for a sandbox this server has not configured; 409 if
             ``body.host_id`` is already in use; 410 if the
             source's agent was removed or a required bundle copy finds
             its source missing.
         """
-        fork = await _fork_session(request, source_id, body)
+        fork = await _fork_session(request, source_id, body, before_item_id=body.before_item_id)
         assert fork is not None
         return fork
 
@@ -6462,6 +6471,40 @@ def register_core_routes(
             raise OmnigentError(
                 "Only the session's owner can start a side chat", code=ErrorCode.FORBIDDEN
             )
+        # Authorizing already read the caller's grant on a top-level source.
+        owns_top_level_source = (
+            source.root_conversation_id == source.id
+            and (access.user_grant_level or 0) >= LEVEL_OWNER
+        )
+        if (
+            body.share_as_source
+            and not owns_top_level_source
+            and not await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                source,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+        ):
+            raise OmnigentError(
+                "Only the session's owner can share a fork as the session",
+                code=ErrorCode.FORBIDDEN,
+            )
+        source_grants: dict[str, int] | None = None
+        if body.share_as_source and permission_store is not None:
+            grant_page, more_grants = await asyncio.to_thread(
+                permission_store.list_for_session,
+                source.root_conversation_id,
+                limit=_MAX_SHARE_AS_SOURCE_GRANTS,
+            )
+            if more_grants is not None:
+                raise OmnigentError(
+                    f"A session shared with more than {_MAX_SHARE_AS_SOURCE_GRANTS} people "
+                    "or groups cannot share a fork as the session",
+                    code=ErrorCode.CONFLICT,
+                )
+            source_grants = {grant.user_id: grant.level for grant in grant_page}
         if source.agent_id is None:
             raise OmnigentError(
                 "Source session has no agent binding — cannot fork.",
@@ -7296,7 +7339,15 @@ def register_core_routes(
         # Default-public grant only after the managed launch was accepted (see
         # the create paths). A side chat is a private scratch fork of the
         # caller's own view; a continuation takes its source's sharing instead.
-        if user_id is not None and not body.side_chat and not continue_source:
+        if body.share_as_source:
+            await _copy_session_grants(
+                source.root_conversation_id,
+                new_conv.id,
+                request.app.state,
+                new_conv.workspace,
+                source_grants,
+            )
+        elif user_id is not None and not body.side_chat and not continue_source:
             await _grant_default_public(
                 request.app.state,
                 permission_store,

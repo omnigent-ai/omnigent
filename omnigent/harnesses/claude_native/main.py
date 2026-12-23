@@ -6170,21 +6170,22 @@ def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> s
 
     Claude Code refuses to resume a session one of its background jobs still
     runs, and rebuilding that session's transcript would rewrite the file the
-    job appends to. Such a session resumes on a copy instead, rebuilt from the
-    same Omnigent history. The copy id is stable per Omnigent session, so
-    repeated resumes reuse one copy transcript, unless a live Claude still has
-    that copy open. The Omnigent session keeps its ``external_session_id``, so
-    a later resume checks the original again.
+    job appends to. The same holds for another live Claude, such as the chat a
+    terminal ``/rewind`` moved to. Such a session resumes on a copy instead,
+    rebuilt from the same Omnigent history. The copy id is stable per Omnigent
+    session, so repeated resumes reuse one copy transcript, unless a live
+    Claude still has that copy open. The Omnigent session keeps its
+    ``external_session_id``, so a later resume checks the original again.
 
     :param external_session_id: The session's Claude id, e.g.
         ``"02857840-6362-408f-b41f-309e396ed7c6"``.
     :param session_id: Omnigent conversation id the resume is for, e.g.
         ``"conv_abc123"``.
-    :returns: *external_session_id*, or a copy id when a background job
-        holds it.
+    :returns: *external_session_id*, or a copy id when a live Claude holds it.
     """
     try:
         holder = find_background_holder(external_session_id)
+        held = holder is not None or session_has_live_process(external_session_id)
     except Exception:  # A registry probe must not change how a resume launches.
         _logger.warning(
             "Could not check Claude's session registry for %s; resuming it in place",
@@ -6193,7 +6194,7 @@ def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> s
             extra={"session_id": session_id},
         )
         return external_session_id
-    if holder is None:
+    if not held:
         return external_session_id
     copy_session_id = str(
         uuid.uuid5(_CLAUDE_RESUME_COPY_NAMESPACE, f"{session_id}:{external_session_id.lower()}")
@@ -6206,12 +6207,9 @@ def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> s
         # Rebuilding that transcript would swap the file under the live Claude.
         copy_session_id = str(uuid.uuid4())
     _logger.info(
-        "Claude session %s is running in a background job (pid=%s kind=%s job=%s); "
-        "resuming a copy as %s",
+        "Claude session %s is open in a live Claude (%s); resuming a copy as %s",
         external_session_id,
-        holder.pid,
-        holder.kind,
-        holder.job_id,
+        holder or "interactive",
         copy_session_id,
         extra={"session_id": session_id},
     )

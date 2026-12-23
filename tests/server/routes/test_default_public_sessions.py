@@ -37,6 +37,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _grant_default_public
+from omnigent.server.routes.sessions import routes_core
 from omnigent.server.sharing_settings import (
     DefaultPublicSessions,
     new_session_starts_public,
@@ -340,6 +341,68 @@ async def test_side_chat_fork_stays_private(
     assert side.status_code == 201, side.text
     assert _is_public(perms, source)
     assert not _is_public(perms, side.json()["id"])
+
+
+@pytest.mark.asyncio
+async def test_share_as_source_fork_keeps_source_sharing(
+    db_uri: str, tmp_path: Path, client_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_default_public_sessions_override(DefaultPublicSessions.ALL)
+    app, perms = _build_app(db_uri, tmp_path)
+    owner_checks: list[tuple[str | None, str]] = []
+    is_session_owner = routes_core._is_session_owner
+
+    def counting_is_session_owner(user_id: str | None, conversation: Any, **kwargs: Any) -> bool:
+        owner_checks.append((user_id, conversation.id))
+        return is_session_owner(user_id, conversation, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_is_session_owner", counting_is_session_owner)
+    alice = client_factory(app, _USER)
+    agent = await create_test_agent(alice, name="share-as-source-agent", user=_USER)
+    source = await _json_create(alice, agent["id"])
+    revoke = await alice.delete(f"/v1/sessions/{source}/permissions/__public__")
+    assert revoke.status_code == 204, revoke.text
+    reader = "bob@public-default.test"
+    perms.ensure_user(reader)
+    perms.grant(reader, source, LEVEL_READ)
+
+    fork = await alice.post(f"/v1/sessions/{source}/fork", json={"share_as_source": True})
+
+    assert fork.status_code == 201, fork.text
+    fork_id = fork.json()["id"]
+    assert not _is_public(perms, fork_id)
+    bob = client_factory(app, reader)
+    assert (await bob.get(f"/v1/sessions/{fork_id}")).status_code == 200
+    carol = client_factory(app, "carol@public-default.test")
+    assert (await carol.get(f"/v1/sessions/{fork_id}")).status_code in (403, 404)
+    refused = await bob.post(f"/v1/sessions/{source}/fork", json={"share_as_source": True})
+    assert refused.status_code == 403, refused.text
+    # The owner's grant, already read on this top-level source, settles her fork.
+    assert [user for user, session in owner_checks if session == source] == [reader]
+
+
+@pytest.mark.asyncio
+async def test_share_as_source_fork_refuses_a_source_with_too_many_grants(
+    db_uri: str, tmp_path: Path, client_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_default_public_sessions_override(DefaultPublicSessions.OFF)
+    app, perms = _build_app(db_uri, tmp_path)
+    monkeypatch.setattr(routes_core, "_MAX_SHARE_AS_SOURCE_GRANTS", 2)
+    alice = client_factory(app, _USER)
+    agent = await create_test_agent(alice, name="share-as-source-cap-agent", user=_USER)
+    source = await _json_create(alice, agent["id"])
+    for reader in ("bob@public-default.test", "carol@public-default.test"):
+        perms.ensure_user(reader)
+        perms.grant(reader, source, LEVEL_READ)
+    sessions_before = (await alice.get("/v1/sessions")).json()["data"]
+
+    fork = await alice.post(f"/v1/sessions/{source}/fork", json={"share_as_source": True})
+
+    assert fork.status_code == 409, fork.text
+    sessions_after = (await alice.get("/v1/sessions")).json()["data"]
+    assert {session["id"] for session in sessions_after} == {
+        session["id"] for session in sessions_before
+    }
 
 
 @pytest.mark.asyncio

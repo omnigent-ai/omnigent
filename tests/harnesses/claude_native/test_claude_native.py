@@ -7039,17 +7039,24 @@ def test_claude_resume_cost_from_snapshot_accepts_only_a_positive_cost(
 
 
 @pytest.mark.asyncio
-async def test_resolve_cold_resume_args_resumes_a_copy_while_a_background_job_runs_it(
+@pytest.mark.parametrize(
+    "holder_record",
+    [{"kind": "bg", "jobId": "ab12cd34"}, {"kind": "interactive"}],
+    ids=["background-job", "terminal-after-rewind"],
+)
+async def test_resolve_cold_resume_args_resumes_a_copy_while_another_claude_runs_it(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    holder_record: dict[str, str],
 ) -> None:
     """
-    A session a background Claude job still runs resumes on a rebuilt copy.
+    A session another live Claude still runs resumes on a rebuilt copy.
 
-    Claude refuses ``--resume`` for that session ("That session is running in
-    the background"), and the job keeps appending to the original transcript,
+    Claude refuses ``--resume`` for a session a background job runs ("That
+    session is running in the background"). That job, or the terminal of the
+    chat a ``/rewind`` moved to, keeps appending to the original transcript,
     so the resume must leave that file alone and launch a copy under a new id.
-    A later resume while the job still runs reuses that copy and rebuilds it.
+    A later resume while it still runs reuses that copy and rebuilds it.
     Both live in ``$CLAUDE_CONFIG_DIR/projects``, where that Claude reads them.
     """
     workspace = tmp_path / "workspace"
@@ -7063,7 +7070,7 @@ async def test_resolve_cold_resume_args_resumes_a_copy_while_a_background_job_ru
     live_transcript.write_text(live_line, encoding="utf-8")
     (config_dir / "sessions").mkdir(parents=True)
     (config_dir / "sessions" / f"{os.getppid()}.json").write_text(
-        json.dumps({"sessionId": "claude-uuid-abc", "kind": "bg", "jobId": "ab12cd34"}),
+        json.dumps({"sessionId": "claude-uuid-abc", **holder_record}),
         encoding="utf-8",
     )
     item_from_ap = {

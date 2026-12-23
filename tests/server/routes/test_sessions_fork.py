@@ -255,8 +255,8 @@ class _ConversationStore:
         :param up_to_response_id: Truncation point, e.g. ``"resp_a"``.
             Mirrors the real store: ``None`` copies everything; a value
             matching no item's ``response_id`` raises ValueError.
-        :param before_item_id: Continuation cutoff; recorded only (the
-            fork route never sets it).
+        :param before_item_id: Exclusive cutoff, e.g. ``"msg_b"``. Mirrors
+            the real store: an id matching no item raises ValueError.
         :param copy_items: ``False`` for a continuation that keeps no
             history; recorded only.
         :param continue_source: Whether the fork continues its source on the
@@ -317,6 +317,11 @@ class _ConversationStore:
                 f"response not found in conversation "
                 f"{source_conversation_id!r}: {up_to_response_id!r}"
             )
+        source_item_ids = [item.id for item in self._items.get(source_conversation_id, [])]
+        if before_item_id is not None and before_item_id not in source_item_ids:
+            raise ValueError(
+                f"item not found in conversation {source_conversation_id!r}: {before_item_id!r}"
+            )
         effective_agent_id = agent_id if agent_id is not None else src.agent_id
         # Also store items under the fork ID so list_items returns
         # the copied items (mirrors real store behavior, including the
@@ -330,6 +335,8 @@ class _ConversationStore:
                 if item.response_id == up_to_response_id
             )
             source_items = source_items[: cutoff_index + 1]
+        if before_item_id is not None:
+            source_items = source_items[: source_item_ids.index(before_item_id)]
         self._items[fork_id] = source_items
         # Mirror the real store's label handling for the three rules the route
         # depends on: source labels are copied EXCEPT the store's own fork-only
@@ -1608,6 +1615,84 @@ async def test_fork_session_up_to_response_id_passes_through_and_truncates() -> 
     assert [item["response_id"] for item in body["items"]] == ["resp_001", "resp_001"], (
         f"Fork should contain only resp_001 items, got {body['items']!r}"
     )
+
+
+@pytest.mark.asyncio
+async def test_fork_session_before_item_id_passes_through_and_truncates() -> None:
+    """``before_item_id`` reaches the store and drops that item and everything after it.
+
+    A terminal ``/rewind`` forks the chat just before the restored prompt;
+    dropping the field would fork the full history, rewound turns included.
+    """
+    conv = _make_conversation()
+    items = [
+        _make_item("9980c8a9248139f14f4165e5d53088aa", "Q1", response_id="resp_001"),
+        _make_item("0fd4e86b2daa009cd9929641dbd7dab6", "A1", response_id="resp_001"),
+        _make_item("8b30166735242c192258d4974f662a5f", "Q2", response_id="resp_002"),
+    ]
+    conv_store = _ConversationStore(
+        conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
+        items_by_conv={"e9f8f58523cec9a57d3bdf93be543e8c": items},
+    )
+    client = TestClient(_build_app(conv_store))
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"before_item_id": "8b30166735242c192258d4974f662a5f"},
+    )
+
+    assert resp.status_code == 201, f"Expected 201 Created, got {resp.status_code}: {resp.text}"
+    call = conv_store.fork_calls[0]
+    assert (call["before_item_id"], call["up_to_response_id"]) == (
+        "8b30166735242c192258d4974f662a5f",
+        None,
+    )
+    assert [item["response_id"] for item in resp.json()["items"]] == ["resp_001", "resp_001"]
+
+
+@pytest.mark.asyncio
+async def test_fork_session_400_unknown_before_item_id() -> None:
+    """A ``before_item_id`` naming no item is a 400, not a full-history fork."""
+    conv = _make_conversation()
+    conv_store = _ConversationStore(
+        conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv},
+        items_by_conv={
+            "e9f8f58523cec9a57d3bdf93be543e8c": [
+                _make_item("9980c8a9248139f14f4165e5d53088aa", "Q1")
+            ]
+        },
+    )
+    client = TestClient(_build_app(conv_store))
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"before_item_id": "msg_nope"},
+    )
+
+    assert resp.status_code == 400, f"got {resp.status_code}: {resp.text}"
+    assert resp.json().get("error", {}).get("code") == "invalid_input"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conflicting_field", [{"up_to_response_id": "resp_001"}, {"side_chat": True}]
+)
+async def test_fork_session_422_before_item_id_with_conflicting_field(
+    conflicting_field: dict[str, object],
+) -> None:
+    """``before_item_id`` excludes the other cutoff and side chats."""
+    conv_store = _ConversationStore(
+        conversations={"e9f8f58523cec9a57d3bdf93be543e8c": _make_conversation()}
+    )
+    client = TestClient(_build_app(conv_store))
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"before_item_id": "9980c8a9248139f14f4165e5d53088aa", **conflicting_field},
+    )
+
+    assert resp.status_code == 422, f"got {resp.status_code}: {resp.text}"
+    assert conv_store.fork_calls == []
 
 
 @pytest.mark.asyncio

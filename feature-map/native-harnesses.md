@@ -247,6 +247,9 @@ implements them separately, so a fix for one harness does not reach the others.
   session's pane is neither rewound nor stopped: it keeps the full
   conversation, a message sent there resumes it, and otherwise it closes on
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
+  Restoring a conversation with `/rewind` in the terminal instead moves that
+  terminal to a fork cut before the restored prompt, shared as the old chat,
+  which then links there. A prompt that appears twice in the chat is not followed.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
@@ -296,6 +299,11 @@ implements them separately, so a fix for one harness does not reach the others.
 **Web:** start a new session, choose the harness in the harness picker, open its
 configuration for model and effort, and send. Approval cards and the Terminal
 view appear in the session.
+
+**Terminal `/rewind`:** in a Claude Code native session's Terminal view, run
+`/rewind`, pick an earlier prompt and choose **Restore conversation**. Chat moves
+to a fork cut before that prompt, the prompt is back in the terminal's input box,
+and the old chat links to the fork. Unlike web `/rewind`, the same terminal moves.
 
 **Gateway attribution:** start a fresh Claude Code or Codex session from the
 desktop app, browser, iOS/Android app, and CLI. The session keeps that creating

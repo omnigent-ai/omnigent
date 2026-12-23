@@ -120,6 +120,7 @@ async def post_clear_supersession(
     old_session_id: str,
     new_session_id: str,
     agent_name: str,
+    notice: str | None = None,
 ) -> None:
     """
     Notify the superseded session that a ``/clear`` rotated it away.
@@ -150,6 +151,7 @@ async def post_clear_supersession(
     :param new_session_id: Rotated-to conversation id, e.g. ``"conv_new"``.
     :param agent_name: Agent name to stamp on the notice message — an
         assistant ``message`` item requires one.
+    :param notice: Notice text, or ``None`` for the ``/clear`` notice.
     :returns: None.
     """
     if old_session_id == new_session_id:
@@ -176,7 +178,8 @@ async def post_clear_supersession(
             exc_info=True,
             extra={"session_id": old_session_id},
         )
-    notice = supersession_notice_text(new_session_id)
+    if notice is None:
+        notice = supersession_notice_text(new_session_id)
     try:
         item_resp = await client.post(
             events_path,
