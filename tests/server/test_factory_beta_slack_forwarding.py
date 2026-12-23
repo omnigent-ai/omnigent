@@ -858,7 +858,7 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
     spec_error: type[Exception] | None,
     at_capacity: bool,
 ) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult, TextContent
 
@@ -893,12 +893,20 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
         assert task.mcp_services == expected
         return task.session_id
 
-    cache = app.state.factory.agent_cache
-    load_spec = Mock(wraps=cache.load_spec, side_effect=spec_error)
-    with monkeypatch.context() as patch:
-        patch.setattr(cache, "load_spec", load_spec)
+    if spec_error:
+
+        def unreadable_bundle(*args: Any, **kwargs: Any) -> None:
+            raise spec_error()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app.state.factory.agent_cache, "load_spec", unreadable_bundle)
+            deferred = await _link(client, project)
+        assert deferred.is_success, deferred.text
+        assert deferred.json()["manager_state"] == "needs_repair"
+        assert not deferred.json().get("manager_task_id")
+        linked = await _repair(client, project, deferred.json())
+    else:
         linked = await _link(client, project)
-    load_spec.assert_called_once()
     assert linked.json()["manager_state"] == "active", linked.text
     first = await watcher_session(linked, "slack")
     stored = trackers if at_capacity else ("gone", *trackers)
@@ -1371,7 +1379,12 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
             },
         )
         assert forwarded.is_success, forwarded.text
-        saved = env.conversations.list_pending_inputs(env.router)
+        # The ticket's own turn can be held ahead of the forward for the sleeping Lead.
+        saved = [
+            item
+            for item in env.conversations.list_pending_inputs(env.router)
+            if "SLACK_REQUEST" in item.data.model_dump_json()
+        ]
         assert saved and saved[0].data.startup_options.factory_level_cap == 2
         saved_text = saved[0].data.model_dump_json()
         assert "SLACK_REQUEST" in saved_text
@@ -1589,9 +1602,9 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
         decode_host_frame,
     )
     from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server import session_wake
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.routes import sessions
-    from omnigent.server.routes.sessions import routes_events
     from tests.server.helpers import register_test_runner
     from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
     from tests.server.integration.test_sessions_permissions import _register_online_host
@@ -1640,14 +1653,14 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
     monkeypatch.setattr(sessions, "_HOST_RUNNER_STATUS_TIMEOUT_S", 0.05)
     monkeypatch.setattr(sessions, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
     clock = [1000.0]
-    monkeypatch.setattr(routes_events, "_forward_clock", lambda: clock[0])
+    monkeypatch.setattr(session_wake, "wake_clock", lambda: clock[0])
     event = {"type": "session_message", "data": {"message": "Please investigate."}}
 
     async def poll() -> httpx.Response:
         return await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
 
     async def settled() -> None:
-        while routes_events._forward_starts.get(env.router) is not None:
+        while session_wake.wake_starts.get(env.router) is not None:
             await asyncio.sleep(0.01)
 
     def refused(response: httpx.Response) -> bool:
@@ -1673,7 +1686,7 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
                 env.conversations.set_labels(env.router, {REQUESTED_HOST_ID_LABEL_KEY: managed})
                 if lead == "off-slice-backing-off":
                     # A start that's backing off needs no routing check: the refusal is plain.
-                    routes_events._forward_start_failures[env.router] = (1, clock[0] + 900)
+                    session_wake.wake_start_failures[env.router] = (1, clock[0] + 900)
                 response = await poll()
                 code = response.json()["error"]["code"]
                 assert code == (
@@ -1697,11 +1710,11 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
             if lead == "exited":
                 assert len(launches) == 1 and not delivered()
                 assert (await poll()).is_success and delivered() == 1
-                assert routes_events._forward_start_failures.get(env.router) is None
+                assert session_wake.wake_start_failures.get(env.router) is None
                 return
             # The relaunched runner never came up: the next polls wait out the backoff.
             assert len(launches) == 1
-            assert routes_events._forward_start_failures.get(env.router) is not None
+            assert session_wake.wake_start_failures.get(env.router) is not None
             assert refused(await poll()) and len(launches) == 1, "no relaunch every poll"
             if lead == "person-recovers":
                 # The Lead comes up some other way, here its runner connecting late: the forward
@@ -1717,6 +1730,6 @@ async def test_a_forward_starts_a_lead_without_a_runner_and_is_delivered_once_it
                 await settled()
                 assert len(launches) == 2
             assert (await poll()).is_success and delivered() == 1
-            assert routes_events._forward_start_failures.get(env.router) is None
+            assert session_wake.wake_start_failures.get(env.router) is None
     finally:
         await runner.aclose()

@@ -49,8 +49,8 @@ vi.mock("./chromeBrowserSetupApi", async (importOriginal) => ({
 let network = settingsRouteTable([]);
 const HINT_HOST_CHROME_URL = "/v1/hosts/host_hint/chrome_browser/host_chrome";
 
-const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
-const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
+const NO_MENU_OPTIONS = { signIn: false, copySignIns: false, copyAllSites: false };
+const SIGN_IN_ONLY = { signIn: true, copySignIns: false, copyAllSites: false };
 
 // Whether the server serves the setup routes; an older server doesn't.
 let serverHasSetup = true;
@@ -1876,8 +1876,8 @@ describe("ChromeBrowserPane", () => {
     });
   });
 
-  const COPY_AND_SIGN_IN = { signIn: true, copySignIns: true };
-  const COPY_ONLY = { signIn: false, copySignIns: true };
+  const COPY_AND_SIGN_IN = { signIn: true, copySignIns: true, copyAllSites: true };
+  const COPY_ONLY = { signIn: false, copySignIns: true, copyAllSites: true };
   const PREVIEW = {
     status: "ok" as const,
     copied: 0,
@@ -1903,6 +1903,16 @@ describe("ChromeBrowserPane", () => {
     return screen.findByRole("dialog", { name: "Add sign-ins" });
   }
 
+  const methods = (dialog: HTMLElement) =>
+    within(within(dialog).getByRole("radiogroup", { name: "How to add sign-ins" })).getAllByRole(
+      "radio",
+    );
+
+  /** Pick "Only the sites I choose", which shows the host's sites to edit. */
+  async function chooseSites(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement) {
+    await user.click(await within(dialog).findByRole("radio", { name: "Only the sites I choose" }));
+  }
+
   it("closes Draw when a copy of sign-ins covers the page", async () => {
     vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_ONLY);
     vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
@@ -1914,13 +1924,13 @@ describe("ChromeBrowserPane", () => {
     expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
 
     const dialog = await openAddSignIns(user);
-    await within(dialog).findByText("example.com");
+    const importButton = await within(dialog).findByRole("button", { name: "Import" });
     vi.useFakeTimers();
     await act(async () => {
-      fireEvent.click(within(dialog).getByRole("button", { name: "Copy from my Chrome" }));
+      fireEvent.click(importButton);
     });
 
-    expect(screen.getByRole("region", { name: "Copying cookies" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Importing sign-ins" })).toBeInTheDocument();
     expect(screen.getByTestId("draw-layer")).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(PAGE_AWAY_GRACE_MS);
@@ -1928,7 +1938,56 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByTestId("draw-layer")).toBeNull();
   });
 
-  it("offers Copy from my Chrome first and recommended in Add sign-ins…", async () => {
+  it("offers a prominent Import that brings every site's sign-ins over by default", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    vi.mocked(copySignIns).mockResolvedValue({
+      status: "ok",
+      ...NOTHING_COPIED,
+      copied: 40,
+      domains: ["example.com", "docs.example.org"],
+      domainsCopied: ["example.com", "docs.example.org"],
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const toolbarImport = await screen.findByRole("button", { name: "Import" });
+    expect(toolbarImport).toHaveAttribute("title", "Import from Chrome — bring your sign-ins over");
+    // Outlined, as the app's other secondary actions, not a filled brand-colored button.
+    expect(toolbarImport).toHaveAttribute("data-variant", "outline");
+    await user.click(toolbarImport);
+    const dialog = await screen.findByRole("dialog", { name: "Add sign-ins" });
+    // Nothing about cookies where the user decides.
+    expect(dialog.textContent).not.toMatch(/cookie/i);
+    expect(within(dialog).getByRole("radio", { name: "All sites" })).toBeChecked();
+    expect(within(dialog).queryByRole("textbox", { name: "Sites" })).toBeNull();
+    // The Keychain note says to choose Allow, never Always Allow.
+    expect(dialog).toHaveTextContent("Always Allow would let any script that program runs");
+    await user.click(within(dialog).getByRole("button", { name: "Import" }));
+    expect(copySignIns).toHaveBeenCalledWith("conv_1", "all");
+    expect(await screen.findByText("Imported your sign-ins for 2 sites.")).toBeInTheDocument();
+  });
+
+  it("offers chosen sites only, never all of them, on a host that can't import every site", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue({
+      ...COPY_AND_SIGN_IN,
+      copyAllSites: false,
+    });
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    // Never settles: the test is about what's asked for, not the result.
+    vi.mocked(copySignIns).mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(await screen.findByRole("button", { name: "Import" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add sign-ins" });
+    expect(await within(dialog).findByText("example.com")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("radio", { name: "All sites" })).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Import" }));
+    expect(copySignIns).toHaveBeenCalledWith("conv_1", ["example.com", "docs.example.org"]);
+  });
+
+  it("offers Import from Chrome first and recommended in Add sign-ins…", async () => {
     vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
     vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
     const user = userEvent.setup();
@@ -1939,11 +1998,13 @@ describe("ChromeBrowserPane", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
     const dialog = await screen.findByRole("dialog", { name: "Add sign-ins" });
 
-    const choices = within(dialog).getAllByRole("radio");
+    const choices = methods(dialog);
     expect(choices).toHaveLength(2);
     expect(choices[0]).toBeChecked();
-    expect(choices[0]).toHaveAccessibleName("Copy from my Chrome Recommended");
-    expect(choices[0]).toHaveAccessibleDescription("Use the sites you're already signed in to.");
+    expect(choices[0]).toHaveAccessibleName("Import from Chrome Recommended");
+    expect(choices[0]).toHaveAccessibleDescription(
+      "Bring your sign-ins over from your everyday Chrome.",
+    );
     expect(choices[1]).toHaveAccessibleName("Sign in in a Chrome window");
     expect(previewCopySignIns).toHaveBeenCalledWith("conv_1");
     await user.click(choices[1]);
@@ -1957,7 +2018,7 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     const dialog = await openAddSignIns(user);
-    const copy = await within(dialog).findByRole("button", { name: "Copy from my Chrome" });
+    const copy = await within(dialog).findByRole("button", { name: "Import" });
 
     // jsdom has no layout, so this pins the structure a short window relies on: the dialog is
     // capped to the viewport, the title sits outside the scrolling body, the buttons are pinned.
@@ -1971,7 +2032,7 @@ describe("ChromeBrowserPane", () => {
     ).toBe(true);
     expect(copy.closest("[data-slot=dialog-footer]")).toHaveClass("sticky", "bottom-0");
 
-    await user.click(within(dialog).getAllByRole("radio")[1]);
+    await user.click(methods(dialog)[1]);
     const open = within(dialog).getByRole("button", { name: "Open sign-in window" });
     expect(open.closest("[data-slot=dialog-footer]")).toHaveClass("sticky", "bottom-0");
   });
@@ -1984,7 +2045,7 @@ describe("ChromeBrowserPane", () => {
     await goLive();
     const dialog = await openAddSignIns(user);
 
-    expect(within(dialog).getAllByRole("radio")).toHaveLength(1);
+    expect(methods(dialog)).toHaveLength(1);
     expect(within(dialog).queryByRole("textbox", { name: "Start page" })).toBeNull();
   });
 
@@ -2002,14 +2063,17 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     const dialog = await openAddSignIns(user);
+    await chooseSites(user, dialog);
 
     expect(await within(dialog).findByText("example.com")).toBeInTheDocument();
     expect(dialog).toHaveTextContent("Filled in from this host's profile setup.");
     expect(dialog).toHaveTextContent("From Google Chrome, profile Work (the one you used last)");
     expect(dialog).toHaveTextContent('may use "Chrome Safe Storage" in your Keychain');
-    expect(dialog).toHaveTextContent("Chrome's cookies and saved passwords");
+    expect(dialog).toHaveTextContent("Chrome's saved sign-ins and passwords");
     expect(dialog).toHaveTextContent("Always Allow would let any script that program runs");
-    expect(dialog).toHaveTextContent("any program or user on this computer can read the cookies");
+    expect(dialog).toHaveTextContent(
+      "any program or user on this computer can read these sign-ins",
+    );
     expect(dialog).toHaveTextContent("Every agent on this host can use these sign-ins.");
     await user.click(within(dialog).getByRole("button", { name: "Remove docs.example.org" }));
     const field = within(dialog).getByRole("textbox", { name: "Sites" });
@@ -2018,11 +2082,11 @@ describe("ChromeBrowserPane", () => {
     await user.type(field, "*.example.com{Enter}");
     expect(within(dialog).getByRole("alert")).toHaveTextContent("Enter a site like example.com");
     await user.clear(field);
-    await user.click(within(dialog).getByRole("button", { name: "Copy from my Chrome" }));
+    await user.click(within(dialog).getByRole("button", { name: "Import" }));
 
     expect(copySignIns).toHaveBeenCalledWith("conv_1", ["example.com", "mail.example.net"]);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(screen.getByRole("region", { name: "Copying cookies" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Importing sign-ins" })).toBeInTheDocument();
     // A reset now would take the profile from under the copy.
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
     expect(screen.getByRole("menuitem", { name: "Reset browser…" })).toHaveAttribute(
@@ -2043,13 +2107,13 @@ describe("ChromeBrowserPane", () => {
         sourceProfile: "Work",
       }),
     );
-    expect(screen.queryByRole("region", { name: "Copying cookies" })).toBeNull();
-    const banner = screen.getByText("Copied 18 cookies for 2 of 3 sites.").parentElement;
-    expect(banner).toHaveTextContent("No cookies for absent.example in your Chrome.");
-    expect(banner).toHaveTextContent("Chrome didn't accept some cookies for mail.example.net.");
-    expect(banner).toHaveTextContent("2 cookies couldn't be read and were skipped.");
+    expect(screen.queryByRole("region", { name: "Importing sign-ins" })).toBeNull();
+    const banner = screen.getByText("Imported your sign-ins for 2 of 3 sites.").parentElement;
+    expect(banner).toHaveTextContent("Your Chrome has no sign-ins for absent.example.");
+    expect(banner).toHaveTextContent("Chrome didn't keep some sign-ins for mail.example.net.");
+    expect(banner).toHaveTextContent("2 sign-ins couldn't be read and were skipped.");
     await user.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByText(/Copied 18 cookies/)).toBeNull();
+    expect(screen.queryByText(/Imported your sign-ins/)).toBeNull();
   });
 
   it("starts with no sites and suggests the current page's site when the host lists none", async () => {
@@ -2066,8 +2130,9 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     const dialog = await openAddSignIns(user);
+    await chooseSites(user, dialog);
 
-    const copy = await within(dialog).findByRole("button", { name: "Copy from my Chrome" });
+    const copy = await within(dialog).findByRole("button", { name: "Import" });
     expect(copy).toBeDisabled();
     expect(dialog).toHaveTextContent("No sites are set for this host. Suggested: example.com");
     await user.click(within(dialog).getByRole("button", { name: "example.com" }));
@@ -2075,7 +2140,7 @@ describe("ChromeBrowserPane", () => {
     await user.click(copy);
 
     expect(copySignIns).toHaveBeenCalledWith("conv_1", ["example.com"]);
-    expect(await screen.findByText("Copied 1 cookie for 1 site.")).toBeInTheDocument();
+    expect(await screen.findByText("Imported your sign-ins for 1 site.")).toBeInTheDocument();
   });
 
   it("explains a host that can't copy and points to the Chrome window choice", async () => {
@@ -2092,9 +2157,9 @@ describe("ChromeBrowserPane", () => {
     const dialog = await openAddSignIns(user);
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
-      "Copying from your Chrome isn't supported on this host yet",
+      "Importing from your Chrome isn't supported on this host yet",
     );
-    expect(within(dialog).queryByRole("button", { name: "Copy from my Chrome" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Import" })).toBeNull();
     await user.click(within(dialog).getByRole("button", { name: "Sign in in a Chrome window" }));
     expect(within(dialog).getByRole("textbox", { name: "Start page" })).toBeInTheDocument();
   });
@@ -2112,14 +2177,14 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     const dialog = await openAddSignIns(user);
-    await user.click(await within(dialog).findByRole("button", { name: "Copy from my Chrome" }));
+    await user.click(await within(dialog).findByRole("button", { name: "Import" }));
 
-    const refused = await screen.findByRole("region", { name: "Cookies weren't copied" });
-    expect(refused).toHaveTextContent("macOS didn't share Chrome's cookie key");
+    const refused = await screen.findByRole("region", { name: "Sign-ins weren't imported" });
+    expect(refused).toHaveTextContent("macOS didn't share Chrome's key");
     await user.click(within(refused).getByRole("button", { name: "Sign in in a Chrome window" }));
     const again = await screen.findByRole("dialog", { name: "Add sign-ins" });
     expect(within(again).getByRole("textbox", { name: "Start page" })).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Cookies weren't copied" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Sign-ins weren't imported" })).toBeNull();
   });
 
   it("holds no connection while it is off screen", () => {

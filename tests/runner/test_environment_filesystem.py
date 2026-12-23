@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -450,6 +451,94 @@ async def test_write_file_refuses_a_body_that_is_not_a_json_object(
     assert error["code"] == "invalid_input"
     assert error["message"].startswith(message)
     assert not (workspace / "bad.txt").exists()
+
+
+_HELLO_URL = (
+    f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/filesystem/hello.txt"
+)
+
+
+def _content_etag(text: str) -> str:
+    """The strong ETag a complete read of *text* carries."""
+    return f'"{hashlib.sha256(text.encode("utf-8")).hexdigest()}"'
+
+
+async def _put_hello(
+    client: httpx.AsyncClient, content: str, if_match: str | None = None
+) -> httpx.Response:
+    headers = {"If-Match": if_match} if if_match is not None else {}
+    return await client.put(
+        _HELLO_URL, json={"content": content, "encoding": "utf-8"}, headers=headers
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_etag_round_trips_into_a_matching_write(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save that pins the ETag of its read writes while the file is unchanged."""
+    read = await client.get(_HELLO_URL)
+    assert read.status_code == 200
+    etag = read.headers["etag"]
+    assert etag == _content_etag("hello world")
+
+    resp = await _put_hello(client, "v2\n", if_match=etag)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["object"] == "session.environment.filesystem.write_result"
+    assert (workspace / "hello.txt").read_text() == "v2\n"
+
+
+@pytest.mark.asyncio
+async def test_truncated_read_has_no_etag(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that doesn't cover the whole file issues no validator."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 5)
+    read = await client.get(_HELLO_URL)
+    assert read.status_code == 200
+    assert read.json()["truncated"] is True
+    assert "etag" not in read.headers
+
+
+@pytest.mark.asyncio
+async def test_stale_etag_refuses_without_overwriting(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save pinned to content another writer has since replaced gets a 412."""
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("written elsewhere\n"))
+    assert resp.status_code == 412
+    assert resp.json()["error"]["code"] == "precondition_failed"
+    assert (workspace / "hello.txt").read_text() == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_etag_for_a_missing_file_refuses(client: httpx.AsyncClient, workspace: Path) -> None:
+    """A save pinned to a file that was deleted since it was read doesn't recreate it."""
+    (workspace / "hello.txt").unlink()
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("hello world"))
+    assert resp.status_code == 412
+    assert not (workspace / "hello.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_file_too_large_to_hash_refuses(
+    client: httpx.AsyncClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file past the read cap never had an ETag issued, so no pin can match it."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 5)
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("hello world"))
+    assert resp.status_code == 412
+    assert (workspace / "hello.txt").read_text() == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_write_without_if_match_still_overwrites(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save with no precondition replaces the file, as before."""
+    resp = await _put_hello(client, "v2\n")
+    assert resp.status_code == 200, resp.text
+    assert (workspace / "hello.txt").read_text() == "v2\n"
 
 
 @pytest.mark.asyncio
