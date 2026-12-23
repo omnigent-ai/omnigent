@@ -1,4 +1,4 @@
-import { useId, type ComponentProps, type FormEvent } from "react";
+import { useContext, useId, type ComponentProps, type FormEvent } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,6 +13,7 @@ import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
 import { TicketFileLevel } from "./FactoryTicketFileLink";
+import { BoardOnlyContext } from "./useFactoryProject";
 import { FactoryRuleMenu } from "./FactoryRuleMenu";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
@@ -53,6 +54,7 @@ function FactoryNewTicketPanelBody({
   onClose: () => void;
 }) {
   const formId = useId();
+  const boardOnly = useContext(BoardOnlyContext);
   const [title, setTitle] = useFactoryDraft(projectId, null, "title");
   const [description, setDescription] = useFactoryDraft(projectId, null, "description");
   const [kind, setKind] = useFactoryDraft(projectId, null, "kind");
@@ -110,7 +112,9 @@ function FactoryNewTicketPanelBody({
         canEdit ? (
           <form onSubmit={submit} className="flex flex-col gap-3">
             <p className="text-sm text-muted-foreground">
-              Describe the work and add images or a video to give your team context.
+              {boardOnly
+                ? "Describe the work for your team."
+                : "Describe the work and add images or a video to give your team context."}
             </p>
             <label htmlFor={`${formId}-title`} className="text-sm font-medium">
               Title

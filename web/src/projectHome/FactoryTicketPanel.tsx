@@ -4,6 +4,7 @@
 
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -118,6 +119,7 @@ import { factoryTicketQuery } from "./factoryTicketQuery";
 import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
 import { TicketFileLevel } from "./FactoryTicketFileLink";
+import { BoardOnlyContext } from "./useFactoryProject";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
@@ -177,6 +179,7 @@ function FactoryTicketPanelBody({
   onAvailabilityChange?: (available: boolean) => void;
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
+  const boardOnly = useContext(BoardOnlyContext);
   const client = useQueryClient();
   const [attachmentContainer] = useState(() => document.createElement("div"));
   const attachmentFocus = useRef<HTMLElement | null>(null);
@@ -382,7 +385,7 @@ function FactoryTicketPanelBody({
       const kind = kinds?.find((item) => item.id === label.value);
       return kind ? { ...label, value: kind.name } : label;
     });
-  const attachments = (
+  const attachments = !boardOnly && (
     <FactoryTicketAttachments
       projectId={projectId}
       ticketId={ticketId}
@@ -477,7 +480,7 @@ function FactoryTicketPanelBody({
               <TicketAssigneePicker
                 labels={ticket.labels}
                 identities={identities.data}
-                canEdit={canEdit}
+                canEdit={canEdit && !boardOnly}
                 write={assigneeWrite}
                 labelId={assigneeLabelId}
               />
@@ -533,14 +536,16 @@ function FactoryTicketPanelBody({
         </dl>
       </section>
       <div className="w-full empty:hidden">
-        <FactoryTicketRoles
-          projectId={projectId}
-          ticketId={ticketId}
-          labels={ticket.labels}
-          ask={ticket.ask}
-          returnFocusSessionId={returnFocusSessionId}
-          onFocusReturned={onFocusReturned}
-        />
+        {!boardOnly && (
+          <FactoryTicketRoles
+            projectId={projectId}
+            ticketId={ticketId}
+            labels={ticket.labels}
+            ask={ticket.ask}
+            returnFocusSessionId={returnFocusSessionId}
+            onFocusReturned={onFocusReturned}
+          />
+        )}
       </div>
       <div className="w-full empty:hidden">
         <FactoryTicketPullRequests
@@ -641,16 +646,18 @@ function FactoryTicketPanelBody({
           />
           <div className="flex w-full flex-col gap-2 empty:hidden">
             {ticket.ask?.reason === "question" && renderAsk()}
-            <FactoryTicketSignOffs
-              key={`${projectId}:${ticketId}:${viewerId}`}
-              projectId={projectId}
-              ticket={ticket}
-              viewerId={viewerId}
-              active={!activityPaused}
-              updating={ticketQuery.isFetching}
-              approve={signOff}
-              renderAsk={ticket.ask && ticket.ask.reason !== "question" ? renderAsk : undefined}
-            />
+            {!boardOnly && (
+              <FactoryTicketSignOffs
+                key={`${projectId}:${ticketId}:${viewerId}`}
+                projectId={projectId}
+                ticket={ticket}
+                viewerId={viewerId}
+                active={!activityPaused}
+                updating={ticketQuery.isFetching}
+                approve={signOff}
+                renderAsk={ticket.ask && ticket.ask.reason !== "question" ? renderAsk : undefined}
+              />
+            )}
           </div>
         </div>
       }
@@ -1126,6 +1133,7 @@ function TicketComment({
   commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const boardOnly = useContext(BoardOnlyContext);
   const isMobile = useIsMobileViewport();
   const media = useFactoryTicketMedia(projectId, ticketId, "comment", setText);
   const queryClient = useQueryClient();
@@ -1197,7 +1205,7 @@ function TicketComment({
         <RoleMentionTextarea
           ref={commentBox}
           aria-label="Comment"
-          placeholder="Add a comment; @ mentions a role"
+          placeholder={boardOnly ? "Add a comment" : "Add a comment; @ mentions a role"}
           value={ticketMediaEditorText(text, projectId)}
           maxLength={2000}
           rows={3}

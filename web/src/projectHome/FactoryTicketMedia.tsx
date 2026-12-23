@@ -11,6 +11,7 @@ import { loadImageSource } from "@/lib/imageSource";
 import { allowedVideoType } from "@/lib/videoFetch";
 import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
+import { BoardOnlyContext } from "./useFactoryProject";
 
 export const ActivityMediaOpensViewer = createContext(false);
 
@@ -25,13 +26,15 @@ export function FactoryTicketMedia({
   alt: string;
 }) {
   const opensViewer = useContext(ActivityMediaOpensViewer);
+  const boardOnly = useContext(BoardOnlyContext);
   const file = useQuery({
+    enabled: !boardOnly,
     queryKey: factoryKeys.file(projectId, fileId),
     queryFn: () => getProjectFile(projectId, fileId),
     retry: false,
     gcTime: 0,
   });
-  if (file.isError)
+  if (boardOnly || file.isError)
     return <span className="text-sm text-muted-foreground">Attachment unavailable: {alt}</span>;
   if (!file.data)
     return (

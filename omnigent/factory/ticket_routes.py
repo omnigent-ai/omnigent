@@ -330,12 +330,14 @@ async def handle_ticket_writes(
 
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
-    reader = Annotated[FactoryCaller, Depends(gate(access))]
-    person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
+    reader = Annotated[FactoryCaller, Depends(gate(access, board=True))]
+    person = Annotated[FactoryCaller, Depends(gate(access, human_only=True, board=True))]
+    project_reader = Annotated[FactoryCaller, Depends(gate(access))]
     manager = Annotated[
         FactoryCaller, Depends(gate(access, min_level=LEVEL_MANAGE, human_only=True))
     ]
-    editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
+    editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT, board=True))]
+    project_editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
     tickets_path = "/projects/{project_id}/tickets"
     ticket_path = tickets_path + "/{ticket_id}"
 
@@ -446,8 +448,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             completed_since=completed_since,
             needs=needs,
         )
-        factory = factory_for(request, caller.project.user_id)
-        page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
+        if not caller.board_only:
+            factory = factory_for(request, caller.project.user_id)
+            page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
         listing = _listing(page, owner)
         if kind is not None:
             listing.update(group="kind", value=kind)
@@ -659,7 +662,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.get(ticket_path + "/sign-offs")
     async def get_sign_offs(
-        request: Request, ticket_id: TicketId, caller: reader
+        request: Request, ticket_id: TicketId, caller: project_reader
     ) -> dict[str, Any]:
         """Pending requirements and eligibility; stored commit SHAs are unverified."""
         return await run(request, caller, sign_off_actions.get_sign_offs, ticket_id)
@@ -670,7 +673,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         background: BackgroundTasks,
         ticket_id: TicketId,
         body: TicketSignOff,
-        caller: person,
+        caller: Annotated[FactoryCaller, Depends(gate(access, human_only=True))],
     ) -> dict[str, Any]:
         """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
         return await run_write(
@@ -737,7 +740,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def list_sessions(
         request: Request,
         ticket_id: TicketId,
-        caller: reader,
+        caller: project_reader,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
         names: bool = False,
@@ -759,7 +762,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         ticket_id: TicketId,
         session_id: SessionId,
         body: SessionLink,
-        caller: editor,
+        caller: project_editor,
     ) -> dict[str, Any]:
         """Link a session to a ticket, or change what it did there (Editor)."""
         return await run_write(
@@ -778,7 +781,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         background: BackgroundTasks,
         ticket_id: TicketId,
         session_id: SessionId,
-        caller: editor,
+        caller: project_editor,
     ) -> dict[str, Any]:
         """Unlink a session from a ticket (Editor)."""
         removed = await run_write(

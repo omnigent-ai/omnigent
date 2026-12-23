@@ -32,6 +32,7 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryHarnessIcon, factorySessionHarness } from "./FactoryHarnessLabel";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
+import { BoardOnlyContext } from "./useFactoryProject";
 
 /** How often an open ticket rereads session status while HTTP polling is active. */
 const SESSION_STATUS_REFRESH_MS = 30_000;
@@ -45,9 +46,12 @@ const ROLE_STATUS_CLASS =
 
 /** The project's roles, from the same query the Team dialog reads. */
 export function useFactoryIdentities(projectId: string) {
-  return useQuery({
+  const boardOnly = useContext(BoardOnlyContext);
+  const query = useQuery({
     ...factoryIdentitiesOptions(projectId),
+    enabled: !boardOnly,
   });
+  return boardOnly ? { ...query, data: undefined } : query;
 }
 
 /** Each role by the session it's bound to; a binding may have ended since. */

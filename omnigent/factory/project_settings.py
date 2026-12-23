@@ -103,7 +103,7 @@ from omnigent.factory.work_rules import (
     validate_work_rules,
     work_rules_fingerprint,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -125,6 +125,9 @@ from omnigent.stores.project_store.sqlalchemy_store import (
 # The Lead check reads only the supplied projects' primary keys.
 LEAD_LOOKUP_MAX_EXECUTION_MS = 1000
 
+BOARD_LINK_SETTING = "board_link"
+BOARD_LINK_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT}
+
 #: Settings someone other than the owner may change, with the project level each needs:
 #: EDIT or MANAGE, never more, so a Manager can change every one of them.
 #: Every other key is owner-only, including keys this version doesn't know, so an older
@@ -137,6 +140,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         STAGES_SETTING: LEVEL_EDIT,
         WORK_RULES_SETTING: LEVEL_MANAGE,
         "mandate": LEVEL_MANAGE,
+        BOARD_LINK_SETTING: LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
@@ -155,6 +159,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "enabled",
         "mandate",
         "board_readers",
+        BOARD_LINK_SETTING,
         "landing",
         HOME_SPACE_SETTING,
         WORK_RULES_SETTING,
@@ -193,6 +198,12 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
 def factory_enabled(config: Mapping[str, Any]) -> bool:
     """Whether the project's Factory settings turn Factory on. Never opens the seal."""
     return factory_config_enabled(config)
+
+
+def stored_board_link(project: Project) -> str | None:
+    """Ignore unknown levels, including those written by newer versions."""
+    level = factory_settings(project.config).get(BOARD_LINK_SETTING)
+    return level if isinstance(level, str) and level in BOARD_LINK_LEVELS else None
 
 
 def project_config_view(
@@ -351,6 +362,10 @@ def _checked(key: str, value: object, project_id: str) -> object:
             raise _invalid(f"{REVIEWER_SETTING} must be an identity id")
     if key == "board_readers":
         return validate_board_readers(value, project_id)
+    if key == BOARD_LINK_SETTING and (
+        not isinstance(value, str) or value not in BOARD_LINK_LEVELS
+    ):
+        raise _invalid("Board links allow only viewer or editor access")
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
     if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:

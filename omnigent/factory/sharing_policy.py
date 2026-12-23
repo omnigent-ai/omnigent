@@ -13,7 +13,7 @@ cap; project session access stays capped either way.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,11 +21,14 @@ from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import BOARD_LINK_LEVELS, stored_board_link
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
+    DefaultProjectAccessProvider,
     Grant,
     Page,
     ProjectAccessProvider,
@@ -191,10 +194,12 @@ class SharingPolicyProvider:
                 load_workspace=lambda: None,
             )
 
-    def grantable_levels(self, project: Project, *, actor: str | None) -> tuple[int, ...]:
+    def grantable_levels(
+        self, project: Project, *, actor: str | None, candidates: Iterable[int] = GRANTABLE_LEVELS
+    ) -> tuple[int, ...]:
         """Levels the live deployment policy permits, lowest first, without writing."""
         allowed = []
-        for level in GRANTABLE_LEVELS:
+        for level in candidates:
             try:
                 self._require_grant_allowed(project, level, actor=actor)
             except OmnigentError as exc:
@@ -203,6 +208,58 @@ class SharingPolicyProvider:
             else:
                 allowed.append(level)
         return tuple(allowed)
+
+    def board_links_enabled(self, project: Project) -> bool:
+        """Only authenticated deployments that opt in can share a board by link."""
+        return (
+            not isinstance(self.inner, DefaultProjectAccessProvider)
+            and deployment_gate_enabled(
+                lambda: self._state.feature_flags.enabled_for(
+                    Feature.FACTORY_BOARD_LINKS, project.user_id
+                ),
+                "factory_board_links",
+            )
+            and self._state.public_edit_available
+        )
+
+    def board_link_levels(
+        self, project: Project, *, project_levels: Collection[int] | None = None
+    ) -> list[str]:
+        """Intersect the project's live sharing policy with the public grant ceiling."""
+        try:
+            if self._state.public_sharing() is not True:
+                return []
+            ceiling = self._state.public_sharing_max_level().level
+        except Exception:
+            _logger.warning("Couldn't read public sharing policy", exc_info=True)
+            return []
+        if project_levels is None:
+            project_levels = self.grantable_levels(
+                project,
+                actor=None,
+                candidates=(level for level in BOARD_LINK_LEVELS.values() if level <= ceiling),
+            )
+        return [
+            name
+            for name, level in BOARD_LINK_LEVELS.items()
+            if level <= ceiling and level in project_levels
+        ]
+
+    def board_link_level(self, project: Project, user_id: str | None) -> int | None:
+        """A link grants ticket access only. Never count it as project membership."""
+        if (
+            not user_id
+            or session_sharing.is_reserved_grantee(user_id)
+            or not self.board_links_enabled(project)
+        ):
+            return None
+        stored = stored_board_link(project)
+        if stored is None:
+            return None
+        return _capped(
+            BOARD_LINK_LEVELS[stored],
+            (BOARD_LINK_LEVELS[name] for name in self.board_link_levels(project)),
+        )
 
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
         self._require_grant_allowed(project, level, actor=actor)

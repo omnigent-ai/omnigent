@@ -3,6 +3,7 @@ import { FileTextIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectFileViewer } from "./ProjectFileViewer";
+import { BoardOnlyContext } from "./useFactoryProject";
 
 /** The caller's permission level for the file viewers its ticket links open. */
 export const TicketFileLevel = createContext<number>(LEVEL_READ);
@@ -23,6 +24,7 @@ export function FactoryTicketFileLink({
 }) {
   const [open, setOpen] = useState(false);
   const level = useContext(TicketFileLevel);
+  if (useContext(BoardOnlyContext)) return <span>{children}</span>;
   return (
     <>
       {renderTrigger ? (

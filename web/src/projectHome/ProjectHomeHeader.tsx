@@ -414,6 +414,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     canEdit,
     canCreateSession,
     owner,
+    boardOnly,
     betaAvailable,
     initialStage,
   } = useFactoryProject(projectName);
@@ -422,7 +423,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
-  if (projectId !== null && !isMobile && canEdit) {
+  if (projectId !== null && !isMobile && canEdit && !boardOnly) {
     createAction = (
       <FactoryHeaderBoardActions
         key={projectId}
@@ -431,7 +432,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
         boardOpen={boardOpen}
       />
     );
-  } else if (projectId !== null && canEdit && !isPhone) {
+  } else if (projectId !== null && canEdit && (!isPhone || boardOnly)) {
     createAction = (
       <FactoryProjectActions
         key={projectId}
@@ -448,7 +449,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
   return (
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
       {projectId === null && <ProjectBoardSearch label={searchLabel} />}
-      {projectId !== null && (
+      {projectId !== null && !boardOnly && (
         <>
           {/* Phones keep their compact Lead control. */}
           {boardOpen && isMobile && (
@@ -581,7 +582,8 @@ function ProjectHomeActions({ projectName }: { projectName: string }) {
 }
 
 function FactoryProjectHomeActions({ projectName }: { projectName: string }) {
-  const { owner, pending, error, retry } = useFactoryProject(projectName);
+  const { owner, boardOnly, pending, error, retry } = useFactoryProject(projectName);
+  if (boardOnly) return null;
   return (
     <>
       {!owner && pending && (

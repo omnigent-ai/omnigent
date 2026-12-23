@@ -10,7 +10,7 @@ public API reference while Factory is in beta.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
@@ -28,9 +28,13 @@ from omnigent.factory.access import (
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.project_settings import (
+    BOARD_LINK_LEVELS,
+    BOARD_LINK_SETTING,
     HOME_SPACE_SETTING,
     FactorySettingsSnapshot,
+    factory_enabled,
     factory_turned_on,
+    stored_board_link,
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
@@ -69,7 +73,7 @@ SHARED_PROJECTS_PAGE = 100
 CONNECTION_TASK_PAGE = 100
 CONNECTION_TASK_SCAN_MAX = 200
 CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
-SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
+SHARE_LEVELS = {**BOARD_LINK_LEVELS, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
 
@@ -79,6 +83,12 @@ class FactoryShareGrant(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     level: str
+
+
+class BoardLinkChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    level: Literal["viewer", "editor"] | None
 
 
 class FactoryOptIn(BaseModel):
@@ -137,6 +147,18 @@ def settings_view(
         "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
+    if caller.board_only:
+        # The board needs display labels, never the instructions for running the project.
+        view["board_only"] = True
+        view["beta_available"] = False
+        view["mandate"] = ""
+        view["stages"] = {"stages": [stage.snapshot() for stage in stages.stages]}
+        if isinstance(rules, WorkRules):
+            view["work_rules"] = {
+                "format": rules.format,
+                "kinds": [{"id": kind.id, "name": kind.name} for kind in rules.kinds],
+            }
+        return view
     if caller.is_owner and isinstance(rules, WorkRules):
         view["approval_limits"] = {
             "ordinary": MAX_APPROVALS,
@@ -184,6 +206,7 @@ def gate(
     human_only: bool = False,
     owner_only: bool = False,
     active: bool = True,
+    board: bool = False,
 ) -> Callable[[Request, str], Awaitable[FactoryCaller]]:
     """A route dependency that passes the Factory gate for the path's ``project_id``."""
 
@@ -196,6 +219,7 @@ def gate(
             human_only=human_only,
             owner_only=owner_only,
             active=active,
+            board=board,
         )
 
     return caller
@@ -215,7 +239,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
     @router.get("/projects/{project_id}/factory")
     async def get_factory_settings(
-        request: Request, response: Response, caller: reader
+        request: Request,
+        response: Response,
+        caller: Annotated[FactoryCaller, Depends(gate(access, board=True))],
     ) -> dict[str, Any]:
         """The project's Factory settings with a work rules ETag for kind editors."""
         factory = factory_for(request, caller.project.user_id)
@@ -383,6 +409,47 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
         return await run_write(background, request, caller, set_stages, body)
 
+    @router.put("/projects/{project_id}/factory/board-link")
+    async def set_board_link(
+        request: Request, body: BoardLinkChange, caller: manager
+    ) -> dict[str, Any]:
+        """Set or clear workspace link access to tickets, independent of named grants."""
+        factory = factory_for(request, caller.project.user_id)
+        provider = factory.access_provider
+        if (
+            caller.user_id is None
+            or not isinstance(provider, SharingPolicyProvider)
+            or not provider.board_links_enabled(caller.project)
+        ):
+            raise not_found()
+
+        def update() -> dict[str, Any]:
+            def check(project: Project, session: Session) -> None:
+                if not factory_enabled(project.config):
+                    raise not_found()
+                if factory.project_level(project, caller.user_id, session=session) != LEVEL_MANAGE:
+                    raise OmnigentError("Manager access required", code=ErrorCode.FORBIDDEN)
+                if body.level is not None and body.level not in provider.board_link_levels(
+                    project
+                ):
+                    raise OmnigentError(
+                        "This board link level isn't allowed", code=ErrorCode.FORBIDDEN
+                    )
+
+            project = factory.settings.update(
+                caller.project.id,
+                actor_user_id=caller.user_id,
+                actor_level=caller.level,
+                changes={BOARD_LINK_SETTING: body.level},
+                authorize=check,
+            )
+            if project is None:
+                raise not_found()
+            factory.ticket_activity_hinted(project.id)
+            return {"level": body.level, "grantable_levels": provider.board_link_levels(project)}
+
+        return await to_thread_joined(update)
+
     @router.put("/projects/{project_id}/factory/shares/{user_id}")
     async def grant_share(
         request: Request, user_id: str, body: FactoryShareGrant, caller: manager
@@ -431,7 +498,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 if isinstance(provider, SharingPolicyProvider)
                 else SHARE_LEVEL_NAMES
             )
-            return {
+            result: dict[str, Any] = {
                 "object": "list",
                 "grantable_levels": [SHARE_LEVEL_NAMES[level] for level in levels],
                 "data": [
@@ -446,6 +513,18 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 ],
                 "next_cursor": page.next_cursor,
             }
+            if (
+                after is None
+                and isinstance(provider, SharingPolicyProvider)
+                and provider.board_links_enabled(caller.project)
+            ):
+                result["board_link"] = {
+                    "level": stored_board_link(caller.project),
+                    "grantable_levels": provider.board_link_levels(
+                        caller.project, project_levels=levels
+                    ),
+                }
+            return result
 
         return await asyncio.to_thread(listing)
 

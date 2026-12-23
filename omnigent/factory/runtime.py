@@ -59,11 +59,13 @@ from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
     factory_enabled,
     factory_settings,
+    stored_board_link,
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
@@ -1897,6 +1899,13 @@ class FactoryRuntime:
 
         Reads at most ``SHARES_INPUT_MAX_PAGES`` grant pages, ``MAX_LEVELS_BATCH`` each.
         """
+        # A writable board can supply outside input even with no named editors.
+        if (
+            isinstance(self._access_provider, SharingPolicyProvider)
+            and self._access_provider.board_links_enabled(project)
+            and stored_board_link(project) == "editor"
+        ):
+            return True
         after: str | None = None
         for _ in range(SHARES_INPUT_MAX_PAGES):
             page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
@@ -1960,6 +1969,14 @@ class FactoryRuntime:
         else:
             level = provider.level(project, user_id)
         return level if level in GRANTABLE_LEVELS else None
+
+    def board_link_level(self, project: Project, user_id: str | None) -> int | None:
+        """The link level for a known-active board, never for sessions or other project data."""
+        if self._sharing_on_for(user_id) and isinstance(
+            self._access_provider, SharingPolicyProvider
+        ):
+            return self._access_provider.board_link_level(project, user_id)
+        return None
 
     def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Stored access for cleanup, independent of Factory flags and encrypted roles."""
@@ -2085,7 +2102,7 @@ class FactoryRuntime:
             return self.shared_projects_page(user_id)[0]
         if not self._sharing_on_for(user_id):
             return []
-        return self._with_levels(user_id, project_ids)
+        return self._with_levels(user_id, project_ids, by_link=True)
 
     def shared_projects_page(
         self, user_id: str | None, *, after: str | None = None, limit: int = MAX_LEVELS_BATCH
@@ -2120,7 +2137,9 @@ class FactoryRuntime:
                 break
         return self._with_levels(user_id, listed), cursor
 
-    def _with_levels(self, user_id: str, project_ids: Sequence[str]) -> list[tuple[Project, int]]:
+    def _with_levels(
+        self, user_id: str, project_ids: Sequence[str], *, by_link: bool = False
+    ) -> list[tuple[Project, int]]:
         projects = [
             project
             for project in self._active_projects(project_ids).values()
@@ -2129,6 +2148,15 @@ class FactoryRuntime:
         if not projects:
             return []
         levels = self._access_provider.levels([project.id for project in projects], user_id)
+        # Only an explicit ID lookup needs the display name for a board or ticket link.
+        # Never put link recipients in the shared-projects listing.
+        if by_link:
+            for project in projects:
+                if (
+                    project.id not in levels
+                    and self.board_link_level(project, user_id) is not None
+                ):
+                    levels[project.id] = LEVEL_READ
         return [
             (project, levels[project.id])
             for project in projects
@@ -2348,7 +2376,6 @@ class FactoryRuntime:
     def uses_sql_sharing(self) -> bool:
         """Whether membership changes participate in the project's SQL transaction."""
         from omnigent.factory.share_provider import SqlProjectShareProvider
-        from omnigent.factory.sharing_policy import SharingPolicyProvider
 
         provider = self._access_provider
         while isinstance(provider, SharingPolicyProvider):

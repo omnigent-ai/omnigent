@@ -131,6 +131,7 @@ import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
+  FACTORY_PROJECT_TOOLS,
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
@@ -178,6 +179,7 @@ import {
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
+  BoardOnlyContext,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
@@ -229,7 +231,7 @@ export function FactoryProjectGate({
   composer?: ReactNode;
   overlayClearance?: string;
 }) {
-  const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  const { projectId, owner, boardOnly, pending, error, retry } = useFactoryProject(projectName);
   useFactoryUpdatesProject(projectId);
   // Until the project's settings load, name the view the link asks for.
   const [searchParams] = useSearchParams();
@@ -268,15 +270,17 @@ export function FactoryProjectGate({
   }
   if (projectId === null) return sessionsBoard;
   return (
-    <FactoryProjectHome
-      key={projectId}
-      owner={owner}
-      projectId={projectId}
-      projectName={projectName}
-      searchQuery={searchQuery}
-      composer={composer}
-      overlayClearance={overlayClearance}
-    />
+    <BoardOnlyContext.Provider value={boardOnly}>
+      <FactoryProjectHome
+        key={projectId}
+        owner={owner}
+        projectId={projectId}
+        projectName={projectName}
+        searchQuery={searchQuery}
+        composer={composer}
+        overlayClearance={overlayClearance}
+      />
+    </BoardOnlyContext.Provider>
   );
 }
 
@@ -333,14 +337,15 @@ function FactoryProjectHome({
   }, [searchParams, replaceSearchParams]);
   const tab = searchParams.get("tab");
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
-  const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  const boardOnly = settings.data?.board_only === true;
+  const requestedSessionId = boardOnly ? null : searchParams.get(PROJECT_PANEL_SESSION_PARAM);
   // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
   const teamNeedsResponse = useTeamAttention(
     projectId,
     settings.data?.enabled ? identities.data?.data : undefined,
   );
-  useProjectLeadRequest(projectId);
+  useProjectLeadRequest(projectId, !boardOnly);
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -366,7 +371,7 @@ function FactoryProjectHome({
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
-    ticketId !== null && ticketId !== FACTORY_NEW_TICKET
+    !boardOnly && ticketId !== null && ticketId !== FACTORY_NEW_TICKET
       ? searchParams.get(PROJECT_PANEL_CHAT_PARAM)
       : null;
   const [expansion, setExpansion] = useState({ ticketId, expanded: false });
@@ -514,10 +519,11 @@ function FactoryProjectHome({
       const next = new URLSearchParams(searchParams);
       next.set(PROJECT_PANEL_TICKET_PARAM, rememberedTicketId);
       const chat = rememberedTicket.get(PROJECT_PANEL_CHAT_PARAM);
-      if (chat !== null) next.set(PROJECT_PANEL_CHAT_PARAM, chat);
+      if (!boardOnly && chat !== null) next.set(PROJECT_PANEL_CHAT_PARAM, chat);
       replaceSearchParams(next);
       return;
     }
+    if (boardOnly) return;
     const remembered = sessionPreference.read();
     if (remembered && (!identities.isSuccess || identities.isFetching)) return;
     panelRestore.current.handled = true;
@@ -535,6 +541,7 @@ function FactoryProjectHome({
     projectId,
     ticketId,
     ticketPanelChoice,
+    boardOnly,
     searchParams,
     sessionPanelId,
     composerOpen,
@@ -548,10 +555,11 @@ function FactoryProjectHome({
   // An old view=files link names the Files tool until the rewrite below replaces it.
   const unavailableAutomationTools = useUnavailableProjectTools();
   const unavailableTools = useMemo(() => {
+    if (boardOnly) return new Set(FACTORY_PROJECT_TOOLS.map((tool) => tool.id));
     const unavailable = new Set(unavailableAutomationTools);
     if (settings.data?.beta_available !== true) unavailable.add("memory");
     return unavailable;
-  }, [unavailableAutomationTools, settings.data?.beta_available]);
+  }, [boardOnly, unavailableAutomationTools, settings.data?.beta_available]);
   const [memorySelection, setMemorySelection] = useState<{
     projectId: string;
     path: string;

@@ -106,10 +106,10 @@ export function useProjectLeadToggle(
  * viewer opens another panel meanwhile. A Lead with none opens the Team tool, which lists it
  * with the way to start it, and a toast says why it isn't running.
  */
-export function useProjectLeadRequest(projectId: string) {
+export function useProjectLeadRequest(projectId: string, enabled: boolean) {
   const [search] = useSearchParams();
   const replaceSearch = useReplaceSearchParams();
-  const requested = search.has(PROJECT_OPEN_LEAD_PARAM);
+  const requested = enabled && search.has(PROJECT_OPEN_LEAD_PARAM);
   const roster = useFactoryLead(projectId, requested);
   const { lead, refetch } = roster;
   const start = useFactoryLeadStart(projectId);
