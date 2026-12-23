@@ -149,7 +149,9 @@ async def check_private_manager_host(
     # attach a sandbox continuation, and must not disturb the working manager.
     if lead_host is not None and lead_host.sandbox_provider is not None:
         # The marked watcher's first fire provisions a sandbox for this Lead.
-        return ManagerPlacement(execution_target="managed_sandbox")
+        return ManagerPlacement(
+            execution_target="managed_sandbox", configured_harnesses=lead_host.configured_harnesses
+        )
     if execution_target == "managed_sandbox":
         raise OmnigentError(
             "The Slack manager can't run in a managed sandbox yet", code=ErrorCode.CONFLICT

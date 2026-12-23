@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -423,6 +424,26 @@ def _check_overrides(
     return None
 
 
+# Operators can set this to "1" to let the tools reach runner-owned terminals again.
+_ALLOW_RUNNER_TERMINALS_ENV_VAR = "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS"
+
+
+def _agent_may_use(instance: TerminalInstance) -> bool:
+    """Return whether the model-facing tools may reach *instance*.
+
+    Runner-owned terminals (the REPL pane, native harness panes, terminals a
+    client created without a spec declaration) are not the agent's: the REPL
+    pane runs shell commands and approval verdicts as the session owner,
+    outside the agent's sandbox. :data:`_ALLOW_RUNNER_TERMINALS_ENV_VAR` is
+    read from the runner's environment, which is fixed when the runner spawns,
+    so setting it on the host applies to runners spawned afterwards.
+
+    :param instance: A registered terminal.
+    :returns: ``True`` for terminals the agent launched or the spec declares.
+    """
+    return instance.agent_accessible or os.environ.get(_ALLOW_RUNNER_TERMINALS_ENV_VAR) == "1"
+
+
 def _resolve_running_instance(
     registry: TerminalRegistry,
     arguments: str,
@@ -460,7 +481,7 @@ def _resolve_running_instance(
     # Either the entry is missing from both (never launched / already
     # closed) or both are present (launched and registered atomically).
     # If only one is present, the registry's invariants are broken.
-    if instance is None or not instance.running or lock is None:
+    if instance is None or not instance.running or lock is None or not _agent_may_use(instance):
         return json.dumps(
             {
                 "error": (
@@ -607,6 +628,15 @@ class SysTerminalLaunchTool(Tool):
             ctx.conversation_id, validated.terminal_name, validated.session_key
         )
         was_running = existing is not None and existing.running
+        if existing is not None and not _agent_may_use(existing):
+            return json.dumps(
+                {
+                    "error": (
+                        f"terminal '{validated.terminal_name}:{validated.session_key}' is "
+                        "held by the runner; launch it under another session key"
+                    )
+                }
+            )
 
         return self._spawn_and_format(
             ctx,
@@ -696,6 +726,7 @@ class SysTerminalLaunchTool(Tool):
                     # precedence flows through parent_os_env.
                     cwd_override=validated.cwd_override,
                     sandbox_override=validated.sandbox_override,
+                    agent_accessible=True,
                 )
             )
         except (RuntimeError, OSError, ValueError) as exc:
@@ -1000,7 +1031,11 @@ class SysTerminalListTool(Tool):
             return json.dumps({"error": "sys_terminal_list requires a conversation_id"})
 
         entries = self._registry.list_for_conversation(ctx.conversation_id)
-        result = [_describe_entry(e.terminal_name, e.session_key, e.instance) for e in entries]
+        result = [
+            _describe_entry(e.terminal_name, e.session_key, e.instance)
+            for e in entries
+            if _agent_may_use(e.instance)
+        ]
         return json.dumps(result)
 
 
@@ -1066,6 +1101,11 @@ class SysTerminalCloseTool(Tool):
 
         terminal_name = parsed["terminal"]
         session_key = parsed["session"]
+        checked = self._registry.get(conversation_id, terminal_name, session_key)
+        if checked is None or not _agent_may_use(checked):
+            return json.dumps(
+                {"terminal": terminal_name, "session": session_key, "status": "not_found"}
+            )
 
         # Acquire the per-instance lock BEFORE asking the registry
         # to close. This serializes against any in-flight send/read
@@ -1078,7 +1118,9 @@ class SysTerminalCloseTool(Tool):
         def _do_close() -> bool:
             try:
                 return asyncio.run(
-                    self._registry.close(conversation_id, terminal_name, session_key)
+                    self._registry.close(
+                        conversation_id, terminal_name, session_key, expected=checked
+                    )
                 )
             except (RuntimeError, OSError) as exc:
                 # tmux teardown can raise when the server is already
