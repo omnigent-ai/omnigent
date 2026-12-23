@@ -247,7 +247,7 @@ def without_needs_human(labels: Iterable[Mapping[str, str]]) -> list[dict[str, s
 
 
 def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> bool:
-    """Match only a merge sentence for this PR, followed by text without other references."""
+    """Match only a single merge sentence for this PR."""
     reference = resolve_pr_url(url)
     if ask.reason != QUESTION or ask.options or not ask.question or reference is None:
         return False
@@ -267,12 +267,8 @@ def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> 
         r"merge[ \t]+(?:(?:the|this|that|pr|pull[ \t]+request)[ \t]+)?"
     )
     matched = re.fullmatch(
-        request + wrapped_target + r"(?:[ \t]+at[ \t]+[0-9a-f]{7,40})?"
-        r"[ \t]*(?:[?.]|\r?\n|$)(?P<rest>.*)",
+        request + wrapped_target + r"(?:[ \t]+at[ \t]+[0-9a-f]{7,40})?[ \t]*[?.]?",
         ask.question.strip(),
-        re.I | re.S,
+        re.I,
     )
-    return (
-        matched is not None
-        and re.search(r"://|www\.|#\d+|\bT-\d+\b|\?", matched["rest"], re.I) is None
-    )
+    return matched is not None
