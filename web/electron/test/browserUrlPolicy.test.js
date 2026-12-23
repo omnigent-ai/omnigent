@@ -541,3 +541,122 @@ describe("browserUrlPolicy — proxy address matching", () => {
     assert.equal(await isProxyAddress("10.0.0.2", "DIRECT", resolveHost), false);
   });
 });
+
+describe("browserUrlPolicy — refused loopback ports", () => {
+  const refused = new Map([[6767, "open window"]]);
+  const refusedPorts = { has: (port) => refused.has(port) };
+
+  it("refuses a refused port under each loopback name, even with allowLocalhost", () => {
+    for (const url of [
+      "http://localhost:6767/",
+      "http://127.0.0.1:6767/?prompt=hi",
+      "http://[::1]:6767/",
+      "http://app.localhost:6767/",
+    ]) {
+      const verdict = isAgentNavigationAllowed(url, {
+        allowLocalhost: true,
+        refusedLoopbackPorts: refusedPorts,
+      });
+      assert.equal(verdict.ok, false, url);
+      assert.match(verdict.error, /is an Omnigent server, which browser views cannot open/, url);
+    }
+  });
+
+  it("matches the default port of the scheme", () => {
+    const ports = { has: (port) => port === 80 };
+    assert.equal(
+      isAgentNavigationAllowed("http://127.0.0.1/", {
+        allowLocalhost: true,
+        refusedLoopbackPorts: ports,
+      }).ok,
+      false,
+    );
+    assert.equal(
+      isAgentNavigationAllowed("https://127.0.0.1/", {
+        allowLocalhost: true,
+        refusedLoopbackPorts: ports,
+      }).ok,
+      true,
+    );
+  });
+
+  it("keeps other loopback ports open, such as a dev server", () => {
+    assert.deepEqual(
+      isAgentNavigationAllowed("http://localhost:5173/", {
+        allowLocalhost: true,
+        refusedLoopbackPorts: refusedPorts,
+      }),
+      { ok: true },
+    );
+  });
+
+  it("refuses the port at the DNS-aware check and the connected-address check", async () => {
+    const verdict = await checkAgentNavigation("http://localhost:6767/", {
+      allowLocalhost: true,
+      refusedLoopbackPorts: refusedPorts,
+      resolveHost: async () => ["127.0.0.1"],
+    });
+    assert.equal(verdict.ok, false);
+    const connection = isAgentConnectionAllowed("http://localhost:6767/", "127.0.0.1", {
+      allowLocalhost: true,
+      refusedLoopbackPorts: refusedPorts,
+    });
+    assert.equal(connection.ok, false);
+    assert.match(connection.error, /is an Omnigent server/);
+  });
+});
+
+describe("browserUrlPolicy — this machine's own interface addresses", () => {
+  // 93.184.216.10 is a public address that this machine holds, e.g. on a LAN-facing NIC.
+  const own = { has: (address) => address === "93.184.216.10" };
+
+  it("refuses an own address that is not otherwise internal", () => {
+    assert.equal(
+      isAgentNavigationAllowed("http://93.184.216.10:6767/", { ownAddresses: own }).ok,
+      false,
+    );
+    assert.equal(isAgentNavigationAllowed("http://93.184.216.10:6767/").ok, true);
+  });
+
+  it("refuses a connection that reached an own address", () => {
+    assert.equal(
+      isAgentConnectionAllowed("https://example.com/", "93.184.216.10", { ownAddresses: own }).ok,
+      false,
+    );
+    assert.equal(isAgentConnectionAllowed("https://example.com/", "93.184.216.10").ok, true);
+  });
+
+  it("refuses a name that resolves to an own address", async () => {
+    const verdict = await checkAgentNavigation("https://example.com/", {
+      ownAddresses: own,
+      resolveHost: async () => ["93.184.216.10"],
+    });
+    assert.equal(verdict.ok, false);
+  });
+
+  it("keeps the localhost prompt for loopback literals that are also this machine's addresses", () => {
+    const withLoopback = {
+      has: (address) => own.has(address) || address === "127.0.0.1" || address === "::1",
+    };
+    for (const url of ["http://127.0.0.1:5173/", "http://[::1]:5173/"]) {
+      const refused = isAgentNavigationAllowed(url, { ownAddresses: withLoopback });
+      assert.equal(refused.ok, false, url);
+      assert.equal(refused.localhostBlocked, true, url);
+      assert.doesNotMatch(refused.error, /an address of this machine/);
+      assert.equal(
+        isAgentNavigationAllowed(url, { ownAddresses: withLoopback, allowLocalhost: true }).ok,
+        true,
+        url,
+      );
+    }
+  });
+});
+
+describe("browserUrlPolicy — Mac Chrome path and refused ports", () => {
+  it("opens an Omnigent server port on the allowLoopback path, which passes no refused ports", () => {
+    assert.equal(
+      isAgentNavigationAllowed("http://127.0.0.1:6767/", { allowLoopback: true }).ok,
+      true,
+    );
+  });
+});

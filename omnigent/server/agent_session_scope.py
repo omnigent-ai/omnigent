@@ -1,4 +1,4 @@
-"""Restrict agent session operations to their projects while Factory is enabled.
+"""Keep Factory agents in their projects while ordinary sessions coordinate.
 
 Named calls act as their verified source session. Token-only calls are runner
 infrastructure: a runner may operate on its caller-owned, bound sessions without
@@ -19,6 +19,7 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
@@ -28,11 +29,12 @@ from omnigent.server.routes._agent_origin import (
     runner_hosts_session,
 )
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
-from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.project_store import factory_config_enabled
 from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
@@ -42,9 +44,10 @@ SESSION_SCOPE_LABEL_KEYS = (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _TURN_LEVEL_CAP_LABEL,
 )
-SessionOperation = Literal["read", "change", "own"]
+SessionOperation = Literal["read", "peer_message", "change", "own"]
 # Where a request keeps its resolved agent origins.
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
+_EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 
 
 @dataclass(frozen=True)
@@ -71,10 +74,12 @@ class AgentSessionScope:
         *,
         permission_store: PermissionStore | None,
         auth_provider: AuthProvider | None,
+        project_store: ProjectStore | None = None,
     ) -> None:
         self._conversations = conversations
         self._permission_store = permission_store
         self._auth_provider = auth_provider
+        self._projects = project_store
 
     def _owner(self, connection: HTTPConnection) -> str | None:
         if "agent_scope_owner" in connection.scope:
@@ -223,6 +228,57 @@ class AgentSessionScope:
             for session_id, own_project in source.sessions
         )
 
+    def _ordinary_projects(
+        self, connection: HTTPConnection, project_ids: set[str], *, fresh: bool = False
+    ) -> set[str]:
+        """Read each project once per request, including absent or non-ordinary projects."""
+        if self._projects is None:
+            return set()
+        cache: dict[str, bool] = (
+            connection.scope.setdefault("agent_scope_ordinary_projects", {})
+            if connection.scope.get("type") == "http" and not fresh
+            else {}
+        )
+        missing = project_ids - cache.keys()
+        if missing:
+            projects = self._projects.get_many(sorted(missing), user_id=self._owner(connection))
+            cache.update(dict.fromkeys(missing, False))
+            cache.update(
+                (project.id, not factory_config_enabled(project.config)) for project in projects
+            )
+        return {project_id for project_id in project_ids if cache[project_id]}
+
+    def _ordinary_peers(
+        self,
+        connection: HTTPConnection,
+        source: AgentSource,
+        targets: Sequence[Any],
+        cache: dict[str, Any],
+        *,
+        fresh: bool = False,
+    ) -> set[str]:
+        """Allow peer reads and messages only when every filing is known to be ordinary."""
+        if not targets or not source.sessions or source.unresolved or self._projects is None:
+            return set()
+        origins = {project for _, project in source.sessions if project is not None}
+        filings: dict[str, str | None] = {}
+        for target in targets:
+            lineage = self._lineage(target, cache)
+            if lineage is None:
+                continue
+            project = next((item.project_id for item in lineage if item.project_id), None)
+            if project is None or origins != {project}:
+                filings[target.id] = project
+        if not filings:
+            return set()
+
+        # Read the whole page together. Missing and other owners' projects stay scoped.
+        ids = origins | {project for project in filings.values() if project is not None}
+        ordinary = self._ordinary_projects(connection, ids, fresh=fresh)
+        if not origins <= ordinary:
+            return set()
+        return {key for key, project in filings.items() if project is None or project in ordinary}
+
     def require(
         self,
         connection: HTTPConnection,
@@ -234,7 +290,8 @@ class AgentSessionScope:
         """Check a path or secondary session reference before any side effect."""
         if not agent_scope_enabled(connection):
             return
-        cache: dict[str, Any] = {}
+        ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
+        cache: dict[str, Any] = {} if ancestry is None else ancestry
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache):
             return
@@ -243,7 +300,10 @@ class AgentSessionScope:
             return
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        if self.hidden(target, source, cache):
+        peer = operation in {"read", "peer_message"} and target.id in self._ordinary_peers(
+            connection, source, [target], cache, fresh=fresh_source
+        )
+        if not peer and self.hidden(target, source, cache):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if self._permission_store is not None and not check_session_access(
             self._owner(connection),
@@ -253,9 +313,10 @@ class AgentSessionScope:
             self._conversations,
             conversation=target,
             label_keys=(),
+            ancestry=ancestry,
         ):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        if operation == "read":
+        if operation == "read" or peer:
             return
         lineage = self._lineage(target, cache)
         project = next((item.project_id for item in lineage or [] if item.project_id), None)
@@ -377,11 +438,14 @@ class AgentSessionScope:
         source = self.source(connection, cache)
         if source is None:
             return set()
-        return {
-            conv.id
+        hidden = [
+            conv
             for conv in conversations
             if not self._own_target(connection, conv, cache) and self.hidden(conv, source, cache)
-        }
+        ]
+        return {conv.id for conv in hidden} - self._ordinary_peers(
+            connection, source, hidden, cache
+        )
 
     def project_for_create(
         self,
@@ -428,13 +492,12 @@ class AgentSessionScope:
         checked: set[tuple[str, SessionOperation]] = set()
         for event in events:
             event_type = event.type
-            operation: SessionOperation = (
-                "own"
-                if event_type in _RUNNER_SESSION_EVENT_TYPES
-                or event_type == "external_btw_dismiss"
-                else "change"
-            )
-            checks = [(session_id, operation)]
+            operation: SessionOperation = "change"
+            if event_type in _RUNNER_SESSION_EVENT_TYPES or event_type == "external_btw_dismiss":
+                operation = "own"
+            elif event_type == "session_message":
+                operation = "peer_message"
+            checks: list[tuple[str, SessionOperation]] = [(session_id, operation)]
             # A superseded report only redirects readers; it never changes its target.
             if event_type == "external_session_superseded":
                 target = event.data.get("target_conversation_id")
@@ -498,7 +561,13 @@ class AgentSessionScope:
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"
             if method == "POST" and path.endswith(
-                ("/mcp", "/policies/evaluate", "/hooks/route-turn", "/recovery/admit")
+                (
+                    "/mcp",
+                    f"/mcp{PI_ASK_MCP_PATH_SUFFIX}",
+                    "/policies/evaluate",
+                    "/hooks/route-turn",
+                    "/recovery/admit",
+                )
             ):
                 operation = "own"
             elif connection.scope["type"] == "websocket":
@@ -630,10 +699,19 @@ def _scope_connection(context: Any) -> HTTPConnection:
     )
 
 
-async def require_session_events(connection: Any, session_id: str, events: Sequence[Any]) -> None:
-    """Check parsed events at both the HTTP and internal dispatch boundaries."""
+async def require_session_events(
+    connection: Any,
+    session_id: str,
+    events: Sequence[Any],
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> None:
+    """Check parsed events, optionally reusing rows loaded with SESSION_SCOPE_LABEL_KEYS."""
     if agent_scope_enabled(connection):
         connection = _scope_connection(connection)
+        if ancestry is not None:
+            # Keep these rows local to this check, even when a retry uses the same request.
+            connection = HTTPConnection({**connection.scope, _EVENT_ANCESTRY_KEY: ancestry})
         await asyncio.to_thread(
             connection.app.state.agent_session_scope.require_events, connection, session_id, events
         )
