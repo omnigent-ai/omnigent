@@ -5,7 +5,7 @@
 
 import { randomUUID } from "@/lib/randomUUID";
 import { newPendingSideChatId } from "@/lib/sideChat";
-import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
+import { type DefaultWorkspaceTab, defaultWorkspaceTabs } from "@/lib/workspaceTabPreferences";
 
 import { isPinnedTab, withPinnedFirst } from "./pinnedTabs";
 import { createShellWaits } from "./shellWaits";
@@ -78,13 +78,11 @@ export type TerminalInventory =
 export const MISSING_TAB_REASON = "No workspace tab has that ID.";
 export const RECENT_GONE_REASON = "That place is no longer available.";
 
-/** A place the new-tab page offers to go back to: a closed tab, or another open one. */
+/** A place the new-tab page offers to go back to: a closed tab not open again. */
 export interface RecentPlace {
   /** `placeIdentity` of the place; stable while the list changes. */
   identity: string;
   place: WorkspacePlace;
-  /** The open tab showing it, when it's open. */
-  openTabId?: TabId;
 }
 
 /** How many recent places the new-tab page lists. */
@@ -1055,29 +1053,22 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
-   * Places the new-tab page `pageTabId` offers: closed tabs (newest first), then other
-   * open tabs (most recently selected first). Only places with an identity, each once,
-   * never a shell or a new-tab page; browser pages and draft chats have no identity.
+   * Places the new-tab page `pageTabId` offers: closed tabs, newest first, each place once.
+   * A place an open tab shows is left out, as the strip already has it; so are places
+   * without an identity, such as browser pages and draft chats.
    */
   function recentPlaces(pageTabId: TabId): RecentPlace[] {
-    const openTabs = recentTabsOrder(pageTabId);
+    // Same open-tab set openRecent searches, so a listed row is never already open.
+    const seen = new Set(recentTabsOrder(pageTabId).map((tab) => placeIdentity(tab.place)));
     const recents: RecentPlace[] = [];
-    const seen = new Set<string>();
-    const offer = (place: WorkspacePlace) => {
-      const identity = placeIdentity(place);
-      if (identity === null || seen.has(identity) || recents.length >= MAX_RECENT_PLACES) return;
-      seen.add(identity);
-      // A place still open somewhere is that tab, title and all, wherever it's listed.
-      const openTab = openTabs.find((tab) => placeIdentity(tab.place) === identity);
-      recents.push(
-        openTab ? { identity, place: openTab.place, openTabId: openTab.id } : { identity, place },
-      );
-    };
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       const entry = closed[index];
-      if (closedEntryRefusal(entry) === null) offer(entry.tab.place);
+      const identity = placeIdentity(entry.tab.place);
+      if (identity === null || seen.has(identity) || closedEntryRefusal(entry) !== null) continue;
+      seen.add(identity);
+      recents.push({ identity, place: entry.tab.place });
+      if (recents.length >= MAX_RECENT_PLACES) break;
     }
-    for (const tab of openTabs) offer(tab.place);
     return recents;
   }
 
@@ -1101,7 +1092,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function openRecent(pageTabId: TabId, identity: string): { ok: true; tabId: TabId } | Refusal {
     const page = findTab(pageTabId);
     if (!page || page.place.kind !== "new") return { ok: false, reason: MISSING_TAB_REASON };
-    // The tab its Recent row stands for, in the order recentPlaces offers them.
+    // Recent rows are closed places, but one may have been opened again since it was listed.
     const openTab = recentTabsOrder(pageTabId).find((tab) => placeIdentity(tab.place) === identity);
     const closedIndex = closed.findLastIndex(
       (entry) => placeIdentity(entry.tab.place) === identity,
@@ -1153,6 +1144,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (page === "files") return knownTabs().find((tab) => tab.role === "files");
     const identity = placeIdentity(settingsPagePlace(page));
     return knownTabs().find((tab) => !tab.binding && placeIdentity(tab.place) === identity);
+  }
+
+  /** The settings page `tabId` shows, the one its setting pins and unpins; none for other tabs. */
+  function settingsPageOf(tabId: TabId): DefaultWorkspaceTab | undefined {
+    return defaultWorkspaceTabs.find((page) => settingsPageTab(page)?.id === tabId);
   }
 
   function addSettingsPageTab(page: DefaultWorkspaceTab, pinned: boolean): WorkspaceTab {
@@ -1519,6 +1515,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     closeMany,
     setPinned,
     applyTabSettings,
+    settingsPageOf,
     invalidate,
     noteDirtyChange,
     askToLeave,

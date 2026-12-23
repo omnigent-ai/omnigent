@@ -44,6 +44,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runtime import session_stream
 from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
@@ -533,6 +534,49 @@ async def test_qwen_permission_request_hook_allow_round_trip(
     assert resp.json() == {"action": "accept"}
 
 
+@pytest.mark.parametrize(
+    ("policy_name", "expected_forwards"),
+    [
+        ("codex_native_hook_review", []),
+        ("qwen_native_permission", [{"type": "interrupt"}]),
+    ],
+)
+async def test_native_permission_decline_hook_review_does_not_interrupt(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_name: str,
+    expected_forwards: list[dict[str, Any]],
+) -> None:
+    from omnigent.server.routes.sessions import routes_hooks
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> None:
+        forwarded.append(event)
+
+    monkeypatch.setattr(routes_hooks, "_forward_session_change_to_runner", record_forward)
+    agent = await create_test_agent(client, "test-native-permission-decline")
+    session_id = await _create_session(client, agent["id"])
+    elicitation_id = f"elicit_native_{session_id}_test"
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/native-permission-request",
+            json={"elicitation_id": elicitation_id, "policy_name": policy_name},
+        )
+    )
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "decline")
+    assert verdict.status_code == 202, verdict.text
+    response = await hook_task
+    assert response.status_code == 200, response.text
+    assert response.json() == {"action": "decline"}
+    assert forwarded == expected_forwards
+
+
 async def test_cursor_permission_request_hook_stamps_ask_user_question_extra(
     client: httpx.AsyncClient,
 ) -> None:
@@ -620,10 +664,10 @@ async def test_top_level_elicitations_route_is_not_mounted(
       bite.
     """
     assert not any(
-        isinstance(route, APIRoute)
+        isinstance(original_route(route), APIRoute)
         and route.path == "/v1/elicitations/{elicitation_id}"
-        and "POST" in route.methods
-        for route in app.routes
+        and "POST" in (route.methods or ())
+        for route in iter_effective_routes(app.routes)
     ), "legacy POST /v1/elicitations/{elicitation_id} route is mounted again"
 
     resp = await client.post(
@@ -4696,6 +4740,85 @@ async def test_antigravity_elicitation_hook_timeout_returns_empty_200(
     await drain_task
     assert pending_elicitations.count_for(session_id) == 0
     pending_elicitations.reset_for_tests()
+
+
+async def test_antigravity_elicitation_hook_rejects_malformed_id(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    Antigravity elicitation hook: an id outside the bridge's shape returns 400.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    agent = await create_test_agent(client, "test-agy-elicit-badid")
+    session_id = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request",
+        json={
+            "elicitation_id": "elicit_agy_not-hex",
+            "params": {"mode": "form", "message": "Antigravity needs your input"},
+        },
+    )
+
+    assert resp.status_code == 400, resp.text
+
+
+async def test_antigravity_elicitation_hook_refuses_id_pending_for_another_session(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A hook call may not park on an id another session has pending.
+
+    The refused call gets 400 and leaves the owning session's waiter in place,
+    so that session's verdict still resolves its own hook.
+
+    :param client: Test HTTP client.
+    :returns: None.
+    """
+    agent = await create_test_agent(client, "test-agy-elicit-foreign")
+    owner_session_id = await _create_session(client, agent["id"])
+    other_session_id = await _create_session(client, agent["id"])
+    elicitation_id = "elicit_agy_00000000000000000000000000000004"
+    params_body = {
+        "mode": "form",
+        "message": "Antigravity needs your input",
+        "phase": "agy_ask_question",
+        "policy_name": "agy_native_ask_question",
+    }
+    hook_path = "/hooks/antigravity-elicitation-request"
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(owner_session_id))
+    await asyncio.sleep(0.05)
+    owner_hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{owner_session_id}{hook_path}",
+            json={"elicitation_id": elicitation_id, "params": params_body},
+        )
+    )
+    await drain_task
+
+    refused = await client.post(
+        f"/v1/sessions/{other_session_id}{hook_path}",
+        json={"elicitation_id": elicitation_id, "params": params_body},
+    )
+    assert refused.status_code == 400, refused.text
+
+    verdict = await _post_approval(
+        client,
+        owner_session_id,
+        elicitation_id,
+        "accept",
+        content={"selectedOptionIds": ["1"]},
+    )
+    assert verdict.status_code == 202, verdict.text
+    owner_resp = await owner_hook_task
+    assert owner_resp.status_code == 200, owner_resp.text
+    assert owner_resp.json() == {
+        "action": "accept",
+        "content": {"selectedOptionIds": ["1"]},
+    }
 
 
 async def test_antigravity_elicitation_hook_rejects_invalid_json(

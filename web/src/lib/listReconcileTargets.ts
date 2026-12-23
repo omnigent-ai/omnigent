@@ -4,7 +4,6 @@ import {
   type ConversationListFilters,
   type MembershipChange,
   type MembershipField,
-  PROJECT_LABEL_KEY,
   SIDE_CHAT_LABEL_KEY,
 } from "@/lib/sessionListCache";
 import { sessionVisibility } from "@/lib/sessionVisibility";
@@ -30,22 +29,19 @@ export interface CachedList {
 export type ProjectNamesOf = (row: Conversation) => ReadonlySet<string> | null;
 
 /**
- * Build {@link ProjectNamesOf} from the cached projects list, dual-reading the
- * first-class `project_id` and the legacy `omni_project` label as the sidebar does.
+ * Resolve first-class membership through the cached projects list.
  *
  * @param projects - The cached `["projects"]` list, if loaded.
  */
 export function projectNamesResolver(
-  projects: readonly { id: string | null; name: string }[] | undefined,
+  projects: readonly { id: string; name: string }[] | undefined,
 ): ProjectNamesOf {
   const namesById = new Map<string, string>();
   for (const project of projects ?? []) {
-    if (project.id !== null) namesById.set(project.id, project.name);
+    namesById.set(project.id, project.name);
   }
   return (row) => {
     const names = new Set<string>();
-    const label = row.labels?.[PROJECT_LABEL_KEY];
-    if (label) names.add(label);
     if (row.project_id) {
       const name = namesById.get(row.project_id);
       if (name === undefined) return null;

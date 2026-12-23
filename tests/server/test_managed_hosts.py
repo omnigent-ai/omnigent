@@ -4552,6 +4552,7 @@ async def test_run_managed_wake_forwards_recorded_repo(
     assert captured["repos"] == (
         [parse_repo_workspace(raw_repo)] if raw_repo is not None and raw_repo != "bad" else []
     )
+    assert captured["session_id"] == "conv_1"
     assert tracker.get("conv_1") is None
 
 
@@ -4597,17 +4598,18 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
     tracker.begin("conv-wake")
     state = tracker.get("conv-wake")
     assert state is not None
-    with pytest.raises(OmnigentError, match="still provisioning"):
-        await _await_settled_managed_launch(state)
-
     conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
+    conversations = SimpleNamespace(get_conversation=lambda _sid: conv)
+    with pytest.raises(OmnigentError, match="still provisioning"):
+        await _await_settled_managed_launch(state, conv, conversations)
+
     wake = asyncio.create_task(
         orchestration._run_managed_wake(
             session_id="conv-wake",
             conv=conv,
             sandbox_config=config,
             tracker=tracker,
-            conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+            conversation_store=conversations,
             host_store=host_store,
             host_registry=None,
             tunnel_registry=None,
@@ -4618,7 +4620,7 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
             lambda: fake.resumed if resume_preserves_host else len(fake.host_starts) == 2
         )
         with pytest.raises(OmnigentError) as error:
-            await _await_settled_managed_launch(state)
+            await _await_settled_managed_launch(state, conv, conversations)
     finally:
         wake.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -4666,7 +4668,10 @@ async def test_host_resume_supported_requires_resumable_matching_launcher(db_uri
     assert host_resume_supported(no_sandbox, _injected_config(resumable)) is False
 
 
-async def test_resume_managed_host_wakes_same_sandbox_and_refreshes_token(db_uri: str) -> None:
+@pytest.mark.parametrize("session_hook", [False, True], ids=["legacy", "session-aware"])
+async def test_resume_managed_host_wakes_same_sandbox_and_refreshes_token(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, session_hook: bool
+) -> None:
     """A resumable managed host wakes in place under the same sandbox id."""
     host_store = HostStore(db_uri)
 
@@ -4699,14 +4704,19 @@ async def test_resume_managed_host_wakes_same_sandbox_and_refreshes_token(db_uri
 
     host_store.set_offline(first.host_id)
     assert host_resume_supported(host_store.get_host(first.host_id), config) is True
+    session_ids: list[str] = []
+    if session_hook:
+        monkeypatch.setattr(fake, "set_session_id", session_ids.append, raising=False)
 
     await resume_managed_host(
         first.host_id,
         host_store,
         config,
+        session_id="session-wake",
         repos=[parse_repo_workspace("https://github.com/org/repo.git#main")],
     )
 
+    assert session_ids == (["session-wake"] if session_hook else [])
     assert fake.resumed == ["sb-fake-1"]
     assert fake.started_workspaces == ["/root/workspace", "/root/workspace"]
     assert len(fake.provisioned_names) == 1

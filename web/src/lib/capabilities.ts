@@ -73,7 +73,10 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  // Automations can run on Omnigent session and ticket events (`trigger_config`).
+  | "session_triggers"
   | "automation_run_history_chart"
+  | "automation_random_minute"
   | "splittable_terminal_view_ui"
   | "sidebar_windowed_rows"
   | "sidebar_owner_filter_all_default"
@@ -81,6 +84,7 @@ export type FeatureKey =
   | "session_orchestration"
   | "workflows"
   | "session_overview"
+  | "side_chat_anchors"
   | "project_kanban"
   | "vega_lite_charts"
   | "project_repository_creation"
@@ -88,13 +92,14 @@ export type FeatureKey =
   | "workspace_api_server_access"
   | "quick_pick_palette"
   | "floating_composer"
+  | "factory_home_ideas"
   | "workspace_sidebar_v2"
-  | "sidebar_saved_views"
   | "chrome_browser"
   /** A session's Desktop view of its host's VNC desktop, for the host's owner. */
   | "desktop_viewer"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_metadata_sdk"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
@@ -102,7 +107,9 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
-  | "github_read_budget";
+  | "github_read_budget"
+  | "inbox_subagent_read_only"
+  | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -117,9 +124,16 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Memory is available to the current user. */
+  memory?: boolean;
+  /** The memory backend supports ranked search. */
+  memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
+  factory_project_updates?: boolean;
+  /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
+  factory_project_settings_changes?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -313,6 +327,8 @@ export interface ServerInfo {
   project_mute?: boolean;
   /** Project create accepts Factory intent and validates its runtime target. */
   factory_project_runtime_validation?: boolean;
+  /** Factory roles without their own agent or harness inherit the project mode. */
+  factory_project_permission_modes?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -510,6 +526,11 @@ export interface ServerInfo {
    */
   scheduled_task_retries?: boolean;
   /**
+   * True when scheduled tasks accept `policies`, which needs the `automation_policies`
+   * release feature; absent on older servers (off).
+   */
+  scheduled_task_policies?: boolean;
+  /**
    * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
    * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
    * servers, which reject the field.
@@ -667,6 +688,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_mute: false,
   project_mute: false,
   factory_project_runtime_validation: false,
+  factory_project_permission_modes: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -889,6 +911,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        memory: data.memory === true,
+        memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
@@ -905,6 +929,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         durable_initial_input: data.durable_initial_input === true,
         factory_ticket_events_newest_first: data.factory_ticket_events_newest_first === true,
         ticket_activity_push: data.ticket_activity_push === true,
+        factory_project_updates: data.factory_project_updates === true,
+        factory_project_settings_changes: data.factory_project_settings_changes === true,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -944,6 +970,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_mute: data.session_mute === true,
         project_mute: data.project_mute === true,
         factory_project_runtime_validation: data.factory_project_runtime_validation === true,
+        factory_project_permission_modes: data.factory_project_permission_modes === true,
         scheduled_task_session_modes: data.scheduled_task_session_modes === true,
         session_create_permission_modes: data.session_create_permission_modes === true,
         session_create_workflow_id: data.session_create_workflow_id === true,
@@ -1008,6 +1035,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
         scheduled_task_clone: data.scheduled_task_clone === true,
         scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_policies: data.scheduled_task_policies === true,
         scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
           ? data.scheduled_task_overlap_modes.filter(
               (mode): mode is string => typeof mode === "string",
@@ -1100,6 +1128,7 @@ export function isSharingOff(info: ServerInfo | "loading"): boolean {
  * provider still reads sensibly without a frontend change.
  */
 const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
+  agent_sandbox: "Agent",
   modal: "Modal",
   lakebox: "Databricks",
   daytona: "Daytona",
@@ -1117,7 +1146,8 @@ const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
 export function sandboxOptionLabel(provider: string | null): string {
   if (!provider) return "New Sandbox";
   const name =
-    SANDBOX_PROVIDER_NAMES[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1);
+    SANDBOX_PROVIDER_NAMES[provider] ??
+    provider.replace(/(?:^|_)+([^_]|$)/g, (_, c, i) => `${i && c ? " " : ""}${c.toUpperCase()}`);
   return `${name} Sandbox`;
 }
 
