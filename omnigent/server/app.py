@@ -3869,9 +3869,9 @@ def create_app(
         conversation_store,
         permission_store=permission_store,
         auth_provider=auth_provider,
+        project_store=project_store,
     )
-    # This runs on every route that names a session: while Factory is on, an agent can't
-    # reach sessions in another project.
+    # Apply Factory isolation to every route that names a session.
     app = FastAPI(
         title="Omnigent Server",
         lifespan=_lifespan,
