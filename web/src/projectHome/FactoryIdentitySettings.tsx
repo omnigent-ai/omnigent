@@ -522,17 +522,6 @@ function OwnerSettings({
   const agentFor = (id: string) => agents.find((agent) => agent.id === id);
   const harnessOf = (id: string) =>
     agentFor(id)?.harness || nativeCodingAgentForAvailableAgent(agentFor(id))?.harness;
-  const harnessOverride =
-    typeof overrides.harness === "string" ? canonicalNativeHarness(overrides.harness) : "";
-  const harnessAgent = harnessOverride
-    ? selectableSessionAgents(agents).find(
-        (agent) => canonicalNativeHarness(harnessOf(agent.id) ?? "") === harnessOverride,
-      )
-    : undefined;
-  const selectedAgentId =
-    harnessOverride && canonicalNativeHarness(harnessOf(ownAgent) ?? "") !== harnessOverride
-      ? harnessAgent?.id || ownAgent
-      : ownAgent;
   const effectiveHarness = (id: string) =>
     canonicalNativeHarness(
       (typeof overrides.harness === "string" ? overrides.harness : projectConfig?.harness) ||
@@ -586,7 +575,9 @@ function OwnerSettings({
     {
       value: INHERIT,
       label: projectDefaultLabel(
-        nativeCodingAgentForHarness(defaultHarness)?.displayName ??
+        defaultAgent?.display_name ||
+          defaultAgent?.name ||
+          nativeCodingAgentForHarness(defaultHarness)?.displayName ||
           BRAIN_HARNESS_LABELS[defaultHarness],
       ),
       icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
@@ -646,7 +637,7 @@ function OwnerSettings({
       <div className="grid gap-3 sm:grid-cols-2">
         <SettingSelect
           label="Agent"
-          value={selectedAgentId}
+          value={ownAgent}
           disabled={!canEdit || !resolved || !agentSelectionSupported}
           onChange={chooseAgent}
           options={agentOptions}
@@ -661,6 +652,14 @@ function OwnerSettings({
         />
         {routingFields(harness)}
       </div>
+      {harness && (
+        <p className="text-muted-foreground">
+          Effective harness:{" "}
+          {nativeCodingAgentForHarness(harness)?.displayName ??
+            BRAIN_HARNESS_LABELS[harness] ??
+            harness}
+        </p>
+      )}
       {!agentSelectionSupported && (
         <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
       )}

@@ -474,6 +474,40 @@ describe("Factory project shared agent defaults", () => {
     });
   });
 
+  it("requires a compatible mode after Claude Plan changes to Codex", async () => {
+    let saved: unknown;
+    const fetch = vi.fn(
+      factoryRequests((body) => {
+        saved = body;
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    openProject();
+    await chooseAgent("claude");
+    chooseDefault("permission-mode", "Plan");
+    await chooseAgent("codex");
+    expect(screen.getByTestId("new-project-permission-mode")).toHaveTextContent("Unavailable");
+    expect(screen.getByRole("alert")).toHaveTextContent("Choose a permission mode for this agent");
+    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    fireEvent.keyDown(screen.getByPlaceholderText("Project name…"), { key: "Enter" });
+    expect(saved).toBeUndefined();
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+    chooseDefault("permission-mode", "Read Only");
+    expect(screen.getByTestId("new-project-permission-mode")).toHaveTextContent("Read Only");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTestId("new-project-confirm")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(saved).toBeDefined());
+    expect(saved).toMatchObject({
+      config: {
+        agent_id: "ag_codex",
+        harness: "codex-native",
+        permission_mode: "read-only",
+      },
+    });
+  });
+
   it("resets model and effort on agent changes and clears the selected agent", async () => {
     vi.stubGlobal("fetch", vi.fn(factoryRequests()));
     openProject();

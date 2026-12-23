@@ -40,9 +40,15 @@ Only project owners can edit **Approvals**.
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
-  Agent & model, Team shows the effective harness and permission mode when
-  available. The owner can pick a supported mode, inherit the default, or
-  remove an unsupported mode with **Remove permission_mode**.
+  Agent & model, Team shows the assigned agent (or Project default) and its
+  effective harness separately, plus the permission mode when available.
+  The owner's Agent picker also edits the harness; only the owner can change
+  the permission mode. Picking another agent adjusts the harness and replaces
+  incompatible explicit modes with the most careful supported mode. The owner
+  can inherit the default or remove
+  an unsupported mode with **Remove permission_mode**. Placement repair clears
+  a stale harness override when the agent changes, preserves compatible owner
+  modes and rejects an incompatible mode without changing the saved role.
   On pi-native, this picker and Project settings' **Default permission mode**
   offer only **Ask before Pi’s changes** (Omnigent's `ask` mode), and only when
   `/v1/harnesses` declares Pi's `factory_role_modes` entry. An older server
