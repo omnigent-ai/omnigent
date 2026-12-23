@@ -48,6 +48,7 @@ import {
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { keepsDesktopLayout } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { isMacElectronShell, isNativeShell } from "./lib/nativeBridge";
 import {
   applyStoredUiFontSize,
@@ -200,6 +201,7 @@ function OmnigentProviders({
     setEmbedScopeRoot(el);
     if (el) {
       applyMobileAppTargetAttribute();
+      markMissingHighlightInheritance(el);
       applyStoredUiFontSize();
       applyUiFontFamily(readUiFontFamily());
       applyThemePalette(readThemePalette());
