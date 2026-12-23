@@ -228,9 +228,13 @@ def comment_body(dec: Decision, facts: Facts, product_repo: str) -> str:
     if dec.action == "on-main":
         top = sorted(facts.where.items(), key=lambda kv: -kv[1])[:5]
         places = "\n".join(f"- `{p}`" for p, _ in top)
+        if facts.lines == 1:
+            lines = "Its one added line is on `main`, in:"
+        else:
+            lines = f"All {facts.lines} of its added lines are on `main`, mostly in:"
         return (
             f"{MARKER}\nClosing: the docs in this PR are already on the live site. "
-            f"All {facts.lines} of its added lines are on `main`, mostly in:\n\n"
+            f"{lines}\n\n"
             f"{places}\n\n"
             f"{branch} has been published to `main`, so this PR can't reach the site "
             "from there. The branch is kept: reopen the PR if something in it is still "
@@ -239,10 +243,10 @@ def comment_body(dec: Decision, facts: Facts, product_repo: str) -> str:
     if dec.action == "hold":
         return (
             f"{MARKER}\nHeld: {source} is labeled `{ON_FLAG_LABEL}`, so the feature "
-            "these docs describe is behind a release flag. This PR stays open and is "
-            f"labeled `{HELD_LABEL}`, and the leftover sweep leaves it alone from now on. "
-            f"When the feature is announced, remove `{HELD_LABEL}` here and "
-            f"`{ON_FLAG_LABEL}` from {source}, and the next sweep sorts this PR."
+            "these docs describe is behind a release flag. This PR stays open, labeled "
+            f"`{HELD_LABEL}`, and the leftover sweep skips it. When the feature is "
+            f"announced, remove `{HELD_LABEL}` here and `{ON_FLAG_LABEL}` from {source}. "
+            "The next sweep then handles this PR like any other."
         )
     if dec.action == "retarget":
         return (
@@ -254,14 +258,18 @@ def comment_body(dec: Decision, facts: Facts, product_repo: str) -> str:
         shown = facts.missing_lines[:MAX_LISTED_LINES]
         listed = "\n".join(line[:200] for line in shown)
         more = len(facts.missing_lines) - len(shown)
-        tail = f"\n\n...and {more} more." if more > 0 else ""
+        tail = ""
+        if more == 1:
+            tail = "\n\n1 more line isn't shown."
+        elif more > 1:
+            tail = f"\n\n{more} more lines aren't shown."
         return (
             f"{MARKER}\nNeeds a decision: most of this PR is already on `main`, but "
             f"{facts.lines - facts.hits} of its {facts.lines} added lines aren't:\n\n"
             f"~~~text\n{listed}\n~~~{tail}\n\n"
             f"{branch} has been published to `main`, so this PR can't reach the live "
             "site from there. If these lines are still needed, add them to the current "
-            f"docs, or run doc-sync for {source}. Then close this PR."
+            f"docs branch or run doc-sync for {source}. Either way, close this PR."
         )
     return (
         f"{MARKER}\nNeeds a redraft: this PR targets {branch}, which has already been "

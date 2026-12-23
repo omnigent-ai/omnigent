@@ -174,7 +174,8 @@ def test_partly_on_main_lists_the_missing_lines():
     assert "25 of its 250 added lines aren't" in body
     assert "Line that never landed number 19." in body
     assert "Line that never landed number 20." not in body
-    assert "...and 5 more." in body
+    assert "5 more lines aren't shown." in body
+    assert "Either way, close this PR." in body
     assert "omnigent-ai/omnigent#123" in body
 
 
@@ -185,7 +186,8 @@ def test_hold_comment_explains_the_flag():
     body = comment_body(dec, f, "omnigent-ai/omnigent")
     assert body.startswith(MARKER)
     assert "omnigent-ai/omnigent#123 is labeled `docs-on-flag`" in body
-    assert "labeled `docs-held`" in body
+    assert "labeled `docs-held`, and the leftover sweep skips it" in body
+    assert "handles this PR like any other" in body
 
 
 def test_act_labels_held_prs_and_comments_once(monkeypatch):
@@ -216,6 +218,13 @@ def test_comments_carry_the_marker_and_the_facts():
     assert "omnigent-ai/omnigent#123" in leftover
     assert "(conflicts with main)" in leftover
     assert "`0.18-docs`" in leftover
+
+
+def test_on_main_comment_with_one_line():
+    f = facts(lines=1, hits=1, where={"app/docs/a/page.mdx": 1})
+    body = comment_body(decide(f), f, "omnigent-ai/omnigent")
+    assert "Its one added line is on `main`, in:" in body
+    assert "All 1" not in body
 
 
 def test_summary_table():
