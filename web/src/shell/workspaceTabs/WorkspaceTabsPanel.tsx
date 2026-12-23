@@ -157,7 +157,7 @@ import {
   sidebarShellUnit,
   useShownTerminalGroups,
 } from "../SidebarTerminalPanes";
-import { beginClosingShells, readTerminalGroups } from "../terminalGroupsStore";
+import { beginClosingShells, isClosingShell, readTerminalGroups } from "../terminalGroupsStore";
 import { useTerminalOpenRequests } from "../terminalOpenRequest";
 import {
   groupKeys,
@@ -255,6 +255,8 @@ export interface WorkspaceTabsPanelProps {
    * are known, since until then its agent's own terminal can pass for a shell.
    */
   terminalKeys: readonly string[] | null;
+  /** Shells whose terminal deletion is in progress. */
+  closingTerminalKeys?: readonly string[];
   /**
    * The agent's pane, where the session's view can show tabs as panes beside the chat: a tab
    * dragged out of the strip opens beside it. Absent or null where it can't.
@@ -387,6 +389,7 @@ function WorkspaceTabsPanelImpl({
   agentCount,
   rootSessionId,
   terminalKeys,
+  closingTerminalKeys,
   appPaneAgentKey = null,
   autoFocusTerminalKey = null,
   openTerminalTab,
@@ -1114,11 +1117,10 @@ function WorkspaceTabsPanelImpl({
       const group = groupEntryOf.get(tabId);
       return group ? closeShellGroup(group, source) : null;
     },
-    // A split moves as one entry, and a tab moves past a split whole, never between its tabs.
-    // A split's members may sit anywhere in the tab order, so with one shown every move goes
-    // by entries, and one at the strip's end stays put.
+    // Filtered resources move past visible entries, and a split moves as one entry.
+    // Reordering only shown entries keeps hidden tabs in their places.
     moveEntry: (tabId, delta) => {
-      if (groupEntryOf.size === 0) return false;
+      if (!toolStripHost && groupEntryOf.size === 0) return false;
       const from = reorderEntries.findIndex((entry) => entry.tabIds.includes(tabId));
       if (from === -1) return false;
       const over = reorderEntries[from + delta];
@@ -1352,7 +1354,16 @@ function WorkspaceTabsPanelImpl({
   const selectSessionTool = (id: string) => {
     const tool = sessionTools.find((candidate) => candidate.id === id);
     if (!tool || tool.disabled) return;
-    const candidates = stripToolTabs(id);
+    const candidates = stripToolTabs(id).filter((tab) => {
+      if (id !== "shell") return true;
+      const binding = tab.binding;
+      return (
+        binding?.kind === "terminal" &&
+        !closingTerminalKeys?.includes(binding.key) &&
+        !isClosingShell(conversationId, binding.key) &&
+        terminals.some((terminal) => terminal.running && terminalTabKey(terminal) === binding.key)
+      );
+    });
     // Keep the last selection even after its visits fall out of the bounded history.
     const remembered = candidates.find((tab) => tab.id === lastSelectedToolTabs.current.get(id));
     const { visits, cursor } = store.history.state;

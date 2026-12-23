@@ -2322,13 +2322,17 @@ function WorkspacePanelImpl({
     selectedTerminalKey,
     sideChats.selected,
   ]);
-  const reusableShellKey = availableShellKeys.find((key) => !closingTerminalKeys.includes(key));
+  const reusableShellKeys = availableShellKeys.filter(
+    (key) =>
+      !closingTerminalKeys.includes(key) &&
+      terminals.some((terminal) => terminal.running && terminalTabKey(terminal) === key),
+  );
+  const reusableShellKey = reusableShellKeys[0];
   const defaultShell = resolveDefaultShell(sessionAgent?.terminals ?? []);
   const canCreateShell = defaultShell !== null && isEditorLevel(permissionLevel);
   const shellDisabled =
     reusableShellKey === undefined &&
-    (availableShellKeys.length > 0 ||
-      !canCreateShell ||
+    (!canCreateShell ||
       terminalsLoading ||
       terminalsFetching === true ||
       createTerminal.isPending ||
@@ -2432,11 +2436,7 @@ function WorkspacePanelImpl({
       if (reusableShellKey !== undefined) {
         const previous = lastResources.current.shell;
         openTerminalTab(
-          previous &&
-            availableShellKeys.includes(previous) &&
-            !closingTerminalKeys.includes(previous)
-            ? previous
-            : reusableShellKey,
+          previous && reusableShellKeys.includes(previous) ? previous : reusableShellKey,
         );
       } else if (canCreateShell && defaultShell !== null) {
         onShellCreateStart?.();

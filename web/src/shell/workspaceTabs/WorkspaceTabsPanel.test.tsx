@@ -59,7 +59,11 @@ import {
   writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
 
-import { resetTerminalGroupsCache, updateTerminalGroups } from "../terminalGroupsStore";
+import {
+  beginClosingShells,
+  resetTerminalGroupsCache,
+  updateTerminalGroups,
+} from "../terminalGroupsStore";
 import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../terminalOpenRequest";
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
@@ -512,6 +516,130 @@ function toolHost() {
 }
 
 describe("WorkspaceTabsPanel session tools", () => {
+  it.each(["exited", "closing", "split-closing"])(
+    "restores a live shell instead of the %s resource",
+    async (state) => {
+      const useTerminalsMock = vi.spyOn(await import("@/hooks/useTerminals"), "useTerminals");
+      localStorage.setItem(
+        "omnigent:session-tool-strip",
+        JSON.stringify({ pinned: ["files", "shell"], order: [] }),
+      );
+      const conversationId = "conv_tools_shell_restore";
+      const shellA = { id: "term_a", name: "a", session: "s1", running: true };
+      const shellB = { id: "term_b", name: "b", session: "s1", running: true };
+      const { store } = workspaceTabsSession(conversationId);
+      await store.open(
+        { place: { kind: "terminal", key: "terminal:term_b" } },
+        { opener: "user", disposition: "new" },
+      );
+      await store.open(
+        { place: { kind: "terminal", key: "terminal:term_a" } },
+        { opener: "user", disposition: "new" },
+      );
+      const rememberedTabId = store.selectedTabId()!;
+      useTerminalsMock.mockReturnValue({
+        terminals: [shellA, shellB],
+        isLoading: false,
+        error: null,
+      } as ReturnType<typeof UseTerminalsModule.useTerminals>);
+      const props = {
+        conversationId,
+        toolStripHost: toolHost(),
+        terminalKeys: ["terminal:term_a", "terminal:term_b"],
+      };
+      const view = renderPanels([props]);
+      const strip = within(props.toolStripHost);
+      await userEvent.click(strip.getByRole("button", { name: "Files" }));
+      useTerminalsMock.mockReturnValue({
+        terminals: [{ ...shellA, running: state !== "exited" }, shellB],
+        isLoading: false,
+        error: null,
+      } as ReturnType<typeof UseTerminalsModule.useTerminals>);
+      if (state === "split-closing") {
+        const release = beginClosingShells(conversationId, ["terminal:term_a"]);
+        onTestFinished(() => release?.());
+      }
+      view.rerender([
+        { ...props, closingTerminalKeys: state === "closing" ? ["terminal:term_a"] : [] },
+      ]);
+
+      await userEvent.click(strip.getByRole("button", { name: "Shell" }));
+
+      expect(store.selectedTab()?.binding).toEqual({ kind: "terminal", key: "terminal:term_b" });
+      expect(store.findTab(rememberedTabId)).toBeDefined();
+      if (state === "exited") {
+        await userEvent.click(screen.getByRole("tab", { name: /a · s1$/ }));
+        expect(store.selectedTabId()).toBe(rememberedTabId);
+        useTerminalsMock.mockReturnValue({
+          terminals: [
+            { ...shellA, running: false },
+            { ...shellB, running: false },
+          ],
+          isLoading: false,
+          error: null,
+        } as ReturnType<typeof UseTerminalsModule.useTerminals>);
+        view.rerender([props]);
+        await userEvent.click(strip.getByRole("button", { name: "Files" }));
+        await userEvent.click(strip.getByRole("button", { name: "Shell" }));
+        expect(store.selectedTab()?.place).toEqual({ kind: "new", app: "terminal" });
+        expect(store.findTab(rememberedTabId)).toBeDefined();
+      }
+    },
+  );
+
+  it.each(["menu", "shortcut"])(
+    "moves filtered resource tabs through the %s while keeping other tools in place",
+    async (action) => {
+      const conversationId = "conv_tools_move";
+      const { store } = workspaceTabsSession(conversationId);
+      await store.open(
+        { place: { kind: "files", path: "a.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      await store.open(
+        { place: { kind: "terminal", key: "terminal:term_a" } },
+        { opener: "user", disposition: "new" },
+      );
+      await store.open(
+        { place: { kind: "files", path: "b.ts" } },
+        { opener: "user", disposition: "new" },
+      );
+      const [fileA, shell, fileB] = store.tabs().map((tab) => tab.id);
+      const host = toolHost();
+      renderPanels([{ conversationId, toolStripHost: host, terminalKeys: ["terminal:term_a"] }]);
+      const toolbar = within(screen.getByRole("toolbar", { name: "Workspace tabs" }));
+      const displayedOrder = () => toolbar.getAllByRole("tab").map((tab) => tab.textContent);
+      expect(within(host).getByRole("button", { name: "Files" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      expect(displayedOrder()).toEqual(["a.ts", "b.ts"]);
+
+      for (const direction of ["left", "right"] as const) {
+        const resourceTab = toolbar.getByRole("tab", { name: "b.ts" });
+        if (action === "menu") {
+          fireEvent.contextMenu(resourceTab.closest("[data-tab-strip-entry]")!);
+          // oxlint-disable-next-line no-await-in-loop -- each move follows the previous one
+          const move = await screen.findByRole("menuitem", { name: `Move ${direction}` });
+          expect(move).not.toHaveAttribute("data-disabled");
+          fireEvent.click(move);
+        } else {
+          fireEvent.keyDown(resourceTab, {
+            key: direction === "left" ? "ArrowLeft" : "ArrowRight",
+            altKey: true,
+            shiftKey: true,
+          });
+        }
+        expect(displayedOrder()).toEqual(
+          direction === "left" ? ["b.ts", "a.ts"] : ["a.ts", "b.ts"],
+        );
+        expect(store.tabs().map((tab) => tab.id)).toEqual(
+          direction === "left" ? [fileB, shell, fileA] : [fileA, shell, fileB],
+        );
+      }
+    },
+  );
+
   it.each([
     {
       label: "Files",
@@ -538,6 +666,16 @@ describe("WorkspaceTabsPanel session tools", () => {
     "returns to the selected $label resource without replacing its tab",
     async ({ label, places }) => {
       const conversationId = "conv_tools_reuse";
+      if (label === "Shell") {
+        vi.spyOn(await import("@/hooks/useTerminals"), "useTerminals").mockReturnValue({
+          terminals: [
+            { id: "term_a", name: "a", session: "s1", running: true },
+            { id: "term_b", name: "b", session: "s1", running: true },
+          ],
+          isLoading: false,
+          error: null,
+        } as ReturnType<typeof UseTerminalsModule.useTerminals>);
+      }
       window.localStorage.setItem(
         "omnigent:session-tool-strip",
         JSON.stringify({ pinned: ["files", "github", "shell", "changes"], order: [] }),

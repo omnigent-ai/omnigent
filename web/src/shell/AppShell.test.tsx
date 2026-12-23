@@ -4367,6 +4367,97 @@ describe("Session overview", () => {
 });
 
 describe("Right workspace card visibility", () => {
+  it.each([true, false])(
+    "restores a live shell instead of an exited resource (remembered: %s)",
+    async (remembered) => {
+      mockWideDesktop();
+      localStorage.setItem(
+        "omnigent:session-tool-strip",
+        JSON.stringify({ pinned: ["files", "shell"], order: [] }),
+      );
+      mockConversations([{ id: "conv_shell_restore", permission_level: 4 }]);
+      const shellA = { id: "terminal_a", name: "a", session: "s1", running: true };
+      const shellB = { id: "terminal_b", name: "b", session: "s1", running: true };
+      useTerminalsMock.mockReturnValue({
+        terminals: [shellA, shellB],
+        isLoading: false,
+        error: null,
+      });
+      writeSessionWorkspaceState("conv_shell_restore", {
+        open: true,
+        rightRailTab: "files",
+        openTerminals: ["terminal:terminal_a", "terminal:terminal_b"],
+        selectedTerminalKey: remembered ? "terminal:terminal_a" : null,
+      });
+      await act(async () => {
+        renderShell("/c/conv_shell_restore", serverInfo(), {
+          rerenderable: true,
+          seedQueryClient: (client) => {
+            if (remembered) {
+              client.setQueryData(["session-agent", "conv_shell_restore"], { terminals: ["zsh"] });
+            }
+          },
+        });
+      });
+      useTerminalsMock.mockReturnValue({
+        terminals: [{ ...shellA, running: false }, shellB],
+        isLoading: false,
+        error: null,
+      });
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+      if (remembered) fireEvent.click(strip.getByRole("button", { name: "Files" }));
+
+      fireEvent.click(strip.getByRole("button", { name: "Shell" }));
+
+      expect(readSessionWorkspaceState("conv_shell_restore").selectedTerminalKey).toBe(
+        "terminal:terminal_b",
+      );
+      expect(screen.getByTitle("b · s1")).toHaveAttribute("aria-current", "true");
+      expect(readSessionWorkspaceState("conv_shell_restore").openTerminals).toContain(
+        "terminal:terminal_a",
+      );
+      fireEvent.click(screen.getByTitle("a · s1"));
+      expect(readSessionWorkspaceState("conv_shell_restore").selectedTerminalKey).toBe(
+        "terminal:terminal_a",
+      );
+      useTerminalsMock.mockReturnValue({
+        terminals: [
+          { ...shellA, running: false },
+          { ...shellB, running: false },
+        ],
+        isLoading: false,
+        error: null,
+      });
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      fireEvent.click(strip.getByRole("button", { name: "Files" }));
+      if (remembered) {
+        const shellC = { ...shellB, id: "terminal_c", name: "c" };
+        const createTerminal = vi.spyOn(await import("@/hooks/useTerminals"), "useCreateTerminal");
+        onTestFinished(() => createTerminal.mockRestore());
+        createTerminal.mockReturnValue({
+          isPending: false,
+          launch: (_terminal: string, callbacks: TerminalLaunchCallbacks) => {
+            useTerminalsMock.mockReturnValue({
+              terminals: [shellC],
+              isLoading: false,
+              error: null,
+            });
+            callbacks.onOpen?.(shellC);
+          },
+        } as unknown as ReturnType<typeof useCreateTerminal>);
+        fireEvent.click(screen.getByTestId("rerender-shell"));
+        expect(strip.getByRole("button", { name: "Shell" })).toBeEnabled();
+        fireEvent.click(strip.getByRole("button", { name: "Shell" }));
+        expect(readSessionWorkspaceState("conv_shell_restore").selectedTerminalKey).toBe(
+          "terminal:terminal_c",
+        );
+      } else {
+        expect(strip.getByRole("button", { name: "Shell" })).toBeDisabled();
+      }
+    },
+  );
+
   it.each([true, false, undefined])(
     "preserves a pinned Tasks tab with native to-dos on workflows=%s",
     (workflows) => {
