@@ -575,7 +575,9 @@ function OwnerSettings({
     {
       value: INHERIT,
       label: projectDefaultLabel(
-        nativeCodingAgentForHarness(defaultHarness)?.displayName ??
+        defaultAgent?.display_name ||
+          defaultAgent?.name ||
+          nativeCodingAgentForHarness(defaultHarness)?.displayName ||
           BRAIN_HARNESS_LABELS[defaultHarness],
       ),
       icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
@@ -600,16 +602,36 @@ function OwnerSettings({
   );
   function chooseAgent(next: string) {
     if (!resolved || !agentSelectionSupported) return;
-    let changed = overrides;
+    const pickedHarness = next
+      ? nativeCodingAgentForAvailableAgent(agentFor(next))?.harness
+      : undefined;
+    const inheritedHarness = canonicalNativeHarness(
+      projectConfig?.harness || harnessOf(next || projectConfig?.agent_id || "") || "",
+    );
+    const nextHarness = canonicalNativeHarness(pickedHarness || inheritedHarness);
+    let changed = withOverride(
+      overrides,
+      "harness",
+      nextHarness !== inheritedHarness ? nextHarness : undefined,
+    );
     onAgentChange(next || null);
-    // A mode belongs to its agent's harness, so one the new agent doesn't offer goes.
-    const nextHarness = effectiveHarness(next || projectConfig?.agent_id || "");
     const offered = identityPermissionModes(nextHarness, roleModes);
     const comparableMode =
-      nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
-    if (!offered.some((option) => option.value === comparableMode)) {
-      const needsMode = needsExplicitMode(nextHarness, next);
-      changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
+      harness === "codex-native" && nextHarness === "codex-native" && mode === "default"
+        ? "approve-for-me"
+        : mode;
+    const inheritedMode =
+      !next && projectConfig?.harness ? projectConfig.permission_mode : undefined;
+    if (
+      !offered.some((option) => option.value === comparableMode) &&
+      offered.some((option) => option.value === inheritedMode)
+    ) {
+      changed = withOverride(changed, "permission_mode", undefined);
+    } else if (
+      (mode || needsExplicitMode(nextHarness, next)) &&
+      !offered.some((option) => option.value === comparableMode)
+    ) {
+      changed = withOverride(changed, "permission_mode", offered[0]?.value);
     }
     onChange(changed);
   }
@@ -633,6 +655,14 @@ function OwnerSettings({
         />
         {routingFields(harness)}
       </div>
+      {harness && (
+        <p className="text-muted-foreground">
+          Effective harness:{" "}
+          {nativeCodingAgentForHarness(harness)?.displayName ??
+            BRAIN_HARNESS_LABELS[harness] ??
+            harness}
+        </p>
+      )}
       {!agentSelectionSupported && (
         <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
       )}

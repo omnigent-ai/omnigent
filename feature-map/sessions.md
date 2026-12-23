@@ -337,7 +337,11 @@ the header menu), and each place is a separate entry point.
   Older servers show the same explanation and empty state in one **Reviewer**
   section beside their single-reviewer selector.
   With the `factory` feature on, New project offers a **Factory** switch, on by
-  default. The owner can also enable or disable the board in Project settings
+  default. While Factory is on, it reuses Project settings' Agent picker and
+  supported Model, Effort and Default permission mode fields. Lead eligibility
+  waits for the role-mode catalog; an incompatible explicit mode blocks Create
+  until the user picks a supported mode. The owner can also enable or disable
+  the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   **Config → Agent teams → Routing** has the single **Reviewer** section above,
@@ -582,8 +586,16 @@ the header menu), and each place is a separate entry point.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
-  creating the project. A Factory sandbox with a repository catalog offers only that
-  catalog and **Provider default**, without a branch; switching from a free-form
+  creating the project. Factory projects save the chosen agent and supported
+  model, effort and permission defaults before starting the Lead. The controls
+  match Project settings; empty model catalogs show a disabled picker with a
+  host hint. Create waits for role-mode discovery, explains unsupported Lead
+  choices, and blocks an incompatible explicit permission mode until repaired.
+  Agent / harness default saves no permission override; Cursor and Devin need
+  an explicit supported mode unless the server declares their role default.
+  Pi offers Ask only when the server declares it. A Factory sandbox with a
+  repository catalog offers only that catalog and **Provider default**, without
+  a branch; switching from a free-form
   repository requires a supported pick or another host. If setup cannot be confirmed,
   it keeps the created project for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
