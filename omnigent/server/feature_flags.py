@@ -305,7 +305,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Save automation schedules as often as every 5 minutes instead of 10. Every "
             "scheduler sharing the database must already accept them; an older one pauses "
-            "them as invalid. Turning it off stops new ones; saved ones keep running"
+            "them as invalid. Turning it off stops new ones; saved ones keep running at "
+            "most every 10 minutes"
         ),
         owner="server",
         review_by_release="0.36.0",
