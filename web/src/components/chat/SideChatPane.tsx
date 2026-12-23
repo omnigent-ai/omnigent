@@ -831,7 +831,7 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                <FactoryTicketLinksProvider key={childId} sessionId={childId}>
+                <FactoryTicketLinksProvider sessionId={childId}>
                   <FactoryCardPinsProvider pins={factoryPins}>
                     {bubbles.map((bubble, index) => (
                       <BubbleView

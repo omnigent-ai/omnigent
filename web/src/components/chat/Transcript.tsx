@@ -587,10 +587,7 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <FactoryTicketLinksProvider
-                  key={display.conversationId}
-                  sessionId={display.conversationId}
-                >
+                <FactoryTicketLinksProvider sessionId={display.conversationId}>
                   <FactoryCardPinsProvider pins={factoryPins}>
                     <VirtualBubbleList
                       bubbles={display.streamBubbles}

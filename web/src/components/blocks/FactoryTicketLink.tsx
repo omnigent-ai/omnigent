@@ -48,7 +48,7 @@ export function FactoryTicketLinksProvider({
   });
   const project = projects.data?.find((entry) => entry.id === projectId);
   const enabled = project?.factory_enabled ?? settings.data?.enabled;
-  // Virtualized messages can unmount; their summaries live for the whole chat view.
+  // Keep summaries across message unmounts and chat switches; their keys include the project.
   const [summaries] = useState(() => new QueryClient());
   const value = useMemo(
     () => (projectId && enabled === true ? { projectId, summaries } : null),
@@ -126,7 +126,9 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
     <TooltipProvider delayDuration={0}>
       <Tooltip
         onOpenChange={(open) => {
-          if (open) setRequested(true);
+          if (!open) return;
+          if (summary.data?.kind === "error") void summary.refetch({ cancelRefetch: false });
+          setRequested(true);
         }}
       >
         <TooltipTrigger asChild>
@@ -135,6 +137,9 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
             className="font-medium underline decoration-border underline-offset-2 hover:decoration-foreground"
             aria-disabled={missing ? true : undefined}
             onClick={(event) => {
+              if (missing) event.preventDefault();
+            }}
+            onAuxClick={(event) => {
               if (missing) event.preventDefault();
             }}
           >

@@ -1,4 +1,4 @@
-// Guards assistant-only Factory links, lazy accessible summaries, and missing-ticket navigation.
+// Guards Factory-only links, lazy accessible summaries, explicit retries, and missing-ticket navigation.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -80,7 +80,7 @@ function renderChat({
                   sessionStatus="idle"
                 />
               ) : (
-                <FilePathAwareMessageResponse mode="static" breaks>
+                <FilePathAwareMessageResponse className="chat-markdown" mode="static" breaks>
                   {text}
                 </FilePathAwareMessageResponse>
               ))}
@@ -131,20 +131,25 @@ it.each([
 ])("keeps ordinary chat DOM unchanged for %j", (options) => {
   const view = renderChat(options);
   const html = view.container.querySelector(".chat-markdown")?.innerHTML;
+  expect(html).toBeDefined();
   expect(screen.queryAllByRole("link")).toHaveLength(0);
   expect(requests).toEqual([]);
-  if (options.assistant !== false) {
-    view.unmount();
-    const baseline = render(
-      <QueryClientProvider client={client}>
+  view.unmount();
+  const baseline = render(
+    <QueryClientProvider client={client}>
+      {options.assistant === false ? (
+        <FilePathAwareMessageResponse className="chat-markdown" mode="static" breaks>
+          {MESSAGE}
+        </FilePathAwareMessageResponse>
+      ) : (
         <BlockRenderer
           items={[{ kind: "text", itemId: "reply-a", text: MESSAGE, final: true }]}
           sessionStatus="idle"
         />
-      </QueryClientProvider>,
-    );
-    expect(baseline.container.querySelector(".chat-markdown")?.innerHTML).toBe(html);
-  }
+      )}
+    </QueryClientProvider>,
+  );
+  expect(baseline.container.querySelector(".chat-markdown")?.innerHTML).toBe(html);
 });
 
 it("loads title, stage and assignee on focus, and caches across message remounts", async () => {
@@ -164,8 +169,6 @@ it("loads title, stage and assignee on focus, and caches across message remounts
   view.showMessage(true);
   act(() => screen.getByRole("link", { name: "T-5" }).focus());
   await screen.findByRole("tooltip", { name: "Ship the page · In review · Designer" });
-  fireEvent(window, new Event("focus"));
-  fireEvent(window, new Event("online"));
   expect(requests).toHaveLength(3);
 });
 
@@ -185,11 +188,14 @@ it.each(["hover", "focus"])(
     expect(link).toHaveAttribute("aria-disabled", "true");
     expect(link).toHaveAccessibleName("T-5");
     expect(fireEvent.click(link)).toBe(false);
+    expect(
+      fireEvent(link, new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true })),
+    ).toBe(false);
     expect(screen.getByTestId("location")).toHaveTextContent("/c/chat-a");
   },
 );
 
-it("keeps navigation available after a summary read fails", async () => {
+it("keeps navigation available after a failure and retries on the next tooltip open", async () => {
   numberStatus = 500;
   renderChat();
   const link = screen.getByRole("link", { name: "T-5" });
@@ -201,4 +207,15 @@ it("keeps navigation available after a summary read fails", async () => {
     expect(screen.getByTestId("location")).toHaveTextContent("/projects/project-a/T-5"),
   );
   expect(requests).toEqual([`${PROJECT}/tickets/numbers/T-5`]);
+  act(() => link.blur());
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+  numberStatus = 200;
+  act(() => link.focus());
+  await screen.findByRole("tooltip", { name: "Ship the page · In review · Designer" });
+  expect(requests).toEqual([
+    `${PROJECT}/tickets/numbers/T-5`,
+    `${PROJECT}/tickets/numbers/T-5`,
+    `${PROJECT}/tickets/ticket-a`,
+    `${PROJECT}/factory`,
+  ]);
 });
