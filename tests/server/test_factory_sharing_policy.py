@@ -185,9 +185,11 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
     assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
-@pytest.mark.parametrize("provided_count", [0, 1, 4], ids=["no-rows", "partial-rows", "all-rows"])
+@pytest.mark.parametrize(
+    "provided", [(), (1,), (0, 1, 2, 3)], ids=["no-rows", "partial-rows", "all-rows"]
+)
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, provided_count: int
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, provided: tuple[int, ...]
 ) -> None:
     workspaces = [SHAREABLE, "/home/alice", "/", None]
     project, sessions = _project_with_sessions(db_uri, workspaces)
@@ -198,11 +200,12 @@ def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
 
     conversations = restricted._conversations
     assert conversations is not None
-    rows = conversations.get_conversations(sessions[:provided_count], label_keys=())
+    # partial-rows supplies only a blocked session, so the shareable one must come from the read.
+    rows = conversations.get_conversations([sessions[i] for i in provided], label_keys=())
     load = Mock(wraps=conversations.get_conversations)
     monkeypatch.setattr(conversations, "get_conversations", load)
     assert restricted.session_levels(BOB, sessions, sessions=rows) == {sessions[0]: LEVEL_READ}
-    missing = sessions[provided_count:]
+    missing = [session for i, session in enumerate(sessions) if i not in provided]
     # One batched read of only the sessions not supplied, in any order.
     assert [(sorted(args[0]), kwargs) for args, kwargs in load.call_args_list] == (
         [(sorted(missing), {"label_keys": ()})] if missing else []
@@ -242,6 +245,8 @@ class _InjectedProvider(DefaultProjectAccessProvider):
         *,
         sessions: Mapping[str, Conversation] | None = None,
     ) -> dict[str, int]:
+        # The policy keeps inner providers on the id-only contract older ones implement.
+        assert sessions is None
         return dict.fromkeys(session_ids, LEVEL_EDIT)
 
 
@@ -261,6 +266,7 @@ class _UnknownLevelProvider(_InjectedProvider):
         *,
         sessions: Mapping[str, Conversation] | None = None,
     ) -> dict[str, int]:
+        assert sessions is None
         return dict.fromkeys(session_ids, LEGACY_COMMENT_LEVEL)
 
 
@@ -283,8 +289,11 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
         expected = {sessions[0]: LEVEL_READ}
     else:
         expected = dict.fromkeys(asked if kind == "injected" else sessions, LEVEL_READ)
+    # The runtime passes loaded rows; the policy must not forward them to the inner provider.
+    assert capped._conversations is not None
+    rows = capped._conversations.get_conversations(sessions, label_keys=())
     for user_id in (BOB, ALICE):
-        assert uncapped.session_levels(user_id, asked) == expected
+        assert uncapped.session_levels(user_id, asked, sessions=rows) == expected
         assert capped.session_levels(user_id, asked) == expected
 
 

@@ -153,7 +153,8 @@ class ProjectAccessProvider(Protocol):
 
         Values come from :func:`session_level_via_project`, so they are READ or EDIT.
         Callers combine them with the session's own level using ``max``.
-        Optional *sessions* supplies already-loaded rows for policy checks.
+        Optional *sessions* supplies already-loaded rows, with ``workspace``, for policy checks;
+        a supplied row without one counts as an unknown directory and isn't re-read.
         """
         ...
 

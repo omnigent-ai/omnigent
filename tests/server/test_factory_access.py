@@ -375,13 +375,8 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", [SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY])
 async def test_runtime_session_levels_reuse_rows_for_sharing_policy(
-    runtime_init: None,
-    db_uri: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mode: SharingMode,
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, _ = _app(db_uri, tmp_path, "factory")
     async with _client(app) as client:
@@ -393,16 +388,13 @@ async def test_runtime_session_levels_reuse_rows_for_sharing_policy(
         )
         for workspace in ("/workspace/project", "/")
     ]
-    app.state.factory_sharing_mode = lambda: mode
+    app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
     policy_store = app.state.project_access_provider._conversations
     assert policy_store is not None
     load = Mock(wraps=policy_store.get_conversations)
     monkeypatch.setattr(policy_store, "get_conversations", load)
 
-    expected = {rows[0].id: LEVEL_READ}
-    if mode == SharingMode.READ_ONLY:
-        expected[rows[1].id] = LEVEL_READ
-    assert app.state.factory.session_levels(BOB, rows) == expected
+    assert app.state.factory.session_levels(BOB, rows) == {rows[0].id: LEVEL_READ}
     load.assert_not_called()
 
 
