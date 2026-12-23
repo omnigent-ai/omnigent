@@ -1151,7 +1151,6 @@ def _claude_model_probe_invocation(
         {
             "DISABLE_TELEMETRY": "1",
             "DISABLE_ERROR_REPORTING": "1",
-            "DISABLE_AUTOUPDATER": "1",
         }
     )
     # Mirrors the native terminal's env-unset list, plus the nonessential-
@@ -1780,6 +1779,8 @@ def build_native_claude_terminal_env(
         terminal_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
         terminal_env[_CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV] = "1"
         terminal_env[_CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV] = "1"
+    # An in-session npm update can temporarily remove the shared claude executable.
+    terminal_env["DISABLE_AUTOUPDATER"] = "1"
     configured_base_url = (
         claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is not None else None
     )
