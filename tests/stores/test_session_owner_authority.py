@@ -2,7 +2,7 @@
 
 The reference ranks every live, non-public grant by level rank, the lowest user id
 breaking a tie. The lookup must agree for every mix of levels and account states,
-read every level's first grant and then each level's pages from
+read every level's first grant and then the later pages of levels that have one from
 ``ix_session_permissions_conversation_level`` without sorting, and fail rather than
 answer from a lower level once it has spent its grant budget skipping deleted and
 public grantees.
@@ -373,7 +373,7 @@ def test_each_owner_read_seeks_the_level_index(
     monkeypatch.setattr(sqlalchemy_store, "_SESSION_OWNER_PAGE_SIZE", 5)
     levels = sorted((level for level in LEVEL_RANKS if level != LEVEL_OWNER), key=level_rank)
     # Many grants at every level below owner, and no owner. The first seven
-    # managers are deleted, so the manager level takes a second, keyset page.
+    # managers are deleted, so the manager level takes two keyset pages.
     # Managers sort first, so the other levels' grants follow the keyset cursor:
     # a range from it on the primary key or the conversation index reads them
     # too, and only the level index reads the managers alone.
@@ -408,16 +408,20 @@ def test_each_owner_read_seeks_the_level_index(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
 
-    # The first read takes every level's first grant and finds a deleted manager,
-    # so the pages follow: the owner page, then the manager level's first page
-    # and its keyset page.
-    assert len(reads) == 4, reads
+    # The first read takes every level's first grant and finds no owner and a
+    # deleted first manager. So only the manager level is paged, from after
+    # that grant: a full page of deleted managers, then the page with the answer.
+    assert len(reads) == 3, reads
     cursor = "session_permissions.user_id >"
-    assert [cursor in statement for statement, _ in reads] == [False, False, False, True], reads
+    assert [cursor in statement for statement, _ in reads] == [False, True, True], reads
+    # The first page starts after the first read's manager.
+    first_page = reads[1][1]
+    cursors = first_page.values() if isinstance(first_page, dict) else first_page
+    assert ids["a000"] in cursors, reads
     with engine.connect() as connection:
         plans = [_explain(connection, statement, parameters) for statement, parameters in reads]
     # One seek per level in the first read, then one per page.
-    for plan, seeks in zip(plans, [len(LEVEL_RANKS), 1, 1, 1], strict=True):
+    for plan, seeks in zip(plans, [len(LEVEL_RANKS), 1, 1], strict=True):
         assert plan.count(_INDEX) == seeks, plan
         # Each seek's equality prefix leaves user_id in index order: nothing sorts.
         assert "TEMP B-TREE" not in plan, plan

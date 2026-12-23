@@ -4421,15 +4421,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         query, which the index can't filter, and a grantee with no user row is an
         external identity.
 
-        Reading every level first takes one statement: each level's first grant,
-        one index seek per level. That settles the usual lookup, where no level
-        has a grant or the highest-ranked level with one starts with a live
-        grantee, which is the grant the pages would read first and stop at.
-        Otherwise the pages run as described, reading those grants again.
+        One statement first reads each level's first grant, one index seek per
+        level. A level without one has no grants and isn't paged. A level with
+        one counts it as the first grant read there and pages on after it, so no
+        grant is read twice. That one statement settles the usual lookup, where
+        no level has a grant or the highest-ranked level with one starts with a
+        live grantee.
 
         :raises SessionOwnerScanExhausted: If ``_SESSION_OWNER_SCAN_BUDGET``
-            grants were read without settling the owner, instead of answering
-            from a lower level.
+            grants were taken in rank order without settling the owner, instead
+            of answering from a lower level.
         """
         from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC, level_rank
 
@@ -4459,6 +4460,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         with self._session("select_session_owner") as session:
+            # The levels to read in rank order, each with its first grant once
+            # the first read has taken it.
+            starts: list[tuple[int, Row[Any] | None]] = [(level, None) for level in levels]
             if len(levels) > 1:
                 # Each LIMIT sits in a subquery: SQLite rejects one on a bare
                 # compound member, and MySQL would need it parenthesized.
@@ -4470,14 +4474,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     ).all()
                 }
-                first = next((firsts[level] for level in levels if level in firsts), None)
-                if first is None:
-                    return None
-                if first.user_id != RESERVED_USER_PUBLIC and first.deleted_at is None:
-                    return AccountAuthority(first.user_id, first.account_generation, workspace_id)
+                # A level with no first grant has no grants to read.
+                starts = [(level, firsts[level]) for level in levels if level in firsts]
             budget = _SESSION_OWNER_SCAN_BUDGET
-            for level in levels:
+            for level, first in starts:
                 after: str | None = None
+                if first is not None:
+                    # The first grant counts against the budget like a paged
+                    # one, and the level's pages go on after it.
+                    if budget == 0:
+                        raise SessionOwnerScanExhausted(
+                            "Session owner lookup read its grant budget without settling the owner"
+                        )
+                    budget -= 1
+                    if first.user_id != RESERVED_USER_PUBLIC and first.deleted_at is None:
+                        return AccountAuthority(
+                            first.user_id, first.account_generation, workspace_id
+                        )
+                    after = first.user_id
                 while True:
                     if budget == 0:
                         raise SessionOwnerScanExhausted(
