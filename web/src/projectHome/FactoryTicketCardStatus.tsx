@@ -38,6 +38,7 @@ import {
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
 import { useFactoryIdentities } from "./FactoryTicketRoles";
+import { useOwnerSettingsPush } from "./useTicketActivityPush";
 
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
@@ -58,6 +59,7 @@ export function CardStatusProvider({
   visible,
   canEdit = false,
   refreshSettings = false,
+  watchSettings = false,
   children,
 }: {
   projectId: string;
@@ -67,9 +69,12 @@ export function CardStatusProvider({
   canEdit?: boolean;
   /** Also re-read the project's settings on each refresh, for a change made by an agent. */
   refreshSettings?: boolean;
+  /** Owner only: keep the settings connection open so a pushed change re-reads settings. */
+  watchSettings?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
+  useOwnerSettingsPush(projectId, watchSettings && visible);
   const [now, setNow] = useState(Date.now);
   // The shell resolves identity; subscribing here adds no identity request when beta is off.
   const viewerId = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);

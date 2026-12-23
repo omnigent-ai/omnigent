@@ -287,6 +287,28 @@ def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
 
 
 @dataclass(frozen=True)
+class SettingsHint:
+    """Post-commit hint that a project's Factory settings were written on this server.
+
+    :param workspace_id: The workspace the write ran in.
+    :param project_id: The project whose settings may have changed.
+    """
+
+    workspace_id: int
+    project_id: str
+
+
+def _tell_settings(runtime: Any, hint: SettingsHint) -> None:
+    with runtime._lock:
+        listeners = tuple(runtime._settings_listeners)
+    for listener in listeners:
+        try:
+            listener(hint)
+        except Exception:
+            _logger.exception("A Factory settings listener failed")
+
+
+@dataclass(frozen=True)
 class IdentityStart:
     """What starting a session as an identity needs.
 
@@ -522,6 +544,7 @@ class FactoryRuntime:
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
+        self._settings_listeners: list[Callable[[SettingsHint], None]] = []
         # (workspace, project) -> the project-scoped listeners watching it, in insertion order.
         self._activity_by_project: dict[
             tuple[int, str], dict[Callable[[TicketActivityHint], None], None]
@@ -1273,6 +1296,27 @@ class FactoryRuntime:
         if ids is not None and not ids:
             return
         _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
+
+    def on_settings_changed(self, listener: Callable[[SettingsHint], None]) -> Callable[[], None]:
+        """Call *listener* with a hint after each committed settings write on this server.
+
+        It runs on the writer's thread, so it must be quick. Writes on other servers are
+        not reported; the board's timed re-read covers them only while no Home space is
+        linked, and otherwise they show on its next settings read.
+        """
+        with self._lock:
+            self._settings_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._settings_listeners:
+                    self._settings_listeners.remove(listener)
+
+        return remove
+
+    def settings_hinted(self, project_id: str) -> None:
+        """Tell settings listeners *project_id*'s settings were written. Runs no query."""
+        _tell_settings(self, SettingsHint(current_workspace_id(), project_id))
 
     def ticket_activity_received(
         self, workspace_id: int, project_id: str, ticket_ids: Iterable[str] | None = None
@@ -2121,6 +2165,7 @@ class FactoryRuntime:
                 self._storage_location,
                 session_ids=self._session_ids(),
                 uses_sql_sharing=self.uses_sql_sharing,
+                on_committed=self.settings_hinted,
             ),
         )
 

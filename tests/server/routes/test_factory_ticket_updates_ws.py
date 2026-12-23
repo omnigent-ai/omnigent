@@ -174,6 +174,7 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         info = client.get("/v1/info").json()
         assert info["ticket_activity_push"] is enabled
         assert info["factory_project_updates"] is enabled
+        assert info["factory_project_settings_changes"] is enabled
         with recorded_statements(db_uri) as statements:
             with client.websocket_connect("/v1/sessions/updates", headers=AS_ALICE) as socket:
                 message: dict[str, Any] = {"type": "watch", "session_ids": []}
