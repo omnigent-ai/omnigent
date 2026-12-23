@@ -280,6 +280,7 @@ async def test_old_runner_cannot_bind_initialize_or_dispatch_then_recovers(
                 file_store=None,
                 artifact_store=None,
                 runner_router=app.state.runner_router,
+                factory=None,
             )
         runner.post.assert_not_awaited()
         connection.hello.capabilities.append(capability)

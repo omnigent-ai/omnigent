@@ -1,4 +1,4 @@
-"""The sharing mode caps whichever project access provider the server registers."""
+"""Guard live sharing caps and the grantable levels reported by the shares route."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,12 +17,15 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.server import session_sharing
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
+from omnigent.server.routes.sessions import routes_events
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider, Page
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.test_factory_access import AS_BOB, _app, _client, _level, _seed
+from tests.server.helpers import build_agent_bundle
+from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _client, _level, _seed
 from tests.server.test_project_access_provider import AGENT_ID, ALICE, BOB
 
 CAROL = "carol@example.com"
@@ -132,6 +136,7 @@ async def test_core_access_reads_the_mode_on_every_request(
 async def test_a_deployment_can_lift_the_cap_after_create_app(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
+    """Shares report the same live cap used by grants and project access."""
     app, _ = _app(db_uri, tmp_path, "factory")
     app.state.factory_sharing_mode = MODES["read_only"]
     async with _client(app) as client:
@@ -150,6 +155,7 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
             ]
 
         observed = []
+        reported = []
         for setting in ("unset", False, "false", True, False, "unset"):
             if setting == "unset":
                 if hasattr(app.state, "factory_cap_project_levels"):
@@ -163,9 +169,20 @@ async def test_a_deployment_can_lift_the_cap_after_create_app(
                     _granted(app.state.project_access_provider, project, LEVEL_MANAGE),
                 )
             )
+            shares = await client.get(
+                f"/v1/projects/{project_id}/factory/shares", headers=AS_ALICE
+            )
+            assert shares.status_code == 200, shares.text
+            reported.append(shares.json()["grantable_levels"])
+        app.state.factory_sharing_mode = MODES["on"]
+        shares = await client.get(f"/v1/projects/{project_id}/factory/shares", headers=AS_ALICE)
+        assert shares.status_code == 200, shares.text
+        assert shares.json()["grantable_levels"] == ["viewer", "editor", "manager"]
     capped = (LEVEL_READ, (LEVEL_READ, [LEVEL_READ]), False)
     uncapped = (LEVEL_READ, (LEVEL_MANAGE, [LEVEL_MANAGE]), True)
     assert observed == [capped, uncapped, capped, capped, uncapped, capped]
+    all_levels = ["viewer", "editor", "manager"]
+    assert reported == [["viewer"], all_levels, ["viewer"], ["viewer"], all_levels, ["viewer"]]
 
 
 def test_restricted_mode_gives_nothing_on_home_root_or_unknown_directories(
@@ -246,6 +263,9 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
     asked = [*sessions, uuid.uuid4().hex]
     inner = SqlProjectShareProvider(db_uri) if kind == "default" else _InjectedProvider(project)
     uncapped = _policy(db_uri, inner, MODES[mode], cap=_uncapped)
+    capped = _policy(db_uri, inner, MODES[mode])
+    for policy, level in ((capped, LEVEL_READ), (uncapped, LEVEL_EDIT)):
+        assert policy.level_for_active_project(project, BOB) == policy.level(project, BOB) == level
 
     if mode == "restricted_read_only":
         expected = {sessions[0]: LEVEL_READ}
@@ -253,7 +273,7 @@ def test_lifting_the_cap_leaves_project_session_access_as_it_was(
         expected = dict.fromkeys(asked if kind == "injected" else sessions, LEVEL_READ)
     for user_id in (BOB, ALICE):
         assert uncapped.session_levels(user_id, asked) == expected
-        assert _policy(db_uri, inner, MODES[mode]).session_levels(user_id, asked) == expected
+        assert capped.session_levels(user_id, asked) == expected
 
 
 def test_the_owner_s_access_to_member_sessions_is_capped_like_anyone_s(db_uri: str) -> None:
@@ -279,6 +299,7 @@ def test_an_unknown_project_level_gives_nothing_in_any_mode(
     policy = _policy(db_uri, _UnknownLevelProvider(project), MODES[mode], cap=cap)
 
     assert policy.level(project, BOB) is None
+    assert policy.level_for_active_project(project, BOB) is None
     assert policy.levels([project.id], BOB) == {}
     assert policy.level(project, ALICE) == LEVEL_MANAGE
     with SqlProjectShareProvider(db_uri)._session_immediate(
@@ -289,3 +310,64 @@ def test_an_unknown_project_level_gives_nothing_in_any_mode(
     if mode != "on":
         # Read-only modes give READ only for a level that reaches it.
         assert policy.session_levels(BOB, sessions) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("share", "opened", "sent"),
+    [(LEVEL_MANAGE, 200, 202), (LEVEL_READ, 200, 403), (None, 404, 404)],
+    ids=["manager", "viewer", "outsider"],
+)
+async def test_project_members_reach_the_lead_with_sharing_on(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    share: int | None,
+    opened: int,
+    sent: int,
+) -> None:
+    """With sharing on, a Manager opens and messages the Lead; a Viewer only reads it."""
+    app, _ = _app(db_uri, tmp_path, "factory")
+    app.state.factory_sharing_mode = MODES["on"]
+    store = SqlAlchemyConversationStore(db_uri)
+    # The runner is the outside boundary; the route's own authorization runs for real.
+    dispatch = AsyncMock(
+        return_value=SimpleNamespace(item_id=None, pending_id=None, rejected=None)
+    )
+    monkeypatch.setattr(routes_events, "session_inputs", lambda app: None)
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=object()))
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(routes_events, "_dispatch_session_event_to_runner", dispatch)
+    event = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "Hello Lead"}]},
+    }
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=share)
+        agent = app.state.agent_store.get(AGENT_ID)
+        assert agent is not None
+        app.state.factory.artifact_store.put(agent.bundle_location, build_agent_bundle(agent.name))
+        lead = store.create_conversation(
+            title="Lead",
+            agent_id=agent.id,
+            project_id=project_id,
+            workspace=SHAREABLE,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"},
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, lead.id, LEVEL_OWNER)
+        url = f"/v1/sessions/{lead.id}"
+        response = await client.get(url, headers=AS_BOB)
+        assert response.status_code == opened, response.text
+        if opened == 200:
+            assert response.json()["permission_level"] == (
+                LEVEL_EDIT if share == LEVEL_MANAGE else LEVEL_READ
+            )
+        response = await client.post(f"{url}/events", json=event, headers=AS_BOB)
+        assert response.status_code == sent, response.text
+        if sent == 202:
+            dispatch.assert_awaited_once()
+            assert dispatch.await_args.args[0] == lead.id
+            assert dispatch.await_args.kwargs["created_by"] == BOB
+        else:
+            dispatch.assert_not_awaited()
