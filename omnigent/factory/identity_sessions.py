@@ -76,6 +76,7 @@ from omnigent.planes.session_harness import (
 )
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
+from omnigent.spec.types import AgentSpec
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -319,13 +320,27 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
-def _role_agent_launch_settings(project: Project, identity: ProjectIdentity) -> dict[str, Any]:
+def _role_agent_launch_settings(
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    agent: Agent | None = None,
+    spec: AgentSpec | None = None,
+    project_agent_harness: str | None = None,
+) -> dict[str, Any]:
     """Keep sandbox placement while merging settings for the role's agent choice."""
     saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
     sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
         identity.session_overrides, project.config
     )
-    settings = identity_launch_settings(project, identity, managed=sandbox)
+    settings = identity_launch_settings(
+        project,
+        identity,
+        managed=sandbox,
+        agent=agent,
+        spec=spec,
+        project_agent_harness=project_agent_harness,
+    )
     settings["host_id"] = SANDBOX_HOST_CHOICE if sandbox else saved_host
     return settings
 
@@ -636,17 +651,36 @@ async def replace_identity_session(
                 explicit, automatic = split_agent_reference(
                     current_project, current_target_identity.id, current_target_identity.agent_id
                 )
+                role_agents = _RoleAgents(
+                    factory,
+                    current_project,
+                    request,
+                    router_session=current_router_session,
+                )
                 role_agent = await asyncio.to_thread(
-                    _RoleAgents(
-                        factory,
-                        current_project,
-                        request,
-                        router_session=current_router_session,
-                    ).resolve,
+                    role_agents.resolve,
                     explicit,
                     launch_settings,
                     role_copy=(current_target_identity.id, automatic) if automatic else None,
                 )
+
+                def resolved_launch_settings() -> dict[str, Any]:
+                    spec = role_agents.specs.get(role_agent.id) if role_agent is not None else None
+                    if spec is None and role_agent is not None:
+                        try:
+                            spec = role_agents.spec(role_agent, quiet=True)
+                        except OmnigentError:
+                            spec = None
+                    return _role_agent_launch_settings(
+                        current_project,
+                        current_target_identity,
+                        agent=role_agent,
+                        spec=spec,
+                        project_agent_harness=role_agents.project_harness(memory_only=False),
+                    )
+
+                launch_settings = await asyncio.to_thread(resolved_launch_settings)
+                model_override = launch_settings.get("model")
                 source_agent = role_agent
                 if source_agent is None or source_agent.id != current_session.agent_id:
                     if factory.agent_store is None or current_session.agent_id is None:
