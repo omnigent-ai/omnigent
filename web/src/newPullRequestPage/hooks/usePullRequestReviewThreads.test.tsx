@@ -512,9 +512,10 @@ it.each([
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
       </CapabilitiesProvider>
     );
-    const { result } = renderHook(
-      () => usePullRequestReviewThreads("session", "pr", "account", "base:head", true),
-      { wrapper },
+    const { result, rerender } = renderHook(
+      ({ updatedAt }: { updatedAt: string }) =>
+        usePullRequestReviewThreads("session", "pr", "account", "base:head", true, updatedAt),
+      { wrapper, initialProps: { updatedAt: "2026-01-01T00:00:00Z" } },
     );
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(result.current.page?.data).toHaveLength(1);
@@ -538,8 +539,18 @@ it.each([
     expect(result.current.error).toBeTruthy();
 
     // After a failure it waits for Refresh rather than asking again, the tab shown again included.
+    // Past the 5-minute backstop, with input so idle pacing doesn't stretch it.
     const calls = fetch.mock.calls.length;
-    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+    expect(fetch.mock.calls.length).toBe(calls);
+    // A newer PR timestamp doesn't read a failed query either.
+    rerender({ updatedAt: "2026-01-01T00:05:00Z" });
+    await act(() => vi.advanceTimersByTimeAsync(1));
     expect(fetch.mock.calls.length).toBe(calls);
     expect(result.current.isFetching).toBe(false);
     act(() => focusManager.setFocused(false));
@@ -553,6 +564,9 @@ it.each([
     expect(fetch.mock.calls.length).toBe(calls + 1);
     expect(result.current.error).toBeUndefined();
     expect(result.current.page?.data).toHaveLength(1);
+    // The timestamp seen while failed is already recorded, so recovery doesn't read again.
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length).toBe(calls + 1);
   },
 );
 

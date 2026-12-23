@@ -138,6 +138,8 @@ export function usePullRequestReviewThreads(
     const previous = seen.current;
     seen.current = prUpdatedAt ? { keyHash, updatedAt: prUpdatedAt } : previous;
     if (!prUpdatedAt || !previous) return;
+    // A failed read waits for Refresh; the move is still recorded, so recovery doesn't re-read.
+    if (queryClient.getQueryState(latestKey.current)?.status === "error") return;
     // Shown, they read now; hidden, they're marked stale, so showing them reads once.
     if (previous.keyHash === keyHash && previous.updatedAt !== prUpdatedAt)
       void queryClient.invalidateQueries({ queryKey: latestKey.current, exact: true });
