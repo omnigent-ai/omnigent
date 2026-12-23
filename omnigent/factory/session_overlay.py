@@ -15,6 +15,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.server.launch_resolver import AUTO_HARNESS_SENTINEL
 from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     AUTO_COMPACT_WINDOW_MAX,
@@ -58,7 +59,11 @@ def uses_sandbox_placement(overrides: Mapping[str, Any], config: Mapping[str, An
 
 
 def with_project_defaults(
-    overrides: Mapping[str, Any], config: Mapping[str, Any], *, managed: bool = False
+    overrides: Mapping[str, Any],
+    config: Mapping[str, Any],
+    *,
+    managed: bool = False,
+    has_own_agent: bool = False,
 ) -> dict[str, Any]:
     """An identity's *overrides* over its project's saved launch settings in *config*.
 
@@ -70,6 +75,14 @@ def with_project_defaults(
     if managed:
         config = {key: value for key, value in config.items() if key not in _PLACEMENT_KEYS}
     merged = {**config, **overrides}
+    # A project mode travels only with the project's own agent and concrete harness.
+    if "permission_mode" not in overrides and (
+        has_own_agent
+        or "harness" in overrides
+        or not config.get("harness")
+        or config["harness"] == AUTO_HARNESS_SENTINEL
+    ):
+        merged.pop("permission_mode", None)
     if merged.get("host_id") == SANDBOX_HOST_CHOICE:
         del merged["host_id"]
     if merged.get("host_id") is None and "use_worktree" not in overrides:

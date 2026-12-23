@@ -12,11 +12,10 @@
 // hashed/CDN chunks. So Vite owns web's dependency resolution; rspack owns
 // chunking, hashing, and serving.
 //
-// Only React/ReactDOM, react/jsx-runtime, and react-router(-dom) are left as
-// BARE externals (not bundled, not shimmed). rspack resolves these bare
-// specifiers to the host monolith's own copies (React 18 / react-router 6.4.1,
-// matching web), so there is a single React instance and a single
-// react-router instance shared with the host — no `__OMNIGENT_SHARED__`, no MF.
+// Only react, react-dom, react-dom/client, react/jsx-runtime, and
+// react-router(-dom) are left as BARE externals (not bundled, not shimmed).
+// rspack resolves these to the host's own copies, so the embed shares its
+// React and react-router instances — no `__OMNIGENT_SHARED__`, no MF.
 // @tanstack/react-query is BUNDLED (the embed owns its own QueryClient now; see
 // `embed.tsx`). Standalone (`main.tsx` / `vite.config.ts`) is unaffected.
 //
@@ -52,16 +51,6 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
-// The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
-const APP_HIGHLIGHTS = new Set([
-  "::highlight(md-preview-search)",
-  "::highlight(md-preview-search-current)",
-  "::highlight(diff-review-find-current)",
-  "::highlight(md-preview-comment)",
-  "::highlight(md-preview-comment-active)",
-  "::highlight(md-preview-comment-pending)",
-]);
-
 function prefixSelector(selector: string): string {
   // Tailwind's dark variants must not inherit a dark ancestor from the host.
   const s = selector.trim().replaceAll(":is(.dark *)", `:is(${SCOPE} .dark *)`);
@@ -71,7 +60,6 @@ function prefixSelector(selector: string): string {
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
-  if (APP_HIGHLIGHTS.has(s)) return s;
   return `${SCOPE} ${s}`;
 }
 
@@ -344,6 +332,7 @@ function scopeOmnigentCss(): Plugin {
 const SHARED_EXTERNALS = [
   "react",
   "react-dom",
+  "react-dom/client",
   "react/jsx-runtime",
   "react-router",
   "react-router-dom",

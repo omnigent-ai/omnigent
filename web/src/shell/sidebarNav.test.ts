@@ -1197,14 +1197,14 @@ describe("automation runs shared with the viewer", () => {
   });
 
   it("files a shared run only in the default automation folder, when asked", () => {
-    const run = session({ [LAUNCH]: "st_1", omni_project: "Alpha" });
+    const run = { ...session({ [LAUNCH]: "st_1" }), project_id: "Alpha" };
     const automation = { id: "p_1", name: "Omnigent Automation" };
     expect(sessionInSidebarFolder(run, automation, "bob@example.com", true)).toBe(true);
     expect(sessionInSidebarFolder(run, automation, "bob@example.com", false)).toBe(false);
     // Not where its owner filed it.
-    expect(sessionInSidebarFolder(run, { id: null, name: "Alpha" }, "bob@example.com", true)).toBe(
-      false,
-    );
+    expect(
+      sessionInSidebarFolder(run, { id: "Alpha", name: "Alpha" }, "bob@example.com", true),
+    ).toBe(false);
   });
 
   it("places the default automation folder where a new project would go", () => {
@@ -1212,7 +1212,11 @@ describe("automation runs shared with the viewer", () => {
       { id: "p_a", name: "Alpha" },
       { id: "p_z", name: "Zeta" },
     ];
-    const placeholder = { id: null, name: "Omnigent Automation", placeholder: true };
+    const placeholder = {
+      id: null,
+      name: "Omnigent Automation",
+      placeholder: true,
+    };
     expect(withAutomationFolder(projects, true, false)).toEqual([
       projects[0],
       placeholder,
@@ -1226,7 +1230,7 @@ describe("automation runs shared with the viewer", () => {
     // A manual order puts unranked projects last.
     expect(withAutomationFolder(projects, true, true)).toEqual([...projects, placeholder]);
     expect(withAutomationFolder(projects, false, false)).toBe(projects);
-    const existing = [{ id: null, name: "Omnigent Automation" }];
+    const existing = [{ id: "Omnigent Automation", name: "Omnigent Automation" }];
     expect(withAutomationFolder(existing, true, false)).toBe(existing);
   });
 });

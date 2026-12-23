@@ -2149,8 +2149,9 @@ describe("chatStore — send (first-send ordering)", () => {
       conversationId: "conv_existing",
       waitingForHost: true,
     });
+    // A notice, not an error: the message is waiting, not lost.
     expect(state.blocks.filter((b) => b.type === "error")).toMatchObject([
-      { code: "host_offline" },
+      { code: "host_offline", level: "info", title: "Waiting for host" },
     ]);
 
     // Still held: an idle flush must not post it into the offline host.
@@ -2577,8 +2578,8 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
       expected: { project_id: "proj_alpha", labels: {} },
     },
     {
-      project: { id: null, name: "Legacy" },
-      expected: { labels: { omni_project: "Legacy" } },
+      project: { id: "Legacy", name: "Legacy" },
+      expected: { project_id: "Legacy", labels: {} },
     },
   ])("keeps project placement across the provisional-to-real rekey", ({ project, expected }) => {
     seedSession("conv_real");
@@ -4340,6 +4341,16 @@ describe("chatStore — first message during native model startup", () => {
         }),
       ]),
     );
+
+    // The model never reported, so the retry posts rather than waiting out another deadline.
+    void useChatStore.getState().send(original, "agent_xyz");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(eventBodies()).toEqual([
+      {
+        type: "message",
+        data: expect.objectContaining({ content: [{ type: "input_text", text: original }] }),
+      },
+    ]);
   });
 
   it("does not count a sandbox launch against the model wait", async () => {
