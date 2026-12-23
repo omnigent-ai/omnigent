@@ -1079,9 +1079,13 @@ it.each([true, undefined, false])(
         },
       ],
     };
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
     renderCard(ticket);
     const stack = screen.getByTestId("factory-card-agents");
     expect(within(stack).getByTestId("factory-session-placeholder")).toHaveClass("bg-card-solid");
+    expect(stack.querySelector(".lucide-bot")).not.toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
     expect(within(stack).queryByTestId("factory-card-agents-more")).toBeNull();
     expect(screen.queryByText(/^1 agent$/)).toBeNull();
     expect(agentsScreenReaderText(stack)).toHaveTextContent("1 agent.");
@@ -1097,42 +1101,48 @@ it.each([true, undefined, false])(
   },
 );
 
-it("uses a cached Codex harness as a nameless agent's avatar without exposing its name or fetching", () => {
-  const fetch = vi.fn();
-  vi.stubGlobal("fetch", fetch);
-  const client = new QueryClient();
-  client.setQueryData(["session", "worker"], {
-    id: "worker",
-    title: "Private worker title",
-    harness: "codex-native",
-  });
-  const ticket = cardWith(null);
-  ticket.card_status = {
-    ...ticket.card_status!,
-    agents_total: 1,
-    agents: [
-      {
-        session_id: "worker",
-        name: null,
-        identity_id: null,
-        redacted: true,
-        state: "unknown",
-        last_update: null,
-        raised_ask: false,
-        can_respond: false,
-      },
-    ],
-  };
-  const view = renderCard(ticket, { client });
-  const stack = screen.getByTestId("factory-card-agents");
-  const avatar = within(stack).getByTestId("factory-session-placeholder");
-  expect(avatar).toHaveClass("bg-card-solid");
-  expect(avatar.querySelector('[data-harness-icon="codex"]')).not.toBeNull();
-  expect(avatar.querySelector(".lucide-bot")).toBeNull();
-  expect(view.container).not.toHaveTextContent("Private worker title");
-  expect(screen.queryByTitle("Codex")).toBeNull();
-  expect(fetch).not.toHaveBeenCalled();
-});
+it.each([
+  { visibility: "readable", name: "Example worker", redacted: false, icon: true },
+  { visibility: "hidden", name: null, redacted: true, icon: false },
+])(
+  "uses a $visibility roleless session's cached harness only when the card names it",
+  ({ name, redacted, icon }) => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const client = new QueryClient();
+    client.setQueryData(["session", "worker"], {
+      id: "worker",
+      title: "Private worker title",
+      harness: "codex-native",
+    });
+    const ticket = cardWith(null);
+    ticket.card_status = {
+      ...ticket.card_status!,
+      agents_total: 1,
+      agents: [
+        {
+          session_id: "worker",
+          name,
+          identity_id: null,
+          redacted,
+          state: "unknown",
+          last_update: null,
+          raised_ask: false,
+          can_respond: false,
+        },
+      ],
+    };
+    const view = renderCard(ticket, { client });
+    const stack = screen.getByTestId("factory-card-agents");
+    const avatar = within(stack).getByTestId("factory-session-placeholder");
+    expect(avatar).toHaveClass("bg-card-solid");
+    expect(avatar.querySelector('[data-harness-icon="codex"]') !== null).toBe(icon);
+    expect(avatar.querySelector(".lucide-bot") !== null).toBe(!icon);
+    expect(view.container).not.toHaveTextContent("Private worker title");
+    expect(screen.queryByTitle("Codex")).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
 
 it.each([
   { agents: null, total: 2, capped: false, overflow: "+1" },

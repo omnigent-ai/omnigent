@@ -385,7 +385,7 @@ function sessionName(row: { name?: string | null; redacted?: boolean }): string 
 }
 
 /**
- * A linked session's harness icon, or a neutral bot when its harness isn't cached.
+ * A readable linked session's cached harness icon, else a neutral bot.
  * The filled, opaque disc still reads as an avatar when the stack half-covers it.
  */
 function SessionPlaceholderAvatar({ children }: { children?: ReactNode }) {
@@ -405,7 +405,10 @@ function SessionPlaceholderAvatar({ children }: { children?: ReactNode }) {
 function TicketAgentAvatar({ agent }: { agent: NonNullable<TicketCardStatus["agents"]>[number] }) {
   // Older servers leave out the role, so a named session keeps its initials.
   const role = agent.identity_id !== null && !!agent.name;
-  const harness = useCachedFactoryHarness(role ? null : agent.session_id);
+  // A session the card hides never consults its cached harness, as in its other labels.
+  const harness = useCachedFactoryHarness(
+    role || sessionName(agent) === null ? null : agent.session_id,
+  );
   return role ? (
     <FactoryAvatar
       name={sessionName(agent)!}
