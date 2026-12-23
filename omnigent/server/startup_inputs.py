@@ -1645,8 +1645,13 @@ class ManagedStartupInputs:
         state = conv.labels.get(STARTUP_LABEL)
         if state == "failed":
             return False
-        if state == "cancelled" and await self._repair_stopped(conv, app):
-            return False
+        if state == "cancelled":
+            try:
+                if await self._repair_stopped(conv, app):
+                    return False
+            except Exception:
+                _logger.exception("Unable to repair stopped inputs for session %s", session_id)
+                return False
         if state != "cancelled":
             await self._housekeeping(app, session_id, enabled=housekeeping_enabled)
         items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)

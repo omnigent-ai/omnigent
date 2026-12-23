@@ -1308,6 +1308,7 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "settlement_rollback",  # A failed discard keeps its receipt and original deadline.
         "settlement_conflict",  # A resumed queue keeps its original receipt watch.
         "resend_after_stop",  # A new POST with the stopped stable id reaches the runner.
+        "resend_after_stop_original_first",  # The original echo leaves the resend queued.
         "repeated_stop",  # Later Stops preserve failures while discarding unsent inputs.
         "cleanup_failure",  # A cleanup write failure cannot suppress the interrupt.
         "flag_off_head",  # Recovery still delivers a cancelled queue's unsubmitted head.
@@ -1342,6 +1343,9 @@ async def test_stopped_startup_queue(
     from omnigent.stores.automatic_updates import parse_automatic_expiry
     from tests._helpers.statements import recorded_statements
 
+    original_echo_first = scenario == "resend_after_stop_original_first"
+    if original_echo_first:
+        scenario = "resend_after_stop"
     env = startup_env
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     entry = _bind(env, session_id)
@@ -2070,18 +2074,22 @@ async def test_stopped_startup_queue(
                     assert repeated.status_code == 202, repeated.text
                     assert repeated.json()["pending_id"] == active["pending_id"]
                     assert sum(_TEXT in json.dumps(turn) for turn in forwarded) == 2
+                    if original_echo_first:
+                        await _forwarder_echo(
+                            env.client, session_id, _TEXT, "original-native-echo"
+                        )
+                        assert [
+                            item["pending_id"] for item in pending_inputs.snapshot_for(session_id)
+                        ] == [intervening.json()["pending_id"], active["pending_id"]]
+                        assert env.conv_store.get_item(session_id, entry.id) is None
                     await _forwarder_echo(
                         env.client, session_id, "Intervening message", "intervening-echo"
                     )
                     assert [
                         item["pending_id"] for item in pending_inputs.snapshot_for(session_id)
                     ] == [active["pending_id"]]
-                    assert env.conv_store.get_item(session_id, entry.id).status == "failed"
-                    assert not any(
-                        isinstance(item.data, ErrorData)
-                        and item.data.code == "native_prompt_not_recorded"
-                        for item in env.conv_store.list_items(session_id).data
-                    )
+                    if not original_echo_first:
+                        assert env.conv_store.get_item(session_id, entry.id).status == "failed"
                 await _forwarder_echo(env.client, session_id, _TEXT, "delayed-native-echo")
                 assert env.conv_store.list_pending_inputs(session_id) == []
                 assert await startup.snapshot(session_id) == ([], [])
@@ -2091,7 +2099,12 @@ async def test_stopped_startup_queue(
                     if isinstance(item.data, MessageData)
                     and _TEXT in json.dumps(item.data.model_dump())
                 ]
-                assert len(delivered) == 1
+                assert len(delivered) == (2 if original_echo_first else 1)
+                assert not any(
+                    isinstance(item.data, ErrorData)
+                    and item.data.code == "native_prompt_not_recorded"
+                    for item in env.conv_store.list_items(session_id).data
+                )
                 assert not (await startup.retry(session_id)).changed
                 return
             monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
