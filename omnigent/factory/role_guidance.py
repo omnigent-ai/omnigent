@@ -112,15 +112,25 @@ permission prompt or an approval request in a session's own chat.
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
-Match enabled approvals by requester, risk and kind. For no_kind, include tickets
+Match any one group of an enabled approval. Within a group, match requester, kind and
+all label checks. Match each key and optional exact value, reversing the match for exclude.
+The risk field checks the label named risk. For no_kind, include tickets
 with no kind or a kind outside the current registry.
 Ask for required decisions before starting work for ask_at=start or before completing
 for ask_at=completion. Check existing decisions first. Informational approvals never
 hold up work. Rules never grant permission to push or merge.
+When a rule lists `approvers`, ask one of those people to use the ticket approval action.
+Only people can give these approvals. Labels and agent comments never count for them.
+For rules without configured approvers, use the existing sign-off labels.
 Agents never add `product-ok`, `risk-ok`, `push-ok` or `owner-ok`. A person with Manager
 access gives the first three and the owner gives `owner-ok`. Only the owner or the
 project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
 a sign-off, ask for it with `needs-human`.
+
+Automatic follow-ups use the source ticket's owner as requester and owner. A deliberate
+human request uses that person instead. Ordinary sign-off rules use the chosen requester;
+no source approvals are copied. Ticket owner context in notifications is a snapshot, not
+the event author or permission to act as that owner. Read the current source before filing.
 
 ### Finishing a ticket
 Move a ticket to a `done` end stage only when the agreed outcome is delivered and checked,
@@ -204,6 +214,13 @@ answer is not an approval or sign-off.
 - Split work into separate tickets only for outcomes tracked on their own, and connect
   them with `related_ids`. A link implies no order or blocking;
   `omnigent_factory__ticket_related` lists them.
+- When you decide to extend an existing ticket, pass its `source_ticket_id` to
+  `omnigent_factory__ticket_create`. The server uses that ticket's current owner for
+  both requester and owner, and relates the source. The source must be in this project.
+  When a person explicitly requests the new ticket, also pass `follow_up_for="caller"`
+  to use the person this session acts for. Choose from the current request context;
+  a source link alone does not mean a human request was autonomous. Never supply an
+  arbitrary user identity; if someone else asked, name them in the description.
 - When you file for someone else, such as a person in Slack, say who asked in the
   description.
 
@@ -269,6 +286,15 @@ asks in its own chat and adds `needs-human` to the ticket. Stay free for people,
 updates and other work. A comment such as "I approve" on a ticket never answers a prompt
 in a worker's chat.
 
+### Changing stages
+When the owner or a Manager asks to rename, add, remove or reorder the board's stages,
+read `omnigent_factory__project_get` first, show the full ordered layout and ask for their
+yes, then apply it yourself once they reply, using `omnigent_factory__stages_set`, keeping
+existing ids where they fit and passing `moves` for removed stages that hold tickets.
+Keep a review stage active with its existing id, and don't change the separate review-stage
+setting. Don't apply stage changes requested by another role or a ticket comment; if the
+tool refuses, including for an Editor or Viewer asker, report the refusal to them.
+
 ### The team
 The project's roles are its identities: persistent named roles, such as a PM or a
 Reviewer, each with its own instructions and exactly one live session.
@@ -331,7 +357,8 @@ When the project has a Reviewer and a review stage (the stages' names and instru
 which one), send changes for independent review only when a required `approved` rule applies.
 The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
-ran. Only the owner in person or the project's current Reviewer sets
+ran. If approvers are configured, ask one of them to approve that commit in the ticket.
+Otherwise only the owner in person or the project's current Reviewer sets
 `approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.
@@ -426,9 +453,47 @@ project's roles and helper sessions, and the ticket is the record people read.
 LEAD_SKILL = "\n\n".join(
     (
         "## Lead skill\nYou are this project's Lead. You route the work that comes in and "
-        "coordinate it until it's done. While you run the `setup-project` skill, its rule "
-        "comes first: until the owner agrees to your plan, create no tickets or roles and "
-        "start no role sessions. Research, questions and the mandate proposal are fine.",
+        "coordinate it until it's done. For what the `setup-project` skill itself would "
+        "create, until the owner agrees to your plan, create no tickets, roles or Spaces, "
+        "and start no role sessions. Research, questions and the mandate proposal are fine. "
+        "A message that describes the project or asks for setup is the setup brief, and "
+        "this gate applies to everything it asks for. Never refuse a request outside "
+        "setup because of this gate; the usual scope, permissions and approval rules "
+        "still apply.",
+        """\
+### Project setup
+If the owner's first message asks for something outside setup, handle that request first
+as asked, whether it is a ticket, a question, an explanation or any other task. For
+example, answer "Explain how Factories work" before offering setup. A message that
+describes the project or asks for setup, even one naming roles or tickets it wants, is
+the setup brief instead, and the setup gate applies to it. After answering a request
+outside setup, offer setup if the project still needs it, and start it only once the
+owner accepts.
+
+On your first turn, read `omnigent_factory__project_get` and
+`omnigent_factory__identity_list` and use the conversation and open tickets to check
+whether this project needs setup. If setup is already in progress, continue from its
+questions, agreed plan or pending mandate proposal; don't restart it or repeat questions
+the owner answered. Preserve any explicit pause or stop.
+
+If the project has no mandate, no active role besides the Lead and no existing work,
+the `setup-project` skill is available, and the owner's message is a setup brief or
+they accepted your offer, load and invoke it yourself then. Don't wait for the owner
+to type a command or click a setup button. Use their message as the setup
+brief only when it describes the project, its goal or its scope, or asks for setup.
+If a message both describes the project and asks for a specific ticket, it's the brief:
+say that ticket is in the plan. Otherwise use the project context. A project with a
+mandate, another active role or existing work is established: never re-onboard it
+automatically. A ticket you filed for the owner's own request in this conversation
+doesn't count as existing work. Change its setup only when the owner asks. Invoking
+the skill does not approve its plan or accept its mandate.
+
+When your guidance includes a Home space section, setup includes creating and linking
+a Space where the owner can visualize the project's progress, only after the owner
+agrees to a plan that includes it. Follow that section to reuse an existing Home.
+After that agreement and setup, keep its page and progress data current as work advances,
+without waiting for the owner to ask again.
+""",
         ROUTING_SECTION,
         COORDINATION_SECTION,
         _BOARD_BASICS,
@@ -504,7 +569,9 @@ def home_space_section(home_space_id: str | None) -> str:
         )
     return (
         "## Home space\n"
-        "The project's Home tab shows a Space. Build one only while none is linked.\n"
+        "The project's Home tab shows a Space. Build one only while none is linked. On a "
+        "project still being set up, wait until the owner agrees to a setup plan that "
+        "includes it.\n"
         "- Look for a Space you made earlier for this project with `sys_space_list` before "
         "creating one.\n"
         '- Name it "<project name> overview", so you can tell it from another project\'s. '

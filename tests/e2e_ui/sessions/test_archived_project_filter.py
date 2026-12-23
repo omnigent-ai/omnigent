@@ -1,11 +1,11 @@
 """Browser e2e for the Archived settings view's project filter.
 
 Settings → Archived (``/settings/archived``) lists archived sessions and —
-when any archived session carries a project label — offers a **Project**
+when an archived session has a project id — offers a **Project**
 picker that narrows the list server-side (``GET /v1/sessions?project=``).
 The picker's option set comes from a dedicated archived-only scan
 (``useArchivedProjectNames``), so a project whose sessions are *all*
-archived still appears even though ``GET /v1/sessions/projects`` omits it.
+archived still appears alongside the first-class project list.
 
 These drive the real chain the ``SettingsPage`` unit tests mock out: seed
 archived sessions across projects over the REST API, load the view, and
@@ -17,60 +17,18 @@ to other tests' sessions on the shared server.
 
 from __future__ import annotations
 
-import contextlib
 import uuid
 
-import httpx
 from playwright.sync_api import Page, expect
 
-from tests._helpers.session import post_session_bundle
-from tests.e2e_ui.conftest import _build_hello_world_bundle
+from tests.e2e_ui.sessions._archived_sessions import (
+    delete_sessions as _delete_sessions,
+)
+from tests.e2e_ui.sessions._archived_sessions import (
+    seed_archived_session as _seed_archived_session,
+)
 
-# Reserved label key that stores project membership (see
-# ``sqlalchemy_store.list_projects`` and ``web/src/lib/sessionListCache.ts``).
-_PROJECT_LABEL_KEY = "omni_project"
-
-# Server page size for ``GET /v1/sessions`` (see ``fetchConversationsPage``).
 _PAGE_SIZE = 30
-
-
-def _seed_archived_session(base_url: str, *, title: str, project: str | None) -> str:
-    """Create a session, file it under *project*, and archive it.
-
-    Creation goes through the same multipart ``POST /v1/sessions`` path as
-    the ``seeded_session`` fixture; a single ``PATCH`` then sets the title,
-    the ``omni_project`` label, and the archived flag.
-
-    :param base_url: The live server base URL.
-    :param title: Unique title so the row is easy to spot among other tests'
-        sessions on the shared server.
-    :param project: Project name to file the session under, or ``None`` to
-        leave it unfiled.
-    :returns: The new session id.
-    """
-    create_resp = post_session_bundle(
-        httpx.post, f"{base_url}/v1/sessions", _build_hello_world_bundle(), timeout=30.0
-    )
-    create_resp.raise_for_status()
-    session_id = create_resp.json()["session_id"]
-
-    body: dict[str, object] = {"title": title, "archived": True}
-    if project is not None:
-        body["labels"] = {_PROJECT_LABEL_KEY: project}
-    patch_resp = httpx.patch(
-        f"{base_url}/v1/sessions/{session_id}",
-        json=body,
-        timeout=10.0,
-    )
-    patch_resp.raise_for_status()
-    return session_id
-
-
-def _delete_sessions(base_url: str, session_ids: list[str]) -> None:
-    """Best-effort cleanup so seeded sessions don't leak into other tests."""
-    for session_id in session_ids:
-        with contextlib.suppress(httpx.HTTPError):
-            httpx.delete(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)
 
 
 def _pick_project(page: Page, option_name: str) -> None:
@@ -100,7 +58,7 @@ def test_archived_project_filter_narrows_and_resets(
     in the other), then asserts:
 
     - both projects appear as picker options (the archived-only scan finds
-      them even though ``list_projects`` omits all-archived projects);
+      them even when every member is archived);
     - selecting a project shows exactly its rows and hides the other's;
     - switching projects re-filters;
     - "All projects" restores the full list.

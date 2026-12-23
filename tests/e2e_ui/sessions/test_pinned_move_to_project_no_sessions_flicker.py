@@ -4,12 +4,9 @@ Dropping a pinned sidebar row onto a project folder
 runs two optimistic mutations — file into the project and unpin. The unpin
 commits to the query cache immediately, but ``useMoveToProject`` only
 overlays the new membership optimistically when the target folder has a
-cached first-class project id. Dropping onto a legacy label-only folder
-skips the overlay, so until the on-demand project creation + PATCH round
-trip lands the row is unpinned with no project — and visibly regroups into
-the flat "Sessions" (My sessions) section before settling in the folder.
+cached first-class project id.
 
-Both tests detect the transit with an in-page MutationObserver +
+The test detects the transit with an in-page MutationObserver +
 requestAnimationFrame tracer recording which sidebar section holds the
 row's link at every DOM change / rendered frame.
 """
@@ -161,58 +158,6 @@ def _assert_settled_without_sessions_transit(
         f"the project ({result['sessionsFrames']} rendered frame(s)); "
         f"section trace: {result['trace']}"
     )
-
-
-def test_pinned_session_drag_to_label_only_project_never_passes_through_sessions(
-    page: Page,
-    seeded_session_pair: tuple[str, str, str],
-) -> None:
-    """A pinned row dropped on a legacy label-only folder moves there directly.
-
-    The target folder exists only through another session's ``omni_project``
-    label (no first-class project row), so the move has no cached project id
-    to overlay optimistically — the window where the bug shows.
-
-    :param page: Playwright page fixture (fresh context per test).
-    :param seeded_session_pair: ``(base_url, session_a, session_b)`` — two
-        runner-bound sessions in the same server.
-    """
-    base_url, session_a, session_b = seeded_session_pair
-    httpx.patch(
-        f"{base_url}/v1/sessions/{session_a}",
-        json={"title": f"e2e-pin-move-{uuid.uuid4().hex[:8]}"},
-        timeout=10.0,
-    ).raise_for_status()
-    project_name = f"Legacy-{uuid.uuid4().hex[:6]}"
-    httpx.patch(
-        f"{base_url}/v1/sessions/{session_b}",
-        json={"labels": {"omni_project": project_name}},
-        timeout=10.0,
-    ).raise_for_status()
-
-    try:
-        page.goto(f"{base_url}/c/{session_a}")
-        link_in_pinned = _pin_session(page, session_a)
-        folder_header = _reveal_project_folder(page, project_name)
-        page.evaluate(
-            _SECTION_TRACE_SCRIPT,
-            {"href": f"/c/{session_a}", "projectName": project_name},
-        )
-        _drag_pinned_row_onto_folder(page, session_a, link_in_pinned, folder_header)
-        _assert_settled_without_sessions_transit(page, session_a, project_name)
-    finally:
-        # Filing promotes the label-only folder to a first-class project row;
-        # delete it so the shared server doesn't accumulate folders.
-        resp = httpx.get(f"{base_url}/v1/sessions/projects", timeout=10.0)
-        if resp.status_code == 200:
-            for proj in resp.json():
-                if proj["name"] == project_name and proj.get("id"):
-                    httpx.delete(f"{base_url}/v1/projects/{proj['id']}", timeout=10.0)
-        httpx.patch(
-            f"{base_url}/v1/sessions/{session_b}",
-            json={"labels": {"omni_project": ""}},
-            timeout=10.0,
-        )
 
 
 def test_pinned_session_drag_to_first_class_project_never_passes_through_sessions(
