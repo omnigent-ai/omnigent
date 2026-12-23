@@ -310,6 +310,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const modelChoices = useAgentModelChoices(
     choosingFactoryAgent ? (selectedAgent ?? null) : null,
     hostTarget ?? onlineHosts[0]?.host_id ?? null,
+    { poll: false },
   );
   const shownEffort = modelChoices.shownEffort(
     effort === NO_RUN_ON_TARGET ? null : effort,

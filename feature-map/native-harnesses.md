@@ -136,6 +136,21 @@ implements them separately, so a fix for one harness does not reach the others.
   the harness declares it. The web picker should offer what the CLI offers.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
+- `genie-permission-modes`: a `genie` session starts in the mode New Chat
+  picked (Ask for approval, Approve for me, or Full Access; see
+  [composer](composer.md)), and Genie's own sandbox enforces it. Approve for me
+  lets Genie's reviewer decide; without one the user is asked, and an
+  automation refuses instead of waiting. An automation set to Ask for approval
+  still waits for its owner, as can Full Access under an admin policy that
+  forces approval. Sessions an agent or an automation
+  starts ask, except that an automation with no saved mode uses Approve for me.
+  The host's Genie admin policy (`/etc/genie/requirements.toml`) still bounds
+  the mode at session start. Genie's command, file-change and question cards
+  name Genie, not Codex.
+  Coverage: `tests/inner/test_genie_executor.py` (thread settings, admin policy,
+  reviewer fallback), `tests/server/scheduled/test_fire.py` (automation defaults),
+  and `web/src/shell/NewChatDialog.test.tsx` (the picker). Drive it live in a
+  lane with Genie 0.6.0 against the mock workspace.
 - `approvals`: tool calls the harness gates show an approval card in chat, and
   the answer reaches the harness. Shared relay calls exclude their own human
   approval waits from the five-minute execution budget. A pending approval
