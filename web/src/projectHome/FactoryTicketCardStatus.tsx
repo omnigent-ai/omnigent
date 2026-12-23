@@ -578,13 +578,13 @@ export function TicketCardAgents({
           if (agent.state === "unknown") return "Session activity unknown. ";
           // The corner mark already names each working session and its last update.
           const describedByMark = activityMark && agent.state === "running" && !stale;
+          if (describedByMark) return null;
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
           const name = sessionName(agent);
           return (
             <span key={agent.session_id}>
-              {!describedByMark &&
-                `${name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`}
+              {`${name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`}
               <FactoryCachedHarnessLabel
                 sessionId={name === null ? null : agent.session_id}
                 hideIfName={name ?? undefined}

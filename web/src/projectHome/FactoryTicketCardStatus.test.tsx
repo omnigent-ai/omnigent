@@ -7,6 +7,8 @@ import type { Ticket, TicketCardStatus } from "@/lib/factoryApi";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
 import { sessionQueryOptions } from "@/hooks/useSession";
 import { fetchConversationsPage, fetchPinnedConversations } from "@/hooks/useConversations";
+import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
+import { wireListRow } from "@/test/sessionListWire";
 import { FactoryCachedHarnessLabel } from "./FactoryHarnessLabel";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
@@ -498,19 +500,46 @@ it.each(["conversations", "project-sessions", "pinned-conversations"])(
   async (source) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const reads: string[] = [];
+    class UpdatesSocket {
+      static OPEN = 1;
+      static instances: UpdatesSocket[] = [];
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      constructor() {
+        UpdatesSocket.instances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    vi.stubGlobal("WebSocket", UpdatesSocket);
     let code = 200;
     let proceed = Promise.resolve();
     vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (String(input) === "/v1/info") return Response.json({ features: {} });
       reads.push(String(input));
       await proceed;
       return code === 200
         ? Response.json({
-            data: [{ id: "worker", harness: "claude-native", labels: { "omnigent.pinned": "1" } }],
+            data: [
+              wireListRow("worker", {
+                harness: "claude-native",
+                labels: { "omnigent.pinned": "1" },
+              }),
+              wireListRow("other-worker", { labels: { "omnigent.pinned": "1" } }),
+            ],
             has_more: false,
           })
         : Response.json({ detail: "Read failed" }, { status: code });
     });
-    const queryKey = source === "project-sessions" ? [source, "project"] : [source];
+    const queryKey =
+      source === "project-sessions"
+        ? [source, "project", "updated_at", false]
+        : source === "conversations"
+          ? [source, "", false]
+          : [source];
     const refresh = () =>
       source === "pinned-conversations"
         ? client.fetchQuery({
@@ -534,9 +563,19 @@ it.each(["conversations", "project-sessions", "pinned-conversations"])(
     await refresh();
     render(
       <QueryClientProvider client={client}>
-        <FactoryCachedHarnessLabel sessionId="worker" />
+        <MemoryRouter>
+          <SessionUpdatesProvider>
+            <FactoryCachedHarnessLabel sessionId="worker" />
+          </SessionUpdatesProvider>
+        </MemoryRouter>
       </QueryClientProvider>,
     );
+    await waitFor(() => expect(UpdatesSocket.instances).toHaveLength(1));
+    const socket = UpdatesSocket.instances[0];
+    act(() => {
+      socket.readyState = UpdatesSocket.OPEN;
+      socket.onopen?.();
+    });
     expect(screen.getByTitle("Claude Code")).toBeInTheDocument();
     await act(async () => {
       code = 403;
@@ -548,6 +587,26 @@ it.each(["conversations", "project-sessions", "pinned-conversations"])(
       await expect(refresh()).rejects.toBeInstanceOf(Error);
     });
     expect(screen.queryByTitle("Claude Code")).toBeNull();
+    act(() =>
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "changed",
+          items: [
+            wireListRow("other-worker", { status: "running", labels: { "omnigent.pinned": "1" } }),
+          ],
+        }),
+      } as MessageEvent),
+    );
+    expect(screen.queryByTitle("Claude Code")).toBeNull();
+    const data = client.getQueryData<{
+      pages?: { data: { id: string; status: string }[] }[];
+      conversations?: { id: string; status: string }[];
+    }>(queryKey);
+    expect(
+      (data?.conversations ?? data?.pages?.[0].data)?.find((row) => row.id === "other-worker")
+        ?.status,
+    ).toBe("running");
+    expect(client.getQueryState(queryKey)?.status).toBe("success");
     let release = () => {};
     proceed = new Promise<void>((resolve) => {
       release = resolve;
@@ -605,50 +664,50 @@ it("does not reread a label's snapshot for unrelated cache updates", () => {
   snapshotReads.mockRestore();
 });
 
-it.each([false, true])(
-  "bounds working labels and keeps stalled agents and accessible names consistent (stalled: %s)",
-  (stalled) => {
-    const client = new QueryClient();
-    const status = {
-      ...cardWith(null).card_status!,
-      agents_total: 3,
-      agents: ["first", "second", "third"].map((id) => ({
-        session_id: id,
-        name: id,
-        identity_id: id,
-        redacted: false,
-        state: "running" as const,
-        last_update: nowSeconds() - (stalled ? 31 * 60 : 0),
-        raised_ask: false,
-        can_respond: false,
-      })),
-    };
-    for (const agent of status.agents)
-      client.setQueryData(["session", agent.session_id], {
-        id: agent.session_id,
-        harness: "claude-native",
-      });
-    const tree = () => (
-      <QueryClientProvider client={client}>
-        <CardStatusProvider projectId="project" enabled visible={false}>
-          <TicketCardAgents ticketId="ticket" status={status} activityMark={false} />
-        </CardStatusProvider>
-      </QueryClientProvider>
-    );
-    const view = render(tree());
-    expect(screen.queryAllByText("working")).toHaveLength(stalled ? 0 : 1);
-    if (stalled) return;
-    expect(screen.getByText("working").closest('[aria-hidden="true"]')).not.toBeNull();
-    // jsdom has no layout: preserve the avatar stack's non-shrinking wrapper explicitly.
-    expect(screen.getByTestId("factory-card-agents").parentElement).toHaveClass("shrink-0");
-    expect(view.container.querySelector(".sr-only")).toHaveTextContent("first: running");
-    expect(view.container.querySelector(".sr-only")).toHaveTextContent("Claude Code");
-    status.agents[0].last_update = nowSeconds() - 31 * 60;
-    view.rerender(tree());
-    expect(screen.getAllByText("working")).toHaveLength(1);
-    status.agents[1].last_update = nowSeconds() - 31 * 60;
-    status.agents[2].last_update = nowSeconds() - 31 * 60;
-    view.rerender(tree());
-    expect(screen.queryByText("working")).toBeNull();
-  },
-);
+it("bounds working labels and keeps stalled agents and accessible names consistent", () => {
+  const client = new QueryClient();
+  const status = {
+    ...cardWith(null).card_status!,
+    agents_total: 3,
+    agents: ["first", "second", "third"].map((id) => ({
+      session_id: id,
+      name: id,
+      identity_id: id,
+      redacted: false,
+      state: "running" as const,
+      last_update: nowSeconds(),
+      raised_ask: false,
+      can_respond: false,
+    })),
+  };
+  for (const agent of status.agents)
+    client.setQueryData(["session", agent.session_id], {
+      id: agent.session_id,
+      harness: "claude-native",
+    });
+  let activityMark = false;
+  const tree = () => (
+    <QueryClientProvider client={client}>
+      <CardStatusProvider projectId="project" enabled visible={false}>
+        <TicketCardAgents ticketId="ticket" status={status} activityMark={activityMark} />
+      </CardStatusProvider>
+    </QueryClientProvider>
+  );
+  const view = render(tree());
+  expect(screen.queryAllByText("working")).toHaveLength(1);
+  expect(screen.getByText("working").closest('[aria-hidden="true"]')).not.toBeNull();
+  // jsdom has no layout: preserve the avatar stack's non-shrinking wrapper explicitly.
+  expect(screen.getByTestId("factory-card-agents").parentElement).toHaveClass("shrink-0");
+  expect(view.container.querySelector(".sr-only")).toHaveTextContent("first: running");
+  expect(view.container.querySelector(".sr-only")).toHaveTextContent("Claude Code");
+  activityMark = true;
+  view.rerender(tree());
+  expect(view.container.querySelector(".sr-only")?.textContent?.trim()).toBe("3 agents.");
+  status.agents[0].last_update = nowSeconds() - 31 * 60;
+  view.rerender(tree());
+  expect(screen.getAllByText("working")).toHaveLength(1);
+  status.agents[1].last_update = nowSeconds() - 31 * 60;
+  status.agents[2].last_update = nowSeconds() - 31 * 60;
+  view.rerender(tree());
+  expect(screen.queryByText("working")).toBeNull();
+});

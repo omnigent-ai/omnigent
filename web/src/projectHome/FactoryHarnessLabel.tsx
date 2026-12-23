@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import { hashKey, useQueryClient } from "@tanstack/react-query";
+import { hashKey, type Query, useQueryClient } from "@tanstack/react-query";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import type { Conversation } from "@/hooks/useConversations";
 import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
@@ -15,29 +15,37 @@ import type { Session } from "@/lib/types";
 /** Reads already loaded rows only; a hidden session never consults its cached harness. */
 function useCachedFactorySession(sessionId: string | null) {
   const client = useQueryClient();
-  const sessionRead = useMemo(() => {
-    const state = client.getQueryState(["session", sessionId]);
-    return { failed: state?.status === "error" || !!state?.fetchFailureReason };
-  }, [client, sessionId]);
+  const failedReads = useMemo(() => new WeakMap<Query, boolean>(), []);
+  const readFailed = useCallback(
+    (query: Query | undefined) => {
+      if (!query) return false;
+      const failed =
+        failedReads.get(query) ??
+        (query.state.status === "error" || !!query.state.fetchFailureReason);
+      failedReads.set(query, failed);
+      return failed;
+    },
+    [failedReads],
+  );
   const subscribe = useCallback(
     (onChange: () => void) =>
       sessionId === null
         ? () => undefined
         : client.getQueryCache().subscribe((event) => {
             const [root, id] = event.query.queryKey;
-            if (root === "session" && id === sessionId) {
-              if (event.type === "removed") sessionRead.failed = false;
-              if (event.type === "updated") {
-                if (event.action.type === "error" || event.action.type === "failed")
-                  sessionRead.failed = true;
-                // Only a completed read, never an optimistic write, restores access.
-                if (event.action.type === "success" && !event.action.manual)
-                  sessionRead.failed = false;
-              }
-            }
             const listEvent =
               LIST_ROW_QUERY_ROOTS.some((listRoot) => listRoot === root) ||
               root === "pinned-conversations";
+            if (
+              (listEvent || (root === "session" && id === sessionId)) &&
+              event.type === "updated"
+            ) {
+              if (event.action.type === "error" || event.action.type === "failed")
+                failedReads.set(event.query, true);
+              // Only a completed read, never a stream or optimistic write, restores access.
+              if (event.action.type === "success" && !event.action.manual)
+                failedReads.set(event.query, false);
+            }
             // List changes cannot affect a label supplied by a direct row.
             if (
               listEvent &&
@@ -51,7 +59,7 @@ function useCachedFactorySession(sessionId: string | null) {
             )
               onChange();
           }),
-    [client, sessionId, sessionRead],
+    [client, sessionId, failedReads],
   );
   return useSyncExternalStore(subscribe, () => {
     if (!sessionId) return undefined;
@@ -64,20 +72,25 @@ function useCachedFactorySession(sessionId: string | null) {
       session?.data === null ||
       isLastingRefusal(detailQuery?.state.error) ||
       // Optimistic writes and transient failures cannot establish read access.
+      readFailed(client.getQueryCache().get(hashKey(["session", sessionId]))) ||
       session?.status === "error" ||
-      session?.fetchFailureReason ||
-      sessionRead.failed
+      session?.fetchFailureReason
     )
       return undefined;
     const cachedRow =
       detail ??
       session?.data ??
-      findCachedListRow(client, sessionId, (query) => query.state.status === "success");
+      findCachedListRow(
+        client,
+        sessionId,
+        (query) => !readFailed(query) && query.state.status === "success",
+      );
     if (cachedRow) return cachedRow;
     const pinned = client.getQueryState<{ conversations: Conversation[] }>([
       "pinned-conversations",
     ]);
-    return pinned?.status === "success"
+    return !readFailed(client.getQueryCache().get(hashKey(["pinned-conversations"]))) &&
+      pinned?.status === "success"
       ? pinned.data?.conversations.find((row) => row.id === sessionId)
       : undefined;
   });
