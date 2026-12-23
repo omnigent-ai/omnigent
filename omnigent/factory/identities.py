@@ -318,7 +318,18 @@ class _RoleAgents:
             if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
                 return
         role_copy = (current.id, selected[1]) if current and selected[1] else None
-        harness, _ = self.launch(selected[0], proposed, name, role_copy=role_copy)
+        harness, _ = self.launch(
+            selected[0],
+            proposed,
+            name,
+            role_copy=role_copy,
+            has_own_agent=bool(selected[0])
+            and not (
+                current
+                and selected[0] == current.agent_id
+                and agent_is_role_copy(self.project, current)
+            ),
+        )
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
@@ -330,6 +341,7 @@ class _RoleAgents:
         *,
         memory_only: bool = False,
         role_copy: tuple[str, str] | None = None,
+        has_own_agent: bool | None = None,
     ) -> tuple[str | None, AgentSpec | None]:
         settings = self._launch_settings(overrides)
         agent = self.resolve(agent_id, settings, role_copy)
@@ -340,6 +352,15 @@ class _RoleAgents:
                 code=ErrorCode.INVALID_INPUT,
             )
         spec = self.spec(agent, memory_only=memory_only)
+        if has_own_agent is None:
+            has_own_agent = agent_id is not None and role_copy is None
+        settings = with_project_defaults(
+            overrides,
+            self.project.config,
+            managed=uses_sandbox_placement(overrides, self.project.config),
+            has_own_agent=has_own_agent,
+            agent_harness=resolve_launch_harness(agent, None, spec),
+        )
         override = settings.get("harness")
         if _spec_routes_its_own_harness(
             spec,
@@ -392,6 +413,8 @@ class _RoleAgents:
                 # edit, so its spec is loaded when it is not in memory.
                 memory_only=automatic is None,
                 role_copy=(identity.id, automatic) if automatic else None,
+                has_own_agent=identity.agent_id is not None
+                and not agent_is_role_copy(self.project, identity),
             )
             # A pending route or unverified executor has no permission vocabulary yet.
             if (spec is None and settings.get("harness") is not None) or (
@@ -524,7 +547,12 @@ def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
 
 
 def identity_launch_settings(
-    project: Project, identity: ProjectIdentity, *, managed: bool = False
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    managed: bool = False,
+    agent: Agent | None = None,
+    spec: AgentSpec | None = None,
 ) -> dict[str, Any]:
     """Merge stored settings for both the permission display and session creation."""
     return with_project_defaults(
@@ -532,6 +560,7 @@ def identity_launch_settings(
         project.config,
         managed=managed,
         has_own_agent=identity.agent_id is not None and not agent_is_role_copy(project, identity),
+        agent_harness=resolve_launch_harness(agent, None, spec) if agent is not None else None,
     )
 
 

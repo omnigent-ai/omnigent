@@ -1759,6 +1759,7 @@ class FactoryRuntime:
             identity=identity,
             check_live=check_live,
             project_checked=True,
+            validate_own_agent=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1776,8 +1777,9 @@ class FactoryRuntime:
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
         project_checked: bool = False,
+        validate_own_agent: bool = False,
     ) -> tuple[IdentityStart, Agent | None]:
-        """Return the identity's create fields and agent without loading the agent artifact.
+        """Return the identity's create fields and agent using cached launch metadata.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -1795,6 +1797,8 @@ class FactoryRuntime:
         :param identity: A snapshot already read under the role's row lock.
         :param check_live: Whether to reject a live binding here. The role claim
             checks it while holding its own lock.
+        :param validate_own_agent: Run the start's approval check before merging an own
+            agent's launch defaults. Locked revalidation uses only the warmed cache.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, or the overrides can't apply;
             ``FORBIDDEN`` for a start the
@@ -1818,9 +1822,28 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        from omnigent.factory.identities import identity_launch_settings
+        from omnigent.factory.identities import agent_is_role_copy, identity_launch_settings
 
-        launch_settings = identity_launch_settings(project, identity, managed=managed)
+        agent = None
+        if "agent_id" not in explicit:
+            agent = resolved_agent(self, project, identity.agent_id)
+            if agent is None and isinstance(project_agent := project.config.get("agent_id"), str):
+                agent = find_agent(self, project_agent)
+        if (
+            validate_own_agent
+            and agent is not None
+            and identity.agent_id is not None
+            and not agent_is_role_copy(project, identity)
+        ):
+            require_agent_keeps_approval(self, agent, identity.name)
+        spec = (
+            self.agent_cache.peek_spec(agent.id, agent.bundle_location)
+            if agent is not None and self.agent_cache is not None
+            else None
+        )
+        launch_settings = identity_launch_settings(
+            project, identity, managed=managed, agent=agent, spec=spec
+        )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
         from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
@@ -1828,13 +1851,8 @@ class FactoryRuntime:
         fields["labels"][ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
             {"configured_mode": launch_settings.get("permission_mode")}
         )
-        agent = None
-        if "agent_id" not in explicit:
-            agent = resolved_agent(self, project, identity.agent_id)
-            if agent is not None:
-                fields["agent_id"] = agent.id
-            elif isinstance(project_agent := project.config.get("agent_id"), str):
-                agent = find_agent(self, project_agent)
+        if agent is not None and identity.agent_id == agent.id:
+            fields["agent_id"] = agent.id
         return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:

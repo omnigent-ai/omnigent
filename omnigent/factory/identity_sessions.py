@@ -791,7 +791,9 @@ async def _start_identity_session(
             )
         return agent
 
-    def settings_for(identity: ProjectIdentity) -> _RoleSettings:
+    def settings_for(
+        identity: ProjectIdentity, *, validate_own_agent: bool = False
+    ) -> _RoleSettings:
         # A role in a sandbox project gets its own sandbox, as a person's session there does.
         managed = bool(sandbox_providers) and uses_sandbox_placement(
             identity.session_overrides, project.config
@@ -804,6 +806,7 @@ async def _start_identity_session(
             managed=managed,
             identity=identity,
             check_live=False,
+            validate_own_agent=validate_own_agent,
         )
         fields = dict(start.fields)
         if managed:
@@ -898,7 +901,7 @@ async def _start_identity_session(
         )
         if existing is not None and resumable(existing, snapshot.id):
             return None
-        settings = settings_for(snapshot)
+        settings = settings_for(snapshot, validate_own_agent=True)
         if settings.agent is not None:
             require_agent_keeps_approval(factory, settings.agent, snapshot.name)
         return settings

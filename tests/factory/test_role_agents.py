@@ -159,6 +159,66 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
     assert {pm_agent, qa_agent, lead.agent_id} <= in_project
 
 
+@pytest.mark.parametrize("selection", ["own", "default", "default-copy"])
+@pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
+def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
+    board: Any, db_uri: str, selection: str, project_harness: str
+) -> None:
+    """Only an own native agent on a different harness drops project launch defaults."""
+    from omnigent.server.launch_resolver import resolve_launch_harness
+
+    factory, project_id, agents, artifacts, _default = board
+    projects = SqlAlchemyProjectStore(db_uri)
+    initial = factory.project(project_id)
+    assert initial is not None
+    projects.update(
+        project_id, user_id=OWNER, config={**initial.config, "harness": "claude-native"}
+    )
+    if selection == "default-copy":
+        created = _role(factory, _caller(factory, project_id), "Reviewer")
+        identity = factory.identities.get_identity(project_id, created["id"])
+    else:
+        identity = factory.identities.create_identity(
+            project_id,
+            actor_user_id=OWNER,
+            name="Reviewer",
+            agent_id=_agent(agents, artifacts, "chosen-agent") if selection == "own" else None,
+        )
+    assert identity is not None and "harness" not in identity.session_overrides
+    initial = factory.project(project_id)
+    assert initial is not None
+    project = projects.update(
+        project_id,
+        user_id=OWNER,
+        config={
+            **initial.config,
+            "harness": project_harness,
+            "model": "project-model",
+            "effort": "high",
+            "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
+        },
+    )
+    assert project is not None
+    if identity.agent_id is not None:
+        factory.agent_cache.evict(identity.agent_id)
+    start = factory.identity_session_fields(project, identity.id, explicit=set())
+    settings, agent = factory.identity_session_settings(project, identity.id, explicit=set())
+    assert start.fields == settings.fields
+    assert agent is not None
+    spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
+    different = selection == "own" and project_harness != "claude-native"
+    assert resolve_launch_harness(agent, start.fields.get("harness_override"), spec) == (
+        "claude-native" if different else project_harness
+    )
+    assert start.fields.get("model_override") == (None if different else "project-model")
+    assert start.fields.get("reasoning_effort") == (None if different else "high")
+    assert start.fields.get("permission_mode") == (
+        None if selection == "own" else project.config["permission_mode"]
+    )
+    stored = factory.identities.get_identity(project_id, identity.id)
+    assert stored is not None and "harness" not in stored.session_overrides
+
+
 def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
     factory, project_id, agents, artifacts, _default = board
     chosen_id = uuid.uuid4().hex

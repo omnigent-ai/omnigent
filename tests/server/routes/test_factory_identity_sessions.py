@@ -700,6 +700,78 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     assert conversations.get_conversation(parent_id).host_id == parent_host_id
 
 
+@pytest.mark.parametrize("entry", ["session-create", "role-start"])
+@pytest.mark.parametrize("own_agent", [False, True])
+@pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
+async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    own_agent: bool,
+    project_harness: str,
+) -> None:
+    """Project harness edits affect default roles while own native agents keep their harness."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    config = {
+        "agent_id": NATIVE_AGENT_ID,
+        "host_id": _online_host(app, monkeypatch),
+        "workspace": "/work/p",
+        "harness": "claude-native",
+    }
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(project_id, user_id=ALICE, config=config)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_agent else None,
+        session_overrides={},
+    )
+    changed = await client.patch(
+        f"/v1/projects/{project_id}",
+        headers=HEADERS,
+        json={
+            "config": {
+                **config,
+                "harness": project_harness,
+                "model": "project-model",
+                "effort": "high",
+                "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
+            }
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    # A fresh server must resolve a custom native agent from its spec, not its name.
+    app.state.factory.agent_cache.evict(NATIVE_PARENT_AGENT_ID)
+    if entry == "role-start":
+        started = await _start(client, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+    else:
+        started = await client.post(
+            "/v1/sessions",
+            headers=HEADERS,
+            json={"project_id": project_id, "project_identity_id": identity_id},
+        )
+        assert started.status_code == 201, started.text
+        session_id = started.json()["id"]
+    launched = await client.get(f"/v1/sessions/{session_id}", headers=HEADERS)
+    assert launched.status_code == 200, launched.text
+    different = own_agent and project_harness != "claude-native"
+    assert launched.json()["harness"] == ("claude-native" if different else project_harness)
+    assert launched.json()["model_override"] == (None if different else "project-model")
+    assert launched.json()["reasoning_effort"] == (None if different else "high")
+    role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert role.status_code == 200, role.text
+    assert role.json()["effective_harness"] == launched.json()["harness"]
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and "harness" not in stored.session_overrides
+
+
 @pytest.mark.parametrize(
     ("name", "spec", "project", "role", "override", "expected"),
     [
@@ -712,7 +784,7 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
             "codex-native",
         ),
         (CODEX_NATIVE_AGENT_NAME, "codex-native", None, "claude-native", None, "claude-native"),
-        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "claude-native"),
         (CLAUDE_NATIVE_AGENT_NAME, "codex-native", None, None, None, "codex-native"),
         (CLAUDE_NATIVE_AGENT_NAME, "load-error", None, None, None, "claude-native"),
         ("sdk-parent", "claude-sdk", None, None, None, "codex-native"),
