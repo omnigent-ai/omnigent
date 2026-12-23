@@ -997,7 +997,7 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
         assert not [s for s in statements if is_write_statement(s)]
         for table in ("projects", "project_shares", "project_identities"):
             assert len([s for s in reads if re.search(rf"\bFROM\s+{table}\b", s)]) == 1
-        assert len(reads) == 23, len(reads)
+        assert len(reads) == 17, len(reads)
         assert files_by_content(tmp_path / "spaces") == before
         # Reusing the project check never bypasses the session's own editor grants.
         share_session(db_uri, other, BOB, LEVEL_EDIT)
@@ -1103,7 +1103,14 @@ async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
 
         conversations = SqlAlchemyConversationStore(db_uri)
         conversations.set_labels(ids["lead"], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
-        assert (await client.get(f"{base}/session")).json()["session_id"] is None
+        with recorded_statements(db_uri) as statements:
+            capped_lookup = await client.get(f"{base}/session")
+        assert capped_lookup.status_code == 200, capped_lookup.text
+        assert capped_lookup.json()["session_id"] is None
+        for table in ("conversations", "projects"):
+            object_reads = [sql for sql in statements if re.search(rf"\bFROM\s+{table}\b", sql)]
+            assert len(object_reads) == 1, (table, object_reads)
+        assert not [sql for sql in statements if is_write_statement(sql)]
         refused = await client.put(f"{base}/session", json={"session_id": ids["lead"]})
         assert refused.status_code == 403, refused.text
         conversations.delete_label(ids["lead"], TURN_LEVEL_CAP_LABEL)

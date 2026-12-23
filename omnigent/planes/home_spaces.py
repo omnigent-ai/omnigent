@@ -1,6 +1,9 @@
 """Read-only Home configuration shared with the session plane."""
 
-from omnigent.entities import Project
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from omnigent.entities import Conversation, Project
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
@@ -8,10 +11,33 @@ from omnigent.factory.project_settings import (
     factory_settings,
     home_space_id_or_none,
 )
+from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.space_store import NotFound, SpaceStore
 
 # Written only by the server when a shared project's Lead creates its Home candidate.
 HOME_SPACE_BUILD_PATH = "factory/home-build.json"
+
+
+@dataclass
+class HomeSpaceReads:
+    """Rows shared by Home discovery and authorization within one viewer request."""
+
+    label_keys: tuple[str, ...] = ()
+    conversations: dict[str, Conversation | None] = field(default_factory=dict)
+    projects: dict[str, Project | None] = field(default_factory=dict)
+    project_editors: dict[str, bool] = field(default_factory=dict)
+
+    def conversation(self, store: ConversationStore, session_id: str) -> Conversation | None:
+        if session_id not in self.conversations:
+            self.conversations[session_id] = store.get_conversation(
+                session_id, label_keys=self.label_keys
+            )
+        return self.conversations[session_id]
+
+    def project(self, project_id: str, load: Callable[[str], Project | None]) -> Project | None:
+        if project_id not in self.projects:
+            self.projects[project_id] = load(project_id)
+        return self.projects[project_id]
 
 
 def home_space_configuration(project: Project, identity_id: str | None) -> tuple[str | None, bool]:

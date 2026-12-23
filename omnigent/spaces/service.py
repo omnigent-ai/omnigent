@@ -45,6 +45,7 @@ from typing import Any, cast
 
 import jsonschema
 
+from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
 from omnigent.spaces.access import (
     MAX_SHARED_SPACES,
@@ -899,8 +900,10 @@ class SpaceService:
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
-        home_router: Callable[[str, str | None, str, str | None], Any] | None = None,
+        home_router: Callable[[str, str | None, str, str | None, HomeSpaceReads], Any]
+        | None = None,
         is_home_delivery: Callable[[str, str], bool] | None = None,
+        home_reads: HomeSpaceReads | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -922,7 +925,8 @@ class SpaceService:
             removed it after a failure: a request that read the space while it was made may
             have cached it half made, and that is dropped.
         :param home_router: Returns the router conversation a project's Home space routes actions
-            to, as ``home_router(space_id, project_id, viewer_id, session_id)``, or ``None``.
+            to, as ``home_router(space_id, project_id, viewer_id, session_id, home_reads)``.
+            Returns ``None`` when there is none.
             Without a project, resolve it from the target session and reuse that conversation.
             Any exception, including the eligibility check, counts as no route.
         :param is_home_delivery: Whether delivery to this session targets its project's current
@@ -952,6 +956,7 @@ class SpaceService:
         # delete that did not finish), so the viewers watching it are checked again.
         self._on_access_lost = on_access_lost
         self._home_router = home_router
+        self._home_reads = home_reads if home_reads is not None else HomeSpaceReads()
         self._is_home_delivery = is_home_delivery
         self._salts: dict[str, str] = {}
 
@@ -2956,7 +2961,9 @@ class SpaceService:
         if self._home_router is None or not permissions.publish:
             return None
         try:
-            found = self._home_router(space.id, project_id, self.viewer.user_id, session_id)
+            found = self._home_router(
+                space.id, project_id, self.viewer.user_id, session_id, self._home_reads
+            )
             if found is None:
                 return None
             router = found.conversation

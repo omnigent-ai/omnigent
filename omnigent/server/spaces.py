@@ -41,7 +41,9 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.home_router import HOME_ROUTER_LABEL_KEYS
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.space_data_stream import (
     CLOSE_MOVED,
@@ -955,6 +957,9 @@ def viewer_can_read_session(
     session_id: str,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
+    *,
+    conversation_cache: dict[str, Conversation | None] | None = None,
+    label_keys: tuple[str, ...] | None = None,
 ) -> bool:
     """Whether the viewer may show a space beside a session, or make it the space session.
 
@@ -970,7 +975,13 @@ def viewer_can_read_session(
         return True
     try:
         return check_session_access(
-            user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_READ,
+            permission_store,
+            conversation_store,
+            ancestry=conversation_cache,
+            label_keys=label_keys,
         )
     except (OmnigentError, ValueError):
         return False
@@ -1225,7 +1236,7 @@ def create_spaces_router(
     user_invalidations: list[Callable[[str], None]] | None = None,
     owner_cache_max_age_seconds: float | None = None,
     owner_cache_single_process: bool = False,
-    home_router: Callable[[str, str | None, str, str | None], Any] | None = None,
+    home_router: Callable[[str, str | None, str, str | None, HomeSpaceReads], Any] | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -1243,8 +1254,8 @@ def create_spaces_router(
     :param owner_cache_max_age_seconds: The longest a cached entry is served after it was filled;
         an older entry is refilled from the store. Defaults to the module's value.
     :param home_router: Returns the router conversation a project's Home space sends its
-        actions to, as ``home_router(space_id, project_id, viewer_id, session_id)``; ``None``
-        when there is none. See :meth:`omnigent.spaces.service.SpaceService.get_space_session`.
+        actions to, as ``home_router(space_id, project_id, viewer_id, session_id, home_reads)``.
+        Returns ``None`` when there is none. See :meth:`SpaceService.get_space_session`.
     :param owner_cache_single_process: Attests that this is the only process with access to the
         space storage, so the default provider's owner cache may serve reads. Ignored when
         *space_ownership* is given: that provider attests for itself.
@@ -1861,7 +1872,7 @@ def create_spaces_router(
     if user_invalidations is not None:
         user_invalidations.append(_user_gone)
 
-    def _sessions(user_id: str, request: Request) -> SessionStateReader:
+    def _sessions(user_id: str, request: Request, reads: HomeSpaceReads) -> SessionStateReader:
         # Home eligibility and the ordinary fallback share this request's bounded decision.
         editors_read: dict[str, bool] = {}
 
@@ -1871,7 +1882,36 @@ def create_spaces_router(
                 session_id,
                 None if auth_provider is None else permission_store,
                 conversation_store,
+                conversation_cache=reads.conversations,
+                label_keys=reads.label_keys,
             )
+
+        def shares_input(owner: str, conversation: Conversation) -> bool:
+            from omnigent.server.permissions import project_shares_input
+
+            factory = getattr(request.app.state, "factory", None)
+            if factory is None:
+                return project_shares_input(owner, conversation)
+            if (
+                conversation.parent_conversation_id is not None
+                or conversation.project_id is None
+                or not factory.may_be_enabled()
+            ):
+                return False
+            project = reads.project(
+                conversation.project_id,
+                lambda identifier: factory.project(identifier, refresh_gate=False),
+            )
+            if project is None or not factory.project_active(project):
+                return False
+            with factory.bounded_session_reads(reads.label_keys, active_projects=[project]):
+                if factory.session_input_project(owner, conversation) is None:
+                    return False
+            if project.user_id != owner:
+                return True
+            if project.id not in reads.project_editors:
+                reads.project_editors[project.id] = factory.project_has_other_editors(project)
+            return reads.project_editors[project.id]
 
         def can_take_home(conversation: Any, project_input_checked: bool) -> bool:
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
@@ -1902,9 +1942,10 @@ def create_spaces_router(
                     private=True,
                     owner_private=True,
                     label_keys=HOME_SESSION_LABEL_KEYS,
-                    conversation_cache={conversation.id: conversation},
+                    conversation_cache=reads.conversations,
                     grant_page_limit=HOME_SESSION_GRANT_LIMIT,
                     editor_cache=editors_read,
+                    project_input_check=shares_input,
                     checked_project_id=conversation.project_id if project_input_checked else None,
                 )
             except (OmnigentError, ValueError):
@@ -1923,8 +1964,11 @@ def create_spaces_router(
                     permission_store,
                     private=True,
                     owner_private=True,
+                    label_keys=reads.label_keys,
+                    conversation_cache=reads.conversations,
                     grant_page_limit=HOME_SESSION_GRANT_LIMIT,
                     editor_cache=editors_read,
+                    project_input_check=shares_input,
                     checked_project_id=checked_project_id,
                 )
             except (OmnigentError, ValueError):
@@ -1939,6 +1983,7 @@ def create_spaces_router(
             can_take_actions,
             can_take_home,
             can_take_actions_with_project=can_take_actions,
+            conversation_cache=reads.conversations,
         )
 
     def _display_names(user_ids: Sequence[str]) -> dict[str, str]:
@@ -1967,6 +2012,25 @@ def create_spaces_router(
         )
 
         def call() -> Any:
+            from omnigent.server.routes._sessions.common import (
+                _LAST_TASK_ERROR_CODE_LABEL_KEY,
+                _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+            )
+            from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+            home_reads = HomeSpaceReads(
+                label_keys=tuple(
+                    dict.fromkeys(
+                        (
+                            *HOME_ROUTER_LABEL_KEYS,
+                            CLOSED_LABEL_KEY,
+                            CREATED_BY_SESSION_LABEL_KEY,
+                            _LAST_TASK_ERROR_CODE_LABEL_KEY,
+                            _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+                        )
+                    )
+                )
+            )
             viewer = _viewer(user_id)
             request.state.home_space_build = _require_space_source(
                 request,
@@ -1998,10 +2062,13 @@ def create_spaces_router(
                 factory = getattr(request.app.state, "factory", None)
                 if factory is None or not factory.enabled_for(viewer.user_id):
                     return False
-                conversation = conversation_store.get_conversation(session_id, label_keys=())
+                conversation = home_reads.conversation(conversation_store, session_id)
                 if conversation is None or conversation.project_id is None:
                     return False
-                project = factory.project(conversation.project_id, refresh_gate=False)
+                project = home_reads.project(
+                    conversation.project_id,
+                    lambda identifier: factory.project(identifier, refresh_gate=False),
+                )
                 # Classify before resolving the router: stale bindings must still be refused.
                 return project is not None and current_home_space_id(project) == space_id
 
@@ -2009,7 +2076,7 @@ def create_spaces_router(
                 space_store,
                 space_access,
                 viewer,
-                _sessions(viewer.user_id, request),
+                _sessions(viewer.user_id, request, home_reads),
                 _display_names,
                 cache=cache,
                 publish=push if pushing else None,
@@ -2022,6 +2089,7 @@ def create_spaces_router(
                 on_created=owner_cache.drop_space,
                 home_router=home_router,
                 is_home_delivery=is_home_delivery,
+                home_reads=home_reads,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.

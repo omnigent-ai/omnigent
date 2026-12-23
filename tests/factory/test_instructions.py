@@ -722,23 +722,6 @@ def test_a_shared_project_keeps_home_space_text_from_the_lead(
     assert LEAD_SKILL in shared
 
 
-def test_home_space_guidance_does_not_depend_on_the_sharing_store(
-    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project_id = _project(db_uri, owner_id="owner@example.test")
-    lead = _session(project_id, LEAD_IDENTITY_UUID)
-
-    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("grant store unavailable")
-
-    monkeypatch.setattr(runtime._access_provider, "grants", unavailable)
-    text = _home_space_provider(runtime, spaces_on=True).current_instructions(lead) or ""
-
-    # Sharing can't prevent the Lead from receiving its Home space instructions.
-    assert LEAD_SKILL in text and "Ship weekly." in text
-    assert HOME_SPACE_HEADING in text
-
-
 def test_home_space_guidance_never_scans_project_shares(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:

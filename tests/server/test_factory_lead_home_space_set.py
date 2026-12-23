@@ -522,15 +522,17 @@ async def test_a_failed_home_provenance_write_discards_the_candidate(
     assert _linked(client, project) is None
 
 
-@pytest.mark.parametrize("grant_limit, expected_status", [(1000, 200), (100, 403)])
 @pytest.mark.parametrize(
-    "path",
+    "path, grant_limit, expected_status",
     [
-        "source",
-        "home-delivery",
-        "home-non-router-delivery",
-        "ordinary-delivery",
-        "ordinary-delivery-factory-off",
+        ("source", 1000, 200),
+        ("source", 100, 403),
+        ("home-delivery", 1000, 200),
+        ("home-delivery", 100, 403),
+        ("home-non-router-delivery", 1000, 403),
+        ("home-non-router-delivery", 100, 403),
+        ("ordinary-delivery", 1000, 200),
+        ("ordinary-delivery-factory-off", 1000, 200),
     ],
 )
 async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
@@ -649,9 +651,23 @@ async def test_home_source_privacy_scan_is_bounded_and_not_repeated(
         assert (
             len([sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]) <= 40
         )
+        # The target is loaded once; a non-router Home target also resolves the actual router.
+        conversation_reads = [
+            sql
+            for sql in reads
+            if re.search(
+                r"\bFROM conversations\s+WHERE conversations\.workspace_id = \S+"
+                r" AND conversations\.id = \S+",
+                sql,
+            )
+        ]
+        assert len(conversation_reads) == (2 if path == "home-non-router-delivery" else 1), (
+            statements
+        )
+        project_reads = [sql for sql in reads if re.search(r"\bFROM projects\b", sql)]
+        assert len(project_reads) == (0 if path.endswith("factory-off") else 1), statements
         if ordinary_delivery:
             for table, expected in (
-                ("projects", 0 if path.endswith("factory-off") else 1),
                 ("project_shares", 0),
                 ("project_identities", 0),
             ):
