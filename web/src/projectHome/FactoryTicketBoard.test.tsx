@@ -83,7 +83,7 @@ import {
   SETUP_SEND_WAIT_MS,
 } from "./FactorySetupProject";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { useChatStore, type ChatState } from "@/store/chatStore";
+import { initChatStore, useChatStore, type ChatState } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -5258,6 +5258,13 @@ describe("Set up my project", () => {
   });
 
   const STARTING = "Starting your project’s Lead…";
+  // The toast for a send that may have run and failed with "Unavailable".
+  const UNCONFIRMED = [
+    "Couldn’t confirm the Lead got /setup-project.",
+    {
+      description: "Unavailable. If the Lead doesn’t reply soon, send /setup-project in its chat.",
+    },
+  ] as const;
 
   it.each([
     ["the brief shows in its chat", 200],
@@ -5387,11 +5394,7 @@ describe("Set up my project", () => {
       }
       // A retry could run the command twice, so neither case offers one.
       if (refused === false) {
-        await waitFor(() =>
-          expect(error).toHaveBeenCalledWith("Couldn’t confirm /setup-project reached the Lead.", {
-            description: "Unavailable",
-          }),
-        );
+        await waitFor(() => expect(error).toHaveBeenCalledWith(...UNCONFIRMED));
       } else {
         expect(within(panel).getByRole("status")).toHaveTextContent(STARTING);
         await act(async () => {
@@ -5406,6 +5409,117 @@ describe("Set up my project", () => {
       expect(conversationRegistry.evictLruEvictable()).toBe("lead-1");
     },
   );
+
+  it("brings the brief back for another try when the runner refuses it after its echo shows", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([], "claude-native");
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // As the store does: the echo shows, then the refusal rolls it back.
+    let refuse = () => {};
+    send.mockImplementationOnce((text, _agentId, _files, opts) => {
+      echo(text, opts?.pinnedConversationId);
+      return new Promise<void>((resolve) => {
+        refuse = () => {
+          conversationRegistry.peek("lead-1")?.setState({ pendingUserMessages: [] });
+          opts?.onError?.("Unavailable", true);
+          resolve();
+        };
+      });
+    });
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByTestId("project-session-panel");
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][0]).toContain(BRIEF);
+    // The echo ends the wait, which clears the brief the run kept.
+    await waitFor(() => expect(within(panel).queryByText(STARTING)).toBeNull());
+    await act(async () => refuse());
+    act(() => conversationRegistry.peek("lead-1")?.setState({ loadingConversation: false }));
+    const back = await screen.findByRole("region", { name: "Set up this project" });
+    fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).toBe(send.mock.calls[0][0]);
+  });
+
+  it("sends a queued brief once when the board closes and reopens while its chat goes live", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    // The sender waits for the Lead's chat to load, and its first page waits until the test answers.
+    const held: (() => void)[] = [];
+    let holding = true;
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        holding && path.startsWith("/v1/sessions/lead-1/items")
+          ? new Promise<undefined>((resolve) => {
+              held.push(() => resolve(undefined));
+            })
+          : (roster(method, path) ?? leadChat(method, path)),
+    });
+    // The chat loads through the store's client, which this test gives it.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(client);
+    queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: BRIEF });
+    renderHome(true, undefined, { client });
+
+    await waitFor(() => expect(held.length).toBeGreaterThan(0));
+    cleanup();
+    holding = false;
+    await act(async () => held.forEach((answer) => answer()));
+    // The closed board's sender sends nothing; the reopened one sends the brief, once.
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    renderHome(true, undefined, { client });
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+        "setup-project",
+        BRIEF,
+        "agent-lead",
+        {
+          pinnedConversationId: "lead-1",
+        },
+      ),
+    );
+    await expect(
+      waitFor(() => expect(sendSlashCommand).toHaveBeenCalledTimes(2)),
+    ).rejects.toThrow();
+  });
+
+  it("tells the owner when the greeting's team setup may not have reached the Lead", async () => {
+    const error = vi.spyOn(toast, "error");
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([], "claude-native");
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    conversationRegistry.acquire("lead-1");
+    renderHome(true, "/c/lead-1", {
+      fullSession: (
+        <FactorySessionIdentity sessionId="lead-1" canGreetOwner>
+          Empty chat
+        </FactorySessionIdentity>
+      ),
+    });
+    send.mockImplementationOnce(async (_text, _agentId, _files, opts) =>
+      opts?.onError?.("Unavailable", false),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Help me set up my team" }));
+    await waitFor(() => expect(error).toHaveBeenCalledWith(...UNCONFIRMED));
+    expect(send).toHaveBeenCalledOnce();
+  });
 
   it.each([
     ["above the board", 200, "/projects/Payments"],

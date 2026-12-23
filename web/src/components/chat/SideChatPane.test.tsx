@@ -409,6 +409,15 @@ describe("side-chat working indicator", () => {
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
   });
   it.each([
+    ['"Loading session…"', undefined],
+    ["the status of a send on its way", "Starting your project’s Lead…"],
+  ] as const)("shows %s while a full session's history loads", (_case, emptyStatus) => {
+    conversationRegistry.acquire(childId).setState({ loadingConversation: true });
+    renderPane(<SideChatPane childId={childId} fullSession emptyStatus={emptyStatus} />);
+    expect(screen.getByRole("status")).toHaveTextContent(emptyStatus ?? "Loading session…");
+    if (emptyStatus) expect(screen.queryByText("Loading session…")).toBeNull();
+  });
+  it.each([
     ['"No messages yet"', undefined],
     ["the status of a send on its way", "Starting your project’s Lead…"],
   ] as const)(

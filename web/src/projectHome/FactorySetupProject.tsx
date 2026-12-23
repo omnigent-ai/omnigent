@@ -228,10 +228,12 @@ function showSetupError() {
   toast.error(`Couldn’t send /${SETUP_PROJECT_SKILL} to the Lead. Try again.`);
 }
 
-/** A failed send that may still have run the command offers no retry, only the reason. */
+/** A failed send that may have run the command offers no retry: its reason and what to do. */
 function showUnconfirmedError(reason: string) {
-  toast.error(`Couldn’t confirm /${SETUP_PROJECT_SKILL} reached the Lead.`, {
-    description: reason,
+  const sentence = reason.trim().replace(/[.!?…]?$/, ".");
+  const nextStep = `If the Lead doesn’t reply soon, send /${SETUP_PROJECT_SKILL} in its chat.`;
+  toast.error(`Couldn’t confirm the Lead got /${SETUP_PROJECT_SKILL}.`, {
+    description: sentence === "." ? nextStep : `${sentence} ${nextStep}`,
   });
 }
 
