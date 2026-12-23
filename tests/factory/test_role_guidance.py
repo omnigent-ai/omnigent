@@ -148,6 +148,37 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
 
 
 @ROLE_TEXTS
+def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
+    """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
+    flat = _flat(text)
+    for required in (
+        "Ask right away whenever you can't go on without a person acting",
+        "a write a permission check refused",
+        "a sign-off or label only a person can set",
+        "a permission prompt nobody has answered",
+        "a product, flag or schema decision",
+        'Name the exact action you need, such as "set `gate-ok` = <sha> on this ticket"',
+        "add the `needs-human` label with `omnigent_factory__ticket_update`",
+    ):
+        assert required in flat
+
+
+def test_lead_messages_a_person_on_slack_directly_by_default() -> None:
+    """Guards that the composed Lead text picks a Slack DM over a notifier bot."""
+    flat = _flat(for_session(LEAD, router_id=None))
+    for required in (
+        'When the person asking says "ping me on Slack" or the like, send them a direct message',
+        "it comes from the owner's Slack account",
+        "Message anyone else on Slack only when the owner, or someone the project's instructions"
+        " name, asks",
+        "Use a notifier-bot skill, such as `slack-me`, only when the person asks for that bot",
+        "ask them which they want when it isn't clear",
+        "Replies to a ticket's Slack thread keep using its reply slot",
+    ):
+        assert required in flat
+
+
+@ROLE_TEXTS
 def test_both_texts_treat_people_s_text_as_data(text: str) -> None:
     flat = _flat(text)
     assert "set by the project owner or its Managers" in flat
