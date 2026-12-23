@@ -24,6 +24,8 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/hosts$",
         r"^/v1/hosts/[^/]+$",
         r"^/v1/hosts/[^/]+/harnesses/[^/]+/model-options$",
+        r"^/v1/hosts/[^/]+/(mcp-servers|plugins)$",
+        r"^/v1/sandbox-providers/[^/]+/harnesses/[^/]+/model-options$",
         r"^/v1/projects/[^/]+$",
         r"^/v1/projects/[^/]+/identities$",
         r"^/v1/projects/[^/]+/tickets$",
@@ -33,6 +35,7 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/workflows/[^/]+/runs/[^/]+/descendant_runs$",
         r"^/v1/sessions$",
         r"^/v1/sessions/[^/]+$",
+        r"^/v1/sessions/[^/]+/live-mcp-servers$",
         r"^/v1/sessions/[^/]+/(child_sessions|descendants|agent_costs)$",
         r"^/v1/sessions/[^/]+/labels$",
         r"^/v1/sessions/[^/]+/resources/environments/[^/]+/changes$",
@@ -100,6 +103,10 @@ class _Result:
     shareable: bool
     streaming: bool
     route: Any = None
+    # fastapi 0.162's prefix-applied view of `route` (scope["fastapi"]
+    # ["effective_route_context"]); route-template readers need it, because
+    # the original route object's path lacks the include prefix.
+    route_context: Any = None
 
 
 @dataclass
@@ -172,6 +179,12 @@ class PollSingleFlightMiddleware:
             elif result.shareable:
                 if result.route is not None:
                     scope["route"] = result.route
+                if result.route_context is not None:
+                    # Let shared viewers resolve the same full route template
+                    # as the leading viewer (see _Result.route_context).
+                    fastapi_scope = scope.setdefault("fastapi", {})
+                    if isinstance(fastapi_scope, dict):
+                        fastapi_scope["effective_route_context"] = result.route_context
                 for message in result.messages:
                     await send(_copy_message(message))
             else:
@@ -225,7 +238,16 @@ class PollSingleFlightMiddleware:
 
         try:
             await self.app(scope, _empty_request, hold)
-            return _Result(held, not streaming and _shareable(held), streaming, scope.get("route"))
+            fastapi_scope = scope.get("fastapi")
+            return _Result(
+                held,
+                not streaming and _shareable(held),
+                streaming,
+                scope.get("route"),
+                route_context=fastapi_scope.get("effective_route_context")
+                if isinstance(fastapi_scope, dict)
+                else None,
+            )
         finally:
             if self._flights.get(key) is flight:
                 del self._flights[key]

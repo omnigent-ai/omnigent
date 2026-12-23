@@ -705,7 +705,8 @@ message ComparisonUnavailable {
   string reference = 2;
   bool shallow = 3;
 
-  // For GIT_FAILED: Git's last error line, or the signal that stopped it.
+  // For GIT_FAILED: the command and exit code, a known problem, or the signal
+  // that stopped it. Git's output is included only when verbose errors are enabled.
   string detail = 4;
 
   ComparisonField field = 5;
@@ -1197,6 +1198,9 @@ message ResolveRepositoryContextResponse {
 
 message GetPullRequestRequest {
   string pr_url = 1;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 2;
 }
 
 message GetPullRequestResponse {
@@ -1355,6 +1359,9 @@ message UpdatePullRequestDetailsRequest {
   // Unset fields stay as they are.
   optional string title = 2;
   optional string body = 3;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 4;
 }
 
 message UpdatePullRequestDetailsResponse {
@@ -1365,6 +1372,9 @@ message UpdateLabelsRequest {
   string pr_url = 1;
   repeated string add = 2;
   repeated string remove = 3;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 4;
 }
 
 message UpdateLabelsResponse {
@@ -1381,6 +1391,9 @@ message UpdateReviewersRequest {
   string pr_url = 1;
   repeated Reviewer add = 2;
   repeated Reviewer remove = 3;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 4;
 }
 
 message UpdateReviewersResponse {
@@ -1407,6 +1420,9 @@ message MergePullRequestRequest {
   string merge_method = 2;
   // The full head commit SHA the user reviewed.
   string expected_head_oid = 3;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 4;
 }
 
 message MergePullRequestResponse {
@@ -1419,6 +1435,9 @@ message MergePullRequestAsAccountRequest {
   string expected_head_oid = 3;
   // The account login the user confirmed; required.
   string account = 4;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 5;
 }
 
 message MergePullRequestAsAccountResponse {
@@ -1435,6 +1454,41 @@ message DisableAutoMergeResponse {
 
 message GetPullRequestListStatsRequest {
   repeated string pr_urls = 1;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 2;
+  // Revalidate instead of reading: probe each pull request's pulls/<n> with the validators
+  // the web kept for it, and read CI with GraphQL where it may have changed. Needs
+  // pull_request_metadata_sdk.
+  bool revalidate = 3;
+  // By a URL in pr_urls; a pull request without an entry is probed with no validators.
+  map<string, PullRequestValidators> validators = 4;
+  // Cold fill: list fields to read beside today's, grouped by the account each URL is read
+  // as. Needs pull_request_metadata_sdk, and not revalidate; no field twice.
+  repeated PullRequestListField fields = 5;
+}
+
+// A list field the cold fill can read beside today's stats.
+enum PullRequestListField {
+  PULL_REQUEST_LIST_FIELD_UNSPECIFIED = 0;
+  PULL_REQUEST_LIST_FIELD_TITLE = 1;
+  PULL_REQUEST_LIST_FIELD_AUTHOR = 2;
+  // Requested reviewers and teams, and each reviewer's latest review.
+  PULL_REQUEST_LIST_FIELD_REVIEWERS = 3;
+  PULL_REQUEST_LIST_FIELD_LABELS = 4;
+}
+
+// What the web kept from a pull request's last answers, for one revalidation.
+message PullRequestValidators {
+  // ETag of pulls/<n>.
+  string pull = 1;
+  // The head commit the web last recorded: 40 or 64 lowercase hex characters.
+  string head_sha = 2;
+  // The base branch the web last recorded.
+  string base_ref = 3;
+  // Read CI with GraphQL in this pass even when pulls/<n> is unchanged, as when the web's
+  // CI for the head is unknown, pending or due.
+  bool read_ci = 4;
 }
 
 message GetPullRequestListStatsResponse {
@@ -1614,6 +1668,9 @@ message SetPullRequestStateRequest {
   string pr_url = 1;
   // "closed" or "open".
   string state = 2;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 3;
 }
 
 message SetPullRequestStateResponse {
@@ -1624,6 +1681,9 @@ message SetPullRequestDraftRequest {
   string pr_url = 1;
   // True to make the pull request a draft again; false to mark it ready.
   bool draft = 2;
+  // Set by the web's pull request metadata client: the answer then names when, and as
+  // which GitHub login, the host read it.
+  bool pull_request_metadata_sdk = 3;
 }
 
 message SetPullRequestDraftResponse {

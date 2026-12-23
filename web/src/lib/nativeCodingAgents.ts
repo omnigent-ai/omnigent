@@ -187,7 +187,9 @@ export const NATIVE_CODING_AGENTS = [
     displayName: "Cursor",
     iconKind: "cursor",
     sortRank: 30,
-    capabilities: ["cursorMode"],
+    // The host lists `cursor-agent models` before launch, so the pick rides
+    // `model_override` into the first cursor-agent process.
+    capabilities: ["cursorMode", "modelPicker"],
   },
   {
     key: "pi",
@@ -330,6 +332,10 @@ const NATIVE_POLICY_PREFIXES: readonly (readonly [string, NativeCodingAgentSpec]
     agent,
   ]);
 
+// Genie's headless harness is not a NATIVE_CODING_AGENTS row; its relayed Codex
+// approvals carry this stamp so cards name Genie.
+const GENIE_POLICY_PREFIX = "genie_native_";
+
 /**
  * Resolve the vendor behind an elicitation's synthetic ``policy_name``.
  *
@@ -360,8 +366,20 @@ export function nativeCodingAgentForPolicyName(
 export function isNativePolicyName(policyName: string): boolean {
   return (
     policyName === VENDORLESS_NATIVE_POLICY_NAME ||
+    policyName.startsWith(GENIE_POLICY_PREFIX) ||
     nativeCodingAgentForPolicyName(policyName) !== undefined
   );
+}
+
+/**
+ * The product name behind a native policy stamp, e.g. ``"Genie"`` for ``genie_native_*``.
+ *
+ * @param policyName - ``policy_name`` from the elicitation params.
+ * @returns The display name, or undefined for user-authored and unknown stamps.
+ */
+export function nativePolicyDisplayName(policyName: string): string | undefined {
+  if (policyName.startsWith(GENIE_POLICY_PREFIX)) return "Genie";
+  return nativeCodingAgentForPolicyName(policyName)?.displayName;
 }
 
 export function nativeCodingAgentForAgentName(

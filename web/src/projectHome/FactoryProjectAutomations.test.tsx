@@ -270,7 +270,7 @@ describe("FactoryProjectAutomations", () => {
     expect(api.updateScheduledTask).toHaveBeenCalledWith("st_held", { state: "active" });
   });
 
-  it("reads every page of the shared automations, each once", async () => {
+  it("loads project-scoped pages only on request, including empty pages with a continuation", async () => {
     vi.mocked(api.listSharedScheduledTasks)
       .mockResolvedValueOnce({ tasks: [sharedTask("st_s1", "First")], nextCursor: "cursor_1" })
       .mockResolvedValueOnce({ tasks: [], nextCursor: "cursor_2" })
@@ -281,7 +281,20 @@ describe("FactoryProjectAutomations", () => {
       .mockResolvedValueOnce({ tasks: [sharedTask("st_s3", "Third")], nextCursor: null });
     vi.mocked(api.listScheduledTasks).mockResolvedValue([]);
     renderPanel();
-    const rows = await screen.findAllByTestId("factory-automation-row");
+    await screen.findByRole("button", { name: "Open First" });
+    expect(api.listSharedScheduledTasks).toHaveBeenCalledTimes(1);
+    const loadNext = async (count: number) => {
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Load more automations" })).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Load more automations" }));
+      await waitFor(() => expect(api.listSharedScheduledTasks).toHaveBeenCalledTimes(count));
+    };
+    await loadNext(2);
+    await loadNext(3);
+    await loadNext(4);
+    await screen.findByRole("button", { name: "Open Third" });
+    const rows = screen.getAllByTestId("factory-automation-row");
     expect(
       rows.map((row) =>
         within(row)
@@ -290,11 +303,12 @@ describe("FactoryProjectAutomations", () => {
       ),
     ).toEqual(["Open First", "Open Second", "Open Third"]);
     expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
-      [null],
-      ["cursor_1"],
-      ["cursor_2"],
-      ["cursor_3"],
+      [null, expect.any(AbortSignal), PROJECT_ID],
+      ["cursor_1", expect.any(AbortSignal), PROJECT_ID],
+      ["cursor_2", expect.any(AbortSignal), PROJECT_ID],
+      ["cursor_3", expect.any(AbortSignal), PROJECT_ID],
     ]);
+    expect(screen.queryByRole("button", { name: "Load more automations" })).toBeNull();
   });
 
   it("keeps the rows it has when a later shared page fails, and Try again reads on", async () => {
@@ -310,12 +324,16 @@ describe("FactoryProjectAutomations", () => {
       return Promise.resolve({ tasks: [sharedTask("st_s2", "Second")], nextCursor: null });
     });
     renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more automations" }));
     const alert = await screen.findByRole("alert");
     expect(screen.getByRole("button", { name: "Open First" })).toBeInTheDocument();
     expect(screen.queryByText("No automations are filed in this project yet.")).toBeNull();
     // A failed page stops the reading until Try again, rather than retrying on its own.
     await act(() => Promise.resolve());
-    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([[null], ["cursor_1"]]);
+    expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
+      [null, expect.any(AbortSignal), PROJECT_ID],
+      ["cursor_1", expect.any(AbortSignal), PROJECT_ID],
+    ]);
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("button", { name: "Open Second" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open First" })).toBeInTheDocument();
@@ -338,6 +356,14 @@ describe("FactoryProjectAutomations", () => {
     expect(
       await screen.findByText("No automations are filed in this project yet."),
     ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New automation" }));
+    expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
+  });
+
+  it("lets the owner create another automation with this project preselected", async () => {
+    serve({ own: [task()] });
+    renderPanel();
+    await screen.findByTestId("factory-automation-row");
     fireEvent.click(screen.getByRole("button", { name: "New automation" }));
     expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
   });

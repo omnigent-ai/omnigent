@@ -1,0 +1,181 @@
+name: UI Preview Build
+
+# Only build in the triggering PR or push's cache scope. The privileged
+# deployment workflow consumes the completed run's artifact.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
+  push:
+    branches: [main]
+    paths:
+      - web/**
+      - .github/workflows/ui-preview.yml
+      - .github/workflows/ui-preview-build.yml
+      - .github/ui-preview/**
+
+permissions: {}
+
+concurrency:
+  group: ui-preview-build-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'push'
+      || (
+        github.event_name == 'pull_request'
+        && contains(github.event.pull_request.labels.*.name, 'ui-preview')
+        && github.event.pull_request.draft == false
+      )
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/security-gate.yml
+
+  build:
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      CI_UV_VERSION: "0.13.4"
+    steps:
+      - name: Install uv (attempt 1/3)
+        id: install-uv-1
+        continue-on-error: true
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.CI_UV_VERSION }}
+          enable-cache: false
+          ignore-empty-workdir: true
+
+      - name: Back off after first uv install failure
+        if: steps.install-uv-1.outcome == 'failure'
+        run: sleep 2
+
+      - name: Install uv (attempt 2/3)
+        id: install-uv-2
+        if: steps.install-uv-1.outcome == 'failure'
+        continue-on-error: true
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.CI_UV_VERSION }}
+          enable-cache: false
+          ignore-empty-workdir: true
+
+      - name: Back off after second uv install failure
+        if: steps.install-uv-2.outcome == 'failure'
+        run: sleep 5
+
+      - name: Install uv (attempt 3/3)
+        if: steps.install-uv-2.outcome == 'failure'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.CI_UV_VERSION }}
+          enable-cache: false
+          ignore-empty-workdir: true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version-file: ".python-version"
+      - uses: omnigent-ai/omnigent/.github/actions/setup-pnpm@f947d195b662482ad54a88967c1bf2b28be54696
+        with:
+          cache: ""
+
+      - name: Build wheels (no UI)
+        # Build the wheels WITHOUT the SPA so they stay small (Databricks Apps
+        # caps each source wheel at 10MB). The SPA ships separately as
+        # build.tar.gz and is extracted at runtime by app.py. SKIP_WEB_UI skips
+        # build.sh's own npm build; OMNIGENT_SKIP_WEB_UI makes setup.py skip the
+        # in-wheel UI build.
+        env:
+          SKIP_WEB_UI: "1"
+          OMNIGENT_SKIP_WEB_UI: "true"
+        run: bash deploy/databricks/build.sh
+
+      - name: Build UI
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: |
+          pnpm install --frozen-lockfile --filter web
+          pnpm --filter web run build
+
+      - name: Package UI assets
+        run: |
+          tar czf /tmp/build.tar.gz -C omnigent/server/static web-ui
+          UI_SIZE=$(stat -c %s /tmp/build.tar.gz)
+          echo "UI assets size: $(numfmt --to=iec "$UI_SIZE")"
+
+      - name: Prepare app files
+        run: |
+          mkdir -p /tmp/app-deploy
+          cp .github/ui-preview/app.py /tmp/app-deploy/
+          cp .github/ui-preview/app.yaml /tmp/app-deploy/
+          cp /tmp/build.tar.gz /tmp/app-deploy/
+          cp dist/*.whl /tmp/app-deploy/
+          for whl in /tmp/app-deploy/*.whl; do
+            size=$(stat -c %s "$whl")
+            echo "Wheel $(basename "$whl"): $(numfmt --to=iec "$size")"
+            # Fail fast: an oversize wheel can't be installed from the app source
+            # snapshot and would otherwise fail later in the deploy with a far
+            # less obvious error. (deploy/databricks/deploy.py raises here too.)
+            if [ "$size" -gt 10485760 ]; then
+              echo "::error::$(basename "$whl") exceeds the 10MB Databricks Apps wheel limit"
+              exit 1
+            fi
+          done
+          # Databricks Apps must install via uv (pyproject.toml + uv.lock), NOT a
+          # plain requirements.txt: the pip path uses the platform's Python 3.11,
+          # but omnigent requires >=3.12 -- uv provisions 3.12. The three wheels
+          # are wired as local path sources so they resolve from disk, not PyPI.
+          # Mirrors deploy/databricks/deploy.py (build_uv_pyproject + run_uv_lock).
+          python - <<'PY'
+          import glob, os
+          d = "/tmp/app-deploy"
+          def whl(prefix):
+              hits = [os.path.basename(p) for p in glob.glob(f"{d}/{prefix}*.whl")]
+              assert len(hits) == 1, (prefix, hits)
+              return hits[0]
+          sources = {
+              "omnigent": whl("omnigent-"),
+              "omnigent-client": whl("omnigent_client-"),
+              "omnigent-ui-sdk": whl("omnigent_ui_sdk-"),
+          }
+          lines = [
+              "[project]",
+              'name = "omnigent-ui-preview"',
+              'version = "0.0.0"',
+              'requires-python = ">=3.12,<3.13"',
+              "dependencies = [",
+              '  "omnigent",',
+              '  "omnigent-client",',
+              '  "omnigent-ui-sdk",',
+              "]",
+              "",
+              "[tool.uv.sources]",
+              *[f'{name} = {{ path = "./{fname}" }}' for name, fname in sources.items()],
+          ]
+          open(f"{d}/pyproject.toml", "w").write("\n".join(lines) + "\n")
+          print(open(f"{d}/pyproject.toml").read())
+          PY
+          ( cd /tmp/app-deploy && uv lock --python 3.12 --index-url https://pypi.org/simple )
+          echo "app-deploy contents:"; ls -1 /tmp/app-deploy
+
+      - name: Upload app files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: app-deploy-${{ github.event.pull_request.number || 'main' }}-${{ github.run_attempt }}
+          path: /tmp/app-deploy/
+          retention-days: 1
+          if-no-files-found: error
