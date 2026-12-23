@@ -3398,6 +3398,14 @@ def _startup_outcomes(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str |
     ]
 
 
+def _startup_failure_stages(caplog: pytest.LogCaptureFixture) -> list[str | None]:
+    return [
+        record.attributes.get("failure_stage")
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "scheduled_run_startup_ended"
+    ]
+
+
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
 @pytest.mark.parametrize(
     "session",
@@ -3475,13 +3483,17 @@ def _refuse_for_another_replica(*, after_send_began: bool = False, replay_safe: 
     """A dispatch whose wake the session's host refuses from another replica."""
 
     async def dispatch(conv: Any, task: ScheduledTask) -> None:
-        if after_send_began:
-            progress = fire_mod._PROMPT_SEND_PROGRESS.get()
-            assert progress is not None
-            await progress.begin()
-        raise WrongReplicaError(
+        refused = WrongReplicaError(
             "host is on another replica", host_id=_HOST_ID, replay_safe=replay_safe
         )
+        if not after_send_began:
+            with telemetry.fire_stage("runner_start", session_id=conv.id):
+                raise refused
+        progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+        assert progress is not None
+        with telemetry.fire_stage("prompt_send", session_id=conv.id):
+            await progress.begin()
+            raise refused
 
     return dispatch
 
@@ -3573,6 +3585,8 @@ async def test_a_timer_wake_that_may_have_reached_the_runner_is_not_sent_again(
     # Only the timer's next tick is due; this one is never resent.
     assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 600
     assert _startup_outcomes(caplog) == [("failed", "host_on_another_replica")]
+    # Telemetry places the failure where it happened: in the send.
+    assert _startup_failure_stages(caplog) == ["prompt_send"]
 
 
 async def test_a_timer_wake_refused_too_late_to_try_again_fails(store, caplog) -> None:
@@ -3586,6 +3600,7 @@ async def test_a_timer_wake_refused_too_late_to_try_again_fails(store, caplog) -
     )
     await executor.fire(claimed.task, claimed.lease)
     assert _startup_outcomes(caplog) == [("failed", "host_on_another_replica")]
+    assert _startup_failure_stages(caplog) == ["runner_start"]
 
 
 def test_a_repeating_timers_refused_wake_retries_only_before_its_next_tick(store) -> None:

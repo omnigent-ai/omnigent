@@ -159,7 +159,6 @@ def startup_failure_stage(error_code: str | None) -> str | None:
         "sandbox_create_failed": "sandbox_create",
         "sandbox_registration_timeout": "sandbox_registration",
         "runner_start_failed": "runner_start",
-        "host_on_another_replica": "runner_start",
         "launch_failed": "launch_or_dispatch",
         "rate_limited": "runner_start",
         "startup_expired": "recovery_unknown",

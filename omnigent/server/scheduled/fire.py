@@ -243,6 +243,7 @@ from omnigent.stores.conversation_store import (
     muted_labels,
     runner_seen_is_fresh,
 )
+from omnigent.stores.host_store import host_is_live
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -3786,26 +3787,35 @@ def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
     return tracker is not None and tracker.unattended_backoff(session_id) is not None
 
 
-async def _timer_host_connected_elsewhere(deps: FireDeps, conv: Conversation) -> bool:
-    """Whether the session's host is connected to another replica, so no wake is needed here.
+async def _timer_host_connected_elsewhere(
+    deps: FireDeps, conv: Conversation, host: Host | None
+) -> str | None:
+    """The session's host id when that host is connected to another replica, else ``None``.
 
-    A managed host whose provider reports its sandbox stopped, or whose wake is in
-    flight, isn't: its row can still read live, and it is woken as usual.
+    Classifies as the runner router does: absent from this replica's registry, and live
+    in the store (or no store is wired). A managed host whose provider reports its
+    sandbox stopped, or whose wake is in flight, isn't: its row can still read live,
+    and it is woken as usual. The host row is read at most once, and not at all when
+    *host* is the row this dispatch already loaded.
     """
     from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
 
-    if conv.host_id is None or deps.runner_router is None:
-        return False
-    if not await asyncio.to_thread(deps.runner_router.host_is_on_another_replica, conv.host_id):
-        return False
-    host = (
-        await asyncio.to_thread(deps.host_store.get_host, conv.host_id)
-        if deps.host_store is not None
-        else None
-    )
-    if host is None or host.sandbox_provider is None:
-        return True
-    return await _managed_host_connected_elsewhere(conv, host, deps.app_state)
+    host_id = conv.host_id
+    if (
+        host_id is None
+        or deps.host_registry is None
+        or deps.host_registry.get(host_id) is not None
+    ):
+        return None
+    if deps.host_store is None:
+        return host_id
+    if host is None or host.host_id != host_id:
+        host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    if host is None or not host_is_live(host):
+        return None
+    if host.sandbox_provider is None:
+        return host_id
+    return host_id if await _managed_host_connected_elsewhere(conv, host, deps.app_state) else None
 
 
 def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
@@ -3847,6 +3857,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 raise _SessionUnreachableError(
                     f"session {conv.id} is not bound to the automation's sandbox"
                 )
+            host = None
             if task.execution_target == "managed_sandbox":
                 host = (
                     await _read_host_row(deps, conv.host_id)
@@ -3862,18 +3873,16 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                         f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
                         error_code="host_not_owned",
                     )
-            if (
-                task.kind == "timer"
-                and await asyncio.to_thread(_timer_host_retries_enabled, deps)
-                and await _timer_host_connected_elsewhere(deps, conv)
-            ):
-                # Refused before the wake: waking a host connected elsewhere would restart it,
-                # and every retry would restart it again.
-                raise WrongReplicaError(
-                    f"host {conv.host_id} is connected to another replica",
-                    host_id=conv.host_id,
-                    replay_safe=True,
-                )
+            if task.kind == "timer" and await asyncio.to_thread(_timer_host_retries_enabled, deps):
+                elsewhere = await _timer_host_connected_elsewhere(deps, conv, host)
+                if elsewhere is not None:
+                    # Refused before the wake: waking a host connected elsewhere would
+                    # restart it, and every retry would restart it again.
+                    raise WrongReplicaError(
+                        f"host {elsewhere} is connected to another replica",
+                        host_id=elsewhere,
+                        replay_safe=True,
+                    )
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,

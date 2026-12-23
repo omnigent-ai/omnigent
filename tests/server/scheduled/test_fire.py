@@ -95,6 +95,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store import SessionPolicyNameConflict
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
 # The trigger form's saved state; see encodeTriggerPrompt in web/.../triggerTemplates.ts.
@@ -5189,9 +5190,16 @@ async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
 
     # Two successive tries, as a retried firing makes.
     for _ in range(2):
-        with pytest.raises(WrongReplicaError) as refused:
+        with (
+            recorded_statements(db_uri) as statements,
+            pytest.raises(WrongReplicaError) as refused,
+        ):
             await dispatch(conv, task)
         assert refused.value.host_id == host_id
+        # On, each try reads the host row once; off, only the wake ladder reads it.
+        queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+        assert len(queries) == (1 if retries else 3), queries
+        assert all(sql.startswith("SELECT hosts.") for sql in queries), queries
     send.assert_not_awaited()
     # Off, the firing isn't retried, so its one try wakes the host as before.
     assert wakes == ([] if retries else [host_id, host_id])
