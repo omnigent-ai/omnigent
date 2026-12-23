@@ -8,9 +8,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from filelock import FileLock, Timeout
+from filelock import Timeout
 
 from omnigent.harnesses.antigravity_native.bridge import (
+    agy_interrupt_lock,
     clear_pending_agy_interrupt,
     is_placeholder_conversation_id,
     read_bridge_state,
@@ -31,11 +32,6 @@ from omnigent.harnesses.antigravity_native.rpc import (
 _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
 _CASCADE_RUN_STATUS_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
 _STOP_POLL_INTERVAL_S = 0.1
-
-
-def agy_interrupt_lock(bridge_dir: Path, *, timeout: float) -> FileLock:
-    """Serialize cancellation and programmatic delivery across processes."""
-    return FileLock(str(bridge_dir / "interrupt.lock"), mode=0o600, timeout=timeout)
 
 
 def stop_running_agy_turn(

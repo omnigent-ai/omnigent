@@ -20,8 +20,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
+from omnigent.harnesses.antigravity_native.rpc import _RPC_CALL_TIMEOUT_S
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -2533,6 +2534,62 @@ def _type_into_agy(bridge_dir: Path, socket_path: str, *args: str) -> None:
         _drop_agy_trust_note(bridge_dir)
 
 
+@dataclass
+class AgyFenceWaitBudget:
+    """Share a bound across lock waits without charging readiness or typing."""
+
+    remaining_s: float
+
+    def start_wait(self) -> float:
+        return time.monotonic()
+
+    def charge_wait(self, began: float) -> None:
+        self.remaining_s = max(0.0, self.remaining_s - (time.monotonic() - began))
+
+
+def agy_interrupt_lock(bridge_dir: Path, *, timeout: float) -> FileLock:
+    """Serialize cancellation and programmatic key sends across processes."""
+    return FileLock(str(bridge_dir / "interrupt.lock"), mode=0o600, timeout=timeout)
+
+
+def _fenced_type_into_agy(
+    bridge_dir: Path,
+    socket_path: str,
+    *args: str,
+    stop: threading.Event | None,
+    fence_budget: AgyFenceWaitBudget | None,
+    submitted: bool = False,
+    draft: bool = False,
+) -> None:
+    """Recheck Stop and send one key without a concurrent cancellation RPC."""
+    budget = fence_budget or AgyFenceWaitBudget(_RPC_CALL_TIMEOUT_S + 1.0)
+    lock = agy_interrupt_lock(bridge_dir, timeout=budget.remaining_s)
+
+    def failure() -> RuntimeError:
+        if submitted:
+            return AgyDeliveryStoppedAfterSubmitError("agy cancellation is still pending")
+        if draft:
+            return AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
+        return AgyMessageNotSentError("agy cancellation is still pending")
+
+    began = budget.start_wait()
+    try:
+        if budget.remaining_s <= 0:
+            raise Timeout(str(bridge_dir / "interrupt.lock"))
+        lock.acquire()
+    except (OSError, Timeout) as exc:
+        raise failure() from exc
+    finally:
+        budget.charge_wait(began)
+    try:
+        if budget.remaining_s <= 0:
+            raise failure()
+        _raise_if_stopped(stop, submitted=submitted)
+        _type_into_agy(bridge_dir, socket_path, *args)
+    finally:
+        lock.release()
+
+
 def _session_alive(socket_path: str, tmux_target: str) -> bool:
     """
     Return whether the tmux session/pane still exists (the agy TUI is running).
@@ -3200,6 +3257,7 @@ def _type_first_submit_key(
     key: str,
     *,
     stop: threading.Event | None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
     Type the first submit key; a failure before tmux types it leaves the message unsent.
@@ -3217,7 +3275,17 @@ def _type_first_submit_key(
         _drop_agy_trust_note(bridge_dir)
         # Checked last, so a stop during any blocking probe before this key still counts.
         _raise_if_stopped(stop)
-    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
+    _fenced_type_into_agy(
+        bridge_dir,
+        socket_path,
+        "send-keys",
+        "-t",
+        tmux_target,
+        key,
+        stop=stop,
+        fence_budget=fence_budget,
+        draft=True,
+    )
 
 
 def _submit_and_verify(
@@ -3231,6 +3299,7 @@ def _submit_and_verify(
     extra_needles: tuple[str, ...] = (),
     pasted: str = "",
     stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
     Submit the pasted draft (Enter idle, Alt+M mid-turn), verifying by composer state.
@@ -3308,7 +3377,14 @@ def _submit_and_verify(
             )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if running:
-        _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY, stop=stop)
+        _type_first_submit_key(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            _AGY_STEER_KEY,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
         if not draft_seen or _draft_left_composer(
             socket_path,
             tmux_target,
@@ -3332,7 +3408,17 @@ def _submit_and_verify(
         _raise_if_stopped(stop, submitted=True)
         if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
             _raise_if_stopped(stop, submitted=True)
-            _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
+            _fenced_type_into_agy(
+                bridge_dir,
+                socket_path,
+                "send-keys",
+                "-t",
+                tmux_target,
+                "Enter",
+                stop=stop,
+                fence_budget=fence_budget,
+                submitted=True,
+            )
         return
     # Only a screen read after the latest Enter shows what agy did with it.
     seen_after_enter: str | None = None
@@ -3366,9 +3452,26 @@ def _submit_and_verify(
             ):
                 return  # agy took the earlier Enter just after the last look
             _raise_if_stopped(stop, submitted=True)
-            _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
+            _fenced_type_into_agy(
+                bridge_dir,
+                socket_path,
+                "send-keys",
+                "-t",
+                tmux_target,
+                "Enter",
+                stop=stop,
+                fence_budget=fence_budget,
+                submitted=True,
+            )
         else:
-            _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter", stop=stop)
+            _type_first_submit_key(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                "Enter",
+                stop=stop,
+                fence_budget=fence_budget,
+            )
         seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
@@ -3446,6 +3549,7 @@ def _paste_and_submit(
     *,
     content: str,
     stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
     Paste *content* into agy's empty input box through a tmux buffer, and submit it.
@@ -3474,7 +3578,14 @@ def _paste_and_submit(
     """
     with _before_submit():
         _raise_if_stopped(stop)
-        draft = _paste_draft(bridge_dir, socket_path, tmux_target, content=content, stop=stop)
+        draft = _paste_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            content=content,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
     try:
         _submit_and_verify(
             bridge_dir,
@@ -3486,6 +3597,7 @@ def _paste_and_submit(
             extra_needles=draft.extra_needles,
             pasted=draft.pasted,
             stop=stop,
+            fence_budget=fence_budget,
         )
     except AgyDeliveryStoppedError as exc:
         # The paste was typed, so a re-run would find this message in agy's input box.
@@ -3670,6 +3782,7 @@ def _paste_draft(
     *,
     content: str,
     stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> _PastedDraft:
     """
     Paste *content* into agy's empty input box through a tmux buffer, without submitting it.
@@ -3704,7 +3817,7 @@ def _paste_draft(
         _raise_if_stopped(stop)
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
         _raise_if_stopped(stop)
-        _type_into_agy(
+        _fenced_type_into_agy(
             bridge_dir,
             socket_path,
             "paste-buffer",
@@ -3714,6 +3827,8 @@ def _paste_draft(
             _PASTE_BUFFER,
             "-t",
             tmux_target,
+            stop=stop,
+            fence_budget=fence_budget,
         )
     finally:
         if paste_path is not None:
@@ -3777,6 +3892,7 @@ def inject_user_message_via_tui(
     content: str,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
     stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
     Deliver a user message into the agy TUI via a tmux bracketed paste + submit key.
@@ -3810,6 +3926,7 @@ def inject_user_message_via_tui(
     :param stop: Set when the turn is interrupted; checked while waiting for agy's input
         box, before each paste, each submit key, and each re-delivery, so a pending stop
         keeps the message unsent.
+    :param fence_budget: Shared allowance for time spent waiting on delivery fences.
     :returns: None.
     :raises AgyMessageNotSentError: When delivery stops before any submit key reached
         agy, e.g. on its workspace-trust menu, so agy cannot have recorded the message.
@@ -3822,6 +3939,8 @@ def inject_user_message_via_tui(
     """
     if not content:
         raise RuntimeError("antigravity-native TUI injection requires non-empty content")
+    if fence_budget is None:
+        fence_budget = AgyFenceWaitBudget(_RPC_CALL_TIMEOUT_S + 1.0)
     # One shared deadline across both readiness gates: the prompt-ready gate gets
     # only the budget the tmux-target gate did not consume, capping total
     # readiness latency at timeout_s (the gates were previously each given a full
@@ -3854,7 +3973,14 @@ def inject_user_message_via_tui(
     while True:
         _raise_if_stopped(stop, submitted=submitted)
         try:
-            _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content, stop=stop)
+            _paste_and_submit(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                content=content,
+                stop=stop,
+                fence_budget=fence_budget,
+            )
         except AgyMessageNotSentError as exc:
             if not submitted:
                 raise

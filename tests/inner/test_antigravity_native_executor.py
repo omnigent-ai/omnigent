@@ -3546,7 +3546,9 @@ def test_stop_after_initial_submit_keeps_delivery_ambiguous(
     submitted = threading.Event()
     stops: list[bool] = []
 
-    def _inject(_bridge_dir: Path, *, content: str, stop: threading.Event) -> None:
+    def _inject(
+        _bridge_dir: Path, *, content: str, stop: threading.Event, **_kwargs: object
+    ) -> None:
         submitted.set()
         assert stop.wait(timeout=5)
         raise executor_mod.AgyDeliveryStoppedAfterSubmitError("submit may have landed")
@@ -3585,7 +3587,9 @@ def test_stop_after_steer_submit_is_not_requeued(
     agy_status.entries = [_summary("RUNNING", _FRESH_INPUT_AT)]
     submitted = threading.Event()
 
-    def _inject(_bridge_dir: Path, *, content: str, stop: threading.Event) -> None:
+    def _inject(
+        _bridge_dir: Path, *, content: str, stop: threading.Event, **_kwargs: object
+    ) -> None:
         if content == "first":
             return
         submitted.set()
@@ -3734,7 +3738,7 @@ def test_timed_out_cancel_fences_later_delivery(
     expire_fence: bool,
 ) -> None:
     """A cancel stalled in transport must settle before another message is typed."""
-    from omnigent.harnesses.antigravity_native import interrupt, rpc
+    from omnigent.harnesses.antigravity_native import bridge, interrupt, rpc
 
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
@@ -3746,11 +3750,25 @@ def test_timed_out_cancel_fences_later_delivery(
     entered = threading.Event()
     release = threading.Event()
     typed: list[str] = []
-    monkeypatch.setattr(
-        executor_mod,
-        "inject_user_message_via_tui",
-        lambda _bridge_dir, *, content, **_kw: typed.append(content),
-    )
+
+    def inject(
+        bridge_dir: Path,
+        *,
+        content: str,
+        stop: threading.Event,
+        fence_budget: bridge.AgyFenceWaitBudget,
+    ) -> None:
+        bridge._fenced_type_into_agy(
+            bridge_dir,
+            "socket",
+            "send-keys",
+            content,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", inject)
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1]))
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/CancelCascadeInvocation"):
@@ -3812,17 +3830,311 @@ def test_delivery_fails_undelivered_when_cancel_fence_stays_locked(
     """A stuck cross-process fence must never permit typing."""
     from filelock import FileLock
 
+    from omnigent.harnesses.antigravity_native import bridge
+
     _seed_state(tmp_path)
     typed: list[str] = []
     monkeypatch.setattr(executor_mod, "_CANCEL_FENCE_TIMEOUT_S", 0.1, raising=False)
-    monkeypatch.setattr(
-        executor_mod,
-        "inject_user_message_via_tui",
-        lambda _bridge_dir, *, content, **_kw: typed.append(content),
-    )
+
+    def inject(
+        bridge_dir: Path,
+        *,
+        content: str,
+        stop: threading.Event,
+        fence_budget: bridge.AgyFenceWaitBudget,
+    ) -> None:
+        bridge._fenced_type_into_agy(
+            bridge_dir,
+            "socket",
+            "send-keys",
+            content,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", inject)
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1]))
     executor = _executor(tmp_path)
     with FileLock(str(tmp_path / "interrupt.lock")):
         error, _ = asyncio.run(executor._deliver("later", stop=threading.Event()))
     assert isinstance(error, ExecutorError)
     assert error.undelivered
+    assert not typed
+
+
+def test_stop_during_readiness_does_not_hold_the_cancel_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop can cancel agy while a delivery is still waiting for its terminal."""
+    from omnigent.harnesses.antigravity_native import bridge, interrupt, rpc
+
+    _seed_state(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    stop = threading.Event()
+    typed: list[str] = []
+    cancelled: list[str] = []
+
+    def wait_for_terminal(*_args: object, **_kwargs: object) -> dict[str, str]:
+        entered.set()
+        assert release.wait(5)
+        bridge._raise_if_stopped(stop)
+        return {"socket_path": "/tmp/tmux.sock", "tmux_target": "main"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            cancelled.append(json.loads(request.content)["cascadeId"])
+            return httpx.Response(200, json={})
+        status = "IDLE" if cancelled else "RUNNING"
+        return httpx.Response(
+            200, json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status)}}
+        )
+
+    monkeypatch.setattr(bridge, "_wait_for_tmux_info", wait_for_terminal)
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda *_a, **_k: typed.append("key"))
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+    monkeypatch.setattr(interrupt, "_STOP_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    executor = _executor(tmp_path)
+
+    async def drive() -> None:
+        delivery = asyncio.create_task(executor._deliver("later", stop=stop))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            stop.set()
+            result = await asyncio.to_thread(
+                interrupt.stop_running_agy_turn, tmp_path, deadline=time.monotonic() + 1
+            )
+            assert result == _CONVERSATION_ID
+            assert cancelled == [_CONVERSATION_ID]
+            assert not typed
+        finally:
+            release.set()
+            with pytest.raises(bridge.AgyDeliveryStoppedError):
+                await asyncio.wait_for(delivery, 5)
+        assert not typed
+
+    asyncio.run(drive())
+
+
+def test_cancel_cannot_land_between_stop_check_and_submit_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shared fence covers the last stop check and the key send together."""
+    from omnigent.harnesses.antigravity_native import bridge, interrupt, rpc
+
+    _seed_state(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    sent: list[str] = []
+    cancelled: list[str] = []
+    errors: list[Exception] = []
+
+    def send(*_args: object) -> None:
+        entered.set()
+        assert release.wait(5)
+        sent.append("Enter")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            cancelled.append(json.loads(request.content)["cascadeId"])
+            return httpx.Response(200, json={})
+        status = "IDLE" if cancelled else "RUNNING"
+        return httpx.Response(
+            200, json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status)}}
+        )
+
+    def submit() -> None:
+        try:
+            bridge._type_first_submit_key(
+                tmp_path, "socket", "main", "Enter", stop=threading.Event()
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(bridge, "_type_into_agy", send)
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+    monkeypatch.setattr(interrupt, "_STOP_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    worker = threading.Thread(target=submit)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        result = interrupt.stop_running_agy_turn(tmp_path, deadline=time.monotonic() + 1)
+        assert result is None
+        assert not cancelled
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert not errors
+    assert sent == ["Enter"]
+    assert interrupt.stop_running_agy_turn(tmp_path, deadline=time.monotonic() + 1) == (
+        _CONVERSATION_ID
+    )
+    assert cancelled == [_CONVERSATION_ID]
+
+
+def test_readiness_time_does_not_spend_the_fence_wait_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slow readiness cannot exhaust a fence budget when no lock was contended."""
+    from omnigent.harnesses.antigravity_native import bridge
+
+    _seed_state(tmp_path)
+    clock = [time.monotonic()]
+    typed: list[str] = []
+
+    def readiness(*_args: object, **_kwargs: object) -> dict[str, str]:
+        clock[0] += 60.0
+        return {"socket_path": "socket", "tmux_target": "main"}
+
+    def paste(
+        bridge_dir: Path,
+        socket_path: str,
+        _target: str,
+        *,
+        content: str,
+        stop: threading.Event,
+        fence_budget: bridge.AgyFenceWaitBudget,
+    ) -> None:
+        bridge._fenced_type_into_agy(
+            bridge_dir,
+            socket_path,
+            "send-keys",
+            content,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(bridge, "_wait_for_tmux_info", readiness)
+    monkeypatch.setattr(bridge, "_session_alive", lambda *_args: True)
+    monkeypatch.setattr(bridge, "_wait_for_agy_prompt_ready", lambda *_a, **_k: None)
+    monkeypatch.setattr(bridge, "_paste_and_submit", paste)
+    monkeypatch.setattr(bridge, "_account_verification_rejected", lambda *_args: False)
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1]))
+    executor = _executor(tmp_path)
+    error, _ = asyncio.run(executor._deliver("message", stop=threading.Event()))
+    assert error is None
+    assert typed == ["message"]
+
+
+@pytest.mark.parametrize("stage", ["before-paste", "draft", "submitted"])
+def test_exhausted_key_fence_preserves_delivery_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A fence timeout never types and preserves the message's last delivery stage."""
+    from filelock import FileLock
+
+    from omnigent.harnesses.antigravity_native import bridge
+
+    _seed_state(tmp_path)
+    typed: list[str] = []
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda *_args: typed.append("key"))
+    error = {
+        "before-paste": bridge.AgyMessageNotSentError,
+        "draft": bridge.AgyDeliveryStoppedWithDraftError,
+        "submitted": bridge.AgyDeliveryStoppedAfterSubmitError,
+    }[stage]
+    with FileLock(str(tmp_path / "interrupt.lock")):
+        with pytest.raises(error) as raised:
+            bridge._fenced_type_into_agy(
+                tmp_path,
+                "socket",
+                "send-keys",
+                "Enter",
+                stop=threading.Event(),
+                fence_budget=bridge.AgyFenceWaitBudget(0.05),
+                draft=stage == "draft",
+                submitted=stage == "submitted",
+            )
+    assert type(raised.value) is error
+    assert not typed
+
+
+def test_send_and_key_fences_share_one_wait_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Time spent on the send lock reduces the later key-fence allowance."""
+    from omnigent.harnesses.antigravity_native import bridge
+
+    clock = [100.0]
+    typed: list[str] = []
+    released: list[bool] = []
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budget = bridge.AgyFenceWaitBudget(31.0)
+    began = budget.start_wait()
+    clock[0] += 20.0
+    budget.charge_wait(began)
+    clock[0] += 100.0  # readiness is not a lock wait
+
+    class ContendedLock:
+        def acquire(self) -> None:
+            clock[0] += 11.0
+
+        def release(self) -> None:
+            released.append(True)
+
+    monkeypatch.setattr(bridge, "agy_interrupt_lock", lambda *_a, **_k: ContendedLock())
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda *_args: typed.append("key"))
+    with pytest.raises(bridge.AgyMessageNotSentError):
+        bridge._fenced_type_into_agy(
+            tmp_path,
+            "socket",
+            "send-keys",
+            "Enter",
+            stop=threading.Event(),
+            fence_budget=budget,
+        )
+    assert budget.remaining_s == 0.0
+    assert released == [True]
+    assert not typed
+
+
+def test_stop_requested_while_waiting_for_key_fence_types_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Stop received while waiting for the fence is rechecked before typing."""
+    from filelock import FileLock
+
+    from omnigent.harnesses.antigravity_native import bridge
+
+    _seed_state(tmp_path)
+    stop = threading.Event()
+    waiting = threading.Event()
+    typed: list[str] = []
+    errors: list[Exception] = []
+    original_lock = bridge.agy_interrupt_lock
+
+    class SignallingLock:
+        def __init__(self, bridge_dir: Path, timeout: float) -> None:
+            self._lock = original_lock(bridge_dir, timeout=timeout)
+
+        def acquire(self) -> None:
+            waiting.set()
+            self._lock.acquire()
+
+        def release(self) -> None:
+            self._lock.release()
+
+    def submit() -> None:
+        try:
+            bridge._type_first_submit_key(tmp_path, "socket", "main", "Enter", stop=stop)
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(bridge, "agy_interrupt_lock", SignallingLock)
+    monkeypatch.setattr(bridge, "_type_into_agy", lambda *_args: typed.append("key"))
+    with FileLock(str(tmp_path / "interrupt.lock")):
+        worker = threading.Thread(target=submit)
+        worker.start()
+        assert waiting.wait(5)
+        stop.set()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], bridge.AgyDeliveryStoppedError)
     assert not typed

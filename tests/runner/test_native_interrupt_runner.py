@@ -1150,10 +1150,26 @@ async def test_timed_out_runner_cancel_fences_executor_delivery(
     entered = threading.Event()
     release = threading.Event()
     typed: list[str] = []
+
+    def inject(
+        bridge_dir: Path,
+        *,
+        content: str,
+        stop: threading.Event,
+        fence_budget: antigravity_bridge.AgyFenceWaitBudget,
+    ) -> None:
+        antigravity_bridge._fenced_type_into_agy(
+            bridge_dir,
+            "socket",
+            "send-keys",
+            content,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", inject)
     monkeypatch.setattr(
-        executor_mod,
-        "inject_user_message_via_tui",
-        lambda _bridge_dir, *, content, **_kw: typed.append(content),
+        antigravity_bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1])
     )
 
     def handle(request: httpx.Request) -> httpx.Response:

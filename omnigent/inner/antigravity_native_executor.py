@@ -72,7 +72,6 @@ from pathlib import Path
 from typing import TypeVar
 
 import httpx
-from filelock import Timeout
 
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
@@ -81,6 +80,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     AgyDeliveryStoppedError,
     AgyDeliveryStoppedWithDraftError,
     AgyExistingDraftError,
+    AgyFenceWaitBudget,
     AgyMessageNotSentError,
     agy_no_turn_command,
     agy_terminal_alive,
@@ -91,7 +91,6 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_completed_agy_turn,
 )
 from omnigent.harnesses.antigravity_native.interrupt import (
-    agy_interrupt_lock,
     stop_running_agy_turn,
 )
 from omnigent.harnesses.antigravity_native.reader import (
@@ -983,9 +982,10 @@ class AntigravityNativeExecutor(Executor):
         :returns: The delivery error, if any, and its generation. The error is
             ``undelivered`` when nothing was submitted, so the server settles it now.
         """
-        fence_deadline = time.monotonic() + _CANCEL_FENCE_TIMEOUT_S
+        fence_budget = AgyFenceWaitBudget(_CANCEL_FENCE_TIMEOUT_S)
+        began = fence_budget.start_wait()
         try:
-            async with asyncio.timeout_at(fence_deadline):
+            async with asyncio.timeout(fence_budget.remaining_s):
                 await self._send_lock.acquire()
         except TimeoutError:
             return (
@@ -995,17 +995,27 @@ class AntigravityNativeExecutor(Executor):
                 ),
                 self._deliveries,
             )
+        finally:
+            fence_budget.charge_wait(began)
         try:
+            if fence_budget.remaining_s <= 0:
+                return (
+                    ExecutorError(
+                        message="Could not deliver the turn: agy cancellation is still pending",
+                        undelivered=True,
+                    ),
+                    self._deliveries,
+                )
             if not records_input:
                 return await self._type_into_agy(
-                    text, stop=stop, fence_deadline=fence_deadline
+                    text, stop=stop, fence_budget=fence_budget
                 ), self._deliveries
             previous = (self._deliveries, self._last_delivery_typed_at, self._last_delivery_began)
             self._deliveries += 1
             self._last_delivery_typed_at = datetime.now(UTC)
             self._last_delivery_began = time.monotonic()
             try:
-                failure = await self._type_into_agy(text, stop=stop, fence_deadline=fence_deadline)
+                failure = await self._type_into_agy(text, stop=stop, fence_budget=fence_budget)
             except AgyDeliveryStoppedError:
                 self._deliveries, self._last_delivery_typed_at, self._last_delivery_began = (
                     previous
@@ -1021,7 +1031,7 @@ class AntigravityNativeExecutor(Executor):
             self._send_lock.release()
 
     async def _type_into_agy(
-        self, text: str, *, stop: threading.Event, fence_deadline: float
+        self, text: str, *, stop: threading.Event, fence_budget: AgyFenceWaitBudget
     ) -> ExecutorError | None:
         """
         Type one message into agy's TUI while :meth:`_deliver` holds the send lock.
@@ -1046,11 +1056,11 @@ class AntigravityNativeExecutor(Executor):
             raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
         typing = asyncio.ensure_future(
             asyncio.to_thread(
-                _inject_with_cancel_fence,
+                inject_user_message_via_tui,
                 self._bridge_dir,
                 content=text,
                 stop=stop,
-                fence_deadline=fence_deadline,
+                fence_budget=fence_budget,
             )
         )
         typing.add_done_callback(_settle_typing_outcome)
@@ -1080,26 +1090,6 @@ class AntigravityNativeExecutor(Executor):
             state.session_id,
         )
         return None
-
-
-def _inject_with_cancel_fence(
-    bridge_dir: Path, *, content: str, stop: threading.Event, fence_deadline: float
-) -> None:
-    """Keep late cancellation RPCs from reaching a newly submitted input."""
-    remaining = fence_deadline - time.monotonic()
-    if remaining <= 0:
-        raise AgyMessageNotSentError("agy cancellation is still pending")
-    lock = agy_interrupt_lock(bridge_dir, timeout=remaining)
-    try:
-        lock.acquire()
-    except (OSError, Timeout) as exc:
-        raise AgyMessageNotSentError("agy cancellation is still pending") from exc
-    try:
-        if stop.is_set():
-            raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
-        inject_user_message_via_tui(bridge_dir, content=content, stop=stop)
-    finally:
-        lock.release()
 
 
 def _settle_typing_outcome(typing: asyncio.Future[None]) -> None:
