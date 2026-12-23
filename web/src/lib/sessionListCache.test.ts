@@ -144,15 +144,24 @@ describe("mergeItemsIntoPages", () => {
       number: 7,
       state: "OPEN",
     };
-    const before = data([conv("a", { pull_request: pullRequest })]);
+    const before = data([
+      conv("a", { pull_request: pullRequest, additional_pull_request_numbers: [3] }),
+    ]);
     const same = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", pull_request: { ...pullRequest } }],
+      ["a", { id: "a", pull_request: { ...pullRequest }, additional_pull_request_numbers: [3] }],
     ]);
     const merged = new Map<string, SessionListWireItem>([
       ["a", { id: "a", pull_request: { ...pullRequest, state: "MERGED" } }],
     ]);
 
     expect(mergeItemsIntoPages(before, same, DEFAULT_FILTERS).data).toBe(before);
+    const unlinked = new Map<string, SessionListWireItem>([
+      ["a", { id: "a", additional_pull_request_numbers: undefined }],
+    ]);
+    expect(
+      mergeItemsIntoPages(before, unlinked, DEFAULT_FILTERS).data!.pages[0].data[0]
+        .additional_pull_request_numbers,
+    ).toBeUndefined();
     const { data: after } = mergeItemsIntoPages(before, merged, DEFAULT_FILTERS);
     expect(after!.pages[0].data[0].pull_request?.state).toBe("MERGED");
   });

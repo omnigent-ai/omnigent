@@ -5,6 +5,17 @@
 @import "@fontsource-variable/geist-mono";
 @import "./themePalettes.generated.css";
 
+/* A panel resize rewrites these on every frame. Not inheriting keeps each write from
+ * restyling every element below its owner; an unset value still takes the var() fallback. */
+@property --omnigent-reserved-width {
+  syntax: "*";
+  inherits: false;
+}
+@property --workspace-panel-offset {
+  syntax: "*";
+  inherits: false;
+}
+
 /* Streamdown ships utility classes pre-compiled in its dist; this @source
  * pragma tells Tailwind v4 to scan those files so the classes survive the
  * production build. Required by ai-elements/MessageResponse, which uses
@@ -2322,6 +2333,16 @@ body {
  * internally instead. */
 .turn-fold-content [data-streamdown="table-wrapper"] {
   max-width: 100%;
+}
+
+/* Full-width chat (Appearance setting / lib/fullWidthChatPreferences.ts).
+ * Unlayered, so it beats the column's Tailwind width utilities. */
+:root[data-full-width-chat] .chat-column {
+  --chat-column-width: 100%;
+}
+
+:root[data-full-width-chat] .is-assistant {
+  --chat-prose-width: none;
 }
 
 /* Prose shares one limit in ordinary replies and replies with wide content. */

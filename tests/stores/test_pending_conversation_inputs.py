@@ -449,7 +449,16 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
             ),
             {"id": bytes.fromhex(session.id), "response": PENDING_INPUT_RESPONSE_ID},
         ).all()
-    assert "ix_conversation_items_response_id" in str(plan)
+    plan_text = str(plan)
+    assert any(
+        index in plan_text
+        for index in (
+            "ix_conversation_items_response_id",
+            "ix_conversation_items_pending_status_position",
+        )
+    ), plan_text
+    assert "ix_conversation_items_conversation_id_position" not in plan_text, plan_text
+    assert "SCAN conversation_items" not in plan_text, plan_text
 
 
 def test_pending_input_probe_matches_its_unbatched_form(db_uri):
@@ -710,7 +719,7 @@ def test_host_startup_work_page_reads_are_bounded_by_the_page(db_uri):
     assert len(executed) == 3, executed
     expected_index = {
         "omnigent_conversation_metadata": "ix_conversation_metadata_host_id",
-        "conversation_items": "ix_conversation_items_response_id",
+        "conversation_items": "ix_conversation_items_pending_status_position",
         "conversation_labels": "sqlite_autoindex_conversation_labels_1",
     }
     read_tables = set()
