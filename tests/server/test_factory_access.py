@@ -1101,6 +1101,10 @@ async def test_project_cleanup_recovers_missing_family_history(
             else:
                 assert sessions.get_conversation(root.id) is None
                 assert sessions.get_conversation(sibling.id) is None
+            cleanup = await client.post(
+                f"/v1/projects/{project_id}/sessions:cleanup", headers=AS_ALICE
+            )
+            assert cleanup.status_code == 200, cleanup.text
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
             assert deleted.status_code == 200, deleted.text
     finally:
@@ -1868,12 +1872,16 @@ async def test_cleanup_shutdown_joins_archive_write_and_host_stop(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("move_tunnel", [False, True])
 async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    move_tunnel: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
     from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
     from omnigent.server.routes import _host_launch
@@ -1894,24 +1902,37 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     first.state.host_store = second.state.host_store = hosts
     monkeypatch.setattr(_host_launch, "_host_sharded", True)
     monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
-    monkeypatch.setattr(sessions_facade, "_get_runner_client", AsyncMock(return_value=None))
     replies = {
         host_a: {"status": "failed", "error": "other failure"},
         host_b: {"status": "stopped"},
     }
     sent: list[tuple[str, dict[str, Any]]] = []
-    for app, host in ((first, host_a), (second, host_b)):
-        conn = SimpleNamespace(hello=SimpleNamespace(version="test"), pending_stops={})
+    connections = {
+        host: SimpleNamespace(
+            hello=SimpleNamespace(version="test"), pending_stops={}, pending_runner_status={}
+        )
+        for host in (host_a, host_b)
+    }
+    locations = {host_a: first, host_b: second}
+    for app in (first, second):
         monkeypatch.setattr(
             app.state.host_registry,
             "get",
-            lambda candidate, h=host, c=conn: c if candidate == h else None,
+            lambda candidate, replica=app: (
+                connections.get(candidate) if locations.get(candidate) is replica else None
+            ),
         )
 
-        def send(connection: Any, text: str, h: str = host) -> None:
+        def send(connection: Any, text: str) -> None:
             frame = json.loads(text)
-            sent.append((h, frame))
-            connection.pending_stops[frame["request_id"]].set_result(replies[h])
+            if frame["kind"] == "host.runner_status":
+                connection.pending_runner_status[frame["request_id"]].set_result(
+                    {"status": "unknown"}
+                )
+                return
+            host = next(key for key, value in connections.items() if value is connection)
+            sent.append((host, frame))
+            connection.pending_stops[frame["request_id"]].set_result(replies[host])
 
         monkeypatch.setattr(app.state.host_registry, "send_text", send)
     try:
@@ -1957,10 +1978,28 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 )
                 db.execute(sa.update(SqlProjectSessionCleanupIntent).values(available_at=0))
             replies[host_a] = {"status": "failed", "error": f"unknown runner: {runner_a}"}
+            if move_tunnel:
+                locations[host_a] = second
             await workers[0].process_host(host_a, 0)
+            assert stores.get_conversation(root).project_id == project_id
+            with engine.begin() as db:
+                assert (
+                    db.scalar(
+                        sa.select(sa.func.count()).select_from(SqlProjectSessionCleanupIntent)
+                    )
+                    == 1
+                )
+                db.execute(sa.update(SqlProjectSessionCleanupIntent).values(available_at=0))
+            if move_tunnel:
+                await workers[1].process_host(host_a, 0)
+                assert stores.get_conversation(root).project_id == project_id
+                with engine.begin() as db:
+                    db.execute(sa.update(SqlProjectSessionCleanupIntent).values(available_at=0))
+            replies[host_a] = {"status": "stopped"}
+            await workers[1 if move_tunnel else 0].process_host(host_a, 0)
             assert stores.get_conversation(root).project_id is None
             assert stores.get_conversation(sibling.id).project_id is None
-            assert [host for host, _ in sent] == [host_a, host_b, host_a]
+            assert [host for host, _ in sent] == [host_a, host_b, host_a, host_a]
             with engine.connect() as db:
                 assert (
                     db.scalar(
@@ -1971,3 +2010,312 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     finally:
         first.state.factory.close()
         second.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archive_mode", ["worker", "ordinary", "host_dead"])
+async def test_cleanup_shared_runner_uses_owner_stop_receipt(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    archive_mode: str,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.server.project_session_cleanup import (
+        _STOP_RECEIPT_LABEL,
+        ProjectSessionCleanupWorker,
+    )
+    from omnigent.server.routes import _host_launch
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.stores.host_store import HostStore
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    other, _ = _app(db_uri, tmp_path, LiveFlags())
+    stores = SqlAlchemyConversationStore(db_uri)
+    hosts = HostStore(db_uri)
+    host_id, runner_id = "a" * 32, "b" * 32
+    hosts.upsert_on_connect(host_id, "test", ALICE)
+    app.state.host_store = other.state.host_store = hosts
+    connection = SimpleNamespace(
+        hello=SimpleNamespace(version="test"), pending_stops={}, pending_runner_status={}
+    )
+    for replica in (app, other):
+        monkeypatch.setattr(
+            replica.state.host_registry,
+            "get",
+            lambda host: connection if host == host_id else None,
+        )
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+    status = ["alive"]
+    stop_result = [{"status": "stopped"}]
+    stops: list[str] = []
+
+    def send(conn: Any, text: str) -> None:
+        frame = json.loads(text)
+        if frame["kind"] == "host.runner_status":
+            conn.pending_runner_status[frame["request_id"]].set_result({"status": status[0]})
+        else:
+            stops.append(frame["runner_id"])
+            conn.pending_stops[frame["request_id"]].set_result(stop_result[0])
+
+    for replica in (app, other):
+        monkeypatch.setattr(replica.state.host_registry, "send_text", send)
+    try:
+        async with _client(app) as client:
+            root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+            stores.set_host_id(root, host_id, workspace="/tmp/demo")
+            stores.set_runner_id(root, runner_id)
+            forged = f"{root}:{host_id}:{runner_id}"
+            patched = await client.patch(
+                f"/v1/sessions/{root}",
+                headers=AS_ALICE,
+                json={"labels": {_STOP_RECEIPT_LABEL: forged}},
+            )
+            assert patched.status_code == 400
+            from tests.server.helpers import build_agent_bundle
+
+            uploaded = await client.post(
+                "/v1/sessions",
+                headers=AS_ALICE,
+                data={"metadata": json.dumps({"labels": {_STOP_RECEIPT_LABEL: forged}})},
+                files={
+                    "bundle": ("agent.tar.gz", build_agent_bundle("proof"), "application/gzip")
+                },
+            )
+            assert uploaded.status_code == 201, uploaded.text
+            assert (
+                _STOP_RECEIPT_LABEL
+                not in stores.get_conversation(uploaded.json()["session_id"]).labels
+            )
+            created = await client.post(
+                "/v1/sessions",
+                headers=AS_ALICE,
+                json={
+                    "agent_id": AGENT_ID,
+                    "project_id": project_id,
+                    "parent_session_id": root,
+                    "labels": {_STOP_RECEIPT_LABEL: forged},
+                },
+            )
+            assert created.status_code == 201, created.text
+            child = stores.get_conversation(created.json()["id"])
+            assert _STOP_RECEIPT_LABEL not in child.labels
+            assert child.kind == "sub_agent"
+            assert child.runner_id == runner_id and child.parent_conversation_id == root
+            assert child.family_id != root
+            project_store = app.state.project_store
+            for member in (root, child.id):
+                assert project_store.record_session_cleanup_intent(
+                    project_id, host_id, member, owner_user_id=ALICE
+                )
+            worker = ProjectSessionCleanupWorker(
+                app=app, project_store=project_store, conversation_store=stores
+            )
+            # The live shared runner must not be stopped on behalf of the child.
+            child_intent = project_store.claim_session_cleanup_intent(host_id, workspace_id=0)
+            # Select the child explicitly; claim ordering is by session id.
+            if child_intent.session_id != child.id:
+                project_store.release_session_cleanup_intent(child_intent, retry_after_seconds=0)
+                with get_or_create_engine(db_uri).begin() as db:
+                    db.execute(
+                        sa.update(SqlProjectSessionCleanupIntent)
+                        .where(SqlProjectSessionCleanupIntent.session_id == root)
+                        .values(available_at=9999999999)
+                    )
+                child_intent = project_store.claim_session_cleanup_intent(host_id, workspace_id=0)
+            assert child_intent.session_id == child.id
+            await worker._process_intent(child_intent)
+            assert stores.get_conversation(child.id).project_id == project_id
+            assert stops == []
+            status[0] = "unknown"
+            with get_or_create_engine(db_uri).begin() as db:
+                db.execute(
+                    sa.update(SqlProjectSessionCleanupIntent)
+                    .where(SqlProjectSessionCleanupIntent.session_id == child.id)
+                    .values(available_at=0)
+                )
+            await worker.process_host(host_id, 0)
+            assert stores.get_conversation(child.id).project_id == project_id
+            assert stops == []
+            with get_or_create_engine(db_uri).begin() as db:
+                db.execute(
+                    sa.update(SqlProjectSessionCleanupIntent)
+                    .where(SqlProjectSessionCleanupIntent.session_id == root)
+                    .values(available_at=0)
+                )
+            if archive_mode == "host_dead":
+                status[0] = "dead"
+                stop_result[0] = {"status": "failed", "error": f"unknown runner: {runner_id}"}
+            if archive_mode == "ordinary":
+                archived = await client.patch(
+                    f"/v1/sessions/{root}", headers=AS_ALICE, json={"archived": True}
+                )
+                assert archived.status_code == 200, archived.text
+                from omnigent.server.routes._sessions.orchestration import _pending_archive_stops
+
+                task = _pending_archive_stops.get(root)
+                if task is not None:
+                    assert await task
+                assert _STOP_RECEIPT_LABEL in stores.get_conversation(root).labels
+            await worker.process_host(host_id, 0)
+            parent = stores.get_conversation(root)
+            assert parent.archived and parent.project_id == project_id
+            assert _STOP_RECEIPT_LABEL in parent.labels
+            assert stops == [runner_id]
+            # A second replica reads the durable receipt, but a live runner wins over it.
+            worker = ProjectSessionCleanupWorker(
+                app=other, project_store=other.state.project_store, conversation_store=stores
+            )
+            status[0] = "alive"
+            with get_or_create_engine(db_uri).begin() as db:
+                db.execute(sa.update(SqlProjectSessionCleanupIntent).values(available_at=0))
+            await worker.process_host(host_id, 0)
+            assert stores.get_conversation(child.id).project_id == project_id
+            status[0] = "unknown"  # old hosts drop the stopped runner from their inventory
+            with get_or_create_engine(db_uri).begin() as db:
+                db.execute(sa.update(SqlProjectSessionCleanupIntent).values(available_at=0))
+            await worker.process_host(host_id, 0)
+            assert stores.get_conversation(child.id).project_id is None
+            assert stops == [runner_id]
+            deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
+            assert deleted.status_code == 200, deleted.text
+    finally:
+        app.state.factory.close()
+        other.state.factory.close()
+
+
+def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
+    runtime_init: None, db_uri: str
+) -> None:
+    from omnigent.server.project_session_cleanup import (
+        _STOP_RECEIPT_LABEL,
+        _stop_receipt_value,
+        runner_stop_receipt_host,
+    )
+
+    stores = SqlAlchemyConversationStore(db_uri)
+    parent = _seed_session(db_uri, ALICE)
+    host_id, runner_id = "a" * 32, "b" * 32
+    stores.set_host_id(parent, host_id, workspace="/tmp/demo")
+    stores.set_runner_id(parent, runner_id)
+    child = stores.create_conversation(agent_id=AGENT_ID, parent_conversation_id=parent)
+    stores.set_runner_id(child.id, runner_id)
+    stores.set_labels(
+        parent, {_STOP_RECEIPT_LABEL: _stop_receipt_value(child.id, host_id, runner_id)}
+    )
+    assert runner_stop_receipt_host(stores.get_conversation(child.id), stores) is None
+    stores.set_labels(
+        parent, {_STOP_RECEIPT_LABEL: _stop_receipt_value(parent, host_id, runner_id)}
+    )
+    assert runner_stop_receipt_host(stores.get_conversation(child.id), stores) == host_id
+    with get_or_create_engine(db_uri).begin() as db:
+        db.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == parent)
+            .values(runner_id="c" * 32)
+        )
+    assert runner_stop_receipt_host(stores.get_conversation(child.id), stores) == host_id
+    with get_or_create_engine(db_uri).begin() as db:
+        db.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == child.id)
+            .values(runner_id="c" * 32)
+        )
+    assert runner_stop_receipt_host(stores.get_conversation(child.id), stores) is None
+
+
+@pytest.mark.asyncio
+async def test_cleanup_shared_runner_accepts_host_dead_without_receipt(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions.orchestration import _archive_stop
+
+    app, _ = _app(db_uri, tmp_path, "factory")
+    stores = SqlAlchemyConversationStore(db_uri)
+    host_id, runner_id = "a" * 32, "b" * 32
+    parent = _seed_session(db_uri, ALICE)
+    stores.set_host_id(parent, host_id, workspace="/tmp/demo")
+    stores.set_runner_id(parent, runner_id)
+    child = stores.create_conversation(
+        agent_id=AGENT_ID, parent_conversation_id=parent, kind="sub_agent", runner_id=runner_id
+    )
+    stores.update_conversation(child.id, archived=True)
+    connection = SimpleNamespace(pending_runner_status={})
+    monkeypatch.setattr(app.state.host_registry, "get", lambda host: connection)
+    frames = []
+
+    def send(conn: Any, text: str) -> None:
+        frame = json.loads(text)
+        frames.append(frame)
+        assert frame["kind"] == "host.runner_status"
+        conn.pending_runner_status[frame["request_id"]].set_result({"status": "dead"})
+
+    monkeypatch.setattr(app.state.host_registry, "send_text", send)
+    try:
+        assert await _archive_stop(
+            child.id,
+            stores,
+            app.state.runner_router,
+            app.state.host_registry,
+            require_stop_ack=True,
+        )
+        assert len(frames) == 1 and frames[0]["runner_id"] == runner_id
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_archive_does_not_write_cleanup_receipt_when_owner_flag_off(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.server.project_session_cleanup import _STOP_RECEIPT_LABEL
+    from omnigent.server.routes._sessions.orchestration import _archive_stop
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return False
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    stores = SqlAlchemyConversationStore(db_uri)
+    host_id, runner_id = "a" * 32, "b" * 32
+    connection = SimpleNamespace(pending_stops={})
+    monkeypatch.setattr(app.state.host_registry, "get", lambda host: connection)
+
+    def send(conn: Any, text: str) -> None:
+        frame = json.loads(text)
+        assert frame["kind"] == "host.stop_runner"
+        conn.pending_stops[frame["request_id"]].set_result({"status": "stopped"})
+
+    monkeypatch.setattr(app.state.host_registry, "send_text", send)
+    try:
+        async with _client(app) as client:
+            parent, _ = await _seed(db_uri, client, opted_in=True, level=None)
+            stores.set_host_id(parent, host_id, workspace="/tmp/demo")
+            stores.set_runner_id(parent, runner_id)
+            stores.update_conversation(parent, archived=True)
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                assert await _archive_stop(
+                    parent,
+                    stores,
+                    app.state.runner_router,
+                    app.state.host_registry,
+                    cleanup_factory=app.state.factory,
+                )
+            assert _STOP_RECEIPT_LABEL not in stores.get_conversation(parent).labels
+            assert not any("INSERT INTO conversation_labels" in sql for sql in statements)
+    finally:
+        app.state.factory.close()

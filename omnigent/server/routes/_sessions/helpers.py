@@ -9796,6 +9796,7 @@ async def _stop_session_host_runner(
     host_registry: Any,
     *,
     expect_already_stopped: bool = False,
+    accept_unknown: bool = True,
     attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """
@@ -9837,6 +9838,7 @@ async def _stop_session_host_runner(
     :param expect_already_stopped: Accept the host's exact unknown-runner error
         as success and log other host-reported failures at debug. Delivery
         failures still warn.
+    :param accept_unknown: Accept an exact unknown-runner response when requested.
     :param attempt: Optional caller-owned progress record that survives cancellation.
     :returns: ``True`` after a successful acknowledgement; ``False`` for an
         unavailable host, rejected send, timeout, or host-reported failure.
@@ -9896,7 +9898,11 @@ async def _stop_session_host_runner(
     finally:
         conn.pending_stops.pop(request_id, None)
     if result.get("status") == "failed":
-        if expect_already_stopped and result.get("error") == f"unknown runner: {runner_id}":
+        if (
+            expect_already_stopped
+            and accept_unknown
+            and result.get("error") == f"unknown runner: {runner_id}"
+        ):
             return True
         if attempt is not None:
             attempt.rejected = True
@@ -9912,7 +9918,7 @@ async def _stop_session_host_runner(
             extra={"session_id": session_id},
         )
         return False
-    return not expect_already_stopped or result.get("status") == "stopped"
+    return result.get("status") == "stopped"
 
 
 def _build_new_item(

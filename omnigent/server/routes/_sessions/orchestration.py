@@ -1153,6 +1153,7 @@ async def _stop_host_runner_intentionally(
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
     expect_already_stopped: bool = False,
+    accept_unknown: bool = True,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -1227,7 +1228,11 @@ async def _stop_host_runner_intentionally(
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
         try:
-            options = {"expect_already_stopped": True} if expect_already_stopped else {}
+            options: dict[str, Any] = (
+                {"expect_already_stopped": True} if expect_already_stopped else {}
+            )
+            if not accept_unknown:
+                options["accept_unknown"] = False
             acknowledged = await _facade._stop_session_host_runner(
                 session_id, host_id, runner_id, host_registry, attempt=attempt, **options
             )
@@ -1284,6 +1289,7 @@ async def _archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     require_stop_ack: bool = False,
+    cleanup_factory: Any = None,
 ) -> bool:
     """
     Stop an archived session and tear down its host-launched runner.
@@ -1369,6 +1375,7 @@ async def _archive_stop(
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
     runner_teardown_ok = True
+    runner_client = None
     try:
         runner_client = await _facade._get_runner_client(
             session_id,
@@ -1396,21 +1403,94 @@ async def _archive_stop(
             exc_info=True,
             extra={"session_id": session_id},
         )
-    if conv.host_id and conv.runner_id:
+    receipt_host = None
+    if require_stop_ack and not runner_teardown_ok and runner_client is None and conv.runner_id:
+        from omnigent.server.project_session_cleanup import runner_stop_receipt_host
+
+        receipt_host = await asyncio.to_thread(runner_stop_receipt_host, conv, conversation_store)
+    teardown_host_id = conv.host_id
+    if require_stop_ack and conv.runner_id and teardown_host_id is None:
+        from omnigent.runner.routing import routing_host_session
+
+        owner = await asyncio.to_thread(
+            routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        )
+        if owner is not None and owner.runner_id == conv.runner_id:
+            teardown_host_id = owner.host_id
+        if teardown_host_id is None:
+            teardown_host_id = receipt_host
+    if teardown_host_id and conv.runner_id:
         try:
-            # A sub-agent riding an ancestor's runner leaves it up for the owner.
-            if await _owns_host_runner(conv, conversation_store, label_keys=()):
-                options = {"expect_already_stopped": True} if require_stop_ack else {}
-                acknowledged = await _stop_host_runner_intentionally(
-                    session_id,
-                    conv.host_id,
-                    conv.runner_id,
-                    host_registry,
-                    conversation_store,
-                    host_session_recoverer=host_session_recoverer,
-                    **options,
+            owns_runner = await _owns_host_runner(conv, conversation_store, label_keys=())
+            if require_stop_ack and not runner_teardown_ok and runner_client is None:
+                receipt = receipt_host == teardown_host_id
+                host_conn = (
+                    host_registry.get(teardown_host_id) if host_registry is not None else None
                 )
-                runner_teardown_ok = acknowledged
+                if host_conn is not None and (receipt or not owns_runner):
+                    status = await _query_host_runner_status(
+                        host_conn, host_registry, conv.runner_id
+                    )
+                    runner_teardown_ok = status == "dead" or (status == "unknown" and receipt)
+                else:
+                    runner_teardown_ok = receipt and host_conn is None
+            if owns_runner:
+                options = (
+                    {"expect_already_stopped": True, "accept_unknown": False}
+                    if require_stop_ack
+                    else {}
+                )
+                if not (require_stop_ack and runner_teardown_ok and runner_client is None):
+                    runner_teardown_ok = await _stop_host_runner_intentionally(
+                        session_id,
+                        conv.host_id,
+                        conv.runner_id,
+                        host_registry,
+                        conversation_store,
+                        host_session_recoverer=host_session_recoverer,
+                        **options,
+                    )
+                if require_stop_ack and not runner_teardown_ok and host_registry is not None:
+                    host_conn = host_registry.get(teardown_host_id)
+                    if host_conn is not None:
+                        runner_teardown_ok = (
+                            await _query_host_runner_status(
+                                host_conn, host_registry, conv.runner_id
+                            )
+                        ) == "dead"
+                record_stop = require_stop_ack
+                if (
+                    not record_stop
+                    and runner_teardown_ok
+                    and cleanup_factory is not None
+                    and conv.project_id
+                    and cleanup_factory.may_be_enabled()
+                ):
+                    from omnigent.server.session_sharing import (
+                        factory_session_policy_scope,
+                        project_uses_factory,
+                    )
+
+                    project = await asyncio.to_thread(
+                        cleanup_factory.project, conv.project_id, refresh_gate=False
+                    )
+                    with factory_session_policy_scope(cleanup_factory):
+                        record_stop = project is not None and project_uses_factory(project)
+                if record_stop and runner_teardown_ok:
+                    from omnigent.server.project_session_cleanup import (
+                        _STOP_RECEIPT_LABEL,
+                        _stop_receipt_value,
+                    )
+
+                    await asyncio.to_thread(
+                        conversation_store.set_labels,
+                        session_id,
+                        {
+                            _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                                session_id, conv.host_id, conv.runner_id
+                            )
+                        },
+                    )
         except Exception:  # noqa: BLE001
             runner_teardown_ok = False
             _logger.debug(
@@ -1443,6 +1523,18 @@ async def _archive_stop(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if require_stop_ack and runner_teardown_ok:
+        latest = await asyncio.to_thread(
+            conversation_store.get_conversation, session_id, label_keys=()
+        )
+        if (
+            latest is None
+            or not latest.archived
+            or latest.runner_id != conv.runner_id
+            or latest.host_id != conv.host_id
+            or latest.project_id != conv.project_id
+        ):
+            return False
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
@@ -1509,6 +1601,7 @@ def _spawn_archive_stop(
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
     require_stop_ack: bool = False,
+    cleanup_factory: Any = None,
 ) -> asyncio.Task[bool]:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
@@ -1558,7 +1651,9 @@ def _spawn_archive_stop(
                 return False
         except asyncio.CancelledError:
             return False
-        options = {"require_stop_ack": True} if require_stop_ack else {}
+        options: dict[str, Any] = {"require_stop_ack": True} if require_stop_ack else {}
+        if cleanup_factory is not None:
+            options["cleanup_factory"] = cleanup_factory
         return await _archive_stop(
             session_id,
             conversation_store,

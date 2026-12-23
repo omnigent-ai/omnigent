@@ -5269,6 +5269,7 @@ def register_core_routes(
                 ),
                 "after_turn": normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
+                "cleanup_factory": getattr(request.app.state, "factory", None),
             }
             if wait_for_stop:
                 from omnigent.db.db_models import current_workspace_id

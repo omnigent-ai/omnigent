@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import Request
 from starlette.requests import Request as StarletteRequest
 
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
@@ -27,6 +28,46 @@ from omnigent.stores.project_store import ProjectSessionCleanupIntent
 
 _logger = logging.getLogger(__name__)
 _WORKER_ARCHIVE_CONCURRENCY = 32
+
+
+# This prefix is already protected from client writes by older replicas.
+_STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v1"
+_STOP_RECEIPT_ANCESTOR_LIMIT = 16
+
+
+def _stop_receipt_value(session_id: str, host_id: str, runner_id: str) -> str:
+    return f"{session_id}:{host_id}:{runner_id}"
+
+
+def runner_stop_receipt_host(
+    member: Conversation, conversation_store: ConversationStore
+) -> str | None:
+    """Return the host attested by the owner of this exact runner generation."""
+    if not member.runner_id:
+        return None
+    seen: set[str] = set()
+    ancestor_id: str | None = member.id
+    for _ in range(_STOP_RECEIPT_ANCESTOR_LIMIT):
+        if ancestor_id is None or ancestor_id in seen:
+            return None
+        seen.add(ancestor_id)
+        ancestor = conversation_store.get_conversation(
+            ancestor_id, label_keys=(_STOP_RECEIPT_LABEL,)
+        )
+        if ancestor is None:
+            return None
+        value = ancestor.labels.get(_STOP_RECEIPT_LABEL, "")
+        parts = value.split(":", 2)
+        if (
+            len(parts) == 3
+            and parts[0] == ancestor.id
+            and parts[2] == member.runner_id
+            and (member.host_id is None or member.host_id == parts[1])
+            and _stop_receipt_value(ancestor.id, parts[1], member.runner_id) == value
+        ):
+            return parts[1]
+        ancestor_id = ancestor.parent_conversation_id
+    return None
 
 
 def require_family_in_project(
@@ -108,8 +149,7 @@ async def preflight_project_family_archive(
         try:
             await _require_archive_teardown_replica(request, member.id, conversation_store, member)
         except WrongReplicaError as error:
-            if not member.archived:
-                remote.append((member, error))
+            remote.append((member, error))
         else:
             local.append(member)
     return local, remote
@@ -313,6 +353,13 @@ class ProjectSessionCleanupWorker:
                 local, remote = await preflight_project_family_archive(
                     request, members, self._conversation_store, reconcile_archived=True
                 )
+                # An archived peer has its own pending intent, if it still owes a stop.
+                # Keep this host's lease when its tunnel moved to another replica.
+                remote = [
+                    (member, error)
+                    for member, error in remote
+                    if not member.archived or error.host_id == intent.host_id
+                ]
                 remote_host_ids = await apply_project_family_cleanup(
                     request,
                     intent.owner_user_id,
