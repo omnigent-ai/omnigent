@@ -28,7 +28,11 @@ const route = vi.hoisted(() => ({ decided: true, served: true }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   usePullRequestPageRoute: () =>
-    !route.decided ? "loading" : route.served ? { route: "server", key: "k", served: new Set() } : null,
+    !route.decided
+      ? "loading"
+      : route.served
+        ? { route: "server", key: "k", served: new Set() }
+        : null,
   usePullRequestCapabilityServed: (_sessionId: string, capability: string) =>
     route.decided && route.served && capability.startsWith("pull_request_metadata."),
   usePullRequestMethodServed: (_sessionId: string, method: string) =>
@@ -451,5 +455,4 @@ describe("chat's PR links on the catalog", () => {
     });
     expect(gate.schedulerAsked).toBe(0);
   });
-
 });

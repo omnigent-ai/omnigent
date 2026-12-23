@@ -72,10 +72,7 @@ export function usePullRequestMetadataSession(
   const asks = coldFill || revalidate;
   const painting = options.paintWhileLoading === true && route === "loading";
   const shown = !!catalog && !!session && !disabled && (asks || painting);
-  return useMemo(
-    () => (shown && catalog ? { ...catalog, asks } : null),
-    [shown, catalog, asks],
-  );
+  return useMemo(() => (shown && catalog ? { ...catalog, asks } : null), [shown, catalog, asks]);
 }
 
 /**
