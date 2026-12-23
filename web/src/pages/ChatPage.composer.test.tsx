@@ -1350,6 +1350,20 @@ describe("Composer growth layout", () => {
   });
 });
 
+/**
+ * A 1000px desktop browser window with a mouse: the mobile layout (below 1181px) but a
+ * hardware keyboard, so plain Enter keeps sending. Restored when the test finishes.
+ */
+function mockHalfScreenBrowserWindow() {
+  const base = window.matchMedia;
+  const spy = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+    ...base(query),
+    media: query,
+    matches: query === "(max-width: 1180.98px)",
+  }));
+  onTestFinished(() => spy.mockRestore());
+}
+
 describe("Composer send shortcut", () => {
   it("preserves list indentation when sending auto-formatted bullets", () => {
     const props = composerProps();
@@ -1692,6 +1706,28 @@ describe("Composer send shortcut", () => {
       vi.unstubAllGlobals();
       restoreViewport();
     }
+  });
+
+  it("sends on plain Enter in a half-screen desktop browser window", () => {
+    mockHalfScreenBrowserWindow();
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend })} />);
+    fireEvent.change(textarea(), { target: { value: "half screen" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("half screen", undefined);
+  });
+
+  it("completes an open slash menu on plain Enter in a half-screen desktop browser window", () => {
+    // Enter can send here, so it must complete the menu first rather than send the partial token.
+    mockHalfScreenBrowserWindow();
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend })} />);
+    // The mobile layout doesn't autofocus the composer; a user taps it before typing.
+    fireEvent.focus(textarea());
+    fireEvent.change(textarea(), { target: { value: "/des" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(textarea().value).toBe("/deslop ");
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it("keeps plain Enter completion while Mod+Enter bypasses an open slash menu", () => {

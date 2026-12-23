@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { useIsMainSession } from "@/hooks/useMainSession";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { usePreventsKeyboardSubmit } from "@/hooks/usePreventsKeyboardSubmit";
 import { useAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -48,7 +49,7 @@ export function openKeyboardShortcuts(): void {
 export function useShortcutPageContext(): ShortcutPageContext {
   // Feature-based, stable per session; computed at render so tests can vary it.
   const isMobileViewport = useIsMobileViewport();
-  const preventsKeyboardSubmit = isMobileViewport;
+  const preventsKeyboardSubmit = usePreventsKeyboardSubmit();
   const serverInfo = useServerInfo();
   const conversationId = useChatStore((state) => state.conversationId);
   // The Main session sends a mid-turn message at once whatever the preference, as its composer does.

@@ -509,6 +509,25 @@ describe("Composer @-file-mention browser (native sessions)", () => {
     expect(tokens()).toEqual(["@readme.md"]);
   });
 
+  it("Enter attaches the highlighted row in a half-screen desktop browser window", () => {
+    // 1000px gets the mobile layout, but a mouse-driven window keeps Enter for the menu, so
+    // Enter must attach the row rather than send the draft.
+    const base = window.matchMedia;
+    const spy = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...base(query),
+      media: query,
+      matches: query === "(max-width: 1180.98px)",
+    }));
+    onTestFinished(() => spy.mockRestore());
+    const onSend = vi.fn();
+    renderWithTooltips(<Composer {...composerProps({ onSend })} />);
+    type("@");
+    fireEvent.keyDown(textarea(), { key: "ArrowDown" });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(tokens()).toEqual(["@readme.md"]);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
   it("ArrowUp from the top row wraps to the last row", () => {
     renderWithTooltips(<Composer {...composerProps()} />);
     type("@");

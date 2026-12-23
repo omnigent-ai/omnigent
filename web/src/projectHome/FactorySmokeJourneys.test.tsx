@@ -1577,6 +1577,23 @@ it.each([
   },
 );
 
+it("posts a ticket comment on plain Enter in a half-screen desktop browser window", async () => {
+  // 1000px gets the mobile layout, but a mouse-driven browser window keeps Enter-to-send.
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(max-width: 1180.98px)",
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const server = serve();
+  await resolveIdentity();
+  mount(<TicketView />);
+  const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
+  fireEvent.change(box, { target: { value: "Half screen" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(server.ticket.comment_count).toBe(1));
+  expect(box).toHaveValue("");
+});
+
 it("reads activity, loads earlier history and follows an output link", async () => {
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
   const server = serve();
