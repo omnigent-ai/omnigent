@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from typing import Any
@@ -11,18 +12,26 @@ import pytest
 from omnigent.factory import files
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
+from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._image_fixtures import (
+    _TINY_GIF_BASE64,
+    _TINY_JPEG_BASE64,
+    _TINY_PNG_BASE64,
+    _TINY_WEBP_BASE64,
+)
 from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     _agent_in,
     _project_with_identity,
     client_for,  # noqa: F401
 )
-from tests.server.routes.test_factory_routes import BOB, _share
+from tests.server.routes.test_factory_routes import BOB, _project, _share
 from tests.server.test_factory_tools import _as, _call, _rpc, _session_of, _with_tools
 
 pytestmark = pytest.mark.asyncio
@@ -270,18 +279,110 @@ async def test_file_view_pages_long_text_and_leaves_other_files_unread(
     )
     assert not failed and _fenced(rest).endswith("\n\ntail"), rest[-300:]
     assert json.loads(_fenced(rest).split("\n\n", 1)[0])["next_offset"] is None
-    image = await client.post(
+    binary = await client.post(
         f"/v1/projects/{project_id}/files",
-        files={"file": ("shot.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        files={"file": ("report.pdf", b"%PDF-1.4\n", "application/pdf")},
         headers=HEADERS,
     )
-    assert image.status_code == 201, image.text
+    assert binary.status_code == 201, binary.text
     failed, viewed = await _call(
-        client, agent, "file_view", parse_json=False, file_id=image.json()["id"]
+        client, agent, "file_view", parse_json=False, file_id=binary.json()["id"]
     )
     assert not failed and '"text": null' in _fenced(viewed), viewed
+    assert "Other binaries" in viewed and "5 MB" in viewed
     assert saved["id"] in read_keys
-    assert image.json()["id"] not in read_keys
+    assert binary.json()["id"] not in read_keys
+
+
+@pytest.mark.parametrize(
+    ("media_type", "image_data"),
+    [
+        ("image/png", _TINY_PNG_BASE64),
+        ("image/jpeg", _TINY_JPEG_BASE64),
+        ("image/gif", _TINY_GIF_BASE64),
+        ("image/webp", _TINY_WEBP_BASE64),
+    ],
+)
+async def test_file_view_carries_images_through_the_native_mcp_transport(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    media_type: str,
+    image_data: str,
+) -> None:
+    """The gateway's string output becomes metadata and a visible native MCP image."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id = await _project(client, db_uri)
+    agent = _agent_in(db_uri, project_id)
+    image_bytes = base64.b64decode(image_data)
+    uploaded = await client.post(
+        f"/v1/projects/{project_id}/files",
+        files={"file": ("capture." + media_type.split("/")[1], image_bytes, media_type)},
+        headers=HEADERS,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()["id"]
+    failed, envelope = await _call(client, agent, "file_view", file_id=file_id)
+    assert not failed, envelope
+    response = mcp_response_from_tool_result(envelope)
+    assert response["isError"] is False
+    metadata, image = response["content"]
+    assert json.loads(_fenced(metadata["text"]))["file"]["id"] == file_id
+    assert image == {
+        "type": "image",
+        "mimeType": media_type,
+        "data": image_data,
+    }
+
+    other_project = await _project(client, db_uri)
+    other_agent = _agent_in(db_uri, other_project)
+    failed, refused = await _call(
+        client, other_agent, "file_view", file_id=file_id, parse_json=False
+    )
+    assert failed and "not found" in refused, refused
+
+
+async def test_file_view_omits_oversized_and_invalid_images(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized metadata skips the blob; invalid bytes never become model images."""
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _identity = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    factory = client._transport.app.state.factory
+    large = factory.file_store.create(
+        "large.png",
+        bytes=IMAGE_UNCOMPRESSED_UPLOAD_BYTES + 1,
+        content_type="image/png",
+        session_id=files.files_scope(project_id),
+    )
+
+    def unread(*_args: Any) -> bytes:
+        pytest.fail("Oversized images must not read a blob")
+
+    with monkeypatch.context() as oversized:
+        oversized.setattr(files, "read_file", unread)
+        failed, viewed = await _call(
+            client, agent, "file_view", parse_json=False, file_id=large.id
+        )
+    assert not failed, viewed
+    found = json.loads(_fenced(viewed))
+    assert found["text"] is None and "5 MB" in found["note"]
+    invalid = await client.post(
+        f"/v1/projects/{project_id}/files",
+        files={"file": ("invalid.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        headers=HEADERS,
+    )
+    assert invalid.status_code == 201, invalid.text
+    failed, viewed = await _call(
+        client, agent, "file_view", parse_json=False, file_id=invalid.json()["id"]
+    )
+    assert not failed, viewed
+    found = json.loads(_fenced(viewed))
+    assert found["text"] is None and "invalid images" in found["note"]
 
 
 async def test_agents_file_artifacts_in_folders_and_answer_file_comments(

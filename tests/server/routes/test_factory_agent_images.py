@@ -1,4 +1,4 @@
-"""Workspace images reach tickets through the real Factory attachment route."""
+"""Workspace images and files reach tickets through the real Factory attachment routes."""
 
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ async def _send(
     project_id: str,
     ticket_id: str,
     path: str = "capture.txt",
+    attachment_route: str = "attachments/images/v1",
     **arguments: Any,
 ) -> str:
     requests: list[httpx.Request] = []
@@ -81,8 +82,7 @@ async def _send(
     assert len(requests) <= 1
     assert all(
         request.method == "POST"
-        and request.url.path
-        == f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1"
+        and request.url.path == f"/v1/projects/{project_id}/tickets/{ticket_id}/{attachment_route}"
         for request in requests
     )
     return result
@@ -136,6 +136,46 @@ async def test_workspace_image_is_a_ticket_output_with_detected_type(
             headers=AS_ALICE,
         )
         assert response.status_code in (200, 201), response.text
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "content_type"),
+    [("report.txt", b"Results", "text/plain"), ("report.pdf", b"%PDF-1.4\n", "application/pdf")],
+)
+async def test_workspace_file_is_a_ticket_output_with_link_markdown(
+    board: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    filename: str,
+    content: bytes,
+    content_type: str,
+) -> None:
+    client, app, project_id = board
+    ticket_id = await _ticket(client, project_id)
+    headers = _from_agent(db_uri, ALICE)
+    (tmp_path / filename).write_bytes(content)
+    result = json.loads(
+        await _send(
+            client,
+            headers,
+            tmp_path,
+            project_id,
+            ticket_id,
+            filename,
+            attachment_route="attachments",
+        )
+    )
+    assert result["markdown"] == f"[{filename}]({result['url']})"
+    stored = app.state.factory.file_store.get(result["file_id"])
+    assert stored.content_type == content_type
+    assert (await client.get(result["url"], headers=AS_ALICE)).content == content
+    attachments = await client.get(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/attachments", headers=AS_ALICE
+    )
+    [entry] = attachments.json()["data"]
+    assert entry["file"]["kind"] == "artifact"
+    assert entry["session_id"] == headers[ORCHESTRATION_SOURCE_HEADER]
+    assert entry["output"]["file_id"] == result["file_id"]
 
 
 @pytest.mark.parametrize("content", [b"PK\x03\x04archive", b"<svg/>", b"\x89PNG\r\n\x1a\ninvalid"])

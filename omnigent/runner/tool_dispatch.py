@@ -10504,7 +10504,8 @@ async def _execute_file_tool(
 
     if tool_name == UploadFileTool.name():
         from omnigent.mcp_selection import FACTORY_MCP_SERVICE
-        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+        from omnigent.runner.github_images import _sniff
+        from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 
         factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
         if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
@@ -10516,13 +10517,16 @@ async def _execute_file_tool(
                 server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
                 for server in agent_spec.mcp_servers
             ):
-                return "Error: Factory ticket images require this session's Factory tool selection"
+                return (
+                    "Error: Factory ticket attachments require this session's "
+                    "Factory tool selection"
+                )
             try:
                 project = _route_identifier(args["factory_project_id"], "Project")
                 ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
             except ValueError as exc:
                 return f"Error: {exc}"
-            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -10544,15 +10548,22 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
-            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                content = f.read(MAX_ATTACHMENT_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_ATTACHMENT_UPLOAD_BYTES:
                 return (
-                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                    "Error: Attachment exceeds the "
+                    f"{MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB limit"
                 )
+            guessed_type = mimetypes.guess_type(filename)[0] or ""
+            image_upload = factory_upload and (
+                _sniff(content) is not None or guessed_type.startswith("image/")
+            )
+            if image_upload:
+                files_path += "/images/v1"
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
-                data={"image_only": "true"} if factory_upload else None,
+                data={"image_only": "true"} if image_upload else None,
                 headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
@@ -10565,17 +10576,18 @@ async def _execute_file_tool(
                         {
                             "file_id": data["id"],
                             "url": data["url"],
-                            "markdown": f"![{label}]({data['url']})",
+                            "markdown": f"{'!' if image_upload else ''}[{label}]({data['url']})",
                         }
                     )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
             if factory_upload:
                 if resp.status_code == 404:
+                    upload_kind = "image uploads" if image_upload else "attachments"
                     return (
-                        "Error: Server does not support agent image uploads, "
+                        f"Error: Server does not support agent {upload_kind}, "
                         "or the Factory ticket is unavailable (404)"
                     )
-                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
+                return f"Error: Factory attachment upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"

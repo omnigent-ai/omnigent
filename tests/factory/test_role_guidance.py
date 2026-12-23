@@ -148,6 +148,17 @@ def test_setup_skill_continues_the_brief_and_gates_home_on_guidance_and_agreemen
 
 
 @ROLE_TEXTS
+def test_every_role_attaches_and_reads_ticket_evidence(text: str) -> None:
+    flat = _flat(text)
+    assert "`sys_files_upload`" in flat
+    assert "`factory_project_id` and `factory_ticket_id`" in flat
+    assert "paste its returned markdown into the ticket" in flat
+    assert 'never use a local path or say it is "in my chat"' in flat
+    assert "`omnigent_factory__file_view`" in flat
+    assert "file id from the attachment link" in flat
+
+
+@ROLE_TEXTS
 def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
     """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
     flat = _flat(text)
