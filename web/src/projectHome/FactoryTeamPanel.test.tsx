@@ -87,6 +87,7 @@ let unwatch: (() => void)[];
 let sessionReads: string[];
 let hostReads: string[];
 let rosterReads: string[];
+let rosterResponse: Promise<Response> | undefined;
 let detail: (id: string, init?: RequestInit) => Response | Promise<Response>;
 let sessionStream: (() => Response) | undefined;
 
@@ -95,6 +96,7 @@ beforeEach(async () => {
   sessionReads = [];
   hostReads = [];
   rosterReads = [];
+  rosterResponse = undefined;
   sessionStream = undefined;
   unwatch = [];
   detail = () => new Response("{}", { status: 503 });
@@ -110,7 +112,7 @@ beforeEach(async () => {
     }
     if (url.pathname.endsWith("/identities")) {
       rosterReads.push(url.pathname);
-      return new Response(JSON.stringify({ data: members, next_cursor: null }));
+      return rosterResponse ?? new Response(JSON.stringify({ data: members, next_cursor: null }));
     }
     if (url.pathname.endsWith("/stream") && sessionStream) return sessionStream();
     const session = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
@@ -1157,5 +1159,38 @@ it("names the live harness in its icon and tooltip without another read", async 
   // One roster read per model-changing PATCH, none for the report, and no host reads.
   expect(afterPatches - rosterRequests).toBe(3);
   expect(rosterReads).toHaveLength(afterPatches);
+  expect(hostReads).toEqual(hostRequests);
+
+  // A roster response captured before a live report cannot restore the old model.
+  serverModel("reported-model");
+  const staleRoster = Response.json({ data: members, next_cursor: null });
+  let resolveRoster!: (response: Response) => void;
+  rosterResponse = new Promise((resolve) => {
+    resolveRoster = resolve;
+  });
+  let refresh!: Promise<void>;
+  act(() => {
+    refresh = client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) });
+  });
+  await waitFor(() => expect(rosterReads).toHaveLength(afterPatches + 1));
+  await act(async () => {
+    streamController.enqueue(
+      new TextEncoder().encode(
+        `event: session.model\ndata: ${JSON.stringify({ conversation_id: "reviewer-1", model: "newer-reported-model" })}\n\n`,
+      ),
+    );
+  });
+  await waitFor(() =>
+    expect(mountedRow).toHaveAccessibleDescription(description("newer-reported-model")),
+  );
+  await act(async () => {
+    resolveRoster(staleRoster);
+    await refresh;
+  });
+  await userEvent.hover(within(mountedRow).getByRole("img", { name: /^Harness: Future Harness/ }));
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("newer-reported-model");
+  expect(reviewer()).toBe(mountedRow);
+  expect(mountedRow).toHaveAccessibleDescription(description("newer-reported-model"));
+  expect(rosterReads).toHaveLength(afterPatches + 1);
   expect(hostReads).toEqual(hostRequests);
 });

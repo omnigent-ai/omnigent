@@ -33,6 +33,12 @@ function holdsSession(page: IdentityPage | undefined, sessionId: string) {
 /** Writes a harness's model report into cached rosters only; it never fetches a team. */
 export function updateFactorySessionModel(client: QueryClient, sessionId: string, model: string) {
   const [prefix] = factoryKeys.identities("");
+  // Cancellation synchronously restores the pre-fetch state before the live report is applied.
+  void client.cancelQueries({
+    queryKey: [prefix],
+    predicate: (query) =>
+      isRoster(query) && holdsSession(query.state.data as IdentityPage | undefined, sessionId),
+  });
   client.setQueriesData<IdentityPage>({ queryKey: [prefix], predicate: isRoster }, (previous) => {
     if (!previous || !holdsSession(previous, sessionId)) return previous;
     return {
