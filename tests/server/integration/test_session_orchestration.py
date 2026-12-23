@@ -2720,6 +2720,26 @@ async def _upload_native_worker(
     return uploaded.json()["agent_id"]
 
 
+@pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me"])
+async def test_json_create_stores_genie_permission_mode(auth_client, peers, db_uri, mode):
+    agent_id = await _upload_native_worker(auth_client, harness="genie")
+    response = await auth_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "permission_mode": mode}
+    )
+    assert response.status_code == 201, response.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["genie"][mode]
+
+
+async def test_json_create_rejects_unsupported_genie_permission_mode(auth_client, peers):
+    agent_id = await _upload_native_worker(auth_client, harness="genie")
+    response = await auth_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "permission_mode": "read-only"}
+    )
+    assert response.status_code == 400, response.text
+    assert "not a mode of 'genie'" in response.text
+
+
 @pytest.mark.parametrize(
     ("placement", "permission_mode", "spec_config", "expected"),
     [
@@ -3023,6 +3043,65 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     )
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
+    assert worker.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize(
+    ("creator_launch_args", "expected"),
+    [
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"],
+            PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"],
+            id="inherits-approve-for-me",
+        ),
+        # Only a person picks full access, so the child asks instead of inheriting it.
+        pytest.param(
+            PERMISSION_LAUNCH_ARGS["genie"]["full-access"],
+            PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"],
+            id="full-access-asks",
+        ),
+        # An unflagged creator runs with full access too.
+        pytest.param(
+            None, PERMISSION_LAUNCH_ARGS["genie"]["ask-for-approval"], id="unflagged-asks"
+        ),
+    ],
+)
+async def test_an_agent_created_genie_session_never_starts_unflagged(
+    creator_client, auth_app, db_uri, monkeypatch, creator_launch_args, expected
+):
+    """A Genie session an agent starts names a mode, so it can't get full access by default."""
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    bundle = build_agent_bundle("genie-run", executor={"config": {"harness": "genie"}})
+    created = await post_session_bundle(creator_client.post, "/v1/sessions", bundle)
+    assert created.status_code == 201, created.text
+    creator = created.json()
+    host_id = uuid4().hex
+    _register_online_host(auth_app, host_id, "alice")
+    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
+    store.update_conversation(creator["session_id"], terminal_launch_args=creator_launch_args)
+    creator_client.headers.update(_bind_runner(db_uri, creator["session_id"]))
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", _answer_workspace_and_launch)
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    result = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "same_host"}),
+            server_client=creator_client,
+            conversation_id=creator["session_id"],
+        )
+    )
+    assert result.get("conversation_id"), result
+    worker = store.get_conversation(result["conversation_id"])
     assert worker.terminal_launch_args == expected
 
 

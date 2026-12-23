@@ -993,6 +993,7 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         {"board_readers": [other]},
         {"review_stage": "review"},
         {"home_space_id": "overview_1"},
+        {"home_space_id": None, "expected_home_space_id": "overview_1"},
     ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
@@ -1025,6 +1026,45 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current_id", "expectation", "status", "remaining_id"),
+    [
+        ("overview_1", {"expected_home_space_id": "overview_1"}, 200, None),
+        ("ops_2", {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
+        (None, {"expected_home_space_id": "overview_1"}, 409, None),
+        ("overview_1", {}, 200, None),
+    ],
+)
+async def test_home_space_unlink_compares_the_expected_id(
+    server: Any,
+    db_uri: str,
+    current_id: str | None,
+    expectation: dict[str, str],
+    status: int,
+    remaining_id: str | None,
+) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}/factory/settings"
+    linked = await client.patch(url, json={"home_space_id": current_id}, headers=AS_ALICE)
+    assert linked.status_code == 200, linked.text
+
+    unlinked = await client.patch(
+        url, json={"home_space_id": None, **expectation}, headers=AS_ALICE
+    )
+    assert unlinked.status_code == status, unlinked.text
+    if status == 409:
+        error = unlinked.json()["error"]
+        assert error["code"] == "conflict"
+        assert error["message"] == "The Home space changed."
+        assert error["details"] == {"home_space_id": current_id}
+    else:
+        assert unlinked.json()["home_space_id"] is None
+    settings = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
+    assert settings["home_space_id"] == remaining_id
 
 
 @pytest.mark.asyncio

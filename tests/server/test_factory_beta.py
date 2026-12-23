@@ -521,7 +521,13 @@ async def test_role_working_state_survives_a_session_replacement(
     tools = BetaToolProvider(factory)
     memory = ProjectMemory(factory.beta, project_id)
     memory_role = "orchestrator" if lead else role.id
-    for path in ("/project/notes", "project/notes", f"/identities/{memory_role}/notes"):
+    for path in (
+        "/project/notes",
+        "project/notes",
+        "/project/gotchas/api",
+        "/project/gotchas-old/api",
+        f"/identities/{memory_role}/notes",
+    ):
         resolved_path = "/" + path.lstrip("/")
         if operation == "delete":
             memory.write(resolved_path, "Keep this entry.")
@@ -539,9 +545,20 @@ async def test_role_working_state_survives_a_session_replacement(
             assert memory.read(resolved_path) == (
                 {"path": resolved_path, "text": "Updated notes."} if operation == "write" else None
             )
+            if operation == "write":
+                expected = "Memory saved."
+                if resolved_path.startswith("/project/") and path != "/project/gotchas/api":
+                    expected += (
+                        "\nSuggested /project/ folders: key_design_docs, "
+                        "team_architecture_principles, code_preferences, product_priorities, "
+                        "human_area_experts, decisions, gotchas, workflows, resources, glossary. "
+                        "Consider moving this entry to one of them."
+                    )
+                assert result["result"]["output"] == expected
     text = "The release is waiting for approval; keep the current review open."
     result = await tools.call(old, "memory_write", {"path": "working-state", "text": text}, None)
     assert not result.get("isError"), result
+    assert result["result"]["output"] == "Memory saved."
     replacement = sessions.create_conversation(
         project_id=project_id,
         agent_id=old.agent_id,

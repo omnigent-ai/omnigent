@@ -376,6 +376,8 @@ class ServerInfoResponse(BaseModel):
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
+    # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
+    factory_project_settings_changes: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -515,6 +517,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/rewind and GET .../items?type=; absent on older servers,
     # which clients treat as unsupported.
     session_rewind: bool = False
+    # POST /v1/sessions/{id}/fork accepts ``continuation``; absent or false means a runner
+    # must not send it, so a terminal rewind leaves the chat where it is.
+    session_fork_continuation: bool = False
     # GET/DELETE /v1/sessions/{id}/pull-requests and SessionListItem.pull_request;
     # absent on older servers, which clients treat as unsupported.
     session_pull_requests: bool = False
@@ -5567,6 +5572,9 @@ def create_app(
                 "factory_project_updates": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_project_settings_changes": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -5608,6 +5616,9 @@ def create_app(
                 "session_claude_sdk_clear": True,
                 "codex_nonblocking_decline": True,
                 "session_rewind": True,
+                "session_fork_continuation": app.state.feature_flags.enabled(
+                    Feature.TERMINAL_REWIND_CONTINUATION
+                ),
                 "chrome_browser_profile_setup": frontend_features[Feature.CHROME_BROWSER.value],
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,
