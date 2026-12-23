@@ -21,6 +21,7 @@ import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
 import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
+import { stripBasePath } from "@/lib/basePath";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -346,6 +347,7 @@ function serve({
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
+      url.pathname = stripBasePath(url.pathname);
       const method = init?.method ?? "GET";
       const body =
         typeof init?.body === "string"
@@ -3244,9 +3246,10 @@ describe("Factory ticket board levels", () => {
       ["Markdown text link", "text/plain", "linked.txt", "link"],
       ["Markdown PDF link", "application/pdf", "linked.pdf", "link"],
       ["Markdown binary link", "application/zip", "linked.zip", "link"],
+      ["Markdown code label", "text/markdown", "docs/report.md", "code-link"],
     ].flatMap(([kind, contentType, filename, source]) =>
-      (source === "link" ? ["click", "Enter"] : ["click"]).map((activation) => [
-        source === "link" ? `${kind} by ${activation}` : kind,
+      (source.endsWith("link") ? ["click", "Enter"] : ["click"]).map((activation) => [
+        source.endsWith("link") ? `${kind} by ${activation}` : kind,
         contentType,
         filename,
         source,
@@ -3256,6 +3259,9 @@ describe("Factory ticket board levels", () => {
   )(
     "opens activity %s in the project viewer",
     async (_kind, contentType, filename, source, activation) => {
+      const isLink = source.endsWith("link");
+      const basePath = source === "link" ? "/proxy/6767" : "";
+      vi.stubGlobal("__OMNIGENT_BASE_PATH__", basePath);
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
       vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
       const fileId = "2".repeat(32);
@@ -3273,6 +3279,7 @@ describe("Factory ticket board levels", () => {
         image: `${preview} [![linked](${filePath}/content)](https://example.test/report) [**![file link](${filePath}/content)**](${filePath}/content)`,
         attachment: ticketMediaMarkdown(filename, `${filePath}/content`, true),
         link: markdownFileLink,
+        "code-link": `[\`${filename}\`](${filePath}/content)`,
         output: markdownFileLink,
       };
       const text = textBySource[source];
@@ -3344,20 +3351,31 @@ describe("Factory ticket board levels", () => {
             "controls",
           );
       }
-      if (source === "link" || source === "attachment")
+      if (isLink || source === "attachment")
         expect(recorded.filter(({ path }) => path.startsWith(filePath))).toHaveLength(0);
-      const opener = await activity.findByRole(source === "link" ? "link" : "button", {
+      const opener = await activity.findByRole(isLink ? "link" : "button", {
         name:
           source === "image" || (source === "output" && contentType === "image/png")
             ? `Open ${filename}`
             : filename,
       });
-      if (source === "link") {
+      if (isLink) {
         expect(opener.tagName).toBe("A");
-        expect(opener).toHaveAttribute("href", `${filePath}/content`);
+        expect(opener).toHaveAttribute("href", `${basePath}${filePath}/content`);
         expect(opener).toHaveTextContent(filename);
         expect(opener.querySelector("svg")).toBeNull();
         expect(opener.querySelector(".break-all")).toBeNull();
+        if (source === "code-link") {
+          const code = within(opener).getByText(filename, { selector: "code" });
+          const event = new MouseEvent("contextmenu", {
+            bubbles: true,
+            cancelable: true,
+            button: 2,
+          });
+          expect(fireEvent(code, event)).toBe(true);
+          expect(event.defaultPrevented).toBe(false);
+          expect(screen.queryByRole("menuitem", { name: "Copy path" })).toBeNull();
+        }
         for (const [type, options] of [
           ["click", { ctrlKey: true }],
           ["click", { metaKey: true }],

@@ -178,7 +178,28 @@ function TicketMarkdownLink({
     <FactoryTicketFileLink
       projectId={projectId}
       fileId={match[2]}
-      href={props.title === TEXT_ATTACHMENT_TITLE ? undefined : fileHref}
+      renderTrigger={
+        props.title === TEXT_ATTACHMENT_TITLE
+          ? undefined
+          : (open) => (
+              <MarkdownLink
+                {...props}
+                onClick={(event) => {
+                  if (pullRequests) event.stopPropagation();
+                  if (
+                    event.button !== 0 ||
+                    event.ctrlKey ||
+                    event.metaKey ||
+                    event.shiftKey ||
+                    event.altKey
+                  )
+                    return;
+                  event.preventDefault();
+                  open();
+                }}
+              />
+            )
+      }
     >
       {props.children}
     </FactoryTicketFileLink>
