@@ -1062,7 +1062,7 @@ browser.
   composer. Every copy of a pinned card in the chat's replies, older ones included, keeps
   a stub with only the card's name; an edit open on an older copy moves into the pin. A
   proposal has one open edit: **Edit** on another copy moves it there, text and all. The
-  proposal stays pinned until it's accepted, dismissed or replaced; the team card's X
+  proposal stays pinned until it's accepted, rejected or replaced; the team card's X
   unpins it, remembered per chat in the browser, and brings every copy back. Once the
   owner sends a newer message, the cards go back in place, and an open edit returns to the
   reply it was pinned from (`web/src/components/blocks/FactoryCardPins.test.tsx`).
