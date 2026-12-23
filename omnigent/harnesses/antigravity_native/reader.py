@@ -876,7 +876,9 @@ async def _post_event(
     )
 
 
-def _resolve_cascade_id(bridge_dir: Path) -> str | None:
+def _resolve_cascade_id(
+    bridge_dir: Path, *, summaries_out: list[dict[str, object]] | None = None
+) -> str | None:
     """Return agy's current root cascade id, or ``None`` while state is a placeholder."""
     state = read_bridge_state(bridge_dir)
     if state is None or is_placeholder_conversation_id(state.conversation_id):
@@ -891,13 +893,19 @@ def _resolve_cascade_id(bridge_dir: Path) -> str | None:
     summaries = body.get("trajectorySummaries") if isinstance(body, dict) else None
     if not isinstance(summaries, dict):
         return state.conversation_id
+    if summaries_out is not None:
+        summaries_out.append(summaries)
     return _running_root_cascade_id(summaries) or state.conversation_id
+
+
+class _UnknownPersistedHistory(Exception):
+    """The old root cannot yet be distinguished from an unused phantom."""
 
 
 async def _running_root_divergence_seed(
     bridge_dir: Path,
     cascade_id: str,
-    port: int,
+    summaries: dict[str, object] | None,
     *,
     skip_cascade_ids: frozenset[str],
 ) -> int | None:
@@ -918,15 +926,15 @@ async def _running_root_divergence_seed(
     the same distinction that loop derives from the bound cascade's committed turns:
     ``0`` when the persisted conversation was never typed into (the cold-start
     ``StartCascade`` phantom → adopt in place) and ``1`` when it had user input (a
-    genuine ``/clear`` → fork). An unreadable summaries body conservatively reports
-    ``0``: adopting still repairs the stale state without forking on a read fault.
+    genuine ``/clear`` → fork). Unknown history must be retried, not adopted.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param cascade_id: The cascade id discovery bound (the running root).
-    :param port: The validated connect-RPC port discovery bound.
+    :param summaries: The trajectory summaries read during discovery.
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed on; the
         reader keeps serving those bindings instead of re-signalling them.
     :returns: ``0`` or ``1`` when discovery diverged from bridge state, else ``None``.
+    :raises _UnknownPersistedHistory: When the old root cannot be classified.
     """
     if cascade_id in skip_cascade_ids:
         return None
@@ -935,16 +943,22 @@ async def _running_root_divergence_seed(
         return None
     if state.conversation_id == cascade_id:
         return None
-    was_typed_into = False
-    try:
-        body = await asyncio.to_thread(get_all_cascade_trajectories, port)
-    except (httpx.HTTPError, ValueError):
-        body = None
-    summaries = body.get("trajectorySummaries") if isinstance(body, dict) else None
-    persisted = summaries.get(state.conversation_id) if isinstance(summaries, dict) else None
-    if isinstance(persisted, dict):
-        was_typed_into = _parse_activity_timestamp(persisted.get("lastUserInputTime")) is not None
-    return 1 if was_typed_into else 0
+    persisted = summaries.get(state.conversation_id) if summaries is not None else None
+    if (
+        not isinstance(persisted, dict)
+        or not _is_root_cascade(state.conversation_id, persisted)
+        or persisted.get("status") not in (_CASCADE_RUN_STATUS_IDLE, _CASCADE_RUN_STATUS_RUNNING)
+        or (
+            "trajectoryMetadata" in persisted
+            and not isinstance(persisted["trajectoryMetadata"], dict)
+        )
+    ):
+        raise _UnknownPersistedHistory
+    if "lastUserInputTime" not in persisted:
+        return 0
+    if _parse_activity_timestamp(persisted["lastUserInputTime"]) is None:
+        raise _UnknownPersistedHistory
+    return 1
 
 
 def _resolve_rpc_port(cascade_id: str) -> int | None:
@@ -1070,6 +1084,7 @@ async def _discover(
     poll_interval_s: float,
     stop: StopPredicate,
     on_adopted: Callable[[str], Awaitable[None]] | None = None,
+    summaries_out: list[dict[str, object]] | None = None,
 ) -> tuple[str, int] | None:
     """
     Resolve ``(cascade_id, port)``, polling until ready or asked to stop.
@@ -1102,7 +1117,10 @@ async def _discover(
     scan_log = _RecoveryScanLog()
     next_recovery_at = 0.0
     while True:
-        cascade_id = await asyncio.to_thread(_resolve_cascade_id, bridge_dir)
+        summaries: list[dict[str, object]] = []
+        cascade_id = await asyncio.to_thread(
+            _resolve_cascade_id, bridge_dir, summaries_out=summaries
+        )
         if cascade_id is None and time.monotonic() >= next_recovery_at:
             next_recovery_at = time.monotonic() + _PLACEHOLDER_RECOVERY_INTERVAL_S
             cascade_id = await asyncio.to_thread(
@@ -1119,6 +1137,8 @@ async def _discover(
                     cascade_id,
                     port,
                 )
+                if summaries_out is not None and summaries:
+                    summaries_out.append(summaries[0])
                 return cascade_id, port
         if stop():
             return None
@@ -1316,15 +1336,31 @@ async def supervise_reader(
         # rotation-based first adoption will record it for --resume.
         await _record_external_session_id(client, session_id, adopted_cascade_id)
 
-    discovered = await _discover(
-        bridge_dir, poll_interval_s=poll_interval_s, stop=should_stop, on_adopted=_record_adopted
-    )
-    if discovered is None:
-        return None
-    cascade_id, port = discovered
-    divergence_seed = await _running_root_divergence_seed(
-        bridge_dir, cascade_id, port, skip_cascade_ids=skip_cascade_ids
-    )
+    while True:
+        summaries: list[dict[str, object]] = []
+        discovered = await _discover(
+            bridge_dir,
+            poll_interval_s=poll_interval_s,
+            stop=should_stop,
+            on_adopted=_record_adopted,
+            summaries_out=summaries,
+        )
+        if discovered is None:
+            return None
+        cascade_id, port = discovered
+        try:
+            divergence_seed = await _running_root_divergence_seed(
+                bridge_dir,
+                cascade_id,
+                summaries[0] if summaries else None,
+                skip_cascade_ids=skip_cascade_ids,
+            )
+            break
+        except _UnknownPersistedHistory:
+            _logger.warning("agy reader cannot reconcile unknown persisted root history; retrying")
+            if should_stop():
+                return None
+            await _sleep(poll_interval_s)
     if divergence_seed is not None:
         # Discovery bound a running root that bridge state does not name. Do not
         # start the body on it: report it like a rotation so the caller runs the

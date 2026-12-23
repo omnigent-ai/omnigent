@@ -5454,6 +5454,111 @@ async def test_supervise_reader_reports_a_divergent_running_root(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_fault", ["failed", "malformed", "missing"])
+async def test_supervise_reader_reuses_discovery_history_when_next_read_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    read_fault: str,
+) -> None:
+    """A failed second read cannot turn a used old root into an adoption."""
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
+    body = _divergence_body(persisted_typed_into=True)
+    calls = 0
+
+    def summaries(_port: int) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return body
+        if read_fault == "failed":
+            raise httpx.ConnectError("temporary failure")
+        if read_fault == "malformed":
+            return {"trajectorySummaries": "bad"}
+        return {
+            "trajectorySummaries": {_DIVERGENT_ROOT: body["trajectorySummaries"][_DIVERGENT_ROOT]}
+        }
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", summaries)
+    committed: list[int] = []
+    sink = cast(_PostSink, reader.post_session_event_with_retry)
+    result = await reader.supervise_reader(
+        _bridge_dir(tmp_path),
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, object()),
+        on_pending_interaction=cast(Any, lambda *_args: None),
+        poll_interval_s=0.0,
+        detect_rotation_interval_s=0.0,
+        stop=_stop_after(2),
+        committed_steps_out=committed,
+    )
+    assert result == _DIVERGENT_ROOT
+    assert committed == [1]
+    assert sink.posts == []
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_history", ["missing", "malformed", "bad-timestamp", "bad-status", "bad-metadata"]
+)
+async def test_supervise_reader_retries_unknown_persisted_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    bad_history: str,
+) -> None:
+    """Do not mirror or adopt the running root until old history is known."""
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
+    good = _divergence_body(persisted_typed_into=True)
+    bad = _divergence_body(persisted_typed_into=True)
+    summaries = bad["trajectorySummaries"]
+    if bad_history == "missing":
+        del summaries[_CASCADE_ID]
+    elif bad_history == "malformed":
+        summaries[_CASCADE_ID] = {}
+    elif bad_history == "bad-timestamp":
+        summaries[_CASCADE_ID]["lastUserInputTime"] = "not-a-time"
+    elif bad_history == "bad-status":
+        summaries[_CASCADE_ID]["status"] = "bad"
+    else:
+        summaries[_CASCADE_ID]["trajectoryMetadata"] = "bad"
+    calls = 0
+    sleeps = 0
+
+    async def sleep(_seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", sleep)
+
+    def read_summaries(_port: int) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return bad if calls == 1 else good
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", read_summaries)
+    committed: list[int] = []
+    sink = cast(_PostSink, reader.post_session_event_with_retry)
+    result = await reader.supervise_reader(
+        _bridge_dir(tmp_path),
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, object()),
+        on_pending_interaction=cast(Any, lambda *_args: None),
+        poll_interval_s=0.0,
+        detect_rotation_interval_s=0.0,
+        stop=_stop_after(3),
+        committed_steps_out=committed,
+    )
+    assert result == _DIVERGENT_ROOT
+    assert committed == [1]
+    assert sink.posts == []
+    assert calls == 2
+    assert sleeps >= 1
+
+
+@pytest.mark.asyncio
 async def test_supervise_reader_binds_a_skipped_divergent_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
