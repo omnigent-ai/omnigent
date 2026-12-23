@@ -514,7 +514,7 @@ export function useFactorySessionRole(session: Parameters<typeof useFactorySessi
 }
 
 /**
- * A top-level role session's tab title: "<Project> · Lead" for the Lead, and
+ * A top-level role session's tab title: its project's name for the Lead, and
  * "<Role> · <Project>" for other roles. Reads only what the page has already
  * loaded, and is null until the role and project are known.
  */
@@ -539,5 +539,5 @@ export function useFactoryRoleTabTitle(
     projects?.find((project) => project.id === projectId)?.name ??
     (projectId != null && sharedProject?.id === projectId ? sharedProject.name : null);
   if (!role || !projectName) return null;
-  return role.is_lead ? joinTitle(projectName, "Lead") : joinTitle(role.name, projectName);
+  return role.is_lead ? projectName : joinTitle(role.name, projectName);
 }
