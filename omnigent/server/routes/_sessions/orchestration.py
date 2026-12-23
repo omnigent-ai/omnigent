@@ -28,7 +28,7 @@ from fastapi import (
     HTTPException,
     Request,
 )
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -282,6 +282,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _intentional_stop_sessions,
     _interrupt_fence_runners,
     _interrupt_fenced_sessions,
+    _lift_interrupt_fence,
     _llm_response_denied_turns,
     _logger,
     _managed_launch_tasks,
@@ -10743,6 +10744,8 @@ def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
         detail = detail or "Codex rejected this message."
         if "multi-agent v2" in detail:
             detail = f"This Codex sub-agent cannot take direct input ({detail})."
+    elif resp.status_code == 400:
+        code = ErrorCode.INVALID_INPUT
     else:
         code = ErrorCode.RUNNER_UNAVAILABLE
     return OmnigentError(
@@ -12431,19 +12434,23 @@ async def _relay_runner_stream_once(
                     # Stopped turn: drop its trailing response.* output (no
                     # forward, no persist) but keep the buffered text — the pre-stop
                     # narration the user watched persists at the terminal flush.
-                    fenced_runner = _interrupt_fence_runners.get(session_id)
-                    if session_id in _interrupt_fenced_sessions and (
-                        fenced_runner is None or runner_id is None or fenced_runner == runner_id
-                    ):
+                    if session_id in _interrupt_fenced_sessions:
+                        fenced_runner = _interrupt_fence_runners.get(session_id)
                         if evt_type == "session.status" and event.get("status") == "running":
-                            _interrupt_fenced_sessions.discard(session_id)
+                            _lift_interrupt_fence(session_id)
                         elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                             # Terminal proves the stopped turn is over (completed =
                             # the stop lost the race); process it normally.
-                            _interrupt_fenced_sessions.discard(session_id)
+                            _lift_interrupt_fence(session_id)
                         elif (
                             evt_type.startswith("response.")
                             and evt_type not in _FENCE_EXEMPT_EVENT_TYPES
+                            # A confirmed role Stop drops only its validated runner's output.
+                            and (
+                                fenced_runner is None
+                                or runner_id is None
+                                or fenced_runner == runner_id
+                            )
                         ):
                             continue
 
@@ -17071,7 +17078,10 @@ async def _forward_runner_mcp_output(
 
 
 def _mcp_ok_text_json_response(
-    rpc_id: int | str | None, text_json: bytes | memoryview
+    rpc_id: int | str | None,
+    text_json: bytes | memoryview | AsyncGenerator[bytes, None],
+    *,
+    is_error: bool | None = None,
 ) -> Response:
     """
     The JSON-RPC success response for one text content block, from its JSON string.
@@ -17081,14 +17091,41 @@ def _mcp_ok_text_json_response(
     writes non-ASCII as UTF-8 rather than ``\\u`` escapes).
 
     :param rpc_id: The JSON-RPC request id, e.g. ``1``.
-    :param text_json: The text as a serialized JSON string, quotes included.
+    :param text_json: The text as a serialized JSON string, quotes included,
+        or bounded chunks of that string.
+    :param is_error: Optional MCP tool error status.
     :returns: A :class:`Response` with ``Content-Type: application/json``.
     """
     head = json.dumps({"jsonrpc": "2.0", "id": rpc_id})[:-1].encode()
-    body = b"".join(
-        (head, b', "result": {"content": [{"type": "text", "text": ', text_json, b"}]}}")
-    )
+    prefix = head + b', "result": {"content": [{"type": "text", "text": '
+    suffix = b"}]"
+    if is_error is not None:
+        suffix += b', "isError": ' + json.dumps(is_error).encode()
+    suffix += b"}}"
+    if not isinstance(text_json, (bytes, memoryview)):
+
+        async def chunks() -> AsyncGenerator[bytes, None]:
+            yield prefix
+            async for chunk in text_json:
+                yield chunk
+            yield suffix
+
+        return StreamingResponse(chunks(), media_type="application/json")
+    body = b"".join((prefix, text_json, suffix))
     return Response(content=body, media_type="application/json")
+
+
+_MCP_TEXT_JSON_CHUNK_CHARS = 16_384
+
+
+async def _mcp_text_json_chunks(text: str) -> AsyncGenerator[bytes, None]:
+    """Escape large tool text with bounded GIL work between scheduling points."""
+    yield b'"'
+    for offset in range(0, len(text), _MCP_TEXT_JSON_CHUNK_CHARS):
+        yield json.dumps(text[offset : offset + _MCP_TEXT_JSON_CHUNK_CHARS])[1:-1].encode()
+        # In-memory ASGI sends need not suspend; give unrelated requests a turn.
+        await asyncio.sleep(0)
+    yield b'"'
 
 
 _TASK_REVIEW_POLICIES = frozenset(
@@ -17837,6 +17874,10 @@ async def _handle_mcp_tools_call(
             result_policy.data if isinstance(result_policy.data, str) else str(result_policy.data)
         )
 
+    if len(output) > 4 * _MCP_TEXT_JSON_CHUNK_CHARS:
+        return _mcp_ok_text_json_response(
+            rpc_id, _mcp_text_json_chunks(output), is_error=exec_data.get("isError")
+        )
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:
         result["isError"] = exec_data["isError"]

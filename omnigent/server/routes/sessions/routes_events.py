@@ -213,6 +213,7 @@ from omnigent.server.routes._sessions.common import (
     _intentional_stop_sessions,
     _interrupt_fence_runners,
     _interrupt_fenced_sessions,
+    _lift_interrupt_fence,
     _logger,
     _next_status_intake,
     _pushed_model_options_cache,
@@ -1194,6 +1195,14 @@ _RUNNER_EVENT_TYPES = frozenset(
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
 # Also given ``in_flight``: a claude-sdk ``/compact`` runs a harness turn.
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
+
+
+def _has_attachment_block(content: object) -> bool:
+    """Return whether message *content* carries an image or file block."""
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        for block in content
+    )
 
 
 def _legacy_side_chat_attachment(
@@ -2301,6 +2310,16 @@ def register_events_routes(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
             )
+        if (
+            body.type == "message"
+            and _has_attachment_block(body.data.get("content"))
+            and _codex_side_chat_thread_id(conv) is not None
+        ):
+            # Refuse before persisting, resuming or forwarding: Codex side chats send text only.
+            raise OmnigentError(
+                "Codex side chats take text only. Remove the attachment and try again.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # For item types, validate the data payload shape against
         # the item-type's discriminator class. The control types
         # (interrupt, approval) bypass the item-persist path and have
@@ -3024,7 +3043,7 @@ def register_events_routes(
                     and current_turn_id != stopped_turn_id
                 )
                 if not forward_completed and not codex_child and not superseded:
-                    _interrupt_fenced_sessions.discard(session_id)
+                    _lift_interrupt_fence(session_id)
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(
@@ -3036,7 +3055,7 @@ def register_events_routes(
                 # superseded stop's fence was already lifted by the newer turn's
                 # running edge, so anything set now belongs to a later Stop.
                 if not superseded:
-                    _interrupt_fenced_sessions.discard(session_id)
+                    _lift_interrupt_fence(session_id)
                 if interrupt_refused or require_confirmed_stop:
                     # Refused delivery, or a caller requiring confirmation, must
                     # report failure instead of publishing an "Interrupted".
@@ -3105,11 +3124,11 @@ def register_events_routes(
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.
-                _interrupt_fenced_sessions.discard(session_id)
+                _lift_interrupt_fence(session_id)
                 raise
             if not stop_delivered:
                 # No runner resolved: nothing else lifts the fence (same as interrupt).
-                _interrupt_fenced_sessions.discard(session_id)
+                _lift_interrupt_fence(session_id)
             stop_confirmed = stop_delivered
             stop_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if (
@@ -3118,7 +3137,7 @@ def register_events_routes(
                 and stop_conv.runner_id not in (None, conv.runner_id)
             ):
                 # The replacement runner's turn isn't the one stopped: lift the fence for it.
-                _interrupt_fenced_sessions.discard(session_id)
+                _lift_interrupt_fence(session_id)
                 raise OmnigentError(
                     "The session's runner changed while stopping; no replacement was created.",
                     code=ErrorCode.CONFLICT,
@@ -5708,7 +5727,7 @@ def register_events_routes(
             await _delete_session_tree_files(
                 conversation_store, file_store, artifact_store, session_id
             )
-        _interrupt_fenced_sessions.discard(session_id)
+        _lift_interrupt_fence(session_id)
         _intentional_stop_sessions.pop(session_id, None)
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
