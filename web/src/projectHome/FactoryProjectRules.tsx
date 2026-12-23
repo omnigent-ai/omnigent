@@ -213,6 +213,10 @@ export function FactoryProjectRules({
                   <p role="status">Config is unavailable. Reload the page to check access again.</p>
                 ) : (
                   <FactoryTeamEditor
+                    reviewStageName={
+                      settings.stages.stages.find((stage) => stage.id === settings.review_stage)
+                        ?.name
+                    }
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
                     active={viewActive}

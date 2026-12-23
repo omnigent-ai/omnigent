@@ -1002,6 +1002,7 @@ function FactoryProjectHome({
     );
   }
   const { stages } = settings.data.stages;
+  const reviewStageName = stages.find((stage) => stage.id === settings.data?.review_stage)?.name;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
   return (
@@ -1054,6 +1055,7 @@ function FactoryProjectHome({
           />
         ) : (
           <FactoryTeamPanel
+            reviewStageName={reviewStageName}
             projectId={projectId}
             reviewerSetupNeeded={reviewerSetupNeeded}
             focusOnOpen={loadedTool !== "team"}
@@ -1343,6 +1345,7 @@ function FactoryProjectHome({
       )}
       {teamDialogMember !== null && settings.data.beta_available !== true && (
         <FactoryTeamDialog
+          reviewStageName={reviewStageName}
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}

@@ -315,10 +315,8 @@ the header menu), and each place is a separate entry point.
   Under **Routing**, **Receives routed events** picks the router, and under
   one **Reviewer** section, the project owner or a Manager can use **Add reviewer**
   and each role's **Remove** button to keep an ordered list of up to five reviewers.
-  It explains: “A reviewer is an agent that checks a ticket's change before it's
-  approved.” Without one, the owner reviews changes. For the owner, the explanation
-  says “Without one, you review changes yourself.” For everyone else, it says
-  “Without one, the project owner reviews changes.”
+  It explains: “The reviewer gets each ticket when it moves to <review stage name>.”
+  The configured stage name falls back to “the review stage” when unresolved.
   Any selected reviewer can approve changes; tickets entering review go to every
   listed reviewer. Additional reviewers must be roles created by a person.
   On a project whose Factory was first turned on since the Lead could, the Lead's
@@ -344,8 +342,9 @@ the header menu), and each place is a separate entry point.
   Approval rules don't affect it. With no review stage, or on an older server that
   doesn't report one, there's no notice. It reads `review_stage` from the existing
   settings observers, with no additional settings observer or polling.
-  The Team tool starts with **No reviewer: you review changes yourself.** Its
-  **Choose reviewer** button opens **Config → Agent teams → Routing** and focuses
+  The Team tool starts with **No reviewer — Set up a reviewer for tickets in the
+  <review stage name> stage**, using the configured stage name (or **the review stage**
+  when unresolved). Its inline **Set up a reviewer** button opens **Config → Agent teams → Routing** and focuses
   the picker in that **Reviewer** section (or Routing in the legacy Team dialog).
   The notice and attention marks clear once a reviewer is set
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,

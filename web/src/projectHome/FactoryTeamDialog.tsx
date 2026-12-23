@@ -146,12 +146,14 @@ export function teamAccess(owner: boolean, level: number): TeamAccess {
 
 export function FactoryTeamDialog({
   projectId,
+  reviewStageName,
   projectName,
   access,
   initialSelection = LEAD_IDENTITY_ID,
   onClose,
 }: {
   projectId: string;
+  reviewStageName?: string;
   projectName: string;
   access: TeamAccess;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
@@ -182,6 +184,7 @@ export function FactoryTeamDialog({
           </DialogDescription>
         </DialogHeader>
         <FactoryTeamEditor
+          reviewStageName={reviewStageName}
           projectId={projectId}
           access={access}
           focusOnEntry={initialSelection === TEAM_ROUTING}
@@ -195,6 +198,7 @@ export function FactoryTeamDialog({
 /** Shared Team editor used by the Rules page and the legacy-server dialog shell. */
 export function FactoryTeamEditor({
   projectId,
+  reviewStageName,
   access,
   active = true,
   focusOnEntry = false,
@@ -203,6 +207,7 @@ export function FactoryTeamEditor({
   onSelectionChange,
 }: {
   projectId: string;
+  reviewStageName?: string;
   access: TeamAccess;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
@@ -408,6 +413,7 @@ export function FactoryTeamEditor({
                 Who receives the board’s routed events, and who reviews changes.
               </p>
               <RoutingChoices
+                reviewStageName={reviewStageName}
                 projectId={projectId}
                 identities={all}
                 access={access}
@@ -562,13 +568,10 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function ReviewerDescription({ owner }: { owner: boolean }) {
+function ReviewerDescription({ reviewStageName }: { reviewStageName?: string }) {
   return (
     <p className="text-muted-foreground">
-      A reviewer is an agent that checks a ticket's change before it's approved.{" "}
-      {owner
-        ? "Without one, you review changes yourself."
-        : "Without one, the project owner reviews changes."}
+      The reviewer gets each ticket when it moves to {reviewStageName || "the review stage"}.
     </p>
   );
 }
@@ -1547,6 +1550,7 @@ function TeamRoleSelect({
 
 function RoutingChoices({
   projectId,
+  reviewStageName,
   identities,
   access,
   reviewerSupported,
@@ -1554,6 +1558,7 @@ function RoutingChoices({
   reviewerIdentityIds,
 }: {
   projectId: string;
+  reviewStageName?: string;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
@@ -1598,6 +1603,7 @@ function RoutingChoices({
       />
       {reviewerSupported && reviewerIdentityIds !== undefined ? (
         <ReviewerChoices
+          reviewStageName={reviewStageName}
           projectId={projectId}
           identities={identities}
           identityIds={reviewerIdentityIds}
@@ -1608,7 +1614,7 @@ function RoutingChoices({
         reviewerSupported && (
           <fieldset className="flex flex-col gap-2">
             <legend className="mb-1">Reviewer</legend>
-            <ReviewerDescription owner={access.owner} />
+            <ReviewerDescription reviewStageName={reviewStageName} />
             {reviewerIdentityId === null && <ReviewerEmptyState owner={access.owner} />}
             <TeamRoleSelect
               label="Reviewer"
@@ -1633,12 +1639,14 @@ function RoutingChoices({
 
 function ReviewerChoices({
   projectId,
+  reviewStageName,
   identities,
   identityIds,
   canManage,
   owner,
 }: {
   projectId: string;
+  reviewStageName?: string;
   identities: ProjectIdentity[];
   identityIds: string[];
   canManage: boolean;
@@ -1684,7 +1692,7 @@ function ReviewerChoices({
   return (
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviewer</legend>
-      <ReviewerDescription owner={owner} />
+      <ReviewerDescription reviewStageName={reviewStageName} />
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to every selected role.
         Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
