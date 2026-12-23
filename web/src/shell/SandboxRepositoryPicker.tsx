@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ChevronsUpDownIcon, GitBranchIcon, LockIcon, PlusIcon, XIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -78,11 +78,17 @@ function SandboxRepoCombobox({
   const [search, setSearch] = useState("");
   const searchTerm = useDebouncedValue(search.trim(), REPO_SEARCH_DEBOUNCE_MS);
   const searchEnabled = open && searchTerm.length >= REPO_SEARCH_MIN_CHARS;
-  const { data: searchData, isFetching: searching } = useQuery({
+  const {
+    data: searchData,
+    isFetching: searching,
+    isError: searchFailed,
+  } = useQuery({
     queryKey: ["github-repo-search", searchTerm],
     queryFn: () => searchGithubRepos(searchTerm),
     enabled: searchEnabled,
     staleTime: 5 * 60_000,
+    // Keep the last results while the next term loads; filterRepos narrows them.
+    placeholderData: keepPreviousData,
   });
   const listed = new Set(repos.map((repo) => repo.full_name));
   const searchResults = searchEnabled
@@ -122,7 +128,11 @@ function SandboxRepoCombobox({
           />
           <CommandList>
             <CommandEmpty>
-              {searchEnabled && searching ? "Searching GitHub…" : "No repositories found."}
+              {searchEnabled && searching
+                ? "Searching GitHub…"
+                : searchEnabled && searchFailed
+                  ? "Couldn't search GitHub. Paste the repository URL below."
+                  : "No repositories found."}
             </CommandEmpty>
             <CommandGroup>
               {options.map((repo) => (

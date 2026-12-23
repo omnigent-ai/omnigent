@@ -152,6 +152,7 @@ async def test_search_repos_scopes_to_installation_owners() -> None:
                     "installations": [
                         {"account": {"login": "acme", "type": "Organization"}},
                         {"account": {"login": "octocat", "type": "User"}},
+                        {"account": {"login": "big-co", "type": "Enterprise"}},
                         {"account": None},
                     ]
                 },
@@ -168,9 +169,12 @@ async def test_search_repos_scopes_to_installation_owners() -> None:
             },
         )
 
-    # Punctuation is dropped so input can't add qualifiers or negate a term.
-    repos = await _client(handler).search_repos("ghu_x", "-power org:other")
-    assert searches == ["power org other in:name fork:true org:acme user:octocat"]
+    # Punctuation is dropped and words lowercased, so input can't add
+    # qualifiers or operators; a typed ``owner/`` prefix is ignored.
+    repos = await _client(handler).search_repos("ghu_x", "-power OR NOT org:other")
+    await _client(handler).search_repos("ghu_x", "acme/Power")
+    owners = "in:name fork:true org:acme user:octocat"
+    assert searches == [f"power or not org other {owners}", f"power {owners}"]
     assert [repo["full_name"] for repo in repos] == ["acme/power-tools"]
     assert repos[0]["private"] is False
 

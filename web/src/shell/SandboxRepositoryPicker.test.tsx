@@ -124,6 +124,15 @@ describe("SandboxRepositoryPicker", () => {
     ]);
   });
 
+  it("says when the GitHub search fails instead of reporting no matches", async () => {
+    vi.mocked(searchGithubRepos).mockRejectedValue(new Error("GitHub repo search failed: 502"));
+    renderPicker();
+    fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+    fireEvent.change(screen.getByTestId("sandbox-repo-search"), { target: { value: "old" } });
+    expect(await screen.findByText(/Couldn't search GitHub/)).toBeTruthy();
+    expect(searchGithubRepos).toHaveBeenCalledExactlyOnceWith("old");
+  });
+
   it("matches repository names by substring rather than fuzzily", () => {
     const repo = (name: string): GithubRepo => ({ ...REPOSITORIES[0], full_name: `org/${name}` });
     const repos = ["infra-ci-db", "dc-tools", "infra-dc", "infra-agents"].map(repo);

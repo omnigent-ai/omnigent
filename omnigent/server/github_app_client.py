@@ -38,9 +38,11 @@ _USER_INSTALLATIONS_ENDPOINT = "https://api.github.com/user/installations"
 _SEARCH_REPOS_ENDPOINT = "https://api.github.com/search/repositories"
 _SEARCH_RESULTS_PER_PAGE = 50
 _SEARCH_QUERY_MAX_CHARS = 100
-# GitHub tokenizes names on punctuation, so search on the alphanumeric words
-# only; this also keeps input from adding qualifiers or a leading ``-`` (NOT).
+# GitHub tokenizes names on punctuation, so search on lowercased alphanumeric
+# words only: input can't add qualifiers, a leading ``-`` or AND/OR/NOT.
 _SEARCH_TERM_PATTERN = re.compile(r"[A-Za-z0-9]+")
+# Installation account types that map to a search owner qualifier.
+_OWNER_QUALIFIERS = {"Organization": "org", "User": "user"}
 
 _REPO_BRANCHES_ENDPOINT = "https://api.github.com/repos/{full_name}/branches"
 _BRANCHES_PER_PAGE = 100
@@ -169,7 +171,9 @@ class GitHubAppClient:
             user has no installations.
         :raises GitHubAppError: When an API call fails.
         """
-        terms = _SEARCH_TERM_PATTERN.findall(query[:_SEARCH_QUERY_MAX_CHARS])
+        # ``in:name`` matches only the repo name, so drop a typed ``owner/`` prefix.
+        name_part = query[:_SEARCH_QUERY_MAX_CHARS].rsplit("/", 1)[-1]
+        terms = [term.lower() for term in _SEARCH_TERM_PATTERN.findall(name_part)]
         if not terms:
             return []
         headers = {
@@ -189,7 +193,9 @@ class GitHubAppClient:
                 account = installation.get("account") if isinstance(installation, dict) else None
                 if not isinstance(account, dict) or not account.get("login"):
                     continue
-                qualifier = "org" if account.get("type") == "Organization" else "user"
+                qualifier = _OWNER_QUALIFIERS.get(str(account.get("type")))
+                if qualifier is None:
+                    continue
                 owners.append(f"{qualifier}:{account['login']}")
             if not owners:
                 return []
