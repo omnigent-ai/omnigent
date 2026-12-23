@@ -41,8 +41,10 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
+import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
@@ -122,6 +124,7 @@ import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
@@ -131,6 +134,7 @@ import {
   CODE_FONT_SIZE_ENTRY,
   CODE_FONT_WEIGHT_ENTRY,
   COLOR_THEME_ENTRY,
+  FULL_WIDTH_CHAT_ENTRY,
   HIDE_UNCONFIGURED_HARNESSES_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
@@ -171,6 +175,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
+import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
 import {
   Select,
   SelectContent,
@@ -226,7 +231,8 @@ import {
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
 import { useLocation, useNavigate } from "@/lib/routing";
-import { useSettingsRoute } from "@/shell/settingsNav";
+import { settingsSectionTitle, useSettingsRoute } from "@/shell/settingsNav";
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -335,6 +341,8 @@ import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
+  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
   type DefaultWorkspaceTab,
@@ -357,7 +365,9 @@ import {
 } from "@/lib/backgroundWorkNotifications";
 import {
   useProjectKanbanBoardPreference,
+  useProjectKanbanNestedCardsPreference,
   writeProjectKanbanBoard,
+  writeProjectKanbanNestedCards,
 } from "@/lib/projectKanbanPreferences";
 import {
   readSubmitWithModEnter,
@@ -382,6 +392,13 @@ import {
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
   notifyHiddenPickerAgentsChanged,
 } from "@/lib/pickerEntryVisibility";
+import {
+  applyFullWidthChat,
+  DEFAULT_FULL_WIDTH_CHAT,
+  FULL_WIDTH_CHAT_STORAGE_KEY,
+  readFullWidthChat,
+  writeFullWidthChat,
+} from "@/lib/fullWidthChatPreferences";
 import {
   DEFAULT_PALETTE,
   isThemeSelection,
@@ -490,6 +507,7 @@ export function SettingsPage() {
   // hook re-keys on pathname, so switching sections re-fires under the new id.
   // `section` is a closed SettingsSectionId union (no PII / unbounded values).
   useOmnigentPageView(`settings.${section}`);
+  useDocumentTitle(settingsSectionTitle(section));
 
   // Members / Policies are admin-only management surfaces that own their full
   // layout (their own PageScroll + admin gating), so they render directly —
@@ -552,6 +570,11 @@ export function SettingsPage() {
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}
+      {section === "managed-memory" && info !== "loading" && info.memory === true && (
+        <Section title="Manage memory">
+          <ManagedMemorySettingsGroup />
+        </Section>
+      )}
       {section === "account" && hasAuthSession && <AccountSection />}
       {section === "archived" && <ArchivedSection />}
       {section === "cli" && isElectronShell() && <LocalCliSection />}
@@ -814,7 +837,12 @@ function WorkspacePanelDefaultControl() {
 /** Pinned pages and the first tab for sessions without a remembered selection. */
 function WorkspaceTabsControl() {
   const [value, setValue] = useState(() => readDefaultWorkspaceTab());
-  const [pinned, setPinned] = useState(() => readPinnedWorkspaceTabs());
+  // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
+  const layout = useTabsSidebar() ? "tabs" : "classic";
+  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
+    readPinnedWorkspaceTabs(layout).join(","),
+  );
+  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
   const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
   const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
   const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
@@ -830,8 +858,7 @@ function WorkspaceTabsControl() {
     const next = defaultWorkspaceTabs.filter((item) =>
       item === tab ? checked : pinned.includes(item),
     );
-    setPinned(next);
-    writePinnedWorkspaceTabs(next);
+    writePinnedWorkspaceTabs(next, layout);
   };
   return (
     <div className="flex flex-col gap-4">
@@ -1316,8 +1343,32 @@ function NestedAgentsPlacementControl() {
   );
 }
 
+/** Let the chat column and assistant prose span the full pane width. */
+function FullWidthChatControl() {
+  const [value, setValue] = useState(() => readFullWidthChat());
+  const toggle = useCallback((next: boolean) => {
+    setValue(next);
+    writeFullWidthChat(next);
+    applyFullWidthChat(next);
+  }, []);
+  return (
+    <SettingsItem entry={FULL_WIDTH_CHAT_ENTRY} className="flex items-start justify-between gap-6">
+      <SettingsEntryLabel entry={FULL_WIDTH_CHAT_ENTRY} />
+      <Switch
+        {...settingsControlProps(FULL_WIDTH_CHAT_ENTRY)}
+        checked={value}
+        onCheckedChange={toggle}
+        data-testid="full-width-chat-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.appearance.full_width_chat"
+      />
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
+  const workspaceTabsLayout = useTabsSidebar() ? "tabs" : "classic";
   const [resetKey, setResetKey] = useState(0);
   const [isResetDialogOpen, setIsResetDialogOpen] = useState(false);
   const [isImportDialogOpen, setIsImportDialogOpen] = useState(false);
@@ -1339,7 +1390,7 @@ function AppearanceSection() {
     writeWorkspacePanelDefault(WORKSPACE_PANEL_DEFAULT);
 
     writeDefaultWorkspaceTab(DEFAULT_WORKSPACE_TAB);
-    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    resetPinnedWorkspaceTabs(workspaceTabsLayout);
 
     writeHideUnconfiguredHarnesses(DEFAULT_HIDE_UNCONFIGURED_HARNESSES);
     writeFoldAssistantNarration(DEFAULT_FOLD_ASSISTANT_NARRATION);
@@ -1348,6 +1399,9 @@ function AppearanceSection() {
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
     writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
+
+    writeFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
+    applyFullWidthChat(DEFAULT_FULL_WIDTH_CHAT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1383,6 +1437,7 @@ function AppearanceSection() {
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
           NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
+          FULL_WIDTH_CHAT_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
         }
@@ -1413,7 +1468,7 @@ function AppearanceSection() {
     setImportError(null);
     try {
       const imported = await readSettingsFile(file);
-      applyImportedSettings(imported);
+      applyImportedSettings(imported, workspaceTabsLayout);
 
       // Apply DOM side-effects so imported settings take effect immediately.
       // Note: web-theme is stored as plain string by next-themes, not JSON.
@@ -1423,6 +1478,7 @@ function AppearanceSection() {
       applyUiFontFamily(readUiFontFamily());
       reloadThemePalette();
       applyCustomTheme(readCustomTheme());
+      applyFullWidthChat(readFullWidthChat());
 
       setIsImportDialogOpen(false);
       setResetKey((k) => k + 1);
@@ -1458,6 +1514,9 @@ function AppearanceSection() {
             </div>
             <div className="mt-4 border-t border-border pt-4">
               <PeerSessionMessageDisplayControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <FullWidthChatControl />
             </div>
           </SettingsGroup>
 
@@ -2085,6 +2144,30 @@ function ProjectKanbanBoardControl() {
   );
 }
 
+/** Off by default: a family shares one card, in its most urgent member's lane. */
+function ProjectKanbanNestedCardsControl() {
+  const enabled = useProjectKanbanNestedCardsPreference();
+  // Only boards show cards, so the switch waits until boards are on.
+  const boardsOn = useProjectKanbanBoardPreference();
+  return (
+    <SettingsItem
+      entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(PROJECT_KANBAN_NESTED_CARDS_ENTRY)}
+        checked={enabled}
+        onCheckedChange={writeProjectKanbanNestedCards}
+        disabled={!boardsOn}
+        data-testid="project-kanban-nested-cards-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.project_kanban_nested_cards"
+      />
+    </SettingsItem>
+  );
+}
+
 /**
  * Where a plain click on a web link in chat content opens — desktop shells
  * with the embedded browser only. Off keeps the current behavior (the
@@ -2473,6 +2556,9 @@ function GeneralSection() {
         {isFeatureEnabled(info, "project_kanban") && (
           <SettingsGroup title="Projects" testId="settings-group-projects">
             <ProjectKanbanBoardControl />
+            <div className="mt-4 border-t border-border pt-4">
+              <ProjectKanbanNestedCardsControl />
+            </div>
           </SettingsGroup>
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
@@ -3558,7 +3644,7 @@ function ImportSection() {
   return (
     <Section
       title="Import sessions"
-      description="Import local chats from a connected machine. Already imported sessions are skipped."
+      description="Import existing agent sessions from your machine into Omnigent. Sessions that have already been imported will be skipped."
     >
       <div className="flex flex-col gap-3">
         <h2 className="text-ui font-medium">Import from a machine</h2>

@@ -98,6 +98,13 @@ def _asked_or_waiting(labels: Sequence[Mapping[str, Any]]) -> bool:
     return any(label.get("key") in (WAITING_LABEL, NEEDS_HUMAN_LABEL) for label in labels)
 
 
+def without_holds(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """*labels* without ``waiting`` or ``needs-human``, which never hide a merged linked PR."""
+    return [
+        label for label in labels if label.get("key") not in (WAITING_LABEL, NEEDS_HUMAN_LABEL)
+    ]
+
+
 def needs_link(
     labels: Sequence[Mapping[str, Any]], stage_id: str, watched: Mapping[str, str]
 ) -> bool:
