@@ -98,9 +98,9 @@ class _ClaudeControlDeadline(threading.Event):
     control back.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, budget_s: float | None = None) -> None:
         super().__init__()
-        self.at = time.monotonic() + _CLAUDE_CONTROL_BUDGET_S
+        self.at = time.monotonic() + (_CLAUDE_CONTROL_BUDGET_S if budget_s is None else budget_s)
 
     def remaining_s(self) -> float:
         return max(0.0, self.at - time.monotonic())
@@ -311,7 +311,7 @@ class NativeControls:
     handle_claude_native_effort_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_claude_native_model_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_claude_native_permission_mode_change: Callable[
-        [str, str | None], Coroutine[Any, Any, Response]
+        [str, str | None, bool], Coroutine[Any, Any, Response]
     ]
     handle_claude_native_run_in_background: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
@@ -1176,6 +1176,7 @@ def build_native_controls(
     async def _handle_claude_native_permission_mode_change(
         conv_id: str,
         mode: str | None,
+        extended_tui_timeout: bool,
     ) -> Response:
         """
         Switch a live claude-native session's permission mode.
@@ -1193,6 +1194,9 @@ def build_native_controls(
 
         if mode is None or not mode.strip():
             return Response(status_code=204)
+        # Older servers stop waiting after five seconds. Never cycle the pane
+        # once they have given up on a switch hidden behind a paste hint.
+        deadline = _ClaudeControlDeadline(budget_s=None if extended_tui_timeout else 4.0)
         bridge_id = await _claude_native_bridge_id_for_session(
             server_client=server_client,
             session_id=conv_id,
@@ -1200,7 +1204,8 @@ def build_native_controls(
         bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         await _prepare_claude_native_pane_for_injection(conv_id, bridge_dir)
         try:
-            settled = await asyncio.to_thread(
+            settled = await _drive_claude_pane(
+                deadline,
                 set_permission_mode,
                 bridge_dir,
                 mode=mode.strip(),
