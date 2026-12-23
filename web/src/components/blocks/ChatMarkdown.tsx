@@ -1201,8 +1201,7 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 // jams the full markdown pipeline (Shiki/KaTeX/mermaid + rehype) on the main
 // thread AND forces the browser to lay out one ~50K-char line with no break
 // opportunities. Either heuristic below routes such a block to plain,
-// break-anywhere rendering that bypasses markdown entirely. A longer message
-// is checked block by block, so only its offending blocks lose markdown.
+// break-anywhere rendering that bypasses markdown entirely.
 //
 // `MAX_MARKDOWN_TEXT_LENGTH`: total size above which we never run markdown.
 // `MAX_UNBROKEN_TOKEN_LENGTH`: longest run of non-whitespace chars above which
@@ -1210,8 +1209,7 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 //   The `](url)` tail of an http(s) link is not counted: it only fills an
 //   href and is never laid out. Bare URLs, images and link text still count.
 // `MAX_PLAINTEXT_DISPLAY_LENGTH`: hard cap on what we paint even as plain text,
-//   so a multi-MB payload can't blow up the DOM; the rest is elided. A message
-//   over it is never split into blocks.
+//   so a multi-MB payload can't blow up the DOM; the rest is elided.
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
 const MAX_UNBROKEN_TOKEN_LENGTH = 5_000;
 const MAX_PLAINTEXT_DISPLAY_LENGTH = 200_000;
@@ -1290,15 +1288,22 @@ interface MessagePiece {
   plain: boolean;
 }
 
+// A footnote definition renders only beside its reference, so text with one is never split.
+const FOOTNOTE_DEFINITION = /^ {0,3}\[\^[^\]\n]+\]:/m;
+
 /**
  * How the guard renders `text`: `null` when it renders as one markdown document,
  * otherwise as markdown pieces and the blocks that must stay plain. It cuts only
- * at a blank line followed by an unindented line, outside code fences and `$$`
- * math. Each markdown piece stays within the limits `isPathologicalText` checks.
+ * at a blank line followed by an unindented line, outside code fences, display
+ * math and HTML blocks. Each markdown piece stays within the limits
+ * `isPathologicalText` checks.
  */
 export function guardedTextPieces(text: string): MessagePiece[] | null {
   if (text.length > MAX_PLAINTEXT_DISPLAY_LENGTH) return [{ text, plain: true }];
   if (text.length <= MAX_MARKDOWN_TEXT_LENGTH && !hasLongRun(text)) return null;
+  if (FOOTNOTE_DEFINITION.test(text)) {
+    return isPathologicalText(text) ? [{ text, plain: true }] : null;
+  }
   const pieces: MessagePiece[] = [];
   let group = "";
   // Counted only once the group holds a long run, the case those limits cover.
@@ -1343,25 +1348,61 @@ export function guardedTextPieces(text: string): MessagePiece[] | null {
   return pieces.length === 1 && !pieces[0].plain ? null : pieces;
 }
 
+// Display math opens like a code fence: 2+ dollars at the line start, no dollar after them.
+const MATH_FENCE_LINE = /^ {0,3}(\${2,})(.*)/;
+const HTML_BLOCK_START = /^ {0,3}<([A-Za-z][\w-]*)(?=[\s/>]|$)/;
+
+function openMathFenceAfter(open: string | null, line: string): string | null {
+  const [, fence, rest = ""] = MATH_FENCE_LINE.exec(line) ?? [];
+  if (fence === undefined) return open;
+  if (open === null) return rest.includes("$") ? null : fence;
+  return fence.length >= open.length && rest.trim() === "" ? null : open;
+}
+
+interface OpenHtmlBlock {
+  opens: RegExp;
+  closes: RegExp;
+  depth: number;
+}
+
 function splitAtTopLevelBlankLines(text: string): string[] {
+  const lastClosingTag = new Map<string, number>();
+  for (const match of text.matchAll(/<\/([A-Za-z][\w-]*)\s*>/g)) {
+    lastClosingTag.set(match[1].toLowerCase(), match.index);
+  }
   const blocks: string[] = [];
   let fence: string | null = null;
-  let inMath = false;
+  let math: string | null = null;
+  let html: OpenHtmlBlock | null = null;
   let afterBlankLine = false;
   let blockStart = 0;
   let lineStart = 0;
   for (const line of text.split("\n")) {
-    if (afterBlankLine && fence === null && !inMath && /^\S/.test(line)) {
+    if (afterBlankLine && fence === null && math === null && html === null && /^\S/.test(line)) {
       blocks.push(text.slice(blockStart, lineStart));
       blockStart = lineStart;
     }
-    const togglesMath = line.includes("$$") && (line.split("$$").length - 1) % 2 === 1;
-    if (inMath) {
-      inMath = !togglesMath;
-    } else {
-      const wasInFence = fence !== null;
+    if (math !== null) {
+      math = openMathFenceAfter(math, line);
+    } else if (fence !== null) {
       fence = openCodeFenceAfter(fence, line);
-      inMath = !wasInFence && fence === null && togglesMath;
+    } else {
+      fence = openCodeFenceAfter(null, line);
+      if (fence === null) math = openMathFenceAfter(null, line);
+      // Like Streamdown, keep an HTML block whole until its tag closes; one never closed is ignored.
+      const tag: string | undefined = html === null ? HTML_BLOCK_START.exec(line)?.[1] : undefined;
+      if (tag !== undefined && (lastClosingTag.get(tag.toLowerCase()) ?? -1) > lineStart) {
+        html = {
+          opens: new RegExp(`<${tag}(?=[\\s/>]|$)`, "gi"),
+          closes: new RegExp(`</${tag}\\s*>`, "gi"),
+          depth: 0,
+        };
+      }
+      if (html !== null) {
+        html.depth +=
+          (line.match(html.opens)?.length ?? 0) - (line.match(html.closes)?.length ?? 0);
+        if (html.depth <= 0) html = null;
+      }
     }
     afterBlankLine = !/\S/.test(line);
     lineStart += line.length + 1;
@@ -1717,14 +1758,8 @@ export function FilePathAwareMessageResponse({
   );
   const throttledText = useThrottledValue(normalizedText, STREAM_MARKDOWN_THROTTLE_MS);
 
-  // Defense-in-depth: a string child that is huge or carries a
-  // giant unbroken token (e.g. a base64 data URL serialized into the text
-  // stream) would lock the tab in the markdown pipeline + layout. Such a message
-  // renders block by block, with only the offending blocks as plain
-  // break-anywhere text; one over the display cap stays plain as a whole. Both
-  // call sites (assistant text blocks and the user bubble) flow through here,
-  // so this one guard covers both. It checks the throttled text, the exact
-  // string the renderer gets, so it parses each block at most once per throttle window.
+  // Huge text or a giant unbroken token (e.g. a serialized base64 image) would lock the tab, so
+  // offending blocks render as plain text. Checks the throttled text, the exact string rendered.
   const pieces = useMemo(
     () => (isString ? guardedTextPieces(throttledText) : null),
     [isString, throttledText],

@@ -84,15 +84,35 @@ describe("guardedTextPieces", () => {
     ]);
   });
 
+  // Each half fits a markdown piece, so only an uncut block goes over the limit.
+  const half = "word ".repeat(6_000);
   it.each([
-    ["a code fence", "```text\nfirst\n\nsecond\n```"],
-    ["$$ math", "$$\nx\n\ny\n$$"],
-    ["an indented list continuation", "1. item\n\n   continued"],
+    ["a code fence", `\`\`\`text\n${half}\n\n${half}\n\`\`\``],
+    ["display math", `$$\n${half}\n\n${half}\n$$`],
+    ["an HTML block", `<details>\n<summary>Log</summary>\n\n${half}\n\n${half}\n\n</details>`],
+    ["an indented list continuation", `1. ${half}\n\n   ${half}`],
   ])("does not cut inside %s", (_label, block) => {
-    expect(pieces(`${block}\n\n${wideLine}`)).toEqual([
-      { text: `${block}\n\n`, plain: false },
-      { text: wideLine, plain: true },
+    expect(pieces(`${block}\n\nAfter.`)).toEqual([
+      { text: `${block}\n\n`, plain: true },
+      { text: "After.", plain: false },
     ]);
+  });
+
+  it.each([
+    ["inline code", "`$$` is a literal delimiter."],
+    ["an escaped dollar", "\\$$ is a literal delimiter."],
+    ["inline math", "Inline $$x$$ and an unclosed $$y."],
+  ])("still splits a report whose $$ in %s opens no display math", (_label, opening) => {
+    const report = `### Finding\n\n${"A normal sentence. ".repeat(60)}\n\n`.repeat(60);
+    const result = pieces(`${opening}\n\n${report}`)!;
+
+    expect(result.length).toBeGreaterThan(1);
+    expect(result.every((piece) => !piece.plain)).toBe(true);
+  });
+
+  it("keeps a long report with footnotes whole", () => {
+    const text = `Claim[^1].\n\n${half}\n\n${half}\n\n[^1]: Source.`;
+    expect(pieces(text)).toEqual([{ text, plain: true }]);
   });
 
   it("separates a long link from math it must not be parsed with", () => {
