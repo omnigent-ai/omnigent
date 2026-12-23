@@ -47,10 +47,16 @@ OWNER, MANAGER = "owner@example.com", "manager@example.com"
 _SPEC = b"spec_version: 1\nname: default-agent\nexecutor:\n  config:\n    harness: claude-native\n"
 
 
-def _agent(agents: SqlAlchemyAgentStore, artifacts: LocalArtifactStore, name: str) -> str:
+def _agent(
+    agents: SqlAlchemyAgentStore,
+    artifacts: LocalArtifactStore,
+    name: str,
+    *,
+    spec: bytes = _SPEC,
+) -> str:
     """An agent with a real bundle: a server one, like the seeded native agents."""
     agent_id = uuid.uuid4().hex
-    artifacts.put(f"{agent_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    artifacts.put(f"{agent_id}/bundle", bundle_files({"config.yaml": spec}))
     agents.create(agent_id, name, f"{agent_id}/bundle")
     return agent_id
 
@@ -162,6 +168,9 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
 @pytest.mark.parametrize("selection", ["own", "default", "default-copy"])
 @pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
 @pytest.mark.parametrize(
+    "saved_project_harness", [True, False], ids=["saved-harness", "agent-harness"]
+)
+@pytest.mark.parametrize(
     "role_overrides",
     [
         {},
@@ -178,6 +187,7 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     db_uri: str,
     selection: str,
     project_harness: str,
+    saved_project_harness: bool,
     role_overrides: dict[str, str],
 ) -> None:
     """Roles inherit model and effort defaults only for the project's harness."""
@@ -188,8 +198,16 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     projects = SqlAlchemyProjectStore(db_uri)
     initial = factory.project(project_id)
     assert initial is not None
+    project_agent_id = _agent(
+        agents,
+        artifacts,
+        "project-native-agent",
+        spec=_SPEC.replace(b"claude-native", project_harness.encode()),
+    )
     projects.update(
-        project_id, user_id=OWNER, config={**initial.config, "harness": "claude-native"}
+        project_id,
+        user_id=OWNER,
+        config={**initial.config, "agent_id": project_agent_id, "harness": "claude-native"},
     )
     if selection == "default-copy":
         created = _role(factory, _caller(factory, project_id), "Reviewer")
@@ -216,13 +234,21 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
         user_id=OWNER,
         config={
             **initial.config,
-            "harness": project_harness,
+            **({"harness": project_harness} if saved_project_harness else {}),
             "model": "project-model",
             "effort": "high",
             "permission_mode": "plan" if project_harness == "claude-native" else "read-only",
         },
     )
     assert project is not None
+    if not saved_project_harness:
+        project = projects.update(
+            project_id,
+            user_id=OWNER,
+            config={key: value for key, value in project.config.items() if key != "harness"},
+        )
+        assert project is not None
+    factory.agent_cache.evict(project_agent_id)
     if identity.agent_id is not None:
         factory.agent_cache.evict(identity.agent_id)
     start = factory.identity_session_fields(project, identity.id, explicit=set())
@@ -246,13 +272,67 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     )
     assert start.fields.get("permission_mode") == (
         None
-        if selection == "own" or "harness" in role_overrides
+        if selection == "own" or "harness" in role_overrides or not saved_project_harness
         else project.config["permission_mode"]
     )
     stored = factory.identities.get_identity(project_id, identity.id)
     assert stored is not None and stored.session_overrides == role_overrides
     view = identities.identity_view(stored, {}, None, owner=True)
     assert view["session_overrides"] == role_overrides
+
+
+def test_project_harness_reads_use_cached_specs_or_native_agent_names(
+    board: Any, db_uri: str
+) -> None:
+    """Reading defaults never opens a cold project spec, including custom native agents."""
+    from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
+
+    factory, project_id, agents, artifacts, _default = board
+    for name in ("custom-project-agent", CODEX_NATIVE_AGENT_NAME):
+        agent_id = _agent(
+            agents,
+            artifacts,
+            name,
+            spec=_SPEC.replace(b"claude-native", b"codex-native"),
+        )
+        project = SqlAlchemyProjectStore(db_uri).update(
+            project_id, user_id=OWNER, config={"agent_id": agent_id}
+        )
+        assert project is not None
+        role_agents = identities._RoleAgents(factory, project, None)
+        agent = agents.get(agent_id)
+        assert agent is not None
+        assert role_agents.project_harness() == (
+            "codex-native" if name == CODEX_NATIVE_AGENT_NAME else None
+        )
+        assert factory.agent_cache.peek_spec(agent.id, agent.bundle_location) is None
+        factory.agent_cache.load_spec(agent.id, agent.bundle_location, expand_env=True)
+        assert role_agents.project_harness() == "codex-native"
+
+
+def test_broken_placement_specs_report_unavailable_without_tracebacks(
+    board: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A broken role bundle keeps placement readable and reports its unavailable model quietly."""
+    from starlette.requests import Request
+
+    from omnigent.factory.identity_placement import PlacementChoices
+
+    factory, project_id, agents, artifacts, _default = board
+    agent_id = _agent(agents, artifacts, "broken-role-agent", spec=b"invalid: [")
+    identity = factory.identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Reviewer", agent_id=agent_id
+    )
+    project = factory.project(project_id)
+    assert project is not None
+    request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace())})
+    for _ in range(2):
+        view = PlacementChoices(
+            request, factory, project, _caller(factory, project_id), identity, [identity]
+        ).view()
+        assert "model" in view["unavailable"]
+    warnings = [record for record in caplog.records if "spec failed to load" in record.message]
+    assert warnings and all(record.exc_info is None for record in warnings)
 
 
 def test_a_chosen_agent_stays_by_reference(board: Any) -> None:

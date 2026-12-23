@@ -67,6 +67,7 @@ def with_project_defaults(
     managed: bool = False,
     has_own_agent: bool = False,
     agent_harness: str | None = None,
+    project_agent_harness: str | None = None,
 ) -> dict[str, Any]:
     """An identity's *overrides* over its project's saved launch settings in *config*.
 
@@ -81,6 +82,8 @@ def with_project_defaults(
     project_harness = (
         canonicalize_harness(saved_harness) if isinstance(saved_harness, str) else None
     )
+    if not project_harness or project_harness == AUTO_HARNESS_SENTINEL:
+        project_harness = canonicalize_harness(project_agent_harness)
     native = native_coding_agent_for_harness(agent_harness)
     if (
         has_own_agent
@@ -91,7 +94,9 @@ def with_project_defaults(
         and native.harness != project_harness
     ):
         config = {key: value for key, value in config.items() if key != "harness"}
-    effective_harness = overrides.get("harness", config.get("harness")) or agent_harness
+    effective_harness = (
+        overrides.get("harness", config.get("harness")) or agent_harness or project_harness
+    )
     if (
         project_harness
         and project_harness != AUTO_HARNESS_SENTINEL

@@ -291,7 +291,9 @@ class PlacementChoices:
             label = f"{label} (server default)"
         if agent is not None and usable_by_identities(agent, self.project):
             try:
-                spec = _RoleAgents(self.factory, self.project, self.request).spec(agent)
+                spec = _RoleAgents(self.factory, self.project, self.request).spec(
+                    agent, quiet=True
+                )
                 effective = self.effective(
                     self.identity.session_overrides,
                     agent_harness=resolve_launch_harness(agent, None, spec),
@@ -330,6 +332,12 @@ class PlacementChoices:
         has_own_agent: bool | None = None,
     ) -> dict[str, Any]:
         managed = uses_sandbox_placement(overrides, self.project.config)
+        project_agent = getattr(self, "project_agent", None)
+        project_spec = (
+            self.factory.agent_cache.peek_spec(project_agent.id, project_agent.bundle_location)
+            if project_agent is not None and self.factory.agent_cache is not None
+            else None
+        )
         config = with_project_defaults(
             overrides,
             self.project.config,
@@ -341,6 +349,11 @@ class PlacementChoices:
                 else has_own_agent
             ),
             agent_harness=agent_harness,
+            project_agent_harness=(
+                resolve_launch_harness(project_agent, None, project_spec)
+                if project_agent is not None
+                else None
+            ),
         )
         if overrides.get("host_id"):
             config.pop("host_type", None)

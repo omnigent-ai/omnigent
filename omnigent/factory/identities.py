@@ -230,7 +230,35 @@ class _RoleAgents:
                 self.agents[agent.id] = agent
         return self.defaults[host_id]
 
-    def spec(self, agent: Agent, *, memory_only: bool = False) -> AgentSpec | None:
+    def project_harness(self, *, memory_only: bool = True) -> str | None:
+        """Resolve the named project agent without loading a cold spec on reads."""
+        saved = self.project.config.get("harness")
+        if isinstance(saved, str) and saved and saved != AUTO_HARNESS_SENTINEL:
+            return saved
+        configured = self.project.config.get("agent_id")
+        if not isinstance(configured, str):
+            return None
+        agent = self.get(configured)
+        if agent is None or not usable_by_identities(agent, self.project):
+            return None
+        cache = self.factory.agent_cache
+        spec = None
+        if cache is not None:
+            try:
+                spec = (
+                    cache.peek_spec(agent.id, agent.bundle_location)
+                    if memory_only
+                    else cache.load_spec(
+                        agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                    )
+                )
+            except (KeyError, ValueError, OSError):
+                _logger.warning("project agent %r spec failed to load", agent.id)
+        return resolve_launch_harness(agent, None, spec)
+
+    def spec(
+        self, agent: Agent, *, memory_only: bool = False, quiet: bool = False
+    ) -> AgentSpec | None:
         failure_key = (current_workspace_id(), agent.id)
         revision = (agent.version, agent.bundle_location)
         failures = self.factory.identity_spec_failures
@@ -250,7 +278,10 @@ class _RoleAgents:
                         failures.pop(failure_key, None)
                 except Exception:
                     failures[failure_key] = revision
-                    _logger.exception("agent %r spec failed to load", agent.id)
+                    if quiet:
+                        _logger.warning("agent %r spec failed to load", agent.id)
+                    else:
+                        _logger.exception("agent %r spec failed to load", agent.id)
             self.specs[agent.id] = spec
         spec = self.specs[agent.id]
         if spec is None:
@@ -360,6 +391,7 @@ class _RoleAgents:
             managed=uses_sandbox_placement(overrides, self.project.config),
             has_own_agent=has_own_agent,
             agent_harness=resolve_launch_harness(agent, None, spec),
+            project_agent_harness=self.project_harness(),
         )
         override = settings.get("harness")
         if _spec_routes_its_own_harness(
@@ -553,6 +585,7 @@ def identity_launch_settings(
     managed: bool = False,
     agent: Agent | None = None,
     spec: AgentSpec | None = None,
+    project_agent_harness: str | None = None,
 ) -> dict[str, Any]:
     """Merge stored settings for both the permission display and session creation."""
     return with_project_defaults(
@@ -561,6 +594,7 @@ def identity_launch_settings(
         managed=managed,
         has_own_agent=identity.agent_id is not None and not agent_is_role_copy(project, identity),
         agent_harness=resolve_launch_harness(agent, None, spec) if agent is not None else None,
+        project_agent_harness=project_agent_harness,
     )
 
 

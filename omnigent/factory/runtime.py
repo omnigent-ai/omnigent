@@ -1779,7 +1779,7 @@ class FactoryRuntime:
         project_checked: bool = False,
         validate_own_agent: bool = False,
     ) -> tuple[IdentityStart, Agent | None]:
-        """Return the identity's create fields and agent using cached launch metadata.
+        """Read agent rows and merge launch fields using cached specs outside preflight.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -1822,7 +1822,11 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        from omnigent.factory.identities import agent_is_role_copy, identity_launch_settings
+        from omnigent.factory.identities import (
+            _RoleAgents,
+            agent_is_role_copy,
+            identity_launch_settings,
+        )
 
         agent = None
         if "agent_id" not in explicit:
@@ -1841,8 +1845,17 @@ class FactoryRuntime:
             if agent is not None and self.agent_cache is not None
             else None
         )
+        role_agents = _RoleAgents(self, project, None)
+        if agent is not None:
+            role_agents.agents[agent.id] = agent
+        project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
         launch_settings = identity_launch_settings(
-            project, identity, managed=managed, agent=agent, spec=spec
+            project,
+            identity,
+            managed=managed,
+            agent=agent,
+            spec=spec,
+            project_agent_harness=project_agent_harness,
         )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
