@@ -2,7 +2,9 @@
 
 Recurring schedules have a minimum interval of **10 minutes** on every execution
 target and session mode, including a sandbox that starts a new session each run.
-Use `FREQ=MINUTELY;INTERVAL=10` for a ten-minute schedule.
+Use `FREQ=MINUTELY;INTERVAL=10` for a ten-minute schedule. With the
+`five_minute_automations` flag on, create and update accept **5 minutes**
+(`FREQ=MINUTELY;INTERVAL=5`); see [five-minute schedule rollout](#five-minute-schedule-rollout).
 
 Scheduled tasks ("automations") run a saved prompt on a recurring schedule or on
 demand. `PersistentTaskScheduler` keeps the schedule in the database, so every
@@ -1177,6 +1179,29 @@ again. A skipped occurrence is not repeated, so a one-time task completed by its
 claim stays completed. Agent timers, proactive tasks and Factory managers have
 their own gates and are not checked. A custom `on_fire` must check the gate
 itself.
+
+## Five-minute schedule rollout
+
+Both schedulers accept rules as short as five minutes; their fire-time check
+(`_validate_schedule`) passes `MIN_INTERVAL_SECONDS`. Create, update and space
+uploads use `creation_min_interval_seconds`, which stays at ten minutes until the
+default-off `five_minute_automations` flag is on; `validate_rrule` defaults to that
+ten-minute floor. The flag is read on each request and on each fire. While it is
+off, `execution_search_start` makes both schedulers fire a saved rule with gaps
+under ten minutes at most every ten minutes, on its own grid, without pausing it;
+the occurrence already saved when the flag turns off still runs. `/v1/info`
+advertises the current value as `scheduled_task_min_interval_minutes`, so the
+dialog's Interval minimum follows it. An update that resends the saved rule
+unchanged is checked against five minutes, so turning the flag off never blocks
+editing a saved five-minute task's other fields. Overlap handling does not depend
+on the interval: a run still in flight when the next occurrence is due is skipped,
+queued or allowed by the task's `overlap_mode`.
+
+An older database scheduler still pauses a five-minute task as invalid, even one
+whose host it does not own, because it validates before checking ownership. Until
+five-minute rules are saved in a form older schedulers ignore, upgrade every
+scheduler that polls the shared database before enabling the flag, and before
+downgrading turn it off and change five-minute schedules to ten minutes or more.
 
 ## Sub-hour schedule rollout
 

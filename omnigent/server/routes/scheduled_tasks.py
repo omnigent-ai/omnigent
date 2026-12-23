@@ -107,8 +107,10 @@ from omnigent.server.scheduled.harness_settings import (
     validate_scheduled_permission_support,
 )
 from omnigent.server.scheduled.rrule import (
+    MIN_INTERVAL_SECONDS,
     RRuleSearchError,
     RRuleValidationError,
+    creation_min_interval_seconds,
     is_one_time_rule,
     validate_rrule,
 )
@@ -811,6 +813,14 @@ def one_time_schedules_supported(request: Request) -> bool:
     return bool(getattr(request.app.state, "one_time_automations_enabled", False))
 
 
+def schedule_min_interval_seconds(request: Request) -> int:
+    """The shortest gap a new or changed schedule may have, read live from the flag."""
+    flags = getattr(request.app.state, "feature_flags", None)
+    return creation_min_interval_seconds(
+        flags is not None and flags.enabled(Feature.FIVE_MINUTE_AUTOMATIONS)
+    )
+
+
 def _session_triggers_enabled(request: Request) -> bool:
     """Whether this server currently accepts event-triggered automations."""
     feature_flags = getattr(request.app.state, "feature_flags", None)
@@ -890,10 +900,17 @@ async def require_scoped_trigger_projects(request: Request, trigger: dict[str, A
         )
 
 
-async def _validate_rrule_or_400(rrule: str, *, allow_single_fire: bool) -> None:
+async def _validate_rrule_or_400(
+    rrule: str, *, allow_single_fire: bool, min_interval_seconds: int
+) -> None:
     """Raise a 400 ``OmnigentError`` if the RRULE is invalid."""
     try:
-        await asyncio.to_thread(validate_rrule, rrule, allow_single_fire=allow_single_fire)
+        await asyncio.to_thread(
+            validate_rrule,
+            rrule,
+            allow_single_fire=allow_single_fire,
+            min_interval_seconds=min_interval_seconds,
+        )
     except RRuleValidationError as exc:
         raise OmnigentError(f"invalid rrule: {exc}", code=ErrorCode.INVALID_INPUT) from exc
 
@@ -2148,7 +2165,9 @@ def create_scheduled_tasks_router(
             await _require_runnable_workflow(request, typed_prompt, owner)
         assert body.rrule is not None  # the request model sets an event trigger's rule
         await _validate_rrule_or_400(
-            body.rrule, allow_single_fire=one_time_schedules_supported(request)
+            body.rrule,
+            allow_single_fire=one_time_schedules_supported(request),
+            min_interval_seconds=schedule_min_interval_seconds(request),
         )
         trigger_config = (
             None
@@ -3227,7 +3246,14 @@ def create_scheduled_tasks_router(
                 )
         if body.rrule is not None:
             await _validate_rrule_or_400(
-                body.rrule, allow_single_fire=one_time_schedules_supported(request)
+                body.rrule,
+                allow_single_fire=one_time_schedules_supported(request),
+                # A saved schedule resent unchanged keeps running, as it does when not resent.
+                min_interval_seconds=(
+                    MIN_INTERVAL_SECONDS
+                    if body.rrule == existing.rrule
+                    else schedule_min_interval_seconds(request)
+                ),
             )
         if target_session_mode == "new":
             if fields.get("session_id") is not None:

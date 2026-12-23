@@ -3816,6 +3816,30 @@ def test_an_invalid_automation_is_refused_at_upload(spaces: Fixture, automation:
         )
 
 
+def test_a_five_minute_automation_uploads_only_with_its_feature(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import feature_flags
+
+    service = spaces.service()
+    app = service.create("Synthetic automated board")
+    revision = {
+        "html": "<main>Synthetic automated board</main>",
+        "sdk_version": 1,
+        "collections": CARDS,
+        "automation": {**REFRESH_AUTOMATION, "schedule": "FREQ=MINUTELY;INTERVAL=5"},
+    }
+    with pytest.raises(InvalidInput, match="Minimum interval is 10 minutes"):
+        service.create_revision(app["id"], revision)
+
+    enabled = feature_flags.FeatureFlags(
+        frozenset({feature_flags.Feature.FIVE_MINUTE_AUTOMATIONS})
+    )
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: enabled)
+    created = service.create_revision(app["id"], revision)
+    assert service.get_revision(app["id"], created["id"])["automation"] == revision["automation"]
+
+
 # --- Space actions and space sessions -------------------------------------------------------
 
 RUN_CARD_ACTION = {

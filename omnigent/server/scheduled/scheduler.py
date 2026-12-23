@@ -37,9 +37,12 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from omnigent.entities import ScheduledTask
+from omnigent.server.feature_flags import five_minute_automations_enabled
 from omnigent.server.scheduled.rrule import (
+    MIN_INTERVAL_SECONDS,
     RRuleTrigger,
     RRuleValidationError,
+    execution_search_start,
     validate_rrule,
 )
 
@@ -82,6 +85,7 @@ class _Job:
     snapshot: ScheduledTask
     next_run: datetime | None = None
     next_run_epoch: float | None = None
+    last_fired_epoch: float | None = None
     timer: Any = None
     armed_capped: bool = False
     running: bool = False  # Drop overlapping on_fire callbacks.
@@ -128,8 +132,10 @@ class ScheduledTaskScheduler:
         now: Callable[[], float] = time.time,
         schedule_call: Callable[[float, Callable[[], Any]], Any] | None = None,
         cancel_call: Callable[[Any], None] | None = None,
+        five_minute_automations: Callable[[], bool] = five_minute_automations_enabled,
     ) -> None:
         self._store = store
+        self._five_minute_automations = five_minute_automations
         self._on_fire = on_fire
         self._on_missed = on_missed
         self._now = now
@@ -202,10 +208,13 @@ class ScheduledTaskScheduler:
 
     def add(self, task: ScheduledTask) -> None:
         """Register a task if it is active. No-op for paused/deleted tasks."""
+        self._add(task, last_fired_epoch=None)
+
+    def _add(self, task: ScheduledTask, *, last_fired_epoch: float | None) -> None:
         if task.state != "active":
             return
         try:
-            self._register(task)
+            self._register(task, last_fired_epoch=last_fired_epoch)
         except RRuleValidationError as exc:
             _logger.warning(
                 "scheduler: cannot add task %s with invalid rrule %r: %s",
@@ -216,8 +225,10 @@ class ScheduledTaskScheduler:
 
     def update(self, task: ScheduledTask) -> None:
         """Re-sync a task after a row change: drop then re-add (if active)."""
+        # An edit keeps the last fire, so it can't bring the next one closer while slowed.
+        previous = self._jobs.get((task.workspace_id, task.id))
         self.remove(task.id)
-        self.add(task)
+        self._add(task, last_fired_epoch=None if previous is None else previous.last_fired_epoch)
 
     def remove(self, task_id: str) -> None:
         """Cancel and forget a task's timer. Idempotent."""
@@ -267,7 +278,7 @@ class ScheduledTaskScheduler:
 
     # ── internals ────────────────────────────────────────────────────────────
 
-    def _register(self, task: ScheduledTask) -> None:
+    def _register(self, task: ScheduledTask, *, last_fired_epoch: float | None = None) -> None:
         """Validate the task's rrule and arm its timer, replacing any existing.
 
         Event-triggered tasks and agent timers need the database scheduler and are skipped.
@@ -275,7 +286,7 @@ class ScheduledTaskScheduler:
         if task.kind == "timer" or task.trigger_config is not None:
             self.remove(task.id)
             return
-        trigger = validate_rrule(task.rrule)
+        trigger = validate_rrule(task.rrule, min_interval_seconds=MIN_INTERVAL_SECONDS)
         self.remove(task.id)  # replace_existing semantics
         job = _Job(
             task_id=task.id,
@@ -283,6 +294,7 @@ class ScheduledTaskScheduler:
             trigger=trigger,
             tz=_resolve_tz(task.timezone),
             snapshot=task,
+            last_fired_epoch=last_fired_epoch,
         )
         self._jobs[(task.workspace_id, task.id)] = job
         self._arm(job)
@@ -290,7 +302,13 @@ class ScheduledTaskScheduler:
     def _arm(self, job: _Job) -> None:
         """Compute the next fire and arm a (possibly capped) timer for it."""
         now_epoch = self._now()
-        after = datetime.fromtimestamp(now_epoch, tz=_UTC)
+        search_after = execution_search_start(
+            job.trigger.rule,
+            after=int(now_epoch),
+            previous_fire=None if job.last_fired_epoch is None else int(job.last_fired_epoch),
+            five_minute_automations=self._five_minute_automations(),
+        )
+        after = datetime.fromtimestamp(max(now_epoch, search_after), tz=_UTC)
         try:
             next_run = job.trigger.next_fire_after(after, job.tz)
         except RRuleValidationError as exc:
@@ -325,6 +343,7 @@ class ScheduledTaskScheduler:
                 and scheduled - now_epoch > _DUE_TOLERANCE_S
             )
             if not early_wake and scheduled is not None:
+                job.last_fired_epoch = scheduled
                 await self._fire_job(job, scheduled_epoch=scheduled)
         finally:
             # Only re-arm if the job is still registered (it may have been

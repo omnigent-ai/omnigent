@@ -184,6 +184,8 @@ import {
 import {
   buildRRule,
   DEFAULT_SCHEDULE_MODEL,
+  LOWEST_MINUTE_INTERVAL,
+  MIN_SUBHOUR_MINUTE_INTERVAL,
   parseRRuleToScheduleModel,
   validateSchedule,
   type ScheduleModel,
@@ -382,6 +384,8 @@ function ScheduledTaskDialogContent({
   const subhourSupported = info !== "loading" && info.scheduled_task_subhour === true;
   const newSandboxSubhourSupported =
     info !== "loading" && info.scheduled_task_subhour_new_sandbox === true;
+  const advertisedSubhourMinimum =
+    info !== "loading" ? info.scheduled_task_min_interval_minutes : undefined;
   const triggerPollMinutes = info !== "loading" ? (info.automation_trigger_poll_minutes ?? 10) : 10;
   const triggerHeadersSupported =
     info !== "loading" && info.scheduled_task_trigger_headers === true;
@@ -1308,6 +1312,13 @@ function ScheduledTaskDialogContent({
   const scheduleUnchanged =
     savedSchedule !== null && buildRRule(schedule) === buildRRule(savedSchedule);
   const allowPastEnd = scheduleUnchanged && timezone === editingTask?.timezone;
+  // A saved interval below the server's current minimum stays valid while it's resent unchanged.
+  const savedBelowMinimum =
+    scheduleUnchanged &&
+    schedule.preset === "custom" &&
+    schedule.customFreq === "minutely" &&
+    schedule.interval < (advertisedSubhourMinimum ?? MIN_SUBHOUR_MINUTE_INTERVAL);
+  const subhourMinimum = savedBelowMinimum ? LOWEST_MINUTE_INTERVAL : advertisedSubhourMinimum;
   const requiresAnchoredScheduling = schedule.preset === "custom" || schedule.end?.type === "count";
   const unsupportedByScheduler = !anchoredScheduling && requiresAnchoredScheduling;
   // The source an edited trigger watches now: its open form, or its prompt's opening line.
@@ -1425,6 +1436,7 @@ function ScheduledTaskDialogContent({
       subhourSupported,
       executionTarget,
       newSandboxSubhourSupported,
+      subhourMinimum,
     });
   }
   const scheduleInvalid = scheduleError !== null;
@@ -1542,6 +1554,7 @@ function ScheduledTaskDialogContent({
       subhourSupported,
       executionTarget,
       newSandboxSubhourSupported,
+      subhourMinimum: advertisedSubhourMinimum,
     }) === null
       ? defaultTriggerSchedule
       : HOURLY_SCHEDULE_MODEL;
@@ -1560,7 +1573,13 @@ function ScheduledTaskDialogContent({
   const recurrenceValid =
     validateSchedule(
       { ...schedule, end: undefined },
-      { sessionMode, subhourSupported, executionTarget, newSandboxSubhourSupported },
+      {
+        sessionMode,
+        subhourSupported,
+        executionTarget,
+        newSandboxSubhourSupported,
+        subhourMinimum,
+      },
     ) === null;
   const endingInvalid =
     validateSchedule({ ...DEFAULT_SCHEDULE_MODEL, end: schedule.end }, { allowPastEnd }) !== null ||
@@ -2352,6 +2371,7 @@ function ScheduledTaskDialogContent({
               executionTarget={executionTarget}
               subhourSupported={subhourSupported}
               newSandboxSubhourSupported={newSandboxSubhourSupported}
+              subhourMinimum={subhourMinimum}
               recurrenceUnsupported={scheduleUnsupported}
               allowPastEnd={allowPastEnd}
               onChange={setSchedule}

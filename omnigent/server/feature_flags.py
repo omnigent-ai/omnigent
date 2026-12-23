@@ -59,6 +59,7 @@ class Feature(StrEnum):
     AUTOMATIONS_V2 = "automations_v2"
     SESSION_TRIGGERS = "session_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
+    FIVE_MINUTE_AUTOMATIONS = "five_minute_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
@@ -297,6 +298,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FIVE_MINUTE_AUTOMATIONS,
+        description=(
+            "Save automation schedules as often as every 5 minutes instead of 10. Every "
+            "scheduler sharing the database must already accept them; an older one pauses "
+            "them as invalid. Turning it off stops new ones; saved ones keep running at "
+            "most every 10 minutes"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -1103,6 +1116,11 @@ def _serving_feature_enabled(feature: Feature) -> bool:
     except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def five_minute_automations_enabled() -> bool:
+    """Whether a new or changed automation schedule may run every 5 minutes, right now."""
+    return _serving_feature_enabled(Feature.FIVE_MINUTE_AUTOMATIONS)
 
 
 def kms_envelope_writes_enabled() -> bool:

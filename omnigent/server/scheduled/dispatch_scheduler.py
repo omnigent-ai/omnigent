@@ -17,9 +17,16 @@ from cachetools import LRUCache
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import current_session_id_scope, debug_event, log_attributes_scope
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.server.feature_flags import five_minute_automations_enabled
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.config import DEFAULT_SCHEDULER_CONFIG, ScheduledTaskSchedulerConfig
-from omnigent.server.scheduled.rrule import RRuleSearchError, RRuleValidationError, validate_rrule
+from omnigent.server.scheduled.rrule import (
+    MIN_INTERVAL_SECONDS,
+    RRuleSearchError,
+    RRuleValidationError,
+    execution_search_start,
+    validate_rrule,
+)
 from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.schedule import (
     fire_offset_seconds,
@@ -659,6 +666,7 @@ class PersistentTaskScheduler:
         session_busy: SessionBusy | None = None,
         session_awaits_answer: SessionAwaitsAnswer | None = None,
         groups_events: bool = False,
+        five_minute_automations: Callable[[], bool] = five_minute_automations_enabled,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -696,6 +704,8 @@ class PersistentTaskScheduler:
         # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
         # otherwise each event run is claimed alone.
         self._groups_events = groups_events
+        # Read on every fire, so turning the feature off slows saved five-minute rules.
+        self._five_minute_automations = five_minute_automations
         # Tasks this replica is delivering a group of events into their continued session,
         # one group at a time; see _event_run_held. This replica owns the host, so it makes
         # every claim of them.
@@ -1092,7 +1102,17 @@ class PersistentTaskScheduler:
         A trigger uses the live poll delay (default ``TRIGGER_POLL_SECONDS``), never past
         its saved schedule's next occurrence, so ``COUNT`` or ``UNTIL`` still ends it.
         """
-        occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
+        after = now
+        if task.kind != "timer":
+            # *task* is the occurrence being claimed, if any; the next follows it.
+            after = await asyncio.to_thread(
+                execution_search_start,
+                task.rrule,
+                after=now,
+                previous_fire=task.next_run_at,
+                five_minute_automations=self._five_minute_automations(),
+            )
+        occurrence = await asyncio.to_thread(next_scheduled_time, task, after)
         if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
             delay = await asyncio.to_thread(self.trigger_poll_seconds, task)
             return min(occurrence, now + delay)
@@ -1345,6 +1365,7 @@ class PersistentTaskScheduler:
                     task.rrule,
                     # COUNT counts from creation here, so a one-time rule fires once.
                     allow_single_fire=True,
+                    min_interval_seconds=MIN_INTERVAL_SECONDS,
                 )
                 self._valid_rules[task.rrule] = None
         except RRuleSearchError:

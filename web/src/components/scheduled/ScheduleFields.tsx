@@ -26,7 +26,7 @@ import {
   DEFAULT_SCHEDULE_MODEL,
   MAX_MINUTE_INTERVAL,
   minimumScheduleInterval,
-  MIN_SUBHOUR_MINUTE_INTERVAL,
+  MIN_HOURLY_MINUTE_INTERVAL,
   formatUntil,
   normalizeRuleText,
   parseRRuleToScheduleModel,
@@ -90,6 +90,7 @@ export function ScheduleFields({
   executionTarget,
   subhourSupported = false,
   newSandboxSubhourSupported = false,
+  subhourMinimum,
   onChange,
   timezone,
   onTimezoneChange,
@@ -106,6 +107,8 @@ export function ScheduleFields({
   executionTarget?: "connected_host" | "managed_sandbox";
   subhourSupported?: boolean;
   newSandboxSubhourSupported?: boolean;
+  /** The server's shortest sub-hour schedule; omitted, the older 10-minute minimum. */
+  subhourMinimum?: number;
   onChange: (next: ScheduleModel) => void;
   timezone: string;
   onTimezoneChange: (timezone: string) => void;
@@ -130,7 +133,8 @@ export function ScheduleFields({
       subhourSupported,
       executionTarget,
       newSandboxSubhourSupported,
-    ) === MIN_SUBHOUR_MINUTE_INTERVAL;
+      subhourMinimum,
+    ) < MIN_HOURLY_MINUTE_INTERVAL;
   // Both editors save the same minute recurrence; saved rules reopen as Interval.
   const [customMinutes, setCustomMinutes] = useState(false);
   const [timezoneOpen, setTimezoneOpen] = useState(false);
@@ -161,7 +165,13 @@ export function ScheduleFields({
       : null;
   const error = validateSchedule(
     { ...model, end: undefined },
-    { sessionMode, subhourSupported, executionTarget, newSandboxSubhourSupported },
+    {
+      sessionMode,
+      subhourSupported,
+      executionTarget,
+      newSandboxSubhourSupported,
+      subhourMinimum,
+    },
   );
   const endingError =
     activeDateInput?.error ??
@@ -202,6 +212,7 @@ export function ScheduleFields({
           subhourSupported,
           executionTarget,
           newSandboxSubhourSupported,
+          subhourMinimum,
         );
     } else if (value === "custom") {
       if (model.preset === "weekdays") next.customFreq = "weekly";
@@ -223,6 +234,7 @@ export function ScheduleFields({
         subhourSupported,
         executionTarget,
         newSandboxSubhourSupported,
+        subhourMinimum,
       );
       next.interval = Math.max(minimum, next.interval || minimum);
     } else if (model.customFreq === "minutely") next.interval = 1;
@@ -288,6 +300,7 @@ export function ScheduleFields({
         subhourSupported,
         executionTarget,
         newSandboxSubhourSupported,
+        subhourMinimum,
       )}
       max={minutely ? MAX_MINUTE_INTERVAL : 366}
       step={1}

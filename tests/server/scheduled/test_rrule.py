@@ -16,6 +16,7 @@ import pytest
 from omnigent.server.scheduled.rrule import (
     MIN_INTERVAL_SECONDS,
     RRuleValidationError,
+    execution_search_start,
     get_next_fire_time,
     is_one_time_rule,
     validate_rrule,
@@ -205,10 +206,6 @@ def test_validate_floor_is_deterministic() -> None:
         with pytest.raises(RRuleValidationError):
             validate_rrule("FREQ=MINUTELY")
         assert validate_rrule("FREQ=HOURLY").rule == "FREQ=HOURLY"
-
-
-def test_min_interval_constant() -> None:
-    assert MIN_INTERVAL_SECONDS == 600
 
 
 @pytest.mark.parametrize(
@@ -473,6 +470,32 @@ def test_minimum_interval_is_ten_minutes(minutes):
             validate_rrule(rule)
     else:
         assert validate_rrule(rule).rule == rule
+
+
+@pytest.mark.parametrize("minutes", [4, 5])
+def test_schedulers_accept_five_minutes(minutes):
+    rule = f"FREQ=MINUTELY;INTERVAL={minutes}"
+    if minutes < 5:
+        with pytest.raises(RRuleValidationError, match="Minimum interval is 5 minutes"):
+            validate_rrule(rule, min_interval_seconds=MIN_INTERVAL_SECONDS)
+    else:
+        assert validate_rrule(rule, min_interval_seconds=MIN_INTERVAL_SECONDS).rule == rule
+
+
+@pytest.mark.parametrize(
+    "rule,enabled,previous_fire,expected",
+    [
+        # The scheduler tests cover the five-minute rule; these leave others alone.
+        ("FREQ=MINUTELY;INTERVAL=5", False, None, 1000),
+        ("FREQ=MINUTELY;INTERVAL=10", False, 1000, 1000),
+        ("not a rule", False, 1000, 1000),
+    ],
+)
+def test_execution_search_start(rule, enabled, previous_fire, expected):
+    start = execution_search_start(
+        rule, after=1000, previous_fire=previous_fire, five_minute_automations=enabled
+    )
+    assert start == expected
 
 
 @pytest.mark.parametrize(

@@ -2,7 +2,11 @@
 
 Recurring schedules have a minimum interval of **10 minutes** on every execution
 target and session mode, including a sandbox that starts a new session each run.
-Use `FREQ=MINUTELY;INTERVAL=10` for a ten-minute schedule.
+Use `FREQ=MINUTELY;INTERVAL=10` for a ten-minute schedule. When the server enables
+`five_minute_automations`, the minimum is **5 minutes**
+(`FREQ=MINUTELY;INTERVAL=5`); `/v1/info` reports the current minimum as
+`scheduled_task_min_interval_minutes`. A run that is still going when the next
+occurrence is due follows the task's overlap mode as at any other interval.
 The custom editor requires `automations_v2`. Servers advertise support through
 `scheduled_task_subhour` in `/v1/info`, and `scheduled_task_subhour_new_sandbox` for
 new sandbox sessions; these are fixed capabilities, with no rollout switch. Against
@@ -207,13 +211,14 @@ the scheduler logs the reason and clears its next-run time instead of leaving
 an expired timestamp. Update the rule to resume scheduling.
 An empty search stops at the horizon even when filters yield no candidates.
 Schedules with no occurrence in the window are not armed; validation requires
-at least two occurrences and a ten-minute minimum.
+at least two occurrences and the server's minimum interval.
 
 A schedule is an [RFC 5545](https://datatracker.ietf.org/doc/html/rfc5545) recurrence rule evaluated in the task's IANA timezone.
 
 | Intent | `rrule` |
 | --- | --- |
 | Every 10 minutes | `FREQ=MINUTELY;INTERVAL=10` |
+| Every 5 minutes (with `five_minute_automations`) | `FREQ=MINUTELY;INTERVAL=5` |
 | Every hour | `FREQ=HOURLY` |
 | Daily at 09:00 local | `FREQ=DAILY;BYHOUR=9;BYMINUTE=0` |
 | Weekdays at 09:00 local | `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0` |
@@ -222,7 +227,7 @@ The rule is anchored at midnight of the local day, which gives occurrences a det
 
 Beyond syntax checks, create and update reject these cases with a 400:
 
-- **Gaps below the ten-minute minimum in the validation sample.** The validator checks consecutive occurrences from a fixed UTC anchor, stopping when it reaches an occurrence at least 25 hours after the first or samples 2,000 occurrences. It rejects gaps below ten minutes within that sample. Irregular recurrence sets can contain shorter gaps later, so passing validation does not guarantee the minimum for every future firing or a bound on cost.
+- **Gaps below the minimum interval in the validation sample** (10 minutes, or 5 with `five_minute_automations`; an unchanged rule resent on update is checked against 5). The validator checks consecutive occurrences from a fixed UTC anchor, stopping when it reaches an occurrence at least 25 hours after the first or samples 2,000 occurrences. It rejects gaps below the minimum within that sample. Irregular recurrence sets can contain shorter gaps later, so passing validation does not guarantee the minimum for every future firing or a bound on cost.
 - **Never fires.**
 - **Fires only once**, unless the rule says so with an explicit `COUNT=1` and the server creates one-time automations (it advertises `scheduled_task_one_time`; see Scheduler compatibility and rollback). A rule that fires once only because of a tight `UNTIL` is still rejected. `COUNT` counts from the task's creation, also after an edit, so changing an older task to a `COUNT=1` rule whose first match after creation has passed saves it as `completed` with no next run; create a new task instead. The legacy timer counts `COUNT` from midnight of each re-arm rather than from the task's creation, so it would fire a one-time rule again after a restart; it rejects them.
 
