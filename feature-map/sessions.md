@@ -229,8 +229,11 @@ the header menu), and each place is a separate entry point.
   The width is remembered independently of session panels, clamped to leave
   board space, and restored after Expand/Restore or a temporary viewport squeeze.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
-  Activity names each entry's role or person and shows whom an agent acts for
-  in the actor's hover. It tags final and work updates and renders Markdown
+  Activity names each entry's role or person, or a non-role session's cached
+  harness product with its icon (falling back to "An agent" when unresolved),
+  and shows whom an agent acts for in the actor's hover. Linked non-role session
+  cards keep their session title and use the harness icon when resolved, or a bot
+  otherwise. Activity tags final and work updates and renders Markdown
   comments with **Show more** for long ones. Agent notes start open. Each actor's
   description-only edits fold into one “edited the description N times” row at
   the newest edit. Expanding lists earlier edits; folds never cross the unread
