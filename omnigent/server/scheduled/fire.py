@@ -4554,6 +4554,12 @@ async def _timer_session_problem(
     return None
 
 
+def _timer_host_retries_enabled(deps: FireDeps) -> bool:
+    """Whether a timer wake refused by another replica's host fires again later."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_HOST_RETRIES)
+
+
 def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
     """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
     flags = getattr(deps.app_state, "feature_flags", None)
@@ -4617,6 +4623,7 @@ def _refused_timer_retry(task: ScheduledTask, now: float) -> tuple[int, int] | N
 
 
 async def _settle_timer_wake_on_another_replica(
+    deps: FireDeps,
     task: ScheduledTask,
     recorder: _ClaimedRunRecorder,
     conv: Conversation,
@@ -4627,7 +4634,8 @@ async def _settle_timer_wake_on_another_replica(
 
     A wake refused before it left this replica is handed back unsent, due again after
     a backoff, so the replica that holds the host can deliver it. One that may have
-    reached the runner is not sent again, so the session is never woken twice.
+    reached the runner is not sent again, so the session is never woken twice. Off with
+    ``timer_host_retries``, the firing fails without another try.
     """
     progress = _PROMPT_SEND_PROGRESS.get()
     unsent = refused.replay_safe or (progress is not None and not progress.started)
@@ -4647,7 +4655,8 @@ async def _settle_timer_wake_on_another_replica(
         )
         return
     retry = _refused_timer_retry(task, now)
-    if retry is not None:
+    # A deployment's gate may read a remote flag service, so it's read off the loop.
+    if retry is not None and await asyncio.to_thread(_timer_host_retries_enabled, deps):
         retry_at, deadline = retry
         _logger.info(
             "scheduled fire: timer %s's host %s is on another replica; trying again at %d",
@@ -4667,7 +4676,7 @@ async def _settle_timer_wake_on_another_replica(
     await recorder.finish(
         "failed",
         conversation_id=conv.id,
-        error="The session's host stayed connected to another server, so the wake was not "
+        error="The session's host is connected to another server, so the wake was not "
         "delivered." + ("" if is_one_time_rule(task.rrule) else " The next firing tries again."),
         error_code=_HOST_ON_ANOTHER_REPLICA,
     )
@@ -4781,7 +4790,7 @@ async def _fire_timer(
         )
         return
     except WrongReplicaError as refused:
-        await _settle_timer_wake_on_another_replica(task, recorder, conv, refused, now())
+        await _settle_timer_wake_on_another_replica(deps, task, recorder, conv, refused, now())
         return
     except Exception:
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)

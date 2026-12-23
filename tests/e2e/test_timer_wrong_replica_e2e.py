@@ -29,18 +29,17 @@ import httpx
 import pytest
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from omnigent.server.feature_flags import Feature
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import ServerRunner, server_runner
 from tests.e2e.conftest import (
-    configure_mock_llm,
     lookup_agent_id,
     register_inline_agent,
-    send_user_message_to_session,
     set_fallback_mock_llm,
 )
 from tests.e2e.resilience.lab.events import EventLog
 from tests.e2e.resilience.lab.proxy import FaultProxy, LoopThread, host_link
-from tests.e2e.test_session_timers_e2e import _firings, _model_saw, _tool_output
+from tests.e2e.test_session_timers_e2e import _firings, _model_saw, _set_timer
 
 pytestmark = [pytest.mark.timeout(900, method="signal")]
 
@@ -98,7 +97,11 @@ def test_timer_firing_refused_by_another_replica_is_delivered_once(
     mock_url = isolated_mock_llm_server_url
     model = f"mock-timer-replica-{uuid.uuid4().hex[:6]}"
     set_fallback_mock_llm(mock_url, model, _REPLY)
-    env = {"OMNIGENT_FEATURES": "session_timers", "OMNIGENT_RUNNER_ZYGOTE": "0"}
+    # Builds without the retry flag reject it as an unknown feature, so name it only when known.
+    features = ["session_timers"]
+    if "timer_host_retries" in {feature.value for feature in Feature}:
+        features.append("timer_host_retries")
+    env = {"OMNIGENT_FEATURES": ",".join(features), "OMNIGENT_RUNNER_ZYGOTE": "0"}
     timeline = EventLog(tmp_path / "network.jsonl")
     with ExitStack() as resources:
         holder = resources.enter_context(
@@ -168,28 +171,13 @@ def test_timer_firing_refused_by_another_replica_is_delivered_once(
         assert created.is_success, f"create failed: {created.status_code} {created.text}"
         session_id = created.json()["id"]
 
-        call_id = f"call_set_{uuid.uuid4().hex[:8]}"
-        configure_mock_llm(
+        timer = _set_timer(
+            a,
             mock_url,
-            [
-                {
-                    "tool_calls": [
-                        {
-                            "call_id": call_id,
-                            "name": "sys_timer_set",
-                            "arguments": json.dumps(
-                                {"seconds": _DURABLE_SECONDS, "note": "check the build"}
-                            ),
-                        }
-                    ]
-                },
-                {"text": "Timer set."},
-            ],
-            key=model,
-            required_tools=["sys_timer_set"],
+            session_id,
+            model,
+            {"seconds": _DURABLE_SECONDS, "note": "check the build"},
         )
-        send_user_message_to_session(a, session_id=session_id, content="Set the timer.")
-        timer = _tool_output(a, session_id, call_id)
         assert (timer["status"], timer["durable"]) == ("scheduled", True), timer
         timer_id = timer["timer_id"]
         fire_at = datetime.fromisoformat(timer["fire_at"]).timestamp()
@@ -205,6 +193,13 @@ def test_timer_firing_refused_by_another_replica_is_delivered_once(
         timeline.emit("test", "first_claim_finished", runs=refused)
         (tmp_path / "refused_runs.json").write_text(json.dumps(refused, indent=2))
         assert _firings(a, session_id, timer_id) == [], "B reached a host it doesn't hold"
+        # The refused firing says why it went unsent, rather than that the wake failed.
+        assert refused, (
+            "the refused firing left no run; its timer was spent without a wake\n"
+            f"--- replica B log tail\n{_server_log(claimer)[-6000:]}"
+        )
+        (run,) = refused
+        assert (run["status"], run["error_code"]) == ("skipped", "host_on_another_replica"), run
 
         # The host's connections move to B, as when a replica takes over a host.
         proxy.upstream = ("127.0.0.1", claimer.port)
@@ -222,14 +217,9 @@ def test_timer_firing_refused_by_another_replica_is_delivered_once(
             time.sleep(0.5)
         assert _firings(b, session_id, timer_id), (
             "the refused firing was never delivered after the host moved to the claiming "
-            f"replica; the refused run recorded: {json.dumps(refused)}\n"
-            f"--- replica B log tail\n{_server_log(claimer)[-6000:]}"
+            f"replica\n--- replica B log tail\n{_server_log(claimer)[-6000:]}"
         )
         poll_until(lambda: _model_saw(mock_url, model, f"timer {timer_id} fired"), timeout_s=60)
-        # The refused firing says why it went unsent, rather than that the wake failed.
-        assert refused, "the refused firing left no run"
-        (run,) = refused
-        assert (run["status"], run["error_code"]) == ("skipped", "host_on_another_replica"), run
         # A spent one-shot is deleted, so nothing claims it again; the wake came once.
         poll_until(lambda: _runs(b, timer_id) is None, timeout_s=60)
         time.sleep(_CLAIMER_POLL_SECONDS * 3)

@@ -5056,11 +5056,21 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
     monkeypatch.setattr(sessions, "ensure_runner_connected", _no_runner)
     send = AsyncMock()
     monkeypatch.setattr(fire_mod, "_send_prompt", send)
-    router = SimpleNamespace(host_is_on_another_replica=lambda host_id: host_elsewhere)
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_registry import HostRegistry
+
+    conv_store = _ExistingConversationStore(_continued_session(agent_id=None))
+    # This replica holds no host connection; the shared host table says whether one is live.
+    router = RunnerRouter(
+        registry=TunnelRegistry(),
+        conversation_store=conv_store,
+        host_registry=HostRegistry(),
+        host_store=SimpleNamespace(is_online=lambda host_id: host_elsewhere),
+    )
     task = _task(
         kind="timer", prompt="[System: timer task_1 fired]", rrule="FREQ=SECONDLY;INTERVAL=300"
     )
-    conv_store = _ExistingConversationStore(_continued_session(agent_id=None))
     dispatch = fire_mod._make_reuse_dispatch(
         _deps(
             FakeScheduledTaskStore(rows={"task_1": task}),

@@ -3465,6 +3465,12 @@ def test_only_a_one_shot_timer_retries_its_identity(store) -> None:
     assert fire_mod._timer_identity_retry_at(reminder, reminder.next_run_at) is None
 
 
+def _timer_host_retries(enabled: bool = True) -> SimpleNamespace:
+    """An app state whose ``timer_host_retries`` release feature is *enabled* or not."""
+    features = "timer_host_retries" if enabled else ""
+    return SimpleNamespace(feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}))
+
+
 def _refuse_for_another_replica(*, after_send_began: bool = False, replay_safe: bool = False):
     """A dispatch whose wake the session's host refuses from another replica."""
 
@@ -3494,7 +3500,7 @@ async def test_a_timer_wake_refused_by_another_replicas_host_is_handed_back(
     claimed = _claim_timer(store, repeat=repeat, seconds=600)
     due = claimed.task.next_run_at
     executor = ClaimedRunExecutor(
-        _timer_deps(store),
+        _timer_deps(store, app_state=_timer_host_retries()),
         launch_dispatch=_refuse_for_another_replica(**refusal),
         now=claimed.clock.now,
     )
@@ -3521,7 +3527,11 @@ async def test_a_handed_back_timer_wake_reaches_the_replica_holding_the_host_onc
         woken.append(conv.id)
 
     def replica(dispatch: Any) -> PersistentTaskScheduler:
-        executor = ClaimedRunExecutor(_timer_deps(store), launch_dispatch=dispatch, now=clock.now)
+        executor = ClaimedRunExecutor(
+            _timer_deps(store, app_state=_timer_host_retries()),
+            launch_dispatch=dispatch,
+            now=clock.now,
+        )
         return PersistentTaskScheduler(store, executor.fire, executor.recover, now=clock.now)
 
     refusing = replica(_refuse_for_another_replica())
@@ -3552,7 +3562,7 @@ async def test_a_timer_wake_that_may_have_reached_the_runner_is_not_sent_again(
     caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
     claimed = _claim_timer(store, repeat=True, seconds=600)
     executor = ClaimedRunExecutor(
-        _timer_deps(store),
+        _timer_deps(store, app_state=_timer_host_retries()),
         launch_dispatch=_refuse_for_another_replica(after_send_began=True),
         now=claimed.clock.now,
     )
@@ -3570,7 +3580,7 @@ async def test_a_timer_wake_refused_too_late_to_try_again_fails(store, caplog) -
     claimed = _claim_timer(store, repeat=False, seconds=600)
     due = claimed.task.next_run_at
     executor = ClaimedRunExecutor(
-        _timer_deps(store),
+        _timer_deps(store, app_state=_timer_host_retries()),
         launch_dispatch=_refuse_for_another_replica(),
         now=lambda: due + DEFERRED_START_DEADLINE_S - 10,
     )
@@ -3588,6 +3598,36 @@ def test_a_repeating_timers_refused_wake_retries_only_before_its_next_tick(store
     assert later is not None and later[1] == due + 2 * 120 + 119
     # Too close to the next tick to fit another try; that tick wakes the session.
     assert fire_mod._refused_timer_retry(timer, due + 110) is None
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+async def test_with_timer_host_retries_off_a_refused_wake_fails_without_another_try(
+    store, caplog, repeat
+) -> None:
+    """Off, a refused wake fails and nothing rearms it, even one an earlier try left waiting."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    claimed = _claim_timer(store, repeat=repeat, seconds=600)
+    app_state = _timer_host_retries(True)
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, app_state=app_state),
+        launch_dispatch=_refuse_for_another_replica(),
+        now=claimed.clock.now,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    app_state.feature_flags = _timer_host_retries(False).feature_flags
+    retried = _claim_deferred_timer(store, claimed)
+    await executor.fire(retried.task, retried.lease)
+
+    assert _startup_outcomes(caplog) == [
+        ("skipped", "host_on_another_replica"),
+        ("failed", "host_on_another_replica"),
+    ]
+    saved = store.get(claimed.task.id)
+    if not repeat:
+        assert saved is None
+        return
+    # Only the timer's next tick is due.
+    assert saved.next_run_at == claimed.task.next_run_at + 600
 
 
 async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store, caplog) -> None:

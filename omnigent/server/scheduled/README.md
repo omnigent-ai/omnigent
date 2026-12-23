@@ -942,10 +942,11 @@ whether new loops are enabled. Cancellation remains available when creation is o
   the session's host on the timer and makes it due a second later, so the replica
   that owns the new host claims it at its next poll. A one-shot reopens for that.
   When the wake is refused because the host is connected to another replica, and the
-  refusal came before the prompt was sent, the firing is recorded `skipped`
-  (`host_on_another_replica`) and comes due again after the deferred-start backoff:
-  a one-shot until 30 minutes past its time, a repeating timer until just before its
-  next tick. Past that it fails with the same code. A refusal that may have come
+  refusal came before the prompt was sent, the firing fails (`host_on_another_replica`).
+  With the `timer_host_retries` release feature it is instead recorded `skipped` with
+  that code and comes due again after the deferred-start backoff: a one-shot until
+  30 minutes past its time, a repeating timer until just before its next tick. Past
+  that, or once the feature is off, it fails. A refusal that may have come
   after the runner took the prompt fails (`host_on_another_replica`) and is never
   resent, so a wake can't arrive twice.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
