@@ -188,6 +188,7 @@ from omnigent.stores.conversation_store import (
     ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
+    SessionOwnerScanExhausted,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -4390,8 +4391,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         query, which the index can't filter, and a grantee with no user row is an
         external identity.
 
-        :raises ValueError: If ``_SESSION_OWNER_SCAN_BUDGET`` grants were read
-            without settling the owner, instead of answering from a lower level.
+        :raises SessionOwnerScanExhausted: If ``_SESSION_OWNER_SCAN_BUDGET``
+            grants were read without settling the owner, instead of answering
+            from a lower level.
         """
         from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC, level_rank
 
@@ -4403,7 +4405,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 after: str | None = None
                 while True:
                     if budget == 0:
-                        raise ValueError(
+                        raise SessionOwnerScanExhausted(
                             "Session owner lookup read its grant budget without settling the owner"
                         )
                     page_size = min(_SESSION_OWNER_PAGE_SIZE, budget)

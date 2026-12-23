@@ -52,6 +52,10 @@ class ConcurrentLabelInsert(Exception):
     """A concurrent writer created the label after the input transaction read its absence."""
 
 
+class SessionOwnerScanExhausted(ValueError):
+    """The owner lookup read its grant budget without settling the session's owner."""
+
+
 @dataclass(frozen=True)
 class LabelChange:
     """Transform a label in the same transaction as an input save or claim."""
@@ -2518,9 +2522,9 @@ class ConversationStore(ABC):
         The owner is the live non-public grantee whose level ranks highest (see
         ``level_rank``), the lowest user id breaking a tie.
 
-        :raises ValueError: If a store that bounds the grants it reads reaches
-            its bound before settling the owner. It never answers from a
-            lower-ranked grantee while a higher-ranked one may still be live.
+        :raises SessionOwnerScanExhausted: If a store that bounds the grants it
+            reads reaches its bound before settling the owner. It never answers
+            from a lower-ranked grantee while a higher-ranked one may still be live.
         """
         ...
 

@@ -556,6 +556,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     NameAlreadyExistsError,
     SessionActivity,
+    SessionOwnerScanExhausted,
     SpawnTreeUsage,
     muted_label_key,
     muted_labels,
@@ -2544,7 +2545,18 @@ def _accumulate_session_usage(
 
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
-    _record_daily_cost(conv, cost_delta, conversation_store)
+    try:
+        _record_daily_cost(conv, cost_delta, conversation_store)
+    except SessionOwnerScanExhausted:
+        # The usage is already written. Only the owner's daily charge, and the
+        # cost-delta hook notice that names the owner, are lost; the relay
+        # keeps streaming the turn.
+        _logger.warning(
+            "Relay: skipped the daily cost for session=%s; its owner lookup "
+            "read its grant budget without settling the owner",
+            session_id,
+            extra={"session_id": session_id},
+        )
     return _priced_cost_for_display(new_current)
 
 
