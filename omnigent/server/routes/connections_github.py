@@ -158,6 +158,26 @@ def create_connections_github_router(
                 ) from exc
             return {"connected": True, "repos": repo_list, "truncated": truncated}
 
+        @router.get("/connections/github/repos/search")
+        async def search_repos(request: Request, q: str = "") -> dict[str, object]:
+            """Search repos by name for the picker, beyond the recent-push list.
+
+            ``connected: false`` (empty list) when the caller hasn't linked
+            GitHub.
+            """
+            user_id = _current_user(request)
+            token = await resolve_access_token(user_id, store=store, client=api)
+            if token is None:
+                return {"connected": False, "repos": []}
+            try:
+                repo_list = await api.search_repos(token, q)
+            except (GitHubAppError, HTTPError, ValueError) as exc:
+                _logger.warning("GitHub repo search failed for %s: %s", user_id, exc)
+                raise HTTPException(
+                    status_code=502, detail="Failed to search GitHub repositories"
+                ) from exc
+            return {"connected": True, "repos": repo_list}
+
         @router.get("/connections/github/repos/{owner}/{repo}/branches")
         async def repo_branches(request: Request, owner: str, repo: str) -> dict[str, object]:
             """List branch names for ``owner/repo``, for the per-repo branch picker.

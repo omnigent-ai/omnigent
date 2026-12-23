@@ -141,6 +141,58 @@ async def test_list_repos_non_200_raises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_repos_scopes_to_installation_owners() -> None:
+    searches: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/user/installations":
+            return httpx.Response(
+                200,
+                json={
+                    "installations": [
+                        {"account": {"login": "acme", "type": "Organization"}},
+                        {"account": {"login": "octocat", "type": "User"}},
+                        {"account": None},
+                    ]
+                },
+            )
+        assert request.url.path == "/search/repositories"
+        searches.append(request.url.params["q"])
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {"full_name": "acme/power-tools", "default_branch": "main"},
+                    {"description": "no full_name — skipped"},
+                ]
+            },
+        )
+
+    # Punctuation is dropped so input can't add qualifiers or negate a term.
+    repos = await _client(handler).search_repos("ghu_x", "-power org:other")
+    assert searches == ["power org other in:name fork:true org:acme user:octocat"]
+    assert [repo["full_name"] for repo in repos] == ["acme/power-tools"]
+    assert repos[0]["private"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_repos_skips_github_without_usable_terms() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no request expected")
+
+    assert await _client(handler).search_repos("ghu_x", ' :"" ') == []
+
+
+@pytest.mark.asyncio
+async def test_search_repos_non_200_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"message": "rate limited"})
+
+    with pytest.raises(GitHubAppError):
+        await _client(handler).search_repos("ghu_x", "power")
+
+
+@pytest.mark.asyncio
 async def test_list_branches_returns_names_and_stops_on_short_page() -> None:
     calls: list[str] = []
 
