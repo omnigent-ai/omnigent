@@ -7,7 +7,7 @@ that sends ``script-src 'self'`` still gets a working app. Only the cosmetic
 
 from __future__ import annotations
 
-from playwright.sync_api import ConsoleMessage, Page, Route, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.conftest import fetch_with_retry
 
@@ -26,17 +26,19 @@ def test_app_starts_when_csp_blocks_inline_scripts(page: Page, live_server: str)
         }
         route.fulfill(response=response, headers=headers)
 
-    blocked_inline: list[str] = []
-
-    def record_blocked(message: ConsoleMessage) -> None:
-        if "Refused to execute inline script" in message.text:
-            blocked_inline.append(message.text)
-
-    page.on("console", record_blocked)
+    # Init scripts run before the page's own scripts and aren't subject to its CSP.
+    page.add_init_script("""
+      window.__startupInlineBlocks = [];
+      document.addEventListener('securitypolicyviolation', (event) => {
+        if (event.blockedURI !== 'inline') return;
+        window.__startupInlineBlocks.push(event.effectiveDirective);
+      });
+    """)
     page.route(f"{live_server}/", with_csp)
     page.goto(f"{live_server}/")
 
     expect(page.get_by_test_id("new-chat-landing")).to_be_visible(timeout=30_000)
     expect(page.locator("#boot-loading")).to_have_count(0)
     # The policy was enforced: it blocked the inline quiet-boot script.
-    assert blocked_inline
+    blocked_inline: list[str] = page.evaluate("window.__startupInlineBlocks")
+    assert any(directive.startswith("script-src") for directive in blocked_inline), blocked_inline
