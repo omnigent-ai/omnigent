@@ -3,12 +3,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { saveProjectOrder } from "@/lib/projectsApi";
-import { resolveOrCreateProjectId } from "./useConversations";
 import { showToast } from "@/components/ui/toast";
 import { useSaveProjectOrder } from "./useProjectOrder";
 
 vi.mock("@/lib/projectsApi", () => ({ saveProjectOrder: vi.fn(), getProjectOrder: vi.fn() }));
-vi.mock("./useConversations", () => ({ resolveOrCreateProjectId: vi.fn() }));
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 
 const projects = [
@@ -46,31 +44,28 @@ describe("saving project order", () => {
     expect(showToast).toHaveBeenCalledWith("Couldn't save project order", { duration: 0 });
   });
 
-  it("promotes legacy folders while preserving the intended order", async () => {
-    vi.mocked(resolveOrCreateProjectId).mockResolvedValue("legacy-id");
+  it("saves the selected first-class ids in order", async () => {
     vi.mocked(saveProjectOrder).mockResolvedValue({
-      ordered_project_ids: ["legacy-id", "a"],
+      ordered_project_ids: ["b", "a"],
       sort_mode: "manual",
     });
     const { result } = setup();
-    act(() => result.current.mutate([{ id: null, name: "Legacy" }, projects[0]]));
+    act(() => result.current.mutate([...projects].reverse()));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Legacy");
-    expect(saveProjectOrder).toHaveBeenCalledWith(["legacy-id", "a"]);
+    expect(saveProjectOrder).toHaveBeenCalledWith(["b", "a"]);
   });
 
-  it("resets without promoting folders and invalidates both queries", async () => {
+  it("resets the order and invalidates both queries", async () => {
     vi.mocked(saveProjectOrder).mockResolvedValue({
-      ordered_project_ids: ["b", "a"],
+      ordered_project_ids: ["a", "b"],
       sort_mode: "alphabetical",
     });
     const { result, client } = setup();
-    client.setQueryData(["project-order"], { ordered_project_ids: ["b", "a"] });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
     act(() => result.current.mutate(null));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(saveProjectOrder).toHaveBeenCalledWith(null);
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
-    expect(client.getQueryState(["projects"])?.isInvalidated).toBe(true);
-    expect(client.getQueryState(["project-order"])?.isInvalidated).toBe(true);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["project-order"] });
   });
 });

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,6 +38,33 @@ class FileTicket(IntakeTicket):
     project_id: str = Field(min_length=1, max_length=64)
 
 
+@dataclass(frozen=True)
+class PreparedIntake:
+    """Verified source, actor and core project rows for one filing attempt."""
+
+    source: Conversation
+    actor: dict[str, str] | None
+    projects: tuple[Project, Project]
+
+
+def prepare_intake(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    target_id: str,
+    *,
+    projects: tuple[Project, Project] | None = None,
+) -> PreparedIntake:
+    """Keep verified filing inputs for a local continuation after a remote refusal."""
+    if projects is None:
+        target = board_reads.core_project(factory, target_id)
+        own = board_reads.core_project(factory, source.project_id)
+        projects = (own, target)
+    user_id = filed_for_person(factory, source, actor)
+    effective_actor = {"run_as": user_id} if user_id is not None else None
+    return PreparedIntake(source, effective_actor, projects)
+
+
 def filed_for_person(
     factory: FactoryRuntime,
     source: Conversation,
@@ -62,17 +90,45 @@ def authorize_person(
     own: Project,
     target: Project,
     actor: dict[str, str] | None,
+    *,
+    reuse_projects: bool = False,
 ) -> str | None:
     """Use the source project's owner-scoped Editor grants, keeping requester attribution."""
     filed_for = filed_for_person(factory, source, actor)
     for project in (own, target):
-        project_access(factory, project.id, own.user_id, min_level=LEVEL_EDIT)
+        project_access(
+            factory,
+            project.id,
+            own.user_id,
+            min_level=LEVEL_EDIT,
+            project=project if reuse_projects else None,
+        )
     return filed_for
 
 
 def intake_requester(filed_for: str | None) -> str | None:
     """Keep the same requester and approval rules as a ticket filed by this person."""
     return filed_for
+
+
+def ticket_write_limit_error(
+    error: Exception,
+) -> tuple[Literal["rate_limited", "conflict"], str, int | None] | None:
+    """Describe write limits without exposing storage-specific exception types."""
+    from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
+
+    if isinstance(error, BetaRateLimitError):
+        return "rate_limited", str(error), error.retry_after_seconds
+    if isinstance(error, BetaCapError):
+        return "conflict", str(error), None
+    return None
+
+
+def ticket_write_rate_limit_error(message: str, retry_after: int | None) -> Exception:
+    """Restore an intake limit's HTTP handling without exposing its storage type."""
+    from omnigent.factory.beta.store import BetaRateLimitError
+
+    return BetaRateLimitError(message, retry_after_seconds=retry_after or 1)
 
 
 def reserve_admission(
@@ -110,16 +166,32 @@ def reserve_admission(
     return request_id
 
 
+def resolve_intake_person(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    target_project_id: str,
+) -> str | None:
+    """Check core gates before resolving the person an intake acts for."""
+    board_reads.core_project(factory, target_project_id)
+    board_reads.core_project(factory, source.project_id)
+    return filed_for_person(factory, source, actor)
+
+
 def file_ticket(
     factory: FactoryRuntime,
     source: Conversation,
     actor: dict[str, str] | None,
     arguments: FileTicket,
+    *,
+    projects: tuple[Project, Project] | None = None,
 ) -> dict[str, Any]:
     """Authorize the turn's person, reserve admission and create the ticket once."""
-    board_reads.core_project(factory, arguments.project_id)
-    own = board_reads.core_project(factory, source.project_id)
-    filed_for = filed_for_person(factory, source, actor)
+    filed_for = (
+        resolve_intake_person(factory, source, actor, arguments.project_id)
+        if projects is None
+        else filed_for_person(factory, source, actor)
+    )
     effective_actor = {"run_as": filed_for} if filed_for is not None else None
     own, target, _ = board_reads.authorize_lead(
         factory,
@@ -127,8 +199,11 @@ def file_ticket(
         effective_actor,
         arguments.project_id,
         reading=False,
+        projects=projects,
     )
-    filed_for = authorize_person(factory, source, own, target, effective_actor)
+    filed_for = authorize_person(
+        factory, source, own, target, effective_actor, reuse_projects=projects is not None
+    )
     found: list[dict[str, Any]] = []
     title = redaction.scan_text(
         tickets._text(arguments.title, "title", tickets.TITLE_MAX_CHARS),

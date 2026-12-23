@@ -156,6 +156,29 @@ def pi(home: Path, session_id: str, turns: int, *, extra: list[dict[str, Any]] =
     return jsonl(home, Path(".pi") / "agent" / "sessions" / "p" / f"{session_id}.jsonl", records)
 
 
+def kiro(home: Path, session_id: str, turns: int) -> Path:
+    root = home / ".kiro" / "sessions" / "cli"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / f"{session_id}.json").write_text(json.dumps({"cwd": "/w"}))
+    records = [
+        {
+            "kind": "Prompt",
+            "data": {"message_id": f"m{n}", "content": [{"kind": "text", "data": f"kiro {n}"}]},
+        }
+        for n in range(turns)
+    ]
+    return jsonl(home, root / f"{session_id}.jsonl", records)
+
+
+def kimi(home: Path, session_id: str, turns: int) -> Path:
+    path = home / ".kimi-code" / "sessions" / "ws" / session_id / "agents" / "main" / "wire.jsonl"
+    records = [
+        {"type": "turn.prompt", "input": [{"type": "text", "text": f"kimi {n}"}]}
+        for n in range(turns)
+    ]
+    return jsonl(home, path, records)
+
+
 class TestCodexListingUtf8:
     """Non-UTF-8 bytes no longer hide Codex sessions."""
 
@@ -272,3 +295,30 @@ class TestMalformedField:
         )
         session = load_local_session("pi", "pi-1")
         assert _texts(session) == ["pi 0", "pi 1"]
+
+
+class TestAllCorruptTranscripts:
+    """A transcript whose every line fails to decode is unreadable, not an empty session."""
+
+    @staticmethod
+    def _assert_unreadable(source: str, session_id: str) -> None:
+        with pytest.raises(json.JSONDecodeError):
+            local_module.load_local_session(source, session_id)  # type: ignore[arg-type]
+
+    def test_claude(self, home: Path) -> None:
+        path = home / ".claude" / "projects" / "-w" / "c-bad.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"not-json\n" * 3)
+        self._assert_unreadable("claude", "c-bad")
+
+    def test_qwen(self, home: Path) -> None:
+        qwen(home, "q-bad", 1).write_bytes(b"not-json\n" * 3)
+        self._assert_unreadable("qwen", "q-bad")
+
+    def test_kiro(self, home: Path) -> None:
+        kiro(home, "k-bad", 1).write_bytes(b"not-json\n" * 3)
+        self._assert_unreadable("kiro", "k-bad")
+
+    def test_kimi(self, home: Path) -> None:
+        kimi(home, "session_bad", 1).write_bytes(b"not-json\n" * 3)
+        self._assert_unreadable("kimi", "session_bad")
