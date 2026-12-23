@@ -279,7 +279,8 @@ prompt: |
     files.
   - **Headings**: a heading's text sets its section link id, and release posts and the
     Feature Index link to sections. Don't rename an existing heading unless the
-    feature itself was renamed; if you do, update links to it (including the
+    feature itself was renamed; if you do, map the old heading id to the new
+    one in `lib/section-redirects.js`, update links to it (including the
     Feature Index links above) and say so in the summary.
   - **Generated files**: never edit `public/llms.txt`, `public/llms-full.txt`,
     the `.md` pages under `public/docs` and `public/quickstart`, the Feature
