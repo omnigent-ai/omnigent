@@ -10,10 +10,17 @@ For each open doc-sync PR whose base is a published X.Y-docs branch (X.Y is
 older than the version in development and the branch has no commits that
 main lacks), decide in this order:
 
-  held      The site PR has the `docs-held` label, or the product PR it
-            documents has `docs-on-flag`. Left alone.
-  on-main   At least ON_MAIN_SHARE of its substantive added lines are already
-            in main's docs. Closed with a comment naming where they are.
+  held      The site PR has the `docs-held` label. Left alone.
+  hold      The product PR it documents has `docs-on-flag`: the feature is
+            behind a release flag. It gets `docs-held` and a comment saying
+            why, and stays open.
+  on-main   Every substantive added line is already in main's docs. Closed
+            with a comment naming where they are.
+  skip      Already labeled `docs-leftover` (after the on-main check, so a
+            leftover still closes once its content lands on main).
+  leftover  At least MOSTLY_ON_MAIN_SHARE of its lines are on main, but not
+            all: it gets `docs-leftover` and a comment listing the lines that
+            are missing, so nothing is closed with content lost.
   retarget  Every file it changes still exists on main (every new file's
             folder too) and it merges into main without conflicts. Its base
             becomes main and it gets `docs-retargeted`.
@@ -21,8 +28,8 @@ main lacks), decide in this order:
             redraft.
 
 Dry run by default: prints the decisions and changes nothing. --apply acts.
-A PR already labeled `docs-leftover` is skipped, so repeated runs comment
-once. Standard library only; reads GitHub through the gh CLI and main
+The labels it adds make the next run leave a PR alone (or skip it), so each
+PR gets one comment. Standard library only; reads GitHub through the gh CLI and main
 through a local checkout of the site (--site-dir).
 """
 
@@ -53,8 +60,12 @@ LABELS = {
     LEFTOVER_LABEL: ("D93F0B", "Left on a published X.Y-docs branch; needs a redraft"),
 }
 
-ON_MAIN_SHARE = 0.9
-# A line counts toward the on-main share only if it carries real text:
+# A PR this much on main is partly carried already: retargeting it would add
+# duplicate text, so it becomes a leftover that lists the missing lines.
+MOSTLY_ON_MAIN_SHARE = 0.9
+# The leftover comment lists at most this many missing lines.
+MAX_LISTED_LINES = 20
+# A line counts as substantive only if it carries real text:
 # at least this many letters or digits. Fences, table rules, closing tags
 # and short list markers don't say whether the content landed.
 MIN_ALNUM = 15
@@ -118,20 +129,22 @@ def added_lines(patch: str) -> list[str]:
     return out
 
 
-def corpus_hits(lines: list[str], corpus: dict[str, str]) -> tuple[int, dict[str, int]]:
-    """How many lines appear in main's docs, and in which files."""
+def corpus_hits(lines: list[str], corpus: dict[str, str]) -> tuple[int, dict[str, int], list[str]]:
+    """How many lines appear in main's docs, in which files, and which don't."""
     joined = "\n".join(corpus.values())
     hits = 0
     where: dict[str, int] = {}
+    missing: list[str] = []
     for line in lines:
         if line not in joined:
+            missing.append(line)
             continue
         hits += 1
         for path, text in corpus.items():
             if line in text:
                 where[path] = where.get(path, 0) + 1
                 break
-    return hits, where
+    return hits, where, missing
 
 
 @dataclass
@@ -144,6 +157,7 @@ class Facts:
     lines: int = 0
     hits: int = 0
     where: dict[str, int] = field(default_factory=dict)
+    missing_lines: list[str] = field(default_factory=list)
     missing_on_main: list[str] = field(default_factory=list)
     merges_cleanly: bool = False
 
@@ -152,8 +166,13 @@ class Facts:
 class Decision:
     number: int
     base: str
-    action: str  # held | on-main | retarget | leftover | skip
+    action: str  # held | hold | on-main | skip | retarget | leftover
     reason: str
+
+
+def mostly_on_main(f: Facts) -> bool:
+    """Most, but not all, of the PR's lines are on main."""
+    return bool(f.lines) and f.hits < f.lines and f.hits / f.lines >= MOSTLY_ON_MAIN_SHARE
 
 
 def decide(f: Facts) -> Decision:
@@ -163,11 +182,13 @@ def decide(f: Facts) -> Decision:
     if HELD_LABEL in f.labels:
         return d("held", f"site PR is labeled {HELD_LABEL}")
     if ON_FLAG_LABEL in f.product_labels:
-        return d("held", f"product PR #{f.product_pr} is labeled {ON_FLAG_LABEL}")
+        return d("hold", f"product PR #{f.product_pr} is labeled {ON_FLAG_LABEL}")
+    if f.lines and f.hits == f.lines:
+        return d("on-main", f"all {f.lines} added lines are on main")
     if LEFTOVER_LABEL in f.labels:
         return d("skip", f"already labeled {LEFTOVER_LABEL}")
-    if f.lines and f.hits / f.lines >= ON_MAIN_SHARE:
-        return d("on-main", f"{f.hits} of {f.lines} added lines are on main")
+    if mostly_on_main(f):
+        return d("leftover", f"{f.lines - f.hits} of {f.lines} added lines are not on main")
     if f.missing_on_main:
         shown = ", ".join(f.missing_on_main[:3])
         more = f" and {len(f.missing_on_main) - 3} more" if len(f.missing_on_main) > 3 else ""
@@ -209,17 +230,38 @@ def comment_body(dec: Decision, facts: Facts, product_repo: str) -> str:
         places = "\n".join(f"- `{p}`" for p, _ in top)
         return (
             f"{MARKER}\nClosing: the docs in this PR are already on the live site. "
-            f"{facts.hits} of its {facts.lines} added lines are on `main`, mostly in:\n\n"
+            f"All {facts.lines} of its added lines are on `main`, mostly in:\n\n"
             f"{places}\n\n"
             f"{branch} has been published to `main`, so this PR can't reach the site "
             "from there. The branch is kept: reopen the PR if something in it is still "
             "missing."
+        )
+    if dec.action == "hold":
+        return (
+            f"{MARKER}\nHeld: {source} is labeled `{ON_FLAG_LABEL}`, so the feature "
+            "these docs describe is behind a release flag. This PR stays open and is "
+            f"labeled `{HELD_LABEL}`, and the leftover sweep leaves it alone from now on. "
+            f"When the feature is announced, remove `{HELD_LABEL}` here and "
+            f"`{ON_FLAG_LABEL}` from {source}, and the next sweep sorts this PR."
         )
     if dec.action == "retarget":
         return (
             f"{MARKER}\nMoved to `main`: {branch} has already been published, and this "
             "PR still merges into `main` without conflicts. Before merging, check it "
             "against the current docs: pages may have changed after it was drafted."
+        )
+    if mostly_on_main(facts):
+        shown = facts.missing_lines[:MAX_LISTED_LINES]
+        listed = "\n".join(line[:200] for line in shown)
+        more = len(facts.missing_lines) - len(shown)
+        tail = f"\n\n...and {more} more." if more > 0 else ""
+        return (
+            f"{MARKER}\nNeeds a decision: most of this PR is already on `main`, but "
+            f"{facts.lines - facts.hits} of its {facts.lines} added lines aren't:\n\n"
+            f"~~~text\n{listed}\n~~~{tail}\n\n"
+            f"{branch} has been published to `main`, so this PR can't reach the live "
+            "site from there. If these lines are still needed, add them to the current "
+            f"docs, or run doc-sync for {source}. Then close this PR."
         )
     return (
         f"{MARKER}\nNeeds a redraft: this PR targets {branch}, which has already been "
@@ -354,17 +396,22 @@ def gather(args) -> tuple[list[tuple[Decision, Facts]], list[str]]:
             product_labels=product_labels,
         )
         dec = decide(facts)
-        if dec.action not in ("held", "skip"):
+        # A docs-leftover PR is still measured: it closes once its content is on main.
+        if dec.action not in ("held", "hold"):
             files = gh_pages(f"repos/{args.site_repo}/pulls/{n}/files")
             lines = [line for f in files for line in added_lines(f.get("patch") or "")]
             facts.lines = len(lines)
-            facts.hits, facts.where = corpus_hits(lines, corpus)
+            facts.hits, facts.where, facts.missing_lines = corpus_hits(lines, corpus)
             facts.missing_on_main = missing_paths(files, exists)
             dec = decide(facts)
         out.append((dec, facts))
 
     # Only PRs that could still move to main need the test merge.
-    candidates = [f for d, f in out if d.action == "leftover" and not f.missing_on_main]
+    candidates = [
+        f
+        for d, f in out
+        if d.action == "leftover" and not f.missing_on_main and not mostly_on_main(f)
+    ]
     fetch_heads(site, [f.number for f in candidates])
     for f in candidates:
         f.merges_cleanly = merges_cleanly(site, ref, f.number)
@@ -377,6 +424,9 @@ def act(args, dec: Decision, facts: Facts) -> None:
     body = comment_body(dec, facts, args.product_repo)
     if dec.action == "on-main":
         run(["gh", "pr", "close", n, *repo, "--comment", body])
+    elif dec.action == "hold":
+        run(["gh", "pr", "edit", n, *repo, "--add-label", HELD_LABEL])
+        run(["gh", "pr", "comment", n, *repo, "--body", body])
     elif dec.action == "retarget":
         run(
             [

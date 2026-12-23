@@ -105,9 +105,10 @@ def test_corpus_hits_ignores_whitespace_and_names_files():
         "| `--features` | Turns release features on |",
         "A sentence that never landed on main anywhere.",
     ]
-    hits, where = corpus_hits(lines, corpus)
+    hits, where, missing = corpus_hits(lines, corpus)
     assert hits == 2
     assert where == {"app/docs/a/page.mdx": 1, "app/docs/b/page.mdx": 1}
+    assert missing == ["A sentence that never landed on main anywhere."]
 
 
 def test_missing_paths():
@@ -138,9 +139,16 @@ def test_missing_paths():
     ("kw", "action"),
     [
         ({"labels": ["docs-held"], "lines": 10, "hits": 10}, "held"),
-        ({"product_labels": ["docs-on-flag"], "lines": 10, "hits": 10}, "held"),
+        ({"labels": ["docs-held"], "product_labels": ["docs-on-flag"]}, "held"),
+        ({"product_labels": ["docs-on-flag"], "lines": 10, "hits": 10}, "hold"),
         ({"labels": ["docs-leftover"]}, "skip"),
-        ({"lines": 10, "hits": 9}, "on-main"),
+        ({"labels": ["docs-leftover"], "lines": 10, "hits": 9}, "skip"),
+        # A leftover closes once all of its content is on main.
+        ({"labels": ["docs-leftover"], "lines": 10, "hits": 10}, "on-main"),
+        ({"lines": 10, "hits": 10}, "on-main"),
+        # Mostly on main is not enough to close: nothing may be lost unseen.
+        ({"lines": 10, "hits": 9, "merges_cleanly": True}, "leftover"),
+        ({"lines": 100, "hits": 99, "merges_cleanly": True}, "leftover"),
         ({"lines": 10, "hits": 8, "merges_cleanly": True}, "retarget"),
         ({"lines": 10, "hits": 8, "merges_cleanly": False}, "leftover"),
         ({"lines": 10, "hits": 8, "missing_on_main": ["a", "b", "c", "d"]}, "leftover"),
@@ -156,11 +164,51 @@ def test_decide_names_missing_files():
     assert dec.reason == "not on main: a, b, c and 1 more"
 
 
+def test_partly_on_main_lists_the_missing_lines():
+    missing = [f"Line that never landed number {i}." for i in range(25)]
+    f = facts(lines=250, hits=225, missing_lines=missing, merges_cleanly=True)
+    dec = decide(f)
+    assert (dec.action, dec.reason) == ("leftover", "25 of 250 added lines are not on main")
+    body = comment_body(dec, f, "omnigent-ai/omnigent")
+    assert body.startswith(MARKER)
+    assert "25 of its 250 added lines aren't" in body
+    assert "Line that never landed number 19." in body
+    assert "Line that never landed number 20." not in body
+    assert "...and 5 more." in body
+    assert "omnigent-ai/omnigent#123" in body
+
+
+def test_hold_comment_explains_the_flag():
+    f = facts(product_labels=["docs-on-flag"])
+    dec = decide(f)
+    assert dec.reason == "product PR #123 is labeled docs-on-flag"
+    body = comment_body(dec, f, "omnigent-ai/omnigent")
+    assert body.startswith(MARKER)
+    assert "omnigent-ai/omnigent#123 is labeled `docs-on-flag`" in body
+    assert "labeled `docs-held`" in body
+
+
+def test_act_labels_held_prs_and_comments_once(monkeypatch):
+    calls = []
+    act = mod["act"]
+    monkeypatch.setitem(act.__globals__, "run", lambda cmd, **kw: calls.append(cmd))
+    args = type("A", (), {"site_repo": "o/site", "product_repo": "o/product"})()
+    f = facts(product_labels=["docs-on-flag"])
+    act(args, decide(f), f)
+    assert calls[0] == ["gh", "pr", "edit", "7", "--repo", "o/site", "--add-label", "docs-held"]
+    assert calls[1][:5] == ["gh", "pr", "comment", "7", "--repo"]
+    # Next run the label is there, so the PR is left alone and gets no second comment.
+    f.labels.append("docs-held")
+    calls.clear()
+    act(args, decide(f), f)
+    assert calls == []
+
+
 def test_comments_carry_the_marker_and_the_facts():
     f = facts(lines=10, hits=10, where={"app/docs/a/page.mdx": 7, "lib/x.js": 3})
     on_main = comment_body(decide(f), f, "omnigent-ai/omnigent")
     assert on_main.startswith(MARKER)
-    assert "10 of its 10 added lines" in on_main
+    assert "All 10 of its added lines" in on_main
     assert on_main.index("app/docs/a/page.mdx") < on_main.index("lib/x.js")
 
     f = facts(lines=10, hits=0, merges_cleanly=False)
@@ -174,7 +222,7 @@ def test_summary_table():
     decs = [decide(facts(lines=10, hits=10))]
     out = summary_table(decs, ["0.11-docs"], apply=False)
     assert "Dry run" in out
-    assert "| #7 | 0.18-docs | on-main | 10 of 10 added lines are on main |" in out
+    assert "| #7 | 0.18-docs | on-main | all 10 added lines are on main |" in out
     assert "0.11-docs" in out
 
 
