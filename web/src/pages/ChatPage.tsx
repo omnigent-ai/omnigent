@@ -2858,11 +2858,8 @@ function ComposerImpl(
   );
   const isStreaming = status === "streaming";
 
-  // Read-only when either the user lacks an edit grant (read and comment
-  // grants can't message the agent) OR the session is structurally
-  // non-interactive (``readOnlyReason``). The structural reason takes priority
-  // for the placeholder text since it explains *why* this specific row can't
-  // receive input.
+  // Read and comment grants can't send. A structural read-only reason overrides
+  // the permission placeholder.
   const isReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
   // This session's own blocking card parks the turn, so a message sent now
   // would sit unread: lock Send, but keep the textarea editable so focus and

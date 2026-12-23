@@ -155,7 +155,14 @@ async def _handshake_level(scope_type: str, query: bytes) -> int:
             + _ADVERTISED,
             LEVEL_COMMENT,
         ),
-        ("websocket", b"x=" + b"a" * _MAX_CAPABILITY_QUERY_BYTES + b"&" + _ADVERTISED, LEVEL_READ),
+        (
+            "websocket",
+            b"x="
+            + b"a" * (_MAX_CAPABILITY_QUERY_BYTES - len(_ADVERTISED) - 2)
+            + b"&"
+            + _ADVERTISED,
+            LEVEL_READ,
+        ),
         ("http", _ADVERTISED, LEVEL_READ),
     ],
     ids=["handshake", "handshake-at-the-cap", "handshake-past-the-cap", "http"],

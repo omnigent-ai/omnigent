@@ -1,4 +1,5 @@
 // @vitest-environment node
+// Guards Comment grants from being treated as ownership.
 import { describe, expect, it } from "vitest";
 
 import { LEVEL_COMMENT, LEVEL_OWNER } from "@/lib/permissionsApi";

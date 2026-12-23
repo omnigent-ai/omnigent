@@ -388,6 +388,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SessionOwnerScanExhausted,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -1691,6 +1692,9 @@ def register_events_routes(
                     exc.code,
                     retryable=exc.http_status in {408, 429} or exc.http_status >= 500,
                 )
+            except SessionOwnerScanExhausted as exc:
+                _logger.warning("Runner event refused for session %s: %s", batch.session_id, exc)
+                return EventAckFrame(batch.id, index, "invalid session event")
             except ValueError:
                 return EventAckFrame(batch.id, index, "invalid session event")
             except Exception as exc:

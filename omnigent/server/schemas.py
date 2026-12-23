@@ -4628,8 +4628,7 @@ class GrantPermissionRequest(BaseModel):
     """
 
     user_id: str
-    # A plain int, not a Literal, so a numeric string such as "2" still
-    # coerces the way it did before the comment level existed.
+    # A plain int, not a Literal, so a numeric string such as "2" coerces.
     level: int = Field(json_schema_extra={"enum": _GRANTABLE_PERMISSION_LEVELS_JSON})
     ensure_minimum: bool = False
 
