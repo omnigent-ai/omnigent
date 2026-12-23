@@ -2167,7 +2167,7 @@ def register_core_routes(
         form = await request.form(max_files=21) if content_type == "multipart/form-data" else None
         if form is not None and (form.get("bundle") is not None or "initial_files" not in form):
             try:
-                result = await _create_bundled_session_from_multipart(request, user_id)
+                result, bundled = await _create_bundled_session_from_multipart(request, user_id)
             except Exception as _exc:
                 # host_type stays unset: a failed create bound no host, and a top-level
                 # attempt cannot be told apart from a sub-agent one here.
@@ -2180,8 +2180,8 @@ def register_core_routes(
                 )
                 raise
             # Emitted only after the create and its owner-grant, announce and launch
-            # tail succeed. A top-level bundled create is "external"; a bundled
-            # sub-agent inherits its parent's host, which is not resolved here.
+            # tail succeed, with the placement it was created with, as on the json
+            # path. A bundled sub-agent inherits its parent's host, not resolved here.
             _bundled_conv, _bundled_harness = None, None
             if request_activity_enabled(SESSION_CREATED):
                 try:
@@ -2196,11 +2196,9 @@ def register_core_routes(
                 is_fork=False,
                 agent_source="bundled",
                 harness=_bundled_harness,
-                host_type=(
-                    "external"
-                    if _bundled_conv is not None and _bundled_conv.kind != "sub_agent"
-                    else None
-                ),
+                host_type=None if bundled.parent_session_id is not None else bundled.host_type,
+                has_git_workspace=bundled.git is not None,
+                has_host=bundled.host_id is not None or bundled.host_type == "managed",
                 http_status=201,
             )
             # Surface the freshly-minted session id (the request path has no
@@ -2880,22 +2878,6 @@ def register_core_routes(
                     project_families, conversation_store, permission_store, [conv], user_id
                 )
                 resp.family = families.get(conv.id)
-            # Emitted once the create and its synchronous tail (owner grant, host
-            # config validation, host launch) have succeeded. A raise in the tail skips
-            # this emit.
-            _emit_create_session(
-                session_id=resp.id,
-                conv=conv,
-                is_fork=False,
-                agent_source="existing",
-                harness=resp.harness,
-                host_type=None if body.parent_session_id is not None else body.host_type,
-                has_git_workspace=body.git is not None,
-                num_initial_items=len(body.initial_items or []),
-                cost_control_mode_override=body.cost_control_mode_override,
-                has_host=body.host_id is not None or body.host_type == "managed",
-                http_status=201,
-            )
             add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
             if role_session is not None:
                 ready = await to_thread_joined(
@@ -2910,6 +2892,22 @@ def register_core_routes(
                         "The role start changed; retry the request", code=ErrorCode.CONFLICT
                     )
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
+            # Emitted once the create and its synchronous tail (owner grant, host
+            # config validation, host launch, a role start's finalization) have
+            # succeeded. A raise in the tail, which undoes a role start, skips this emit.
+            _emit_create_session(
+                session_id=resp.id,
+                conv=conv,
+                is_fork=False,
+                agent_source="existing",
+                harness=resp.harness,
+                host_type=None if body.parent_session_id is not None else body.host_type,
+                has_git_workspace=body.git is not None,
+                num_initial_items=len(body.initial_items or []),
+                cost_control_mode_override=body.cost_control_mode_override,
+                has_host=body.host_id is not None or body.host_type == "managed",
+                http_status=201,
+            )
             return resp
         except (Exception, asyncio.CancelledError):
             if role_session is not None:
@@ -2965,7 +2963,7 @@ def register_core_routes(
     async def _create_bundled_session_from_multipart(
         request: Request,
         user_id: str | None,
-    ) -> CreatedSessionResponse:
+    ) -> tuple[CreatedSessionResponse, SessionCreateMetadata]:
         """
         Handle multipart ``POST /v1/sessions`` with inline agent upload.
 
@@ -2976,7 +2974,7 @@ def register_core_routes(
             ``metadata.parent_session_id`` and enforce
             runner ownership on parent inheritance.
         :returns: :class:`CreatedSessionResponse` with the new
-            session id.
+            session id, and the metadata the session was created from.
         :raises HTTPException: 422 when a required multipart part is
             absent.
         :raises OmnigentError: If metadata or bundle validation
@@ -3477,12 +3475,13 @@ def register_core_routes(
         if parsed_metadata.parent_session_id is not None:
             # Like JSON creates, children stay cancellable: finishing one after a
             # timeout could duplicate it if the caller retries.
-            return await create(parsed_metadata)
+            return await create(parsed_metadata), parsed_metadata
         # Bundle and worktree writes can't be stopped by a cancelled await,
         # so finish everything from the first write on.
-        return await _finish_despite_cancellation(
+        created = await _finish_despite_cancellation(
             create(parsed_metadata), name="create-bundled-session"
         )
+        return created, parsed_metadata
 
     # ── GET /sessions/projects ────────────────────────────────────
     #
@@ -6127,6 +6126,7 @@ def register_core_routes(
                     else "The terminal did not apply the reasoning effort change. Please try again.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
+        model_change_record: Callable[[], None] | None = None
         if live_model_change:
             if not combined_model_forward:
                 _model_forward = await _forward_session_change_to_runner(
@@ -6203,10 +6203,12 @@ def register_core_routes(
                     updated.model_override,
                     conversation_store,
                 )
-            # Adoption telemetry for an explicit, non-silent model change. ``conv`` is
-            # the pre-update row. The router's own pin and bind-time auto-applies write
-            # the store directly and never reach this route.
-            _emit_set_session_model(
+            # Adoption telemetry for an explicit, non-silent model change, emitted once
+            # the whole PATCH has succeeded. ``conv`` is the pre-update row. The
+            # router's own pin and bind-time auto-applies write the store directly and
+            # never reach this route.
+            model_change_record = functools.partial(
+                _emit_set_session_model,
                 session_id=session_id,
                 prev_conv=conv,
                 change="cleared" if clear_model else "set",
@@ -6411,6 +6413,8 @@ def register_core_routes(
         snapshot.side_chat_allowed = await side_chat_allowed(
             user_id, session_id, access.conversation
         )
+        if model_change_record is not None:
+            model_change_record()
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────

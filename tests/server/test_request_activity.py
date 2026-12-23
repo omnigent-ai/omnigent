@@ -223,17 +223,24 @@ def test_api_without_logger_enabled_turns_records_off(
 ) -> None:
     """An opentelemetry-api older than 1.45 has no ``Logger.enabled()``: records stay off."""
 
+    emitted: list[object] = []
+
     class _OldLogger:
         def emit(self, *args: Any, **kwargs: Any) -> None:
-            raise AssertionError("an unsupported API is never emitted to")
+            # Recorded, not raised: emit's own guard would swallow a raise.
+            emitted.append(args or kwargs)
 
     monkeypatch.setattr(otel_logs, "get_logger", lambda name: _OldLogger())
 
     with caplog.at_level(logging.WARNING, logger=request_activity.__name__):
         assert request_activity_enabled(SESSION_CREATED) is False
         emit_request_activity(SESSION_CREATED, {"session.id": "conv_1"})
+        assert request_activity_enabled(SESSION_CREATED) is False
 
-    assert "opentelemetry-api 1.45" in caplog.text
+    assert emitted == []
+    # Warned once, though the API was checked twice.
+    (warning,) = caplog.records
+    assert "opentelemetry-api 1.45" in warning.getMessage()
 
 
 def test_emit_and_enabled_never_raise(

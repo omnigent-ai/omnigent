@@ -11,6 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -321,8 +323,11 @@ async def test_session_create_records_session_created(
         bundled["omnigent.agent.id"],
         bundled["omnigent.session.agent_source"],
         bundled["omnigent.session.harness"],
+        bundled["omnigent.host.type"],
+        bundled["omnigent.session.has_host"],
+        bundled["omnigent.session.has_git_workspace"],
         bundled["http.response.status_code"],
-    ) == (agent["id"], "bundled", "codex", 201)
+    ) == (agent["id"], "bundled", "codex", "external", False, False, 201)
     assert created["session.id"] == resp.json()["id"]
     assert created["omnigent.agent.id"] == agent["id"]
     assert created["omnigent.session.is_fork"] is False
@@ -413,9 +418,82 @@ async def test_model_change_records_model_set(
         "omnigent.model.change": "set",
         "omnigent.model.id": "gpt-5.6-sol",
         "omnigent.model.previous_id": "gpt-5.6-luna",
-        "omnigent.session.created_with_smart_routing": False,
         "omnigent.model.silent": False,
     }
+
+
+async def test_model_change_records_the_override_in_force_not_the_created_one(
+    client: httpx.AsyncClient, request_activity_records: CapturedRecords
+) -> None:
+    """The record carries the cost-control override the PATCH found, which an
+    earlier PATCH can have changed since the create."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "cost_control_mode_override": "on"}
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    found = []
+    for override, model in (("off", "gpt-5.6-sol"), ("on", "gpt-5.6-luna")):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}", json={"cost_control_mode_override": override}
+        )
+        assert resp.status_code == 200, resp.text
+        request_activity_records.clear()
+        resp = await client.patch(f"/v1/sessions/{session_id}", json={"model_override": model})
+        assert resp.status_code == 200, resp.text
+        (attributes,) = request_activity_records.named(SESSION_MODEL_SET)
+        found.append(attributes["omnigent.session.previous_cost_control_mode_override"])
+
+    assert found == ["off", "on"]
+
+
+async def test_model_change_in_a_failed_patch_records_nothing(
+    client: httpx.AsyncClient, request_activity_records: CapturedRecords
+) -> None:
+    """A model change is recorded only when its whole PATCH succeeds: here the runner
+    takes the model change, then refuses the Plan mode the same PATCH asks for."""
+    from omnigent.runtime import set_runner_client
+
+    forwarded: list[str] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/events"):
+            return httpx.Response(200, json={})
+        event_type = json.loads(request.content)["type"]
+        forwarded.append(event_type)
+        if event_type == "plan_mode_change":
+            return httpx.Response(503, json={"error": "codex_native_settings_update_failed"})
+        return httpx.Response(200, json={"queued": True})
+
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner"
+    )
+    set_runner_client(fake_runner)
+    try:
+        agent = await create_test_agent(client)
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "labels": {"omnigent.ui": "terminal", "omnigent.wrapper": "codex-native-ui"},
+            },
+        )
+        assert created.status_code == 201, created.text
+        request_activity_records.clear()
+
+        resp = await client.patch(
+            f"/v1/sessions/{created.json()['id']}",
+            json={"model_override": "gpt-5.6-sol", "collaboration_mode": "plan"},
+        )
+    finally:
+        await fake_runner.aclose()
+        set_runner_client(None)
+
+    assert resp.status_code == 503, resp.text
+    assert forwarded == ["model_change", "plan_mode_change"]
+    assert request_activity_records.named(SESSION_MODEL_SET) == []
 
 
 async def test_silent_model_change_records_nothing(
@@ -583,37 +661,97 @@ async def test_slash_command_records_its_input_policy_verdict(
     assert attributes["http.response.status_code"] == 202
 
 
-@pytest.mark.asyncio
-async def test_relay_turn_completion_carries_timing_and_tool_count(
-    db_uri: str, request_activity_records: CapturedRecords, session_reads: list[SessionRead]
-) -> None:
-    """A streamed turn records its timing and tool-call count when it completes."""
-    from omnigent.runtime import session_stream
-    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
-    from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
+class _RelayClock:
+    """The relay's ``time`` module, with ``monotonic()`` reading :attr:`now`."""
 
-    store = SqlAlchemyConversationStore(db_uri)
-    session = store.create_conversation()
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+async def _relay_on_a_clock(
+    session_id: str,
+    store: SqlAlchemyConversationStore,
+    timed_events: list[tuple[float, dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relay *timed_events* once, the relay's clock reading each event's time
+    (seconds after the stream starts) while that event is handled."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions import orchestration
+    from tests.server.routes.test_sessions_runner_relay import (
+        _ScriptedRunnerClient,
+        _ScriptedStreamResponse,
+    )
+
+    clock = _RelayClock()
+    start = clock.now
+    monkeypatch.setattr(orchestration, "time", clock)
+
+    class _ClockedStreamResponse(_ScriptedStreamResponse):
+        async def aiter_text(self):  # type: ignore[override]
+            yield 'data: {"type": "session.heartbeat"}\n\n'
+            for at, event in timed_events:
+                clock.now = start + at
+                yield f"data: {json.dumps(event)}\n\n"
+            yield "data: [DONE]\n\n"
+
+    class _ClockedRunnerClient(_ScriptedRunnerClient):
+        def stream(self, method, path, *, timeout):  # type: ignore[override]
+            del method, path, timeout
+            return _ClockedStreamResponse(self._release, self._events)
+
     release = asyncio.Event()
     release.set()
-    events = [
-        {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
-        {"type": "response.output_text.delta", "delta": "hi", "response_id": "turn"},
-        {
-            "type": "response.output_item.done",
-            "item": {"type": "function_call", "call_id": "c1", "status": "completed"},
-        },
-        {"type": "response.completed", "response": {"id": "turn", "status": "completed"}},
-        {"type": "session.status", "status": "idle"},
-    ]
     try:
-        await _relay_runner_stream_once(
-            session.id,
-            _ScriptedRunnerClient(release, events),
-            store,  # type: ignore[arg-type]
+        await asyncio.wait_for(
+            orchestration._relay_runner_stream_once(
+                session_id,
+                _ClockedRunnerClient(release, [event for _, event in timed_events]),
+                store,  # type: ignore[arg-type]
+            ),
+            timeout=30,
         )
     finally:
-        session_stream.close(session.id)
+        session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_completion_carries_timing_and_tool_count(
+    db_uri: str,
+    request_activity_records: CapturedRecords,
+    session_reads: list[SessionRead],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A streamed turn records its timing and tool-call count when it completes."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    await _relay_on_a_clock(
+        session.id,
+        store,
+        [
+            (0.0, {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}}),
+            (0.25, {"type": "response.output_text.delta", "delta": "hi", "response_id": "turn"}),
+            (
+                0.5,
+                {
+                    "type": "response.output_item.done",
+                    "item": {"type": "function_call", "call_id": "c1", "status": "completed"},
+                },
+            ),
+            (
+                1.5,
+                {"type": "response.completed", "response": {"id": "turn", "status": "completed"}},
+            ),
+            (1.5, {"type": "session.status", "status": "idle"}),
+        ],
+        monkeypatch,
+    )
 
     (attributes,) = request_activity_records.named(TURN_COMPLETED)
     assert attributes["session.id"] == session.id
@@ -621,9 +759,8 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
     assert attributes["gen_ai.response.id"] == "turn"
     assert attributes["omnigent.turn.final_status"] == "completed"
     assert attributes["omnigent.turn.tool_call_count"] == 1
-    duration_ms = attributes["omnigent.turn.duration_ms"]
-    assert isinstance(duration_ms, int) and duration_ms >= 0
-    assert isinstance(attributes["omnigent.turn.time_to_first_token_ms"], int)
+    assert attributes["omnigent.turn.duration_ms"] == 1500
+    assert attributes["omnigent.turn.time_to_first_token_ms"] == 250
     # The relay read no row at this terminal, so the record reads it once, off the
     # loop and with only the wrapper label its native check uses.
     assert _record_reads(session_reads) == [("conversation", _TURN_RECORD_LABELS, False)]
@@ -631,29 +768,60 @@ async def test_relay_turn_completion_carries_timing_and_tool_count(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "usage",
+    ("usage", "agent_bound"),
     [
-        {"model": "test-model", "input_tokens": 3, "output_tokens": 5},
+        ({"model": "test-model", "input_tokens": 3, "output_tokens": 5}, False),
         # No model to persist: only pricing the usage reads the row.
-        {"input_tokens": 3, "output_tokens": 5},
+        ({"input_tokens": 3, "output_tokens": 5}, False),
+        # The session trigger's native check reads the bound agent; the record
+        # reuses its answer rather than reading the agent again.
+        ({"model": "test-model", "input_tokens": 3, "output_tokens": 5}, True),
     ],
-    ids=["model-read", "usage-read"],
+    ids=["model-read", "usage-read", "agent-bound-trigger"],
 )
 async def test_relay_turn_completion_reuses_the_relays_row(
     usage: dict[str, Any],
+    agent_bound: bool,
     db_uri: str,
     request_activity_records: CapturedRecords,
     session_reads: list[SessionRead],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the relay reads the session at the terminal, for the model the turn
     reports or to price its usage, the record reuses that row. Every statement
     counts, not just the record's reads: the relay runs the same SQL with the
     record on as with it off."""
-    from omnigent.runtime import session_stream
+    from omnigent.runtime import _globals, session_stream
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from omnigent.server.scheduled import session_triggers
     from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
 
     store = SqlAlchemyConversationStore(db_uri)
+    agent_id: str | None = None
+    triggered: list[str] = []
+    if agent_bound:
+        agent_store = SqlAlchemyAgentStore(db_uri)
+        agent_id = generate_agent_id()
+        agent_store.create(agent_id, name="activity-relay-agent", bundle_location="bundle")
+        spec = SimpleNamespace(executor=SimpleNamespace(type="claude-sdk", config={}))
+
+        class _WarmAgentCache:
+            @staticmethod
+            def load(*_args: Any, **_kwargs: Any) -> Any:
+                return SimpleNamespace(spec=spec)
+
+            @staticmethod
+            def load_spec(*_args: Any, **_kwargs: Any) -> Any:
+                return spec
+
+        monkeypatch.setattr(_globals, "_agent_store", agent_store)
+        monkeypatch.setattr(_globals, "_agent_cache", _WarmAgentCache())
+        monkeypatch.setattr(session_triggers, "enabled", lambda: True)
+        monkeypatch.setattr(
+            session_triggers,
+            "notify",
+            lambda event_type, *_args, **_kwargs: triggered.append(event_type),
+        )
     events = [
         {"type": "response.in_progress", "response": {"id": "turn", "model": "test"}},
         {
@@ -667,7 +835,7 @@ async def test_relay_turn_completion_reuses_the_relays_row(
         """Relay one turn on a new session; return its id and the tables each
         SELECT read, in order."""
         request_activity_records.served.on = records_on
-        session_id = store.create_conversation().id
+        session_id = store.create_conversation(agent_id=agent_id).id
         release = asyncio.Event()
         release.set()
         try:
@@ -697,6 +865,10 @@ async def test_relay_turn_completion_reuses_the_relays_row(
     assert _record_reads(session_reads) == []
     assert "conversations" in selects_on
     assert selects_on == selects_off
+    if agent_bound:
+        # Both relays told session triggers of the turn, so both made the native check.
+        assert triggered == ["turn.completed", "turn.completed"]
+        assert "agents" in selects_on
 
 
 @pytest.mark.asyncio
@@ -874,86 +1046,46 @@ async def test_relay_collects_no_turn_timing_while_the_record_is_off(
 
 @pytest.mark.asyncio
 async def test_relay_turn_timing_spans_every_response_of_the_turn(
-    db_uri: str, request_activity_records: CapturedRecords
+    db_uri: str, request_activity_records: CapturedRecords, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A turn with two responses records one duration, first token and tool count.
 
     The timer arms on the first response.in_progress and is not re-armed by the
     second, so duration and first token are measured from the first in_progress
-    and every tool call is counted once, though a call awaiting approval or
-    still running is reported again when it completes. The scripted pause sits
-    before the second in_progress, so a re-armed timer would report a much
-    shorter duration.
+    (a re-armed timer would report 1000 ms) and every tool call is counted once,
+    though a call awaiting approval or still running is reported again when it
+    completes.
     """
-    from omnigent.runtime import session_stream
-    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
-    from tests.server.routes.test_sessions_runner_relay import (
-        _ScriptedRunnerClient,
-        _ScriptedStreamResponse,
-    )
 
-    pause_before = 4  # the second response.in_progress
-    pause_s = 0.3
-
-    class _PacedStreamResponse(_ScriptedStreamResponse):
-        async def aiter_text(self):  # type: ignore[override]
-            yield 'data: {"type": "session.heartbeat"}\n\n'
-            await self._release.wait()
-            for index, event in enumerate(self._events):
-                if index == pause_before:
-                    await asyncio.sleep(pause_s)
-                yield f"data: {json.dumps(event)}\n\n"
-            yield "data: [DONE]\n\n"
-
-    class _PacedRunnerClient(_ScriptedRunnerClient):
-        def stream(self, method, path, *, timeout):  # type: ignore[override]
-            del method, path, timeout
-            return _PacedStreamResponse(self._release, self._events)
+    def _call(call_id: str, status: str) -> dict[str, Any]:
+        return {
+            "type": "response.output_item.done",
+            "item": {"type": "function_call", "call_id": call_id, "status": status},
+        }
 
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()
-    release = asyncio.Event()
-    release.set()
-    events = [
-        {"type": "response.in_progress", "response": {"id": "r1", "model": "test"}},
-        {"type": "response.output_text.delta", "delta": "hi", "response_id": "r1"},
-        {
-            "type": "response.output_item.done",
-            "item": {"type": "function_call", "call_id": "c1", "status": "action_required"},
-        },
-        {
-            "type": "response.output_item.done",
-            "item": {"type": "function_call", "call_id": "c1", "status": "completed"},
-        },
-        {"type": "response.in_progress", "response": {"id": "r2", "model": "test"}},
-        {
-            "type": "response.output_item.done",
-            "item": {"type": "function_call", "call_id": "c2", "status": "in_progress"},
-        },
-        {
-            "type": "response.output_item.done",
-            "item": {"type": "function_call", "call_id": "c2", "status": "completed"},
-        },
-        {
-            "type": "response.output_item.done",
-            "item": {"type": "function_call", "call_id": "c3", "status": "completed"},
-        },
-        {"type": "response.completed", "response": {"id": "r2", "status": "completed"}},
-        {"type": "session.status", "status": "idle"},
-    ]
-    try:
-        await _relay_runner_stream_once(
-            session.id,
-            _PacedRunnerClient(release, events),
-            store,  # type: ignore[arg-type]
-        )
-    finally:
-        session_stream.close(session.id)
+    await _relay_on_a_clock(
+        session.id,
+        store,
+        [
+            (0.0, {"type": "response.in_progress", "response": {"id": "r1", "model": "test"}}),
+            (0.25, {"type": "response.output_text.delta", "delta": "hi", "response_id": "r1"}),
+            (0.5, _call("c1", "action_required")),
+            (1.0, _call("c1", "completed")),
+            (2.0, {"type": "response.in_progress", "response": {"id": "r2", "model": "test"}}),
+            (2.5, _call("c2", "in_progress")),
+            (2.75, _call("c2", "completed")),
+            (2.9, _call("c3", "completed")),
+            (3.0, {"type": "response.completed", "response": {"id": "r2", "status": "completed"}}),
+            (3.0, {"type": "session.status", "status": "idle"}),
+        ],
+        monkeypatch,
+    )
 
     (attributes,) = request_activity_records.named(TURN_COMPLETED)
-    assert attributes["omnigent.turn.tool_call_count"] == 3
-    assert attributes["omnigent.turn.duration_ms"] >= int(pause_s * 1000)
     assert (
-        attributes["omnigent.turn.time_to_first_token_ms"]
-        < attributes["omnigent.turn.duration_ms"]
-    )
+        attributes["omnigent.turn.tool_call_count"],
+        attributes["omnigent.turn.duration_ms"],
+        attributes["omnigent.turn.time_to_first_token_ms"],
+    ) == (3, 3000, 250)

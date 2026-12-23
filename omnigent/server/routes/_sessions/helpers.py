@@ -2886,8 +2886,9 @@ def _emit_set_session_model(
     The caller emits only for an explicit, non-silent model change, so
     ``silent`` (the request's flag) is false on every record today. ``prev_conv``
     is the pre-update row: its ``model_override`` is the model switched away
-    from, and its cost-control override says whether the session was created
-    with smart routing on. Never raises.
+    from, and its cost-control override the one in force before this PATCH,
+    which a PATCH can change, so not the one the session was created with.
+    Never raises.
     """
     if not request_activity_enabled(SESSION_MODEL_SET):
         return
@@ -2910,8 +2911,10 @@ def _emit_set_session_model(
             "omnigent.model.previous_id": (
                 prev_conv.model_override if prev_conv is not None else None
             ),
-            "omnigent.session.created_with_smart_routing": (
-                prev_conv is not None and prev_conv.cost_control_mode_override == "on"
+            # "on" | "off", in force before this PATCH; absent when the agent's
+            # default applied.
+            "omnigent.session.previous_cost_control_mode_override": (
+                prev_conv.cost_control_mode_override if prev_conv is not None else None
             ),
             "omnigent.model.silent": silent,
         },

@@ -51,6 +51,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.request_activity import SESSION_CREATED
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -67,6 +68,10 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
+from tests.server._request_activity_capture import CapturedRecords, serve_records_in
+from tests.server._request_activity_capture import (
+    request_activity_records as request_activity_records,
+)
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import _agent_in
 from tests.server.routes.test_factory_routes import (
@@ -1849,6 +1854,7 @@ async def _start(client: httpx.AsyncClient, project_id: str, identity_id: str) -
     ],
 )
 async def test_an_identity_start_runs_on_the_projects_saved_host(
+    request_activity_records: CapturedRecords,
     board: Any,
     db_uri: str,
     worktree_from: str,
@@ -1859,6 +1865,7 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
     """Joined starts share a worktree; failure releases its runner, while a losing
     ready session keeps the owner's input, worktree and branch."""
     client, app, project_id = board
+    serve_records_in(app, monkeypatch)
     bind_loss = starts in {0, -2}
     removed = []
     live: set[str] = set()
@@ -2005,10 +2012,16 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
                     assert entered.status_code == 202, entered.text
                     resume.set()
                 response = await task
+                created_records = {
+                    record["session.id"]
+                    for record in request_activity_records.named(SESSION_CREATED)
+                }
                 if starts == -1:
                     assert response.status_code == 409, response.text
                     [candidate] = created
                     assert store.get_conversation(candidate) is None
+                    # The undone create records no success.
+                    assert candidate not in created_records
                     assert not live and len(removed) == 1
                     assert cleanup_snapshots == [set()]
                     assert removed[0].delete_branch is True
@@ -2017,6 +2030,7 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
                         response.status_code == 200 and response.json()["session_id"] == winner_id
                     ), response.text
                     [candidate] = created - {winner_id}
+                    assert winner_id in created_records
                     kept = store.get_conversation(candidate)
                     assert kept is not None and kept.archived == (starts != -2)
                     assert kept.git_branch == worktrees[-1].branch_name

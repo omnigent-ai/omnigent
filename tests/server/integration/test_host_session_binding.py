@@ -50,6 +50,7 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     parse_sandbox_config,
 )
+from omnigent.server.request_activity import SESSION_CREATED
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.hosts import create_hosts_router
 from omnigent.server.sharing_settings import SiblingSessionDestinations
@@ -70,6 +71,10 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
+from tests.server._request_activity_capture import CapturedRecords, serve_records_in
+from tests.server._request_activity_capture import (
+    request_activity_records as request_activity_records,
+)
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -969,6 +974,7 @@ async def test_managed_create_without_host_id_keys_the_host_for_a_keyed_sharded_
 
 @pytest.mark.parametrize("requested_host_id", [None, "0123456789abcdef0123456789abcdef"])
 async def test_managed_multipart_bundle_create_end_to_end(
+    request_activity_records: CapturedRecords,
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
     requested_host_id: str | None,
@@ -1004,6 +1010,7 @@ async def test_managed_multipart_bundle_create_end_to_end(
     fake = FakeSandboxLauncher(on_host_start=_start_fake_sandbox_host)
     install_fake_modal_launcher(monkeypatch, fake)
 
+    serve_records_in(env.app, monkeypatch)
     bundle = build_agent_bundle(name="managed-multipart-e2e-agent")
     metadata: dict[str, object] = {"host_type": "managed"}
     if requested_host_id is not None:
@@ -1015,6 +1022,13 @@ async def test_managed_multipart_bundle_create_end_to_end(
     )
     assert resp.status_code == 201, resp.text
     session_id = resp.json()["session_id"]
+    (record,) = request_activity_records.named(SESSION_CREATED)
+    assert (
+        record["session.id"],
+        record["omnigent.host.type"],
+        record["omnigent.session.has_host"],
+        record["omnigent.session.has_git_workspace"],
+    ) == (session_id, "managed", True, False)
 
     # The uploaded bundle's session-scoped agent is what runs on the
     # provisioned sandbox — the background launch binds the session the

@@ -9529,6 +9529,7 @@ async def _report_runner_turn_completed(
     response: object,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    pane_harness: Callable[[Conversation], str | None] | None = None,
 ) -> Conversation | None:
     """Report a finished turn of a harness the runner drives to session triggers.
 
@@ -9540,6 +9541,8 @@ async def _report_runner_turn_completed(
     :param response: The event's ``response`` object, whose ``id`` keys the occurrence.
     :param conversation_store: Store read for the session's harness.
     :param conversation: The session as this relay hop already read it, if it did.
+    :param pane_harness: The hop's :func:`_native_pane_harness`, shared with its
+        turn-completed record; defaults to resolving it here.
     :returns: The session as read here, for the rest of the hop to reuse.
     """
     if not session_triggers.enabled():
@@ -9547,7 +9550,9 @@ async def _report_runner_turn_completed(
     conv = conversation
     try:
         conv = conv or await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None or is_native_harness(await asyncio.to_thread(_native_pane_harness, conv)):
+        if conv is None or is_native_harness(
+            await asyncio.to_thread(pane_harness or _native_pane_harness, conv)
+        ):
             return conv
     except Exception:  # noqa: BLE001 — a read error must not kill the relay
         # An automation hearing of the turn is optional; the relay must keep streaming.
@@ -9593,6 +9598,26 @@ def _native_pane_harness(
         return harness
     native = _native_coding_agent_for_session(conv)
     return native.harness if native is not None else harness
+
+
+class _PaneHarnessOnce:
+    """One relay hop's :func:`_native_pane_harness`, resolved once per row.
+
+    A finished turn's session trigger and its activity record both ask whether
+    the pane runs a native harness. When they hold the same row, the second ask
+    reuses the answer instead of reading the bound agent again.
+    """
+
+    def __init__(self) -> None:
+        self._row: Conversation | None = None
+        self._harness: str | None = None
+
+    def __call__(self, conv: Conversation) -> str | None:
+        """The harness ``conv``'s pane runs, e.g. ``"claude-native"``, or ``None``."""
+        if self._row is not conv:
+            self._harness = _native_pane_harness(conv)
+            self._row = conv
+        return self._harness
 
 
 def _pinned_spawn_family(parent: Conversation | None) -> str | None:
@@ -12261,11 +12286,10 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
-    # Request activity turn timing. Armed once by the first response.in_progress
-    # after a terminal, and only while the turn-completed record is on; reset at
-    # the terminal emit, so a multi-response turn is measured across all its
-    # responses. Unarmed, nothing below is collected. A native turn arms them too: its
-    # terminal marks the prompt's acceptance, so they measure up to that.
+    # Request activity turn timing: armed by a turn's first response.in_progress while
+    # the turn-completed record is on, reset at its terminal (for a native turn, the
+    # prompt's acceptance). A turn armed before the record turns off keeps counting
+    # until then, and its record is dropped.
     _activity_turn_started_s: float | None = None
     _activity_first_token_s: float | None = None
     _activity_tool_call_count = 0
@@ -12890,6 +12914,10 @@ async def _relay_runner_stream_once(
                     terminal_snapshot: Conversation | None = None
                     # The row the turn-completed record reuses: this hop's, else the usage read's.
                     _activity_row: Conversation | None = None
+                    # The native check the turn's trigger and record share.
+                    _pane_harness = (
+                        _PaneHarnessOnce() if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES else None
+                    )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _terminal_response = event.get("response")
                         if isinstance(_terminal_response, dict):
@@ -12904,6 +12932,7 @@ async def _relay_runner_stream_once(
                             event.get("response"),
                             conversation_store,
                             conversation=terminal_snapshot,
+                            pane_harness=_pane_harness,
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made
@@ -13110,8 +13139,8 @@ async def _relay_runner_stream_once(
                             ),
                             # The row this hop already read, if it did.
                             conversation=_activity_row,
-                            # The native check _report_runner_turn_completed makes.
-                            pane_harness=_native_pane_harness,
+                            # The native check _report_runner_turn_completed made, if it did.
+                            pane_harness=_pane_harness,
                         )
                         _activity_turn_started_s = None
                         _activity_first_token_s = None

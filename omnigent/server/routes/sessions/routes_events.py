@@ -2293,11 +2293,7 @@ def register_events_routes(
         add_audit_attrs(event_type=body.type)
         if body.type in _TRANSIENT_AUDIT_EVENT_TYPES:
             mark_request_audit_suppressed()
-        # Request activity record of a user-driven input. Gated to user actions (a
-        # user message, or the interrupt/stop/approval/slash controls), so the
-        # runner-relayed external_* events are excluded, and skipped outright when
-        # the record is off. Emitted at the accepted outcome, never up-front, so a
-        # request that raises cannot write a success row.
+        # Record accepted user-driven inputs, excluding runner-relayed external events.
         _msg_role = body.data.get("role") if isinstance(body.data, dict) else None
         _log_create_event = (
             body.type in ("interrupt", "stop_session", "approval", "slash_command")

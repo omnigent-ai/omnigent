@@ -41,6 +41,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
+from omnigent.server.request_activity import SESSION_CREATED
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -50,6 +51,10 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server._request_activity_capture import CapturedRecords, serve_records_in
+from tests.server._request_activity_capture import (
+    request_activity_records as request_activity_records,
+)
 from tests.server.helpers import build_agent_bundle, create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -244,10 +249,13 @@ async def _multipart_create(
 
 @pytest.mark.parametrize("app", ["on", "off"], indirect=True)
 async def test_multipart_create_with_host_id_binds_and_launches(
+    request_activity_records: CapturedRecords,
+    app: FastAPI,
     register_host: RegisterHost,
     client: httpx.AsyncClient,
     conv_store: SqlAlchemyConversationStore,
     request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A multipart create carrying ``metadata.host_id`` binds the session
@@ -257,11 +265,20 @@ async def test_multipart_create_with_host_id_binds_and_launches(
     mirroring the JSON create form.
     """
     cap = register_host()
+    serve_records_in(app, monkeypatch)
 
     with capture_debug_rows("server") as rows:
         resp = await _multipart_create(client, {"host_id": _HOST_ID, "workspace": _WORKSPACE})
     assert resp.status_code == 201, resp.text
     session_id = resp.json()["session_id"]
+    (record,) = request_activity_records.named(SESSION_CREATED)
+    assert (
+        record["session.id"],
+        record["omnigent.session.agent_source"],
+        record["omnigent.host.type"],
+        record["omnigent.session.has_host"],
+        record["omnigent.session.has_git_workspace"],
+    ) == (session_id, "bundled", "external", True, False)
     accepted = next(row for row in rows if row["event_name"] == "session_creation_accepted")
     assert float(accepted["attributes"]["create_acl_ms"]) >= 0
     assert float(accepted["attributes"]["create_host_launch_ms"]) >= 0

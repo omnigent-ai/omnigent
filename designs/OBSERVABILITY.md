@@ -360,7 +360,8 @@ A record is written only when the logger provider would record it
 provider, or with the feature or the opt-in off, the cost is that check, and the relay
 keeps no turn timing or tool-call ids. The feature is read live from the serving flags,
 before each record is prepared and again when it is emitted, so turning it off takes
-effect without a restart and drops records already being prepared. `Logger.enabled()`
+effect without a restart and drops records already being prepared; a turn already being
+timed then keeps its counters until it ends, and writes no record. `Logger.enabled()`
 needs `opentelemetry-api` 1.45 or newer; on an older API the feature logs a warning
 once and has no effect. Emitting never raises into the request.
 

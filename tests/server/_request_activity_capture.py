@@ -9,6 +9,7 @@ set-once, so it is left alone.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterator
 from typing import Any
 
@@ -17,7 +18,12 @@ from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 
 from omnigent.server import feature_flags, request_activity
-from omnigent.server.feature_flags import FEATURES_ENV_VAR, FeatureFlags, resolve_feature_flags
+from omnigent.server.feature_flags import (
+    FEATURES_ENV_VAR,
+    Feature,
+    FeatureFlags,
+    resolve_feature_flags,
+)
 
 TELEMETRY_KNOB = "OMNIGENT_TELEMETRY_ENABLED"
 REQUEST_ACTIVITY_FEATURE = "request_activity_records"
@@ -81,3 +87,19 @@ def request_activity_records(monkeypatch: pytest.MonkeyPatch) -> Iterator[Captur
         yield CapturedRecords(exporter, served)
     finally:
         provider.shutdown()
+
+
+def serve_records_in(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn the records on in *app*'s own flags, for an app built with fixed flags.
+
+    A server serves ``app.state.feature_flags``; only ``request_activity_records`` is
+    added, so every other flag the app was built with stays as it was.
+    """
+    flags = app.state.feature_flags
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        dataclasses.replace(
+            flags, enabled_features=flags.enabled_features | {Feature.REQUEST_ACTIVITY_RECORDS}
+        ),
+    )
