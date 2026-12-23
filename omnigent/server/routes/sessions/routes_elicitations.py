@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 from fastapi import (
     APIRouter,
+    HTTPException,
     Request,
 )
 
@@ -27,6 +29,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
 )
+from omnigent.server.preference_requests import read_preference_payload
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -61,6 +64,7 @@ from omnigent.stores.permission_store import PermissionStore
 # two paths must stay at the same level. Raising it to owner is a product
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
+CHILD_QUESTION_ANSWER_MAX_BYTES = 32 * 1024
 
 
 def register_elicitations_routes(
@@ -148,6 +152,84 @@ def register_elicitations_routes(
             session_id, conv, conversation_store, agent_store, _resolve_data
         )
         return {"queued": False}
+
+    @router.post("/sessions/{session_id}/child-question-answer", include_in_schema=False)
+    async def answer_child_question_route(request: Request, session_id: str) -> dict[str, Any]:
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.server.auth import RESERVED_USER_LOCAL
+        from omnigent.server.child_questions import (
+            answer_child_question,
+            child_questions_enabled,
+            disable_child_question,
+        )
+        from omnigent.server.routes._agent_origin import require_agent_origin
+
+        user_id = _get_user_id(request, auth_provider)
+        if auth_provider is not None and user_id is None:
+            raise OmnigentError("Authentication required", code=ErrorCode.UNAUTHORIZED)
+        caller = await asyncio.to_thread(
+            require_agent_origin,
+            request,
+            action="Child question answers",
+            owner=user_id or RESERVED_USER_LOCAL,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            required=True,
+        )
+        if caller is None or caller != session_id:
+            raise OmnigentError("The caller must be the parent session.", code=ErrorCode.FORBIDDEN)
+        from omnigent.server.routes._agent_origin import AgentOrigin
+
+        origin = request.state.verified_agent_origin
+        parent = origin.source if isinstance(origin, AgentOrigin) else None
+        if parent is None:
+            raise OmnigentError("The source session is unavailable.", code=ErrorCode.FORBIDDEN)
+        payload = await read_preference_payload(
+            request, CHILD_QUESTION_ANSWER_MAX_BYTES, action="Child question answer"
+        )
+        try:
+            body = json.loads(payload)
+        except (ValueError, RecursionError) as exc:
+            raise HTTPException(422, "Invalid child question answer") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(422, "Invalid child question answer")
+        family = None
+        child = None
+        child_id = body.get("conversation_id")
+        if isinstance(child_id, str):
+            access = await _require_access_and_level(
+                user_id,
+                child_id,
+                ELICITATION_RESOLVE_LEVEL,
+                permission_store,
+                conversation_store,
+                label_keys=(),
+                ancestry={parent.id: parent},
+            )
+            child = access.conversation
+            if child is None:
+                child = await asyncio.to_thread(
+                    conversation_store.get_conversation, child_id, label_keys=()
+                )
+            if (
+                child is None
+                or child.parent_conversation_id != caller
+                or child.root_conversation_id != parent.root_conversation_id
+            ):
+                raise OmnigentError(
+                    "The caller must be the child's direct parent.", code=ErrorCode.FORBIDDEN
+                )
+            family = (child, parent)
+        if not child_questions_enabled():
+            return await disable_child_question(body)
+        return await answer_child_question(
+            caller,
+            body,
+            conversation_store,
+            runner_router,
+            family=family,
+        )
 
     @router.get(
         "/sessions/{session_id}/elicitations/{elicitation_id}",

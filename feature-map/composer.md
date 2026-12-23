@@ -115,7 +115,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `project-session-defaults`: Project settings store a default agent and, for
   Claude Code, Codex, and Pi, a default model and reasoning effort; the
   new-session composer opened in that project (`/?project=<name>`) starts with
-  them. A project created with a repository seeds its sandbox provider and
+  them. Picking an agent with another harness clears the saved model, effort and
+  default permission mode; another agent on the same harness keeps them. A
+  project created with a repository seeds its sandbox provider and
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
@@ -130,7 +132,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
 - `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  **Slack channels** only to the project owner when Factory and beta storage
   are available. The owner can page through linked channels and link or unlink
   one immediately. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
@@ -159,6 +161,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   rather than whatever the CLI's own settings default to. The pick is
   remembered under `smart-routing`; servers without the choice show the locked
   Default row and receive no field.
+  For Genie, New Chat offers Genie's own rows: Ask for approval, Approve for me,
+  and Full Access (the default, matching a session that names no mode), on hosts
+  and sandboxes alike. An unsaved custom agent starts only in Full Access. A
+  running Genie session keeps its mode and shows no chip.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't
@@ -952,9 +958,9 @@ side-chat message loads it into that side chat's composer, not the main one.
 one-row composer shares its session's draft with the full-screen composer, sends
 its tags and review comments as the full-screen composer does, and shows the
 review comments as chips. When a Lead's newest reply ends on a question, the cell
-shows the question tray, and the question card's **Use this** sends the suggested
-answer. The cell isn't pre-filled with it, since its draft is the session's
-(`web/src/components/chat/SideChatPane.test.tsx`). Sending while the session works queues the message on
+shows the question tray with the suggested answer and **Use this**, which sends it,
+while the reply's card is a stub. The cell isn't pre-filled with it, since its draft
+is the session's (`web/src/components/chat/SideChatPane.test.tsx`). Sending while the session works queues the message on
 that session, as the full-screen composer does: it waits in the cell's queue strip
 (edit, steer, remove) and sends when the turn ends. With Always steer on it steers
 into the running turn instead, and Mod+Enter queues it; with it off, Mod+Enter

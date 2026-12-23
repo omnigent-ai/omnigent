@@ -1384,9 +1384,10 @@ class FactoryNotifications:
                     again = True
                     continue
                 if router is None:
-                    # The router's session is closed or missing; each event waits out its backoff.
+                    # The router is stopped, archived or missing, which can last until a Start, so
+                    # each event waits out its backoff before the router is resolved again.
                     for event in group:
-                        self._back_off_unresolved(self._singleton_retry_key(event))
+                        self._defer_batch(self._singleton_retry_key(event))
                     again = True
                     continue
                 own_events = [event for event in group if event.actor.session_id == router.id]
