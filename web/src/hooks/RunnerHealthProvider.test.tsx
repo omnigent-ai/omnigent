@@ -326,7 +326,7 @@ describe("RunnerHealthProvider open-session-scoped fallback poll", () => {
   });
 
   it("always polls the open session even when the stream covers it", () => {
-    // A sidebar row the stream reports still keeps a (slower) /health backstop.
+    // A sidebar row the stream reports still keeps a /health backstop.
     useConvMock.mockReturnValue({
       data: { pages: [{ data: [{ id: "conv_open", runner_online: true }] }] },
     } as unknown as ReturnType<typeof useConversations>);
@@ -505,6 +505,20 @@ describe("RunnerHealthProvider poll pacing", () => {
     openSession("conv_open", rows);
     renderInProvider(<MapKeysProbe />, ["/c/conv_open"]);
     expect(lastInterval()).toBe(10_000);
+  });
+
+  it("keeps the refresh key when registered sessions reorder", () => {
+    const rows: Row[] = ["conv_a", "conv_b"].map((id) => ({ id, runner_online: true }));
+    openSession("conv_open", [...coveredRows, ...rows]);
+    const registered = [{ id: "conv_a" }, { id: "conv_b" }];
+    const { rerender } = renderInProvider(<RegisterProbe sessions={registered} />, [
+      "/c/conv_open",
+    ]);
+    const firstKey = lastRefreshKey();
+    rerender(
+      providerTree(<RegisterProbe sessions={[...registered].reverse()} />, ["/c/conv_open"]),
+    );
+    expect(lastRefreshKey()).toBe(firstKey);
   });
 
   it.each([

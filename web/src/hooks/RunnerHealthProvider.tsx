@@ -171,6 +171,7 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
   // A streamed liveness change re-polls at once, since the poll wins the merge below.
   const streamedLivenessKey = fallbackSet
     .map(({ id }) => `${id}:${String(streamRunner.get(id))}:${String(streamHost.get(id))}`)
+    .sort()
     .join(",");
   const polledHealth = useRunnerHealth(
     fallbackSet,
