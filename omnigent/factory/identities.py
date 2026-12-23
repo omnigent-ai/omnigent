@@ -71,7 +71,11 @@ from omnigent.factory.role_launch import (
     role_permission_args,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_overlay import uses_sandbox_placement, with_project_defaults
+from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -145,11 +149,11 @@ class _RoleAgents:
             self.hosts = self.host_store.get_hosts(host_ids)
 
     def _launch_settings(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
-        return with_project_defaults(
-            overrides,
-            self.project.config,
-            managed=uses_sandbox_placement(overrides, self.project.config),
-        )
+        managed = uses_sandbox_placement(overrides, self.project.config)
+        settings = with_project_defaults(overrides, self.project.config, managed=managed)
+        if managed or overrides.get("host_id") == SANDBOX_HOST_CHOICE:
+            settings["host_id"] = SANDBOX_HOST_CHOICE
+        return settings
 
     def get(self, agent_id: str) -> Agent | None:
         if agent_id not in self.agents:
@@ -200,7 +204,7 @@ class _RoleAgents:
             return None
         if host_id not in self.defaults:
             host = None
-            if self.host_store is not None and host_id:
+            if self.host_store is not None and host_id and host_id != SANDBOX_HOST_CHOICE:
                 from omnigent.server.routes._host_launch import require_host_owner
 
                 try:
@@ -217,6 +221,7 @@ class _RoleAgents:
                 self.request,
                 self.factory,
                 host_id,
+                project=self.project,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
             )

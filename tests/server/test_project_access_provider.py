@@ -205,9 +205,11 @@ def _build_app(
     scheduled_task_store: Any = None,
     scheduled_task_dispatch: Any = None,
     without_project_store: bool = False,
+    ticket_activity_peer: Any = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        ticket_activity_peer=ticket_activity_peer,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
