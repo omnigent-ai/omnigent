@@ -540,6 +540,9 @@ def test_open_event_log_creates_file(
     """``open_event_log`` creates the debug directory and returns a valid path."""
     # Redirect HOME so we don't pollute the real ~/.omnigent/debug/.
     monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+    # conftest sets OMNIGENT_DATA_DIR globally for test isolation; this test
+    # asserts HOME-based resolution, so the override must go.
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
 
     path = open_event_log("sess_abc123")
 

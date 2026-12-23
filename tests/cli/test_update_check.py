@@ -144,7 +144,7 @@ def test_read_cache_returns_none_when_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``_read_cache`` returns None when the cache file does not exist."""
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", tmp_path / "nope.json")
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: tmp_path / "nope.json")
     assert _read_cache() is None
 
 
@@ -154,7 +154,7 @@ def test_read_cache_returns_none_on_corrupt_json(
     """``_read_cache`` returns None when the cache file is not valid JSON."""
     cache_file = tmp_path / "bad.json"
     cache_file.write_text("not json at all")
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
     assert _read_cache() is None
 
 
@@ -164,15 +164,15 @@ def test_read_cache_returns_none_on_missing_keys(
     """``_read_cache`` returns None when required keys are absent."""
     cache_file = tmp_path / "partial.json"
     cache_file.write_text(json.dumps({"last_check_epoch": 1.0}))
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
     assert _read_cache() is None
 
 
 def test_write_then_read_cache_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Write + read roundtrip preserves values."""
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     entry = _CacheEntry(last_check_epoch=1716100000.0, commits_behind=5, head_sha="abc123")
     _write_cache(entry)
@@ -347,8 +347,8 @@ def test_fresh_cache_shows_notice(
     """Prints notice when cache is fresh and ``commits_behind > 0``."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     # Write a fresh cache entry with commits_behind=3.
     entry = _CacheEntry(last_check_epoch=time.time(), commits_behind=3)
@@ -370,8 +370,8 @@ def test_fresh_cache_clears_after_pull(
     """Notice disappears when HEAD moves (user ran ``git pull``)."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     # Cache says 3 behind, recorded at old HEAD sha.
     entry = _CacheEntry(
@@ -407,8 +407,8 @@ def test_fresh_cache_no_notice_when_up_to_date(
     """No notice when cache is fresh and ``commits_behind == 0``."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     entry = _CacheEntry(last_check_epoch=time.time(), commits_behind=0)
     _write_cache(entry)
@@ -427,8 +427,8 @@ def test_stale_cache_triggers_check(
     """Stale cache triggers a fresh check; notice printed if behind."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     # Write a stale cache.
     old_entry = _CacheEntry(
@@ -469,8 +469,8 @@ def test_check_failure_caches_zero(
     """When git check fails, caches ``commits_behind=0`` to avoid retry storm."""
     monkeypatch.delenv("OMNIGENT_NO_UPDATE_CHECK", raising=False)
     cache_file = tmp_path / ".update_check.json"
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     with (
         patch("omnigent.update_check._find_repo_root", return_value=tmp_path),
@@ -983,8 +983,10 @@ def test_pip_upgrade_suggestions_use_running_interpreter(
 
 def _point_cache_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Redirect the update-check cache at the per-test tmp dir."""
-    monkeypatch.setattr("omnigent.update_check._CACHE_DIR", tmp_path)
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", tmp_path / ".update_check.json")
+    monkeypatch.setattr("omnigent.update_check._cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "omnigent.update_check._cache_file", lambda: tmp_path / ".update_check.json"
+    )
 
 
 def test_wheel_check_no_nag_when_up_to_date(
@@ -2152,7 +2154,7 @@ def test_legacy_cache_without_kind_field_defaults_to_clone(
             }
         )
     )
-    monkeypatch.setattr("omnigent.update_check._CACHE_FILE", cache_file)
+    monkeypatch.setattr("omnigent.update_check._cache_file", lambda: cache_file)
 
     entry = _read_cache()
     assert entry is not None

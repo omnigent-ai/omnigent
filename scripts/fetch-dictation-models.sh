@@ -13,7 +13,7 @@
 # alternates.
 set -euo pipefail
 
-DEST="${OMNIGENT_DICTATION_MODEL_ROOT:-$HOME/.omnigent/models/dictation}"
+DEST="${OMNIGENT_DICTATION_MODEL_ROOT:-${OMNIGENT_DATA_DIR:-$HOME/.omnigent}/models/dictation}"
 ASR_TARBALL="sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 PUNCT_TARBALL="sherpa-onnx-online-punct-en-2024-08-06"
 ASR_GH="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"

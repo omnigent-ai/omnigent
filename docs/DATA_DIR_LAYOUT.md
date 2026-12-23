@@ -29,9 +29,8 @@ Two related resolvers exist for narrower scopes:
   `~/.omnigent/chat.db` unless each sets `OMNIGENT_DATA_DIR` — that env var is
   the knob for isolating a worktree's runtime DB; there is no automatic split.
 
-Most paths below move with `OMNIGENT_DATA_DIR`. A handful, marked **†**, are
-pinned to `~/.omnigent` regardless — they resolve `Path.home() / ".omnigent"`
-directly instead of going through `data_dir()`.
+The paths below move with `OMNIGENT_DATA_DIR`, except `config.yaml` and the server
+operator state covered by the resolvers above.
 
 ## Top-level files
 
@@ -43,7 +42,7 @@ directly instead of going through `data_dir()`.
 | `local_server.pid` / `local_server.sig` | Recorded pid/port and signature of the running local server. | `omnigent/host/local_server.py` |
 | `host.pid` | Recorded pid of the local host process. | `omnigent/cli.py` |
 | `telemetry.json` | Telemetry state, including the persistent `installation_id`. | `omnigent/telemetry/installation_id.py` |
-| `.update_check.json` **†** | Cached result of the (potentially slow) update check. | `omnigent/update_check.py` |
+| `.update_check.json` | Cached result of the (potentially slow) update check. | `omnigent/update_check.py` |
 | `install_ledger.json` | Record of what the installer wrote, used by uninstall/purge. | `omnigent/install_ledger.py` |
 | `admins`, `allowed_domains` | OSS server operator state: admin list and OIDC allowed-domains, co-located so operator-editable files live together. Operator-managed input files — the cited modules read them. A listed identity is promoted to the database admin flag on login (OIDC, accounts) or on first page load (header auth); removing it from `admins` does not revoke that flag, which must be cleared separately. | Read by `omnigent/server/admin_list.py`, `omnigent/server/oidc_access.py` |
 | `sharing_mode`, `public_sharing`, `default_public_sessions` | Server-side sharing settings, written from Settings > Sharing. Each overrides its boot default: `OMNIGENT_SHARING_MODE`, `OMNIGENT_PUBLIC_SHARING` and `OMNIGENT_DEFAULT_PUBLIC_SESSIONS` (`off` / `sandbox` / `all`, which new sessions start with public read access). | `omnigent/server/sharing_settings.py` |
@@ -60,11 +59,11 @@ directly instead of going through `data_dir()`.
 | `daemons/` | Daemon lifecycle registry, one JSON record per target. | `daemon_registry_dir()` in `omnigent/host/daemon_lifecycle.py` |
 | `session-env/` | Transient owner-only files carrying the variables a launching CLI forwarded with `OMNIGENT_SESSION_ENV_PASSTHROUGH`. Each is keyed by the session and a per-launch handoff ID; only the launch request carrying that ID consumes it. A file older than five minutes is never consumed and is deleted by the next launch that sweeps the directory, not on a timer. Not used on Windows. | `omnigent/host/session_env.py` |
 | `crashes/` | Crash reports, `crash-<timestamp>.md`. | `omnigent/crash_handler.py` |
-| `cache/` | Derived caches: `model-catalogs/` (per-harness model lists) and `codex-model-probe/` **†**. | `omnigent/models/model_catalog_store.py`, `omnigent/harnesses/codex_native/app_server.py` |
-| `models/` **†** | Downloaded models, e.g. `dictation/asr` and `dictation/punct`. | `omnigent/server/dictation.py` |
-| `agents/` **†** | User-level agent directory (`_GLOBAL_AGENTS_DIR`). | `omnigent/cli.py` |
+| `cache/` | Derived caches: `model-catalogs/` (per-harness model lists) and `codex-model-probe/`. | `omnigent/models/model_catalog_store.py`, `omnigent/harnesses/codex_native/app_server.py` |
+| `models/` | Downloaded models, e.g. `dictation/asr` and `dictation/punct`. | `omnigent/server/dictation.py` |
+| `agents/` | User-level agent directory (`_global_agents_dir()`). | `omnigent/cli.py` |
 | `profiles/` | cProfile output when CLI profiling is enabled. | `omnigent/cli.py` |
-| `debug/` **†** | Per-session JSONL event tapes, `events-<session_id>.jsonl`. | `omnigent/repl/_event_tape.py` |
+| `debug/` | Per-session JSONL event tapes, `events-<session_id>.jsonl`. | `omnigent/repl/_event_tape.py` |
 
 ### Agent cache staging and recovery
 
@@ -133,11 +132,9 @@ for filename-based limits and their scope.
 ### Native harness state
 
 Native TUI harnesses keep resumable session state in these roots:
-`claude-native/` and `opencode-native/` via `data_dir()`, `codex-native/`
-**†** via `bridge_root()` (pinned to `~/.omnigent`), and `pi-native/` **†**
-and `antigravity-native/` **†** (also pinned to `~/.omnigent`).
-The Codex bridge root is producer-owned and is not relocated by
-`OMNIGENT_DATA_DIR` or `OMNIGENT_CONFIG_HOME`.
+`claude-native/`, `opencode-native/`, `codex-native/`, `pi-native/` and
+`antigravity-native/`. All of them follow `OMNIGENT_DATA_DIR`; the bridge roots
+resolve it once, at import time.
 
 Each Codex-native session directory also contains a private `codex-home/` with
 its `sessions/` and `archived_sessions/` rollout JSONL. Local session import
