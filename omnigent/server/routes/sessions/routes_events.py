@@ -3063,6 +3063,16 @@ def register_events_routes(
             control_runner = await _get_runner_client(
                 session_id, runner_router, conversation=conv, for_control=True
             )
+            if require_confirmed_stop and control_runner is None:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is not None and (current.host_id, current.runner_id) != (
+                    conv.host_id,
+                    conv.runner_id,
+                ):
+                    raise OmnigentError(
+                        "The session's runner changed while stopping; no replacement was created.",
+                        code=ErrorCode.CONFLICT,
+                    )
             # Shared-session control follows the runner's tunnel. Its host can
             # reconnect elsewhere; only the owner needs host-directed termination.
             if control_runner is None or await _owns_host_runner(conv, conversation_store):
@@ -3080,7 +3090,12 @@ def register_events_routes(
             # it, letting the web UI show the stop didn't land instead
             # of closing the dialog as if it succeeded.
             try:
-                stop_delivered = await _stop_session_via_runner(session_id, runner_router)
+                if require_confirmed_stop:
+                    stop_delivered = await _stop_session_via_runner(
+                        session_id, runner_router, conversation=conv
+                    )
+                else:
+                    stop_delivered = await _stop_session_via_runner(session_id, runner_router)
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.

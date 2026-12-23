@@ -1527,10 +1527,12 @@ PR's fork), and a button beside it copies its name; see
 click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.
 
-**Team Stop and Start:** in a Factory project's Team panel, **Stop** on a role ends
-its session's process and keeps the session; nothing is archived. **Start**, or the
-next message, timer or digest for that role, resumes the same session with its
-conversation. When the session can't resume, Start opens a new one and a toast offers
+**Team Stop and Start:** in a Factory project, open **Team → Edit team → Lead**.
+**Stop** ends the Lead's session process and keeps the session; nothing is archived.
+The control still reads **Open session** after Stop because the active session is kept.
+The next message, timer or digest for the Lead resumes the same session with its
+conversation. A Start request also resumes it. When the session can't resume,
+Start opens a new one and a toast offers
 **Open previous session**, linked under the deployment's base path. A split
 deployment serves Stop from its session plane. Coverage:
 `tests/server/routes/test_factory_identity_sessions.py` and

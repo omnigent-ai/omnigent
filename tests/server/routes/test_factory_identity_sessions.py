@@ -1223,7 +1223,15 @@ async def test_a_late_start_is_adopted_once_an_unavailable_plane_answers(
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
     ]
-    + [("placed-lead-no-runner", form) for form in ("inprocess", "http")]
+    + [
+        (state, form)
+        for state in (
+            "placed-lead-no-runner",
+            "placed-lead-rebound",
+            "placed-lead-rebound-offline",
+        )
+        for form in ("inprocess", "http")
+    ]
     + [("placed-lead-other-replica", "inprocess"), ("placed-lead-managed-offline", "inprocess")],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
@@ -1339,6 +1347,9 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             frame = decode_host_frame(payload)
             if isinstance(frame, HostStopRunnerFrame):
                 stops.append(frame)
+                if state.startswith("placed-lead-rebound"):
+                    connection.pending_stops[frame.request_id].set_result({"status": "stopped"})
+                    return
             if isinstance(frame, HostRunnerStatusFrame):
                 connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
                 return
@@ -1350,14 +1361,21 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             _answer_workspace_and_launch(connection, payload)
 
         monkeypatch.setattr(remote.state.host_registry, "send_text", answer)
-        resumed = await _start(first, project_id, identity_id)
-        assert resumed.status_code == 200, resumed.text
-        assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
-        assert len(launches) == (0 if remote_role else 1), resumed.json()
+        if state.startswith("placed-lead-rebound"):
+            store.clear_runner_id(session_id)
+            assert store.set_runner_id(session_id, "original-lead-runner")
+            register_test_runner(app, "original-lead-runner", owner=ALICE)
+        else:
+            resumed = await _start(first, project_id, identity_id)
+            assert resumed.status_code == 200, resumed.text
+            assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
+            assert len(launches) == (0 if remote_role else 1), resumed.json()
         session = store.get_conversation(session_id)
         assert session is not None and not session.archived
         assert session.runner_id == (
-            "remote-lead-runner"
+            "original-lead-runner"
+            if state.startswith("placed-lead-rebound")
+            else "remote-lead-runner"
             if remote_role
             else token_bound_runner_id(launches[0].binding_token)
         )
@@ -1367,6 +1385,68 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             assert hosts.get_host(host_id).sandbox_id != "sb-stopped-role"
             assert session.host_id == host_id
         assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+        if state.startswith("placed-lead-rebound"):
+            from omnigent.runner.transports.ws_tunnel.frames import (
+                RequestFrame,
+                ResponseEndFrame,
+                ResponseHeadFrame,
+                decode_body,
+                decode_frame,
+            )
+
+            registry = app.state.tunnel_registry
+            original_runner = registry.get(session.runner_id)
+            replacement_id = "replacement-lead-runner"
+            register_test_runner(app, replacement_id, owner=ALICE)
+            replacement_runner = registry.get(replacement_id)
+            assert original_runner is not None and original_runner.outbound_queue.empty()
+            assert replacement_runner is not None and replacement_runner.outbound_queue.empty()
+            cancel = app.state.session_inputs.cancel
+
+            async def rebind_after_validation(target: str) -> None:
+                assert target == session_id
+                await cancel(target)
+                store.clear_runner_id(target, expected_binding=session)
+                assert store.set_runner_id(target, replacement_id)
+                assert store.get_conversation(target).runner_id == replacement_id
+                if state.endswith("-offline"):
+                    registry.deregister(session.runner_id, retire=False)
+
+            send_runner = registry.send_text
+            sent_to: list[str] = []
+
+            async def answer_runner_stop(connection: Any, payload: str, **kwargs: Any) -> None:
+                await send_runner(connection, payload, **kwargs)
+                sent_to.append(connection.runner_id)
+                frame = decode_frame(payload)
+                assert isinstance(frame, RequestFrame)
+                assert frame.method == "POST"
+                assert frame.path == f"/v1/sessions/{session_id}/events"
+                assert frame.body is not None
+                assert json.loads(decode_body(frame.body, frame.encoding)) == {
+                    "type": "stop_session"
+                }
+                registry.route_response_frame(
+                    connection.runner_id, ResponseHeadFrame(id=frame.id, status=204, headers=[])
+                )
+                registry.route_response_frame(connection.runner_id, ResponseEndFrame(id=frame.id))
+
+            monkeypatch.setattr(app.state.session_inputs, "cancel", rebind_after_validation)
+            monkeypatch.setattr(registry, "send_text", answer_runner_stop)
+            stopped = await asyncio.wait_for(
+                first.post(
+                    f"/v1/projects/{project_id}/identities/orchestrator/session/stop",
+                    headers=HEADERS,
+                ),
+                timeout=budget(10),
+            )
+            assert stopped.status_code == 409, stopped.text
+            assert stopped.json()["error"]["code"] == ErrorCode.CONFLICT
+            assert replacement_runner.outbound_queue.empty()
+            assert sent_to == ([] if state.endswith("-offline") else [session.runner_id])
+            assert all(frame.runner_id != replacement_id for frame in stops), stops
+            assert store.get_conversation(session_id).runner_id == replacement_id
+            assert identities.get_identity(project_id, identity_id).active_session_id == session_id
         if state == "placed-lead-other-replica":
             from omnigent.entities import NewConversationItem
             from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
