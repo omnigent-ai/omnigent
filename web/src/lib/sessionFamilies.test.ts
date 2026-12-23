@@ -37,6 +37,9 @@ describe("session families", () => {
     expect(
       orderSessionFamilies([b, standalone, a, c], undefined, [c, b, a]).map((row) => row.id),
     ).toEqual(["a", "c", "b", "x"]);
+    expect(
+      orderSessionFamilies([b, standalone, a, c], undefined, [{ ...b }]).map((row) => row.id),
+    ).toEqual(["a", "b", "c", "x"]);
     // Removal reaches the list before the server's replacement metadata.
     expect(orderSessionFamilies([c, standalone, b]).map((row) => row.id)).toEqual(["b", "c", "x"]);
     expect(b.family?.representative_id).toBe("a");

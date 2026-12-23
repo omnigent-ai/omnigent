@@ -53,14 +53,13 @@ export function orderSessionFamilies(
   memberOrder: readonly Conversation[] = rows,
 ): Conversation[] {
   const families = sessionFamilyGroups(rows);
-  const position = new Map(memberOrder.map((row, index) => [row, index]));
+  const position = new Map(memberOrder.map((row, index) => [row.id, index]));
+  const rank = (row: Conversation) => position.get(row.id) ?? position.size;
   for (const members of families.values()) {
     const nested = members.splice(1);
     members.push(
       ...nested.filter(isLocalDraft),
-      ...nested
-        .filter((row) => !isLocalDraft(row))
-        .sort((a, b) => position.get(a)! - position.get(b)!),
+      ...nested.filter((row) => !isLocalDraft(row)).sort((a, b) => rank(a) - rank(b)),
     );
   }
   const emitted = new Set<string>();

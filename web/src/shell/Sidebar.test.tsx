@@ -3379,9 +3379,14 @@ describe("Sidebar sections", () => {
     },
   );
 
-  it.each(["sessions", "project", "pinned"] as const)(
-    "lists nested sessions by the Updated ordering beneath their parent (%s)",
-    (scope) => {
+  it.each(
+    (["sessions", "project", "pinned"] as const).flatMap((scope) =>
+      (["updated", "created"] as const).map((ordering) => [scope, ordering] as const),
+    ),
+  )(
+    "lists nested sessions by the selected ordering beneath their parent (%s, %s)",
+    (scope, ordering) => {
+      localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ ordering }));
       const pinned = scope === "pinned";
       const family = {
         id: "family",
@@ -3408,11 +3413,15 @@ describe("Sidebar sections", () => {
         ),
       );
       if (pinned) seedPins(["conv_parent"]);
-      renderSidebar();
+      renderGroupingSidebar();
       if (scope === "project") fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
       expect(
         screen.getAllByRole("link", { name: /^conv_/ }).map((link) => link.textContent),
-      ).toEqual(["conv_parent", "conv_older", "conv_newer"]);
+      ).toEqual(
+        ordering === "updated"
+          ? ["conv_parent", "conv_older", "conv_newer"]
+          : ["conv_parent", "conv_newer", "conv_older"],
+      );
     },
   );
 

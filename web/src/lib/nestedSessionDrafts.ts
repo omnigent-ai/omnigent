@@ -76,7 +76,13 @@ export function updateNestedSessionDraft(client: QueryClient, key: string, realI
   client.setQueryData<readonly NestedSessionDraft[]>(DRAFTS_KEY, (drafts = []) =>
     drafts.map((draft) =>
       draft.key === key
-        ? { ...draft, id: realId ?? draft.id, creating: true, created: realId !== undefined }
+        ? {
+            ...draft,
+            id: realId ?? draft.id,
+            creating: true,
+            created: realId !== undefined,
+            createdAt: realId !== undefined && !draft.created ? Date.now() / 1000 : draft.createdAt,
+          }
         : draft,
     ),
   );
@@ -136,7 +142,7 @@ export function withNestedSessionDrafts(
       object: "conversation",
       title: existing?.title ?? (draft.created ? null : "New nested agent"),
       created_at: existing?.created_at ?? draft.createdAt,
-      // Opening the composer must not move the family; a submitted session was just updated.
+      // Opening the composer must not move the family; a submitted session sorts at submit time.
       updated_at: existing?.updated_at ?? (draft.created ? draft.createdAt : source.updated_at),
       labels: { ...existing?.labels },
       permission_level: existing ? existing.permission_level : source.permission_level,
