@@ -1,4 +1,5 @@
 import { SidebarDataContext } from "./useSidebarData";
+import { WatchedSessionIdsContext } from "./watchedSessionIds";
 import {
   ARCHIVED_PROJECT_NAMES_KEY,
   type Conversation,
@@ -87,9 +88,6 @@ const DEBOUNCE_MS = 250;
 
 /** Rows in the current connection's latest snapshot, after the server's watch cap. */
 export const StreamedSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
-
-/** Session ids admitted to the shared watch budget before sending to the socket. */
-export const WatchedSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
 
 /**
  * How long an unchanged sub-agent row stops snapshots from refetching its

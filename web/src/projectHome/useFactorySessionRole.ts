@@ -18,7 +18,7 @@ import {
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
-import { WatchedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
+import { WatchedSessionIdsContext } from "@/hooks/watchedSessionIds";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
