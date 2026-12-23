@@ -368,6 +368,22 @@ def failed_unbound_startup(conversation: Conversation) -> bool:
     )
 
 
+def failed_managed_launch_reason(conv: Conversation) -> str | None:
+    """Read a hostless launch's durable failure; an empty string means legacy detail is absent."""
+    if (
+        conv.host_id is not None
+        or conv.runner_id is not None
+        or conv.labels.get(STARTUP_LABEL) != "failed"
+    ):
+        return None
+    if conv.labels.get(STARTUP_FAILURE_SETTLED_BY_LABEL, "") != conv.labels.get(
+        STARTUP_SETTLED_BY_LABEL, ""
+    ):
+        # An older replica settled a later launch without replacing these detail labels.
+        return ""
+    return "".join(conv.labels.get(key, "") for key in STARTUP_FAILURE_LABEL_KEYS)
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
