@@ -73,13 +73,15 @@ function catalogReviewers(entry: CatalogEntry): PullRequestReviewer[] {
 /**
  * The row the catalog's entry makes for `association`: its state, draft, CI and size through
  * the row model as a stats read's, and its title, author, labels and reviewers from the entry.
+ * Without `viewerKnown`, what depends on the account that read it (Needs you) stays blank.
  */
 export function catalogListRow(
   association: PullRequestAssociation,
   entry: CatalogEntry,
   readiness?: MergeReadinessView,
+  { viewerKnown = true }: { viewerKnown?: boolean } = {},
 ): PullRequestListRow {
-  const viewer = entry.key.reader.login;
+  const viewer = viewerKnown ? entry.key.reader.login : null;
   const row = pullRequestListRow(
     association,
     undefined,
@@ -99,6 +101,7 @@ export function catalogListRow(
     reviewers,
     review: pullRequestReviewStatus(reviewers),
     needsYou:
+      viewer !== null &&
       data.state !== undefined &&
       needsViewer(
         {
