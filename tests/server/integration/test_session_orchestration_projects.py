@@ -402,6 +402,61 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
     assert worker.family_id == (source["id"] if nested else None)
 
 
+@_NESTED_ONLY
+@pytest.mark.parametrize(
+    "mode,destination",
+    [
+        ("off", "other"),
+        ("off", "none"),
+        ("ordinary", "other"),
+        ("ordinary", "none"),
+        ("factory_parent", "other"),
+        ("factory_parent", "none"),
+        ("factory_destination", "other"),
+    ],
+)
+async def test_unfiled_runner_can_choose_an_ordinary_childs_project(
+    auth_client, auth_app, db_uri, mode, destination
+):
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    source = await _create_session_as(auth_client, "", "alice")
+    parent = await _create_session_as(auth_client, "", "alice")
+    parent_project = await _project(auth_client, "Parent project")
+    other_project = await _project(auth_client, "Other project")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_conversation_project(parent["id"], parent_project)
+    if mode in {"factory_parent", "factory_destination"}:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            parent_project if mode == "factory_parent" else other_project,
+            actor_user_id="alice",
+            changes={"enabled": True},
+        )
+    auth_client.headers.update(_bind_runner(db_uri, source["id"]))
+    assert ORCHESTRATION_SOURCE_HEADER not in auth_client.headers
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sibling_sessions" + (",factory" if mode != "off" else "")}
+    )
+    project_id = other_project if destination == "other" else None
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": source["agent_id"],
+            "parent_session_id": parent["id"],
+            "project_id": project_id,
+        },
+    )
+    refused = mode in {"factory_parent", "factory_destination"}
+    assert response.status_code == (403 if refused else 201), response.text
+    if refused:
+        assert store.list_child_conversation_ids_page(parent["id"], limit=1) == []
+    else:
+        child = store.get_conversation(response.json()["id"])
+        assert child.parent_conversation_id == parent["id"]
+        assert child.project_id == project_id
+    assert store.get_conversation(source["id"]).project_id is None
+    assert store.get_conversation(parent["id"]).project_id == parent_project
+
+
 @pytest.mark.parametrize(
     ("automation_project", "is_run", "expected_project"),
     [

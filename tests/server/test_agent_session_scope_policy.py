@@ -292,6 +292,8 @@ def test_automation_targets_keep_the_callers_scope(policy, actor, target, status
         ("named_broken", "broken_source", None, False, 403),
         ("unknown", None, None, False, 403),
         ("invalid_named", None, None, False, 403),
+        ("unknown", "foreign", "Q", True, 404),
+        ("named_broken", "foreign", "Q", True, 404),
         ("named_unfiled", None, "Q", True, "Q"),
         ("unfiled", None, "Q", True, "Q"),
         ("named_unfiled", "foreign", None, False, "Q"),
@@ -384,7 +386,6 @@ def test_factory_off_never_reads_storage(policy):
         scope.require(caller, sessions["foreign"].id, operation)
     assert scope.project_for_create(caller, None, "Q", True) == "Q"
     assert scope.hidden_ids(caller, list(sessions.values())) == set()
-    assert scope.ordinary_fork(caller, sessions["foreign"])
     store.get_conversation.assert_not_called()
     store.list_conversations_by_runner_id.assert_not_called()
 

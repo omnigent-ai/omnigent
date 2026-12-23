@@ -555,9 +555,9 @@ class AgentSessionScope:
                     "The parent's project could not be checked", code=ErrorCode.FORBIDDEN
                 )
             selected = next((item.project_id for item in lineage if item.project_id), None)
-            # Only a project other than the parent's needs the caller's origins.
+            # Only a project other than the parent's needs the caller's origins, unfiled or not.
             if explicit_project and (project_id or None) != selected:
-                source = self.source(connection, cache)
+                source = self.source(connection, cache, include_unfiled=True)
                 if source is not None and self.ordinary_scope(
                     connection, source, selected, project_id
                 ):
