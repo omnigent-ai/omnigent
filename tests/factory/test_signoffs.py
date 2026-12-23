@@ -707,25 +707,28 @@ def test_configured_kind_policy_grid() -> None:
     assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), human)
     from omnigent.factory.ticket_store import EventActor, TicketEvent
 
-    project.config["factory"] = moving["settings"]
-    raised = TicketEvent(
-        workspace_id=0,
-        project_id=project.id,
-        ticket_id="b" * 32,
-        id="c" * 32,
-        position=0,
-        kind="ask",
-        actor=EventActor(user_id=OWNER, session_id="d" * 32),
-        payload=named.payload(),
-        created_at=0,
-        notification_state=0,
-    )
     before = [{"key": "needs-human", "value": "Please review"}]
-    for sign_off, comment, cleared_by in (
-        ("product-ok", None, None),
-        ("approved", None, "approved"),
-        ("product-ok", "Owner's reply", "comment"),
+    for settings, ask, sign_off, comment, cleared_by in (
+        (moving["settings"], named, "product-ok", None, None),
+        (moving["settings"], named, "approved", None, "approved"),
+        (moving["settings"], named, "product-ok", "Owner's reply", "comment"),
+        (moving["settings"], choice, "approved", None, None),
+        ({}, choice, "approved", None, None),
+        ({}, choice, "product-ok", None, "product-ok"),
     ):
+        project.config["factory"] = settings
+        raised = TicketEvent(
+            workspace_id=0,
+            project_id=project.id,
+            ticket_id="b" * 32,
+            id="c" * 32,
+            position=0,
+            kind="ask",
+            actor=EventActor(user_id=OWNER, session_id="d" * 32),
+            payload=ask.payload(),
+            created_at=0,
+            notification_state=0,
+        )
         after = [*before, {"key": sign_off, "value": "a" * 40 if sign_off == "approved" else ""}]
         settled = tickets._settle(
             FactoryCaller(OWNER, project, LEVEL_MANAGE),

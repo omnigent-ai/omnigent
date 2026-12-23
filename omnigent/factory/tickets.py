@@ -85,6 +85,7 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.signoffs import (
     APPROVED_LABEL,
+    GATE_LABELS,
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
     RISK_LABEL,
@@ -898,7 +899,11 @@ def _settle(
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
-    signed = [key for key in given if key in SIGN_OFFS]
+    signed = [
+        key
+        for key in given
+        if key in GATE_LABELS or (key == APPROVED_LABEL and current.reason == APPROVED_LABEL)
+    ]
     if comment is not None:
         cleared_by = "comment"
     elif signed:
