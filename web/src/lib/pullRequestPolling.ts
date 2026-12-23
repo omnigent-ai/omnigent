@@ -9,6 +9,11 @@ export const PULL_REQUEST_LIST_POLL_MS = 30_000;
 
 /** The open PR's poll in a session that tracks its PRs, with `github_read_budget` on. */
 export const SELECTED_PULL_REQUEST_BUDGET_POLL_MS = 30_000;
+/**
+ * The open PR's Standard poll in a tracking session with `github_read_budget` on: turn ends
+ * bring its new links, and a change it shows reads the PR's threads again.
+ */
+export const STANDARD_PULL_REQUEST_REFRESH_MS = 2 * 60_000;
 /** That poll with the read budget off, and the user's Faster choice with it on. */
 export const UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS = 10_000;
 

@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PropsWithChildren } from "react";
@@ -354,6 +354,91 @@ it("keeps the cached thread objects through a poll that reads them unchanged", a
   expect(result.current.page?.data[0]).toBe(read);
   client.clear();
 });
+
+/** The hook shown, with the read budget as given; `updatedAt` as the details read it. */
+function renderPolledThreads(budget: boolean) {
+  vi.useFakeTimers();
+  // A focused window in use, so the unfocused pause doesn't apply.
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  // The app's own default: no refetch on focus unless a query asks for one.
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  });
+  const fetch = vi.fn(async () => new Response(JSON.stringify(first)));
+  vi.stubGlobal("fetch", fetch);
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: budget } }}
+    >
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </CapabilitiesProvider>
+  );
+  const view = renderHook(
+    ({ updatedAt }: { updatedAt: string | null }) =>
+      usePullRequestReviewThreads("session", "pr", "account", "base:head", true, updatedAt),
+    { wrapper, initialProps: { updatedAt: "2026-01-01T00:00:00Z" } },
+  );
+  return { ...view, fetch, client };
+}
+
+it.each([
+  [true, 1, 1],
+  [false, 4, 0],
+])(
+  "with the read budget %s, reads %i times in 30 s and %i more when the PR's updatedAt moves",
+  async (budget, reads, onChange) => {
+    const { rerender, fetch, client } = renderPolledThreads(budget);
+    await act(() => vi.advanceTimersByTimeAsync(30_000 + 10));
+    expect(fetch).toHaveBeenCalledTimes(reads);
+    const before = fetch.mock.calls.length;
+    rerender({ updatedAt: "2026-01-01T00:00:00Z" });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(before);
+    rerender({ updatedAt: "2026-01-01T00:05:00Z" });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(before + onChange);
+    client.clear();
+  },
+);
+
+it("with the read budget on, reads threads again on a 5 minute backstop", async () => {
+  const { fetch, client } = renderPolledThreads(true);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  // Input keeps the window in use, so idle pacing doesn't stretch the backstop.
+  await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+  window.dispatchEvent(new Event("pointerdown"));
+  await act(() => vi.advanceTimersByTimeAsync(3 * 60_000 + 10));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  client.clear();
+});
+
+it.each([
+  [true, 1],
+  [false, 0],
+])(
+  "with the read budget %s, a window focused again reads threads %i times once their last read is 30 s old",
+  async (budget, reads) => {
+    const { fetch, client } = renderPolledThreads(budget);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    focusManager.setFocused(false);
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    const before = fetch.mock.calls.length;
+    // Too soon after the last read: nothing.
+    act(() => focusManager.setFocused(true));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length - before).toBe(0);
+    focusManager.setFocused(false);
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    // Without the read budget the 10 s poll ran meanwhile; only the focus read counts.
+    const polled = fetch.mock.calls.length;
+    act(() => focusManager.setFocused(true));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length - polled).toBe(reads);
+    focusManager.setFocused(undefined);
+    client.clear();
+  },
+);
 
 it("stops polling a review read that failed, until it is asked again", async () => {
   vi.useFakeTimers();

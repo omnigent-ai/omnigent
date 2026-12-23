@@ -1,6 +1,9 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { readPullRequestRpc } from "@/lib/pullRequestRpc";
+import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS } from "@/lib/pullRequestPolling";
 import type { PullRequestFreshnessSource } from "@/lib/pullRequestFreshness";
 import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
 import type {
@@ -16,6 +19,10 @@ import {
   withMoreComments,
   withMoreThreads,
 } from "@/lib/reviewThreadsHistory";
+import {
+  REVIEW_THREADS_BACKSTOP_MS,
+  reviewThreadsPollInterval,
+} from "@/pullRequestPage/reviewThreadReads";
 
 /** One page of threads, or of one thread's comments, through the session's host. */
 async function fetchReviewPage<T>(
@@ -47,15 +54,21 @@ async function fetchReviewPage<T>(
 // A thread's comments are read from `review-threads/<id>/comments`.
 const THREAD_COMMENTS = /^review-threads\/([^/]+)\/comments$/;
 
-/** Fetch and poll published threads only while the Diff view is active. */
+/**
+ * Fetch and poll published threads only while the Diff view is active. With `github_read_budget`
+ * on, they're read again when the PR's `updatedAt` moves, on focus, and on a slow backstop.
+ */
 export function usePullRequestReviewThreads(
   conversationId: string,
   prUrl: string | undefined,
   account: string | null | undefined,
   revision: string,
   enabled: boolean,
+  /** The PR's `updated_at` as its details last read it. */
+  prUpdatedAt?: string | null,
 ) {
   const queryClient = useQueryClient();
+  const readBudget = isFeatureEnabled(useServerInfo(), "github_read_budget");
   // Without a PR nothing is read; the key only keeps the hook's shape.
   const key = prUrl
     ? pullRequestRecordKey(
@@ -95,10 +108,36 @@ export function usePullRequestReviewThreads(
     retry: false,
     // A failed read says so and waits for Refresh, rather than asking again every few seconds.
     refetchInterval: enabled
-      ? (current) => (current.state.status === "error" ? false : 10_000)
+      ? (current) =>
+          current.state.status === "error"
+            ? false
+            : reviewThreadsPollInterval(current, readBudget, REVIEW_THREADS_BACKSTOP_MS)
       : false,
     refetchIntervalInBackground: false,
+    // Focused again, threads read once if their last read is older than the details' poll.
+    ...(readBudget && {
+      refetchOnWindowFocus: (current: { state: { dataUpdatedAt: number } }) =>
+        Date.now() - current.state.dataUpdatedAt >= SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
+    }),
   });
+  // A review, reply or resolution moves the PR's `updatedAt`: its threads are read again then.
+  // A new head or base is a new key, read anyway, so only a move under the same key counts.
+  const keyHash = hashKey(key);
+  const latestKey = useRef(key);
+  latestKey.current = key;
+  const seen = useRef<{ keyHash: string; updatedAt: string } | null>(null);
+  useEffect(() => {
+    // Threads not read now start over: their next read is the one they make when shown.
+    if (!readBudget || !enabled || !prUrl) {
+      seen.current = null;
+      return;
+    }
+    const previous = seen.current;
+    seen.current = prUpdatedAt ? { keyHash, updatedAt: prUpdatedAt } : previous;
+    if (!prUpdatedAt || !previous) return;
+    if (previous.keyHash === keyHash && previous.updatedAt !== prUpdatedAt)
+      void queryClient.invalidateQueries({ queryKey: latestKey.current, exact: true });
+  }, [prUpdatedAt, readBudget, enabled, prUrl, keyHash, queryClient]);
   const page = query.data;
   const moreThreads = useMutation({
     retry: false,
