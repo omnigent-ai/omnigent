@@ -3717,11 +3717,23 @@ async def _persist_external_codex_approval_mode_change(
                     "codex-native", conv.labels, conv.terminal_launch_args, observed_mode
                 )
         if conv.terminal_launch_args != terminal_launch_args:
-            await asyncio.to_thread(
-                conversation_store.update_conversation,
-                session_id,
-                terminal_launch_args=terminal_launch_args,
-            )
+            if is_role:
+                changed = await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {},
+                    {},
+                    terminal_launch_args=terminal_launch_args,
+                    expected_terminal_launch_args=conv.terminal_launch_args,
+                )
+                if not changed:
+                    return
+            else:
+                await asyncio.to_thread(
+                    conversation_store.update_conversation,
+                    session_id,
+                    terminal_launch_args=terminal_launch_args,
+                )
     identity_role = (
         PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
     )

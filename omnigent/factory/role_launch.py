@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -21,6 +22,8 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
+
+logger = logging.getLogger(__name__)
 
 ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 ROLE_PERMISSION_CONFIG_LABEL_KEY = "omnigent.role_permission_config"
@@ -225,6 +228,14 @@ def role_permission_launch_labels(
             role_create_permission_args(harness, configured_mode)
         except OmnigentError:
             applicable = False
+            if configured_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+                logger.info(
+                    "Ignoring approval-skipping configured mode %r "
+                    "for existing %s role session %s",
+                    configured_mode,
+                    harness,
+                    conversation.id,
+                )
     raw_record = labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY)
     try:
         record = json.loads(raw_record) if raw_record is not None else None

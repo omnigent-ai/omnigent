@@ -11,6 +11,7 @@ from omnigent.factory.role_launch import (
     ROLE_PERMISSION_MODE_LABEL_KEY,
     require_role_launch_flags,
     role_codex_report_args,
+    role_create_permission_args,
     role_permission_args,
     role_permission_config_labels,
     role_permission_launch_labels,
@@ -26,6 +27,23 @@ from omnigent.stores.conversation_store import (
 
 ROLE = {PROJECT_IDENTITY_LABEL_KEY: "reviewer"}
 _ROLE_MODES = {"claude-native": "default", "pi-native": "ask"}
+
+
+@pytest.mark.parametrize(
+    "harness,mode",
+    [
+        ("claude-native", "bypassPermissions"),
+        ("claude-native", "dontAsk"),
+        ("codex-native", "full-access"),
+        ("codex-native", "bypass"),
+        ("cursor-native", "yolo"),
+        ("antigravity-native", "skip"),
+        ("devin-native", "dangerous"),
+    ],
+)
+def test_role_creation_refuses_approval_skipping_modes(harness: str, mode: str) -> None:
+    with pytest.raises(OmnigentError, match="skips approval"):
+        role_create_permission_args(harness, mode)
 
 
 @pytest.mark.parametrize("mode", [None, "default", "normal"])
@@ -125,6 +143,7 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
     role_expected: str,
     identity_role: bool,
     initial_observation: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.routes._sessions.helpers import (
         _persist_external_codex_approval_mode_change,
@@ -179,6 +198,50 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
     if harness == "claude-native":
         with pytest.raises(OmnigentError, match="stale mode"):
             await persist(session.id, session, event, store)
+
+    if identity_role and harness == "codex-native" and changed == "ask-for-approval":
+        from omnigent.factory import role_launch
+
+        store.update_conversation_with_changes(
+            session.id, terminal_launch_args=role_permission_args(harness, initial)
+        )
+        store.set_labels(
+            session.id,
+            {
+                role_launch.ROLE_PERMISSION_MODE_LABELS[harness]: initial,
+                ROLE_PERMISSION_MODE_LABEL_KEY: initial,
+            },
+        )
+        snapshot = store.get_conversation(session.id)
+        assert snapshot is not None
+        owner_args = role_permission_args(harness, "read-only")
+        observed = role_launch.role_observed_permission_args
+        owner_committed = False
+
+        def observe_then_owner_downgrades(
+            observed_harness: str, labels: Any, args: list[str] | None, mode: str
+        ) -> list[str] | None:
+            nonlocal owner_committed
+            narrowed = observed(observed_harness, labels, args, mode)
+            # The owner's args-only commit happens after narrowing the stale snapshot.
+            store.update_conversation_with_changes(session.id, terminal_launch_args=owner_args)
+            owner_committed = True
+            return narrowed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                role_launch, "role_observed_permission_args", observe_then_owner_downgrades
+            )
+            await persist(session.id, snapshot, event, store)
+        assert owner_committed
+        resumed = store.get_conversation(session.id)
+        assert resumed is not None
+        assert resumed.terminal_launch_args == owner_args
+        assert resumed.labels == snapshot.labels
+        assert (
+            role_session_permission_args(harness, resumed.labels, resumed.terminal_launch_args)
+            == owner_args
+        )
 
 
 @pytest.mark.parametrize(
@@ -362,11 +425,16 @@ async def test_codex_reports_persist_explicit_role_permissions(
     )
     if mode == "approve-for-me":
         store.update_conversation.assert_not_called()
+        store.set_labels_if_match.assert_not_called()
     else:
-        store.update_conversation.assert_called_once_with(
+        store.set_labels_if_match.assert_called_once_with(
             session.id,
+            {},
+            {},
             terminal_launch_args=role_permission_args("codex-native", mode or "ask-for-approval"),
+            expected_terminal_launch_args=[],
         )
+        store.update_conversation.assert_not_called()
     if mode is None:
         store.set_labels.assert_not_called()
         publish.assert_not_called()
