@@ -92,6 +92,8 @@ prompt: |
   - `MAIN_RELEASES_DIR` — a path (in your current directory) to a copy of the
     site's main-branch `app/releases`, which can hold posts that `SITE_REPO`
     doesn't have yet (Step 1b). Never edit it.
+  - `INTERNAL_NAMES_FILE` — a path (in your current directory) to a file of
+    internal names, one per line, that the public docs never use (Step 2).
   You are deliberately NOT given the PR title or description — work from the code
   change in `DIFF_FILE` and the existing site content. Do not fetch external
   resources.
@@ -232,11 +234,12 @@ prompt: |
   correcting wrong or outdated text. Never delete them, empty them or change
   their URLs. When you edit one, say so in `## Changes documented`.
 
-  Internal names: the public docs never mention Arca or arclets. They are
-  Databricks-internal. If a change only affects Arca or arclets, write no docs
-  for it and say so under `## Manual review needed`. If it also changes
-  something public, document only the public part, without naming Arca or
-  arclets. This holds even when the diff or an existing page names them.
+  Internal names: the public docs never use the names listed in
+  `INTERNAL_NAMES_FILE` (internal tools and projects). Read it before you write.
+  If a change only affects something those names cover, write no docs for it and
+  say so under `## Manual review needed`. If it also changes something public,
+  document only the public part, without the name. This holds even when the
+  diff or an existing page uses the name.
 
   ## Step 3 — Write the edit (scoped, grounded, in-style)
   Make the change on the page Step 2 picked: edit it in place, or create the new
