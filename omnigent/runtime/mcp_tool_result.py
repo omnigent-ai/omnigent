@@ -180,6 +180,20 @@ def encode_mcp_image_result(content: list[JsonObject], *, is_error: bool) -> str
     return json.dumps({_ENVELOPE_KEY: _ENVELOPE_VERSION, "isError": is_error, "content": content})
 
 
+def encode_mcp_image_bytes_result(
+    text: str, content: bytes, media_type: str, *, is_error: bool
+) -> str:
+    """Encode a text/image pair without JSON-escaping the generated base64 scalar."""
+    header = json.dumps({_ENVELOPE_KEY: _ENVELOPE_VERSION, "isError": is_error})
+    metadata = json.dumps({"type": "text", "text": text})
+    image = json.dumps({"type": "image", "mimeType": media_type})
+    # Only our own canonical base64 is spliced; all caller-supplied strings are escaped.
+    encoded = base64.b64encode(content).decode("ascii")
+    return "".join(
+        (header[:-1], ', "content": [', metadata, ", ", image[:-1], ', "data": "', encoded, '"}]}')
+    )
+
+
 def decode_mcp_image_result(value: object) -> McpImageResult | None:
     """Recognize only the exact versioned transport envelope.
 

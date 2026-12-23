@@ -17,10 +17,10 @@ from PIL import Image
 from omnigent.factory import files
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.tools import FILE_VIEW_MAX_CHARS
+from omnigent.planes import image_admission
 from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
 from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
-from omnigent.server.routes.sessions import routes_resources
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -343,14 +343,13 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
 
     monkeypatch.setattr(json.encoder, "encode_basestring_ascii", escape)
     body_sizes: list[int] = []
-    started, finished = asyncio.Event(), asyncio.Event()
+    finished = asyncio.Event()
     app = client._transport.app
 
     async def observe(scope: Any, receive: Any, send: Any) -> None:
         async def record(message: Any) -> None:
             if message["type"] == "http.response.body":
                 body_sizes.append(len(message.get("body", b"")))
-                started.set()
                 if not message.get("more_body", False):
                     finished.set()
             await send(message)
@@ -358,7 +357,6 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
         await app(scope, receive, record)
 
     async def probe() -> int:
-        await started.wait()
         completed = 0
         while not finished.is_set():
             health = await client.get("/health")
@@ -370,8 +368,8 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
 
     # Hold every permit of the session-upload gate, without replacing either helper.
     # Isolate the lazy gate's loop binding from other tests.
-    monkeypatch.setattr(routes_resources, "_image_compression_gate", None)
-    gate = routes_resources._get_image_compression_gate()
+    monkeypatch.setattr(image_admission, "_image_compression_gate", None)
+    gate = image_admission.image_admission_gate()
     permits = 0
     while not gate.locked():
         await gate.acquire()
@@ -385,6 +383,8 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
         asyncio.TaskGroup() as tasks,
     ):
         try:
+            responsiveness = tasks.create_task(probe())
+            await asyncio.sleep(0)
             pending = tasks.create_task(
                 _rpc(
                     observed,
@@ -396,7 +396,6 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
             await poll_until_async(lambda: bool(gate._waiters))
             assert not pending.done()
             assert file_id not in read_keys
-            responsiveness = tasks.create_task(probe())
         finally:
             for _ in range(permits):
                 gate.release()
@@ -418,9 +417,8 @@ async def test_file_view_carries_images_through_the_native_mcp_transport(
         "data": base64.b64encode(image_bytes).decode("ascii"),
     }
     # Observe the actual JSON encoder and ASGI wire, rather than a tool method.
-    loop_thread = threading.get_ident()
-    assert max(size for thread, size in encoded_strings if thread == loop_thread) <= 65_536
-    assert any(thread != loop_thread and size > 6_000_000 for thread, size in encoded_strings)
+    assert encoded_strings
+    assert max(size for _, size in encoded_strings) <= 65_536
     assert len(body_sizes) > 100 and max(body_sizes) <= 100_000
     assert file_id in read_keys
 

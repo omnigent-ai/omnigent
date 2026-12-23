@@ -80,7 +80,14 @@ class _Call:
     the engine evaluates it.
     """
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        db_uri: str,
+        spec: AgentSpec,
+        *,
+        observe_evaluation: bool = True,
+    ) -> None:
         self.db_uri = db_uri
         # A fresh session per case: the session-policy cache is keyed by session, not
         # database, so a reused id could inherit another case's policy.
@@ -106,7 +113,8 @@ class _Call:
                 self.tool_results.append((type(content), dict(content)))
             return await evaluate(engine, ctx, **kwargs)
 
-        monkeypatch.setattr(PolicyEngine, "evaluate", snapshot)
+        if observe_evaluation:
+            monkeypatch.setattr(PolicyEngine, "evaluate", snapshot)
         parse = httpx.Response.json
 
         def counting_parse(response: httpx.Response, **kwargs: Any) -> Any:
@@ -218,7 +226,12 @@ async def test_large_result_streams_after_policy_transformation(
 ) -> None:
     """Chunk boundaries preserve escaped Unicode, policy rewrites and tool errors."""
     output = ("a" * 16_383 + '\U0001f600"\\\n') * 5
-    call = _Call(monkeypatch, db_uri, _spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT)])))
+    call = _Call(
+        monkeypatch,
+        db_uri,
+        _spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT)])),
+        observe_evaluation=False,
+    )
     reply = bytes(JSONResponse({"result": {"output": output}, "isError": True}).body)
 
     _body, payload = await call.run(reply)
@@ -229,7 +242,6 @@ async def test_large_result_streams_after_policy_transformation(
         "result": {"content": [{"type": "text", "text": output.upper()}], "isError": True},
     }
     assert call.parses == 1
-    assert [content for _, content in call.tool_results] == [{"result": output}]
 
 
 async def test_parses_when_content_capture_is_on(

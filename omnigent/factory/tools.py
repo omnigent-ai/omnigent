@@ -24,7 +24,6 @@ fence for file data, marked as data, not instructions.
 
 from __future__ import annotations
 
-import base64
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -83,7 +82,10 @@ from omnigent.runtime.content_resolver import (
     IMAGE_UNCOMPRESSED_UPLOAD_BYTES,
     MAX_TEXT_UPLOAD_BYTES,
 )
-from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, valid_native_image_bytes
+from omnigent.runtime.mcp_tool_result import (
+    encode_mcp_image_bytes_result,
+    valid_native_image_bytes,
+)
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
@@ -752,17 +754,25 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
 
 async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _FileView)
-    stored = await to_thread_joined(
-        files.stored_file, call.factory, call.caller, arguments.file_id
-    )
-    if (
-        stored.content_type in _FILE_VIEW_IMAGE_TYPES
-        and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
-    ):
-        # Admission covers the blob and decoded pixels until the worker finishes encoding.
-        async with image_admission_gate():
+    for _ in range(files.FILE_READ_ATTEMPTS):
+        stored = await to_thread_joined(
+            files.stored_file, call.factory, call.caller, arguments.file_id
+        )
+        try:
+            if (
+                stored.content_type in _FILE_VIEW_IMAGE_TYPES
+                and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+            ):
+                # Keep admission until the captured blob's worker has joined, even on cancel.
+                async with image_admission_gate():
+                    return await to_thread_joined(_file_view_output, call, arguments, stored)
             return await to_thread_joined(_file_view_output, call, arguments, stored)
-    return await to_thread_joined(_file_view_output, call, arguments, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.NOT_FOUND:
+                raise
+    raise OmnigentError(
+        "The file changed during the read. Retry the request.", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
 
 
 def _file_view_output(call: _Call, arguments: _FileView, stored: StoredFile) -> _ToolText:
@@ -772,7 +782,7 @@ def _file_view_output(call: _Call, arguments: _FileView, stored: StoredFile) -> 
     if (not is_image and files.is_text(stored)) or (
         is_image and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
     ):
-        stored, content = files.read_file(call.factory, call.caller, stored)
+        content = files.file_bytes(call.factory, stored)
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
     if stored.content_type in _FILE_VIEW_IMAGE_TYPES or not files.is_text(stored):
         media_type = stored.content_type or ""
@@ -782,13 +792,11 @@ def _file_view_output(call: _Call, arguments: _FileView, stored: StoredFile) -> 
             and len(content) <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
             and valid_native_image_bytes(content, media_type)
         ):
-            encoded = base64.b64encode(content).decode("ascii")
             return _ToolText(
-                encode_mcp_image_result(
-                    [
-                        {"type": "text", "text": files.fenced(found)},
-                        {"type": "image", "mimeType": media_type, "data": encoded},
-                    ],
+                encode_mcp_image_bytes_result(
+                    files.fenced(found),
+                    content,
+                    media_type,
                     is_error=False,
                 )
             )
