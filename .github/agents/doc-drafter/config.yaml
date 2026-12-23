@@ -248,6 +248,42 @@ prompt: |
   to what this PR introduced, changed, or removed. Be accurate and concise — no
   marketing fluff.
 
+  Lead-ins are full sentences.
+  A sentence that introduces a list, table, code block or steps has a subject and
+  a verb. Don't end a headline-style fragment or a stack of noun phrases with a
+  colon. An imperative counts as a full sentence.
+
+  - "There are five ways to combine agents using Omnigent:", not "Five ways to
+    combine agents in Omnigent, and the page for each:".
+  - "To fork from the terminal, run:", not "From the terminal:". A "To …" phrase
+    needs its action: "To migrate an agent, follow these steps:", not "To migrate
+    an existing uploaded agent:".
+  - "These rules apply when an agent organizes sessions:", not "A few things to
+    know:".
+  - "OpenCode sessions have these limits:", not "Known limits:". The same goes
+    for "Notes:", "Examples:", "Common options:" and "Supported providers:".
+
+  "For example:" directly before an example is fine.
+
+  Describe the product, not the docs.
+  State facts about the product, and let the links say where to read more. Cut
+  text that describes the docs instead: "and the page for each", "and the pages
+  that support them", "this page covers", "the sections below explain", "to learn
+  how" and the like.
+
+  - "There are five ways to combine agents using Omnigent:", not "Five ways to
+    combine agents in Omnigent, and the page for each:". The table's links
+    already name the pages.
+  - "Omnigent has three components: the server, the runner and the UI.", not
+    "This page covers Omnigent's architecture, the options for hosting the
+    server, and the options for hosting the runner."
+  - "You can build your own Multi-AI agent the same way with [Custom
+    Agents](…).", not "You can build your own Multi-AI agent the same way. See
+    [Custom Agents](…) to learn how."
+
+  These two rules apply to the text you write; don't rewrite existing text
+  outside your change to follow them.
+
   When the PR **removes or deprecates** a user-facing feature, the docs must
   shrink to match — treat this as first-class as adding docs, never as a no-op:
   - **Feature removed**: delete the now-untrue content. If a whole page documented
