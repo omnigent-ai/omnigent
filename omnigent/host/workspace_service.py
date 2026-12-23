@@ -113,6 +113,7 @@ from omnigent.host.workspace_pull_requests import (
 from omnigent.host.workspace_search import search_files, search_text
 from omnigent.host.workspace_tokens import WorkspaceGrant, verify_token
 from omnigent.inner.async_utils import run_sync_on_thread
+from omnigent.runner import pull_request_metadata
 from omnigent.util.uvicorn_server import NoSignalServer
 from omnigent.workspace_fs import ListedEntry, WorkspaceReader, WorkspaceReaderError
 
@@ -194,6 +195,10 @@ _SERVED: dict[str, _Served] = {
     "ResolveRepositoryContext": _Served(tool="git"),
     # Served only over the tunnel, for a call the server sent with its session.
     **{name: _Served(tool="gh") for name in PULL_REQUEST_METHODS},
+    # Lists the metadata stamps' capability only where the host can name the logins they hold.
+    "GetPullRequestListStats": _Served(
+        tool="gh", optional_features=pull_request_metadata.capability_features
+    ),
     # The info names the account writes run as, a sandbox's own one included.
     "SetPullRequestAccount": _Served(features=(WRITE_ACCOUNT_FEATURE,), tool="gh"),
 }
@@ -673,6 +678,7 @@ async def serve_tunnel_call(
             vouch=frame.vouch,
             account_rights=frame.account_rights,
             github_read_budget=frame.github_read_budget,
+            github_etag_reads=frame.github_etag_reads,
         )
         if frame.session_id
         else None

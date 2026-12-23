@@ -1198,28 +1198,49 @@ export interface RouteAnswers {
   failures: unknown[];
 }
 /**
+ * Whether no route answered because the session's host isn't connected, e.g. a stopped
+ * sandbox, as the last route tried says. A refusal, such as a confined session's, isn't.
+ */
+export function hostOffline({ serving, failures }: RouteAnswers): boolean {
+  const failure = failures.at(-1);
+  return (
+    serving.length === 0 && failure instanceof ConnectError && failure.code === Code.Unavailable
+  );
+}
+/**
  * Ask each of the session's routes what its host serves, sharing the cached capability
- * checks that calls make.
+ * checks that calls make. With `enough`, the answers stop at the first route, in call order,
+ * that it accepts: a later route's check isn't waited for.
  */
 export async function servingRoutes(
   sessionId: string,
   signal?: AbortSignal,
+  enough?: (route: ServingRoute) => boolean,
 ): Promise<RouteAnswers> {
-  const answers = await Promise.all(
-    routesFor(sessionId).map(async (route) => {
-      try {
-        const served = await abortable(routeCapabilities(route, sessionId), signal);
-        return { route, key: routeKey(route, sessionId), served };
-      } catch (error) {
-        signal?.throwIfAborted();
-        return { error };
-      }
-    }),
-  );
-  return {
-    serving: answers.filter((answer): answer is ServingRoute => "served" in answer),
-    failures: answers.flatMap((answer) => ("error" in answer ? [answer.error] : [])),
+  const pending = routesFor(sessionId).map(async (route) => {
+    try {
+      const served = await abortable(routeCapabilities(route, sessionId), signal);
+      return { route, key: routeKey(route, sessionId), served };
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { error };
+    }
+  });
+  // A check left unawaited after an early answer may still throw its cancel.
+  for (const answer of pending) answer.catch(() => {});
+  const answers: RouteAnswers = { serving: [], failures: [] };
+  // In call order: a route is taken only once every route before it has answered.
+  const take = async (index: number): Promise<RouteAnswers> => {
+    if (index === pending.length) return answers;
+    const settled = await pending[index];
+    if ("error" in settled) answers.failures.push(settled.error);
+    else {
+      answers.serving.push(settled);
+      if (enough?.(settled)) return answers;
+    }
+    return take(index + 1);
   };
+  return take(0);
 }
 /** The name `GetCapabilities` lists `method` by, e.g. "GetPullRequest". */
 export function workspaceMethodName(method: Method): string {

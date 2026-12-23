@@ -60,7 +60,7 @@ function mockEditorState(align: AlignState) {
 
 // Minimal editor that satisfies ToolbarPlugin without a live ProseMirror view.
 // Extended in dispatch tests to include view.state / view.dispatch.
-const baseEditor = { getMarkdown: () => "" } as unknown as Editor;
+const baseEditor = { getMarkdown: () => "", storage: {} } as unknown as Editor;
 
 function renderToolbar(editor: Editor = baseEditor) {
   render(
@@ -154,6 +154,7 @@ describe("setColumnAlign dispatch", () => {
     const tr = { setNodeMarkup: mockSetNodeMarkup };
     const editor = {
       getMarkdown: () => "",
+      storage: {},
       view: {
         state: { selection: { $head: {}, $from: {} }, tr },
         dispatch: mockDispatch,

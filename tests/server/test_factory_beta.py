@@ -59,6 +59,8 @@ def beta_app(
     people: bool = False,
     local_owner: bool = False,
     plane: str = "all",
+    auth_provider: UnifiedAuthProvider | None = None,
+    account_store: Any = None,
 ) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -72,6 +74,12 @@ def beta_app(
         if local_owner
         else {}
     )
+    if auth_provider is not None:
+        accounts.update(
+            auth_provider=auth_provider,
+            account_store=account_store,
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+        )
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
@@ -99,14 +107,28 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         people: bool = False,
         local_owner: bool = False,
         plane: str = "all",
+        auth_provider: UnifiedAuthProvider | None = None,
+        account_store: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
         app = beta_app(
-            db_uri, tmp_path, features, people=people, local_owner=local_owner, plane=plane
+            db_uri,
+            tmp_path,
+            features,
+            people=people,
+            local_owner=local_owner,
+            plane=plane,
+            auth_provider=auth_provider,
+            account_store=account_store,
         )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
-            headers={"X-Forwarded-Email": ALICE} if people else {},
+            headers=headers
+            if headers is not None
+            else {"X-Forwarded-Email": ALICE}
+            if people
+            else {},
         )
         opened.append((app, client))
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
@@ -465,8 +487,12 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
-async def test_role_working_state_survives_a_session_replacement(make: Any, lead: bool) -> None:
+@pytest.mark.parametrize("operation", ["write", "delete"])
+async def test_role_working_state_survives_a_session_replacement(
+    make: Any, lead: bool, operation: str
+) -> None:
     # A real tool write and session-init envelope guard against losing work across role sessions.
+    from omnigent.factory.beta.memory import ProjectMemory
     from omnigent.factory.beta.tools import BetaToolProvider
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.instructions import FactoryInstructionsProvider
@@ -492,11 +518,47 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     sessions.set_labels(old_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     assert factory.identities.set_active_session(project_id, role.id, old_id, expected=None)
     old = sessions.get_conversation(old_id)
+    tools = BetaToolProvider(factory)
+    memory = ProjectMemory(factory.beta, project_id)
+    memory_role = "orchestrator" if lead else role.id
+    for path in (
+        "/project/notes",
+        "project/notes",
+        "/project/gotchas/api",
+        "/project/gotchas-old/api",
+        f"/identities/{memory_role}/notes",
+    ):
+        resolved_path = "/" + path.lstrip("/")
+        if operation == "delete":
+            memory.write(resolved_path, "Keep this entry.")
+        before = memory.read(resolved_path)
+        arguments = {"path": path, **({"text": "Updated notes."} if operation == "write" else {})}
+        result = await tools.call(old, f"memory_{operation}", arguments, None)
+        if not lead and resolved_path.startswith("/project/"):
+            assert result.get("isError"), result
+            assert result["result"]["output"] == (
+                "Refused: Only the Lead writes shared memory; send it a suggestion."
+            )
+            assert memory.read(resolved_path) == before
+        else:
+            assert not result.get("isError"), result
+            assert memory.read(resolved_path) == (
+                {"path": resolved_path, "text": "Updated notes."} if operation == "write" else None
+            )
+            if operation == "write":
+                expected = "Memory saved."
+                if resolved_path.startswith("/project/") and path != "/project/gotchas/api":
+                    expected += (
+                        "\nSuggested /project/ folders: key_design_docs, "
+                        "team_architecture_principles, code_preferences, product_priorities, "
+                        "human_area_experts, decisions, gotchas, workflows, resources, glossary. "
+                        "Consider moving this entry to one of them."
+                    )
+                assert result["result"]["output"] == expected
     text = "The release is waiting for approval; keep the current review open."
-    result = await BetaToolProvider(factory).call(
-        old, "memory_write", {"path": "working-state", "text": text}, None
-    )
+    result = await tools.call(old, "memory_write", {"path": "working-state", "text": text}, None)
     assert not result.get("isError"), result
+    assert result["result"]["output"] == "Memory saved."
     replacement = sessions.create_conversation(
         project_id=project_id,
         agent_id=old.agent_id,
@@ -505,7 +567,6 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     assert factory.identities.set_active_session(
         project_id, role.id, replacement.id, expected=old_id
     )
-    tools = BetaToolProvider(factory)
     ordinary = sessions.create_conversation(project_id=project_id, agent_id=old.agent_id)
     other = factory.identities.create_identity(project_id, actor_user_id=None, name="Other")
     for author, path in (

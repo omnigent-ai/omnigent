@@ -16,15 +16,19 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import errno
+import ipaddress
+import json
 import logging
 import math
 import os
 import random
+import socket
 import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeAlias, TypedDict, cast
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -49,8 +53,12 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_NATIVE_STREAM_RECOVERY,
+    CAP_REQUEST_BODY_CHUNKS,
+    CHUNKED_BODY_ENCODING,
     EVENT_INGEST_CAPABILITY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    BodyChunk,
     EventAckFrame,
     EventReadyFrame,
     HelloFrame,
@@ -65,6 +73,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     WSFrame,
     WSOpenFrame,
     decode_body,
+    decode_body_chunk,
     decode_frame,
     encode_body,
     encode_frame,
@@ -85,6 +94,11 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
+)
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
 )
 
 _logger = logging.getLogger(__name__)
@@ -165,6 +179,9 @@ _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S = (
 # loopback. Only paid on graceful shutdown; server-initiated recycles close
 # via the exception path where our close() is already a no-op.
 _GRACEFUL_SHUTDOWN_CLOSE_TIMEOUT_S = 5.0
+
+# Dial + CONNECT-handshake budget for a mandatory egress proxy.
+_PROXY_CONNECT_TIMEOUT_S = _RUNNER_TUNNEL_OPEN_TIMEOUT_S
 # Bound on how long the graceful drain waits for in-flight dispatch tasks
 # (the ``GET /stream`` relays, plus any live request) to finish after the
 # end-of-stream sentinel is enqueued. A task still running past this is
@@ -262,10 +279,63 @@ def _tunnel_renewal_delay_s(interval_s: float) -> float:
     return random.uniform(interval_s - jitter_s, interval_s)
 
 
+def _targets_recorded_local_server(server_url: str) -> bool:
+    """Whether the runner's tunnel goes to this user's pidfile-recorded local server.
+
+    The upgrade carries the runner's bearer and binding token. If that server exited and another
+    user took its port, connecting would hand both to them, so connects to it check the listener's
+    owner. Other loopback servers (a Docker-published port, a shared server under a service
+    account) and remote servers connect as before, as do Windows runners, which have no listener
+    owner to read.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when connects must check the listener's owner.
+    """
+    if sys.platform == "win32" or not _is_loopback_url(server_url):
+        return False
+    from omnigent.host.local_server import local_url_is_recorded_server
+
+    return local_url_is_recorded_server(server_url)
+
+
+def _is_loopback_url(server_url: str) -> bool:
+    """Whether *server_url* names a loopback host, so a remote runner skips importing the check.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` for ``localhost``, ``*.localhost`` and loopback IP literals.
+    """
+    try:
+        host = urlsplit(server_url).hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_listener_is_foreign(server_url: str) -> bool:
+    """Whether *server_url*'s loopback listener is another uid's or unidentified.
+
+    ``OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0`` turns the check off.
+
+    :param server_url: The runner's server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :returns: ``True`` when connecting could hand the tokens to another user.
+    """
+    from omnigent.host.local_server import local_url_has_foreign_listener
+
+    return local_url_has_foreign_listener(server_url)
+
+
 async def dispatch_via_asgi(
     app: _ASGIApp,
     frame: RequestFrame,
     send_text: Callable[[str], Awaitable[None]],
+    body: bytes | None = None,
 ) -> None:
     """Run a tunneled ``request`` frame through the runner's ASGI app
     and stream the response back as frames via ``send_text``.
@@ -274,8 +344,16 @@ async def dispatch_via_asgi(
     :param frame: The incoming ``request`` frame the server sent.
     :param send_text: Async callback that writes a frame onto the
         WebSocket back to the server (typically ``ws.send_text``).
+    :param body: The request body reassembled from its chunks, for a frame
+        whose body didn't ride inside it.
     """
-    body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    if body is not None:
+        body_bytes = body
+    else:
+        body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    from omnigent.runner.session_instructions_refresh import refresh_only
+
+    app = refresh_only(app)
 
     scope: Scope = {
         "type": "http",
@@ -491,6 +569,11 @@ async def serve_tunnel(
     renewal_interval_s = _tunnel_renewal_interval_s()
     auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
+    # Decided once, at start, when the host that spawned this runner has just reached the
+    # recorded server. A stopped server's pidfile is removed or rewritten for a new port, which
+    # is exactly when another user can take this one.
+    check_listener_owner = _targets_recorded_local_server(server_url)
+    foreign_listener_logged = False
     # Set on the first accepted WS upgrade. Distinguishes a runner that
     # never authenticated (login redirects turn fatal after a short
     # streak; no catch-up scan) from a live runner whose bearer expired
@@ -668,6 +751,26 @@ async def serve_tunnel(
 
         diagnostics = TunnelDiagnostics()
         try:
+            # Linux reads /proc; macOS runs netstat and lsof, so it checks off the event loop.
+            foreign = check_listener_owner and (
+                _local_listener_is_foreign(server_url)
+                if sys.platform.startswith("linux")
+                else await asyncio.to_thread(_local_listener_is_foreign, server_url)
+            )
+            if foreign:
+                if not foreign_listener_logged:
+                    foreign_listener_logged = True
+                    _logger.warning(
+                        "Not connecting the runner tunnel: the listener at %s is not verifiably "
+                        "this user's local Omnigent server; retrying. If that server was stopped "
+                        "and its pidfile is stale, run `omnigent server stop`, or set "
+                        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK=0.",
+                        server_url,
+                    )
+                raise ConnectionRefusedError(
+                    errno.ECONNREFUSED,
+                    f"the listener at {server_url} is not verifiably this user's local server",
+                )
             activity_kwargs: _TunnelActivityKwargs = {}
             if on_activity is not None:
                 activity_kwargs["on_activity"] = on_activity
@@ -1304,6 +1407,8 @@ async def _serve_tunnel_once(
     dispatch_tasks: dict[str, asyncio.Task[None]] = {}
     passive_dispatch_tasks: set[asyncio.Task[None]] = set()
     ws_channels: dict[str, _RunnerWSChannel] = {}
+    # Requests whose body is still arriving as chunks; they die with the connection.
+    pending_bodies: dict[str, PendingRequestBody] = {}
     # Identify as a first-party client so the server's WebSocket origin
     # guard (CSWSH protection) allows the handshake — this runner is not a
     # browser and would otherwise rely on the permissive missing-origin
@@ -1358,23 +1463,58 @@ async def _serve_tunnel_once(
             ),
         )
 
-    async with (
-        websockets.connect(
-            tunnel_url,
-            additional_headers=headers,
-            user_agent_header=user_agent,
-            open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
-            close_timeout=close_timeout,
-            max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
-            ssl=ssl_ctx,
-            # Protocol keepalive aligned to the server's 90 s app-level budget (not the
-            # 20 s library default that drops a busy-but-healthy tunnel — issue #1116).
-            # Application silence below also detects proxies answering PINGs.
-            ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
-            ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
-        ) as ws,
-        diagnostics.monitoring(_report_diagnostics, connection_id=connection_id),
-    ):
+    # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+    # handing its socket to websockets, symmetric with the host tunnel.
+    proxy_url = ws_env_proxy_url(tunnel_url)
+    proxy_sock: socket.socket | None = None
+    if proxy_url is not None:
+        _logger.info(
+            "Connecting runner tunnel via CONNECT proxy %s",
+            redact_proxy_url(proxy_url),
+            extra={"session_id": runner_primary_session_id()},
+        )
+        try:
+            proxy_sock = await open_proxy_connect_socket(
+                proxy_url, tunnel_url, timeout=_PROXY_CONNECT_TIMEOUT_S
+            )
+        except OSError as exc:
+            # Fall back to a direct dial when the proxy cannot reach the server.
+            _logger.warning(
+                "CONNECT proxy failed (%s); connecting runner tunnel directly",
+                exc,
+                extra={"session_id": runner_primary_session_id()},
+            )
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            ws = await stack.enter_async_context(
+                websockets.connect(
+                    tunnel_url,
+                    additional_headers=headers,
+                    user_agent_header=user_agent,
+                    open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
+                    close_timeout=close_timeout,
+                    max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
+                    ssl=ssl_ctx,
+                    # Pre-connected through the mandatory egress proxy (None dials
+                    # direct); TLS for wss:// is layered on top by connect().
+                    sock=proxy_sock,
+                    # Keepalive aligned to the server's 90 s app-level budget (the 20 s
+                    # library default drops a busy-but-healthy tunnel). Application
+                    # silence below also detects proxies answering PINGs.
+                    ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
+                    ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+                )
+            )
+        except BaseException:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            raise
+        await stack.enter_async_context(
+            diagnostics.monitoring(_report_diagnostics, connection_id=connection_id)
+        )
         diagnostics.settings.update(
             app_silence_timeout_s=RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
             protocol_ping_interval_s=getattr(ws, "ping_interval", None),
@@ -1401,6 +1541,7 @@ async def _serve_tunnel_once(
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
                 passive_dispatch_tasks=passive_dispatch_tasks,
+                pending_bodies=pending_bodies,
             )
 
         async def receive_frame() -> None:
@@ -1648,6 +1789,10 @@ async def _serve_tunnel_once(
                         await shutdown_wait
         finally:
             diagnostics.freeze()
+            if isinstance(sys.exception(), asyncio.CancelledError):
+                # A stop cancels the attempt. Still send the close frame, but don't
+                # wait out a proxy that holds the TCP connection open afterwards.
+                ws.close_timeout = _RUNNER_TUNNEL_CLOSE_TIMEOUT_S
             if renewal_task is not None:
                 renewal_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1663,6 +1808,7 @@ async def _serve_tunnel_once(
                 await suspend_task
             await _cancel_dispatch_tasks(dispatch_tasks)
             await _cancel_ws_channels(ws_channels)
+            pending_bodies.clear()
     # Read after the context closed the socket: a clean 1000/1001 close ends
     # the iteration without an exception, and only the connection knows its frames.
     details = _CloseDetails.from_connection(ws)
@@ -1768,6 +1914,7 @@ async def _send_hello(
         CAP_FILESYSTEM_ATTACHMENTS,
     )
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+    from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
 
     await send_text(
         encode_frame(
@@ -1775,6 +1922,8 @@ async def _send_hello(
                 runner_version=runner_version,
                 frame_protocol_version=1,
                 capabilities=[
+                    CAP_NATIVE_STREAM_RECOVERY,
+                    CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
@@ -1782,6 +1931,7 @@ async def _send_hello(
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
+                    CAP_PROJECT_INSTRUCTION_REFRESH,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,
@@ -1815,6 +1965,7 @@ async def _handle_tunnel_frame(
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
     passive_dispatch_tasks: set[asyncio.Task[None]] | None = None,
+    pending_bodies: dict[str, PendingRequestBody] | None = None,
 ) -> None:
     """Handle one server-to-runner tunnel frame.
 
@@ -1833,10 +1984,17 @@ async def _handle_tunnel_frame(
         see :func:`serve_tunnel`.
     :param diagnostics: Connection-local application frame and heartbeat observations.
     :param passive_dispatch_tasks: Connection-owned subscriptions that can safely reconnect.
+    :param pending_bodies: Connection-owned requests waiting for their body chunks;
+        ``None`` when this connection doesn't accept chunked bodies.
     :returns: None.
     """
     if diagnostics is not None:
         diagnostics.frame_received()
+    if isinstance(raw, bytes) and pending_bodies is not None:
+        chunk = decode_body_chunk(raw)
+        if chunk is not None:
+            await _receive_body_chunk(app, chunk, send_text, dispatch_tasks, pending_bodies)
+            return
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
         frame = decode_frame(text)
@@ -1863,11 +2021,10 @@ async def _handle_tunnel_frame(
     elif isinstance(frame, RequestFrame):
         if on_activity is not None:
             on_activity()
-        task = asyncio.create_task(
-            dispatch_via_asgi(app, frame, send_text),
-            name=f"ws-tunnel-dispatch:{frame.id}",
-        )
-        dispatch_tasks[frame.id] = task
+        if frame.encoding == CHUNKED_BODY_ENCODING:
+            await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
+            return
+        task = _start_dispatch(app, frame, send_text, dispatch_tasks)
         path = frame.path.split("?", 1)[0].split("/")
         if (
             passive_dispatch_tasks is not None
@@ -1879,10 +2036,12 @@ async def _handle_tunnel_frame(
         ):
             passive_dispatch_tasks.add(task)
             task.add_done_callback(passive_dispatch_tasks.discard)
-        task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
     elif isinstance(frame, RequestCancelFrame):
         if on_activity is not None:
             on_activity()
+        if pending_bodies is not None:
+            # Cancelled before its body was complete: drop what arrived.
+            pending_bodies.pop(frame.id, None)
         dispatch_task = dispatch_tasks.get(frame.id)
         if dispatch_task is not None:
             dispatch_task.cancel()
@@ -2143,6 +2302,132 @@ def _forget_ws_channel(
             )
 
     return _callback
+
+
+@dataclass
+class PendingRequestBody:
+    """A request whose body is still arriving as chunks.
+
+    :param frame: The request frame, which announced ``body_length`` bytes.
+    :param data: The body bytes received so far.
+    """
+
+    frame: RequestFrame
+    data: bytearray = field(default_factory=bytearray)
+
+
+def _start_dispatch(
+    app: _ASGIApp,
+    frame: RequestFrame,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    body: bytes | None = None,
+) -> asyncio.Task[None]:
+    """Dispatch a request frame on its own task, tracked until it completes.
+
+    :param app: Runner ASGI application.
+    :param frame: The request frame.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param body: A body reassembled from chunks, if the frame didn't carry it.
+    :returns: The dispatch task.
+    """
+    # Pass ``body`` only for a chunked request, so an ordinary frame keeps the
+    # three-argument call that existing wrappers of ``dispatch_via_asgi`` expect.
+    coro = (
+        dispatch_via_asgi(app, frame, send_text)
+        if body is None
+        else dispatch_via_asgi(app, frame, send_text, body=body)
+    )
+    task = asyncio.create_task(coro, name=f"ws-tunnel-dispatch:{frame.id}")
+    dispatch_tasks[frame.id] = task
+    task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
+    return task
+
+
+async def _expect_body_chunks(
+    app: _ASGIApp,
+    frame: RequestFrame,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    pending_bodies: dict[str, PendingRequestBody] | None,
+) -> None:
+    """Hold a request frame until the body chunks it announced arrive.
+
+    :param app: Runner ASGI application.
+    :param frame: A request frame with ``encoding="chunks"``.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param pending_bodies: Connection-owned requests waiting for chunks.
+    """
+    if pending_bodies is None or frame.body_length is None:
+        await _send_invalid_body_response(send_text, frame.id, "chunked request body not accepted")
+        return
+    if frame.body_length == 0:
+        _start_dispatch(app, frame, send_text, dispatch_tasks, body=b"")
+        return
+    pending_bodies[frame.id] = PendingRequestBody(frame)
+
+
+async def _receive_body_chunk(
+    app: _ASGIApp,
+    chunk: BodyChunk,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    pending_bodies: dict[str, PendingRequestBody],
+) -> None:
+    """Add a body chunk to its request, and dispatch the request once it is whole.
+
+    :param app: Runner ASGI application.
+    :param chunk: The decoded chunk.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param pending_bodies: Connection-owned requests waiting for chunks.
+    """
+    pending = pending_bodies.get(chunk.request_id)
+    if pending is None:
+        # Its request was cancelled, or the frame announcing it never came.
+        _logger.debug(
+            "runner: dropping a body chunk for unknown request %r",
+            chunk.request_id,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return
+    pending.data += chunk.data
+    expected = pending.frame.body_length or 0
+    received = len(pending.data)
+    if received > expected or (chunk.last and received != expected):
+        del pending_bodies[chunk.request_id]
+        await _send_invalid_body_response(
+            send_text,
+            chunk.request_id,
+            f"request body length mismatch: announced {expected} bytes, received {received}",
+        )
+        return
+    if chunk.last:
+        del pending_bodies[chunk.request_id]
+        _start_dispatch(app, pending.frame, send_text, dispatch_tasks, body=bytes(pending.data))
+
+
+async def _send_invalid_body_response(
+    send_text: Callable[[str], Awaitable[None]], request_id: str, message: str
+) -> None:
+    """Answer a request whose body didn't arrive as announced with a 400.
+
+    :param send_text: Async WebSocket text sender.
+    :param request_id: Tunnel request id.
+    :param message: The reason.
+    """
+    body = json.dumps({"error": {"code": "invalid_input", "message": message}})
+    await send_text(
+        encode_frame(
+            ResponseHeadFrame(
+                id=request_id, status=400, headers=[["content-type", "application/json"]]
+            )
+        )
+    )
+    await send_text(encode_frame(ResponseBodyFrame(id=request_id, body=body, encoding="utf-8")))
+    await send_text(encode_frame(ResponseEndFrame(id=request_id)))
 
 
 def _forget_dispatch_task(

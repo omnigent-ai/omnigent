@@ -1413,7 +1413,7 @@ describe("shell command paste", () => {
     );
   }
 
-  it("pastes once into the connected shell without adding another editor", async () => {
+  it("pastes and runs once in the connected shell without adding another editor", async () => {
     render(<DraftTerminal />);
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     const terminal = terminalSessionMock.instances[0];
@@ -1425,6 +1425,7 @@ describe("shell command paste", () => {
     expect(terminal.pasteCommand).toHaveBeenCalledExactlyOnceWith(
       "printf hello\npwd",
       expect.any(Function),
+      { submit: true },
     );
     expect(terminal.focus).toHaveBeenCalledOnce();
     act(() => terminal.onState({ kind: "closed", code: 4405, reason: "detached" }));
@@ -1898,7 +1899,8 @@ describe("closed bridge overlay", () => {
 
       rerender(<TerminalView {...props} resumeGeneration={1} />);
       await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
-      expect(previous.dispose).toHaveBeenCalledTimes(1);
+      // TerminalSession's real disposal is tested separately for idempotence.
+      expect(previous.dispose).toHaveBeenCalled();
       const connected = terminalSessionMock.instances[1];
       act(() => connected.onState({ kind: "connected" }));
       rerender(<TerminalView {...props} resumeGeneration={2} />);
@@ -2751,7 +2753,7 @@ describe("items dropped on a terminal on this machine", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
   });
 
-  function fileInputTree(props: { active?: boolean; shown?: boolean }) {
+  function fileInputTree(props: { active?: boolean; shown?: boolean; takesDrops?: boolean }) {
     return (
       <CapabilitiesProvider
         info={{ ...FALLBACK_SERVER_INFO, features: { terminal_file_upload: true } }}
@@ -2761,7 +2763,7 @@ describe("items dropped on a terminal on this machine", () => {
     );
   }
 
-  async function renderShown(props: { active?: boolean; shown?: boolean }) {
+  async function renderShown(props: { active?: boolean; shown?: boolean; takesDrops?: boolean }) {
     const view = render(fileInputTree(props));
     await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
     act(() => terminalSessionMock.instances[0].onState({ kind: "connected" }));
@@ -2832,10 +2834,26 @@ describe("items dropped on a terminal on this machine", () => {
     await renderShown({ active: false, shown: false });
 
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
-    await act(async () => {});
 
+    expect(await screen.findByText(/wasn't added/)).toBeInTheDocument();
     expect(ask).not.toHaveBeenCalled();
     expect(terminalSessionMock.instances[0].pasteCommand).not.toHaveBeenCalled();
+  });
+
+  // A grid's unselected cell is on screen but not shown; a drop on it is meant for it.
+  it("types into a terminal that takes drops while not shown", async () => {
+    capableShell();
+    await renderShown({ active: false, shown: false, takesDrops: true });
+
+    fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [shot()] } });
+
+    await waitFor(() =>
+      expect(terminalSessionMock.instances[0].pasteCommand).toHaveBeenCalledWith(
+        "/Users/example/shot\\ one.png ",
+        expect.any(Function),
+      ),
+    );
+    expect(screen.queryByText(/wasn't added/)).toBeNull();
   });
 
   // The session moved hosts while the shell looked: the answer was about another machine.

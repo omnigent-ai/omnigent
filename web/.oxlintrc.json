@@ -41,10 +41,147 @@
     "typescript/no-explicit-any": "error",
     "typescript/no-import-type-side-effects": "error",
     "typescript/no-inferrable-types": "error",
+    "no-restricted-properties": [
+      "error",
+      {
+        "object": "React",
+        "property": "Activity",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "ViewTransition",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "addTransitionType",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "cache",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "cacheSignal",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "captureOwnerStack",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "unstable_useCacheRefresh",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "use",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "useActionState",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "useEffectEvent",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "React",
+        "property": "useOptimistic",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preconnect",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "prefetchDNS",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preinit",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preinitModule",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preload",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "preloadModule",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "requestFormReset",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "useFormState",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      },
+      {
+        "object": "ReactDOM",
+        "property": "useFormStatus",
+        "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+      }
+    ],
     "no-restricted-imports": [
       "error",
       {
         "paths": [
+          {
+            "name": "react",
+            "importNames": [
+              "Activity",
+              "ViewTransition",
+              "addTransitionType",
+              "cache",
+              "cacheSignal",
+              "captureOwnerStack",
+              "unstable_useCacheRefresh",
+              "use",
+              "useActionState",
+              "useEffectEvent",
+              "useOptimistic"
+            ],
+            "allowTypeImports": true,
+            "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+          },
+          {
+            "name": "react-dom",
+            "importNames": [
+              "preconnect",
+              "prefetchDNS",
+              "preinit",
+              "preinitModule",
+              "preload",
+              "preloadModule",
+              "requestFormReset",
+              "useFormState",
+              "useFormStatus"
+            ],
+            "allowTypeImports": true,
+            "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+          },
           {
             "name": "@/lib/host",
             "importNames": ["hostFetch"],
@@ -74,11 +211,43 @@
             ],
             "message": "Import routing primitives (useNavigate/useParams/useSearchParams/useLocation/Link/Outlet) from @/lib/routing — the routing IoC seam the embed overrides."
           }
+        ],
+        "patterns": [
+          {
+            "group": [
+              "react-19",
+              "react-19/*",
+              "react-dom-19",
+              "react-dom-19/*",
+              "react-19-loader",
+              "**/react19-internal.cjs",
+              "**/react19-dom-internal.cjs"
+            ],
+            "message": "Direct React 19 imports and internal proxies are limited to src/reactOverride."
+          }
         ]
       }
     ]
   },
   "overrides": [
+    {
+      "files": ["src/reactOverride/**"],
+      "rules": {
+        "no-underscore-dangle": "off"
+      }
+    },
+    {
+      "files": ["src/reactOverride/react19.cjs", "src/reactOverride/react19Entry.ts"],
+      "rules": {
+        "no-restricted-imports": "off"
+      }
+    },
+    {
+      "files": ["src/reactOverride/shims/*.cjs"],
+      "rules": {
+        "no-multi-assign": "off"
+      }
+    },
     {
       "files": ["src/lib/host.ts", "src/lib/accountsApi.ts"],
       "rules": {
@@ -95,6 +264,66 @@
       "files": ["src/lib/identity.ts", "src/lib/capabilities.ts"],
       "rules": {
         "no-restricted-imports": "off"
+      }
+    },
+    {
+      "files": ["src/lib/routing.tsx", "src/lib/identity.ts", "src/lib/capabilities.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": [
+                  "Activity",
+                  "ViewTransition",
+                  "addTransitionType",
+                  "cache",
+                  "cacheSignal",
+                  "captureOwnerStack",
+                  "unstable_useCacheRefresh",
+                  "use",
+                  "useActionState",
+                  "useEffectEvent",
+                  "useOptimistic"
+                ],
+                "allowTypeImports": true,
+                "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+              },
+              {
+                "name": "react-dom",
+                "importNames": [
+                  "preconnect",
+                  "prefetchDNS",
+                  "preinit",
+                  "preinitModule",
+                  "preload",
+                  "preloadModule",
+                  "requestFormReset",
+                  "useFormState",
+                  "useFormStatus"
+                ],
+                "allowTypeImports": true,
+                "message": "The runtime still defaults to React 18; don't use React 19-only APIs."
+              }
+            ],
+            "patterns": [
+              {
+                "group": [
+                  "react-19",
+                  "react-19/*",
+                  "react-dom-19",
+                  "react-dom-19/*",
+                  "react-19-loader",
+                  "**/react19-internal.cjs",
+                  "**/react19-dom-internal.cjs"
+                ],
+                "message": "Direct React 19 imports and internal proxies are limited to src/reactOverride."
+              }
+            ]
+          }
+        ]
       }
     },
     {
