@@ -4,7 +4,7 @@
  * a session to the desktop that runs its agent's browser actions.
  */
 
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import type { BrowserHostOptions } from "@/lib/nativeBridge";
 
 export interface MacChromeAgentRequest {
@@ -18,7 +18,7 @@ export interface MacChromeAgentRequest {
   step?: number;
   op: "navigate" | "screenshot" | "perform" | "tabs";
   deadlineAt: number;
-  /** The session's host, as the in-app browser gets it; main decides from it where localhost is allowed. */
+  /** The session's host, only for a shell without `loopbackAnyHost`, which decides localhost by it. */
   hostOptions?: BrowserHostOptions;
   url?: string;
   action?: string;
@@ -53,6 +53,11 @@ export interface MacChromeBridge {
   agent: (request: MacChromeAgentRequest) => Promise<MacChromeAgentResult>;
   /** Whether Chrome can run here, without launching it; absent in the first shells with the bridge. */
   available?: () => Promise<{ ok: boolean; reason?: string }>;
+  /**
+   * The Mac's loopback is open to every session, and main needs nothing of the session's host.
+   * Absent in older shells, which decide localhost by the host the relay sends.
+   */
+  loopbackAnyHost?: boolean;
 }
 
 function isMacChromeBridge(value: unknown): value is MacChromeBridge {
@@ -142,8 +147,58 @@ export function onEmbeddedFallback(listener: EmbeddedFallbackListener): () => vo
   };
 }
 
+// Sessions whose agent the user stopped using this Mac's Chrome, in this window.
+const revokedSessions = new Set<string>();
+
+/** What the agent hears for an action of a session the user stopped using this Mac's Chrome. */
+export const MAC_CHROME_REVOKED_ERROR =
+  "this session's agent no longer has access to your Mac's Chrome; it can be allowed again from the Chrome browser tab's ⋯ menu";
+
+/**
+ * Record that the user stopped (true) or let again (false) the session's agent use this Mac's
+ * Chrome. A stopped session's actions are refused at once, without asking, until it's let again;
+ * after a reload, its next action asks again.
+ */
+export function noteMacChromeRevoked(sessionId: string, revoked: boolean): void {
+  if (revoked) revokedSessions.add(sessionId);
+  else revokedSessions.delete(sessionId);
+}
+
+/** Whether the user stopped the session's agent using this Mac's Chrome, in this window. */
+export function macChromeRevoked(sessionId: string): boolean {
+  return revokedSessions.has(sessionId);
+}
+
 function bindingPath(sessionId: string): string {
   return `/v1/sessions/${encodeURIComponent(sessionId)}/resources/chrome_browser/desktop`;
+}
+
+/**
+ * The owner's read of the session's binding. `refused`: this user may not read it, or the server
+ * has no binding route (401, 403, 404). `error`: it couldn't be read just now.
+ */
+export type SessionBindingRead =
+  | { kind: "bound"; deviceId: string }
+  | { kind: "unbound" }
+  | { kind: "refused" }
+  | { kind: "error" };
+
+export async function readSessionBinding(sessionId: string): Promise<SessionBindingRead> {
+  let response: Response;
+  try {
+    response = await authenticatedFetch(bindingPath(sessionId));
+  } catch {
+    return { kind: "error" };
+  }
+  if (response.status === 401 || response.status === 403 || response.status === 404) {
+    return { kind: "refused" };
+  }
+  if (!response.ok) return { kind: "error" };
+  const body: unknown = await response.json().catch(() => undefined);
+  if (typeof body !== "object" || body === null) return { kind: "error" };
+  const deviceId = (body as { device_id?: unknown }).device_id;
+  if (deviceId === null || deviceId === undefined) return { kind: "unbound" };
+  return typeof deviceId === "string" && deviceId ? { kind: "bound", deviceId } : { kind: "error" };
 }
 
 /**
@@ -152,14 +207,9 @@ function bindingPath(sessionId: string): string {
  * server has no Chrome browser).
  */
 export async function sessionBinding(sessionId: string): Promise<string | null | undefined> {
-  try {
-    const response = await authenticatedFetch(bindingPath(sessionId));
-    if (!response.ok) return undefined;
-    const body = (await response.json()) as { device_id?: unknown };
-    return typeof body.device_id === "string" ? body.device_id : null;
-  } catch {
-    return undefined;
-  }
+  const read = await readSessionBinding(sessionId);
+  if (read.kind === "bound") return read.deviceId;
+  return read.kind === "unbound" ? null : undefined;
 }
 
 /** Bind (or, with `null`, unbind) the session's Chrome browser to a device; true when it took. */
@@ -177,4 +227,56 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
   } catch {
     return false;
   }
+}
+
+/** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */
+export type MacChromeRouteReply = Record<string, unknown>;
+
+/** Whose Mac Chrome: each account signed in to a server has its own profile on the Mac. */
+export interface MacChromeUser {
+  userId?: string;
+}
+
+/**
+ * The Chrome browser tab's part of the bridge (`macChromeViewerIpc.js`): its local view and the
+ * ⋯ menu's sign-ins. Absent from shells with only the agent part.
+ */
+export interface MacChromeViewerBridge extends MacChromeBridge {
+  /** `viewport`: the pane's size in CSS pixels, so the first picture is laid out for it. */
+  attachViewer: (
+    sessionId: string,
+    viewport?: { width: number; height: number },
+    options?: MacChromeUser,
+  ) => Promise<{ status: string; attachId?: string; error?: string }>;
+  signInStatus: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /** Whether `copySignIns` takes `all`; absent from shells that predate it. */
+  copyAllSites?: boolean;
+  /** `all`: every site in the user's Chrome; `domains` is then ignored. */
+  copySignIns: (
+    domains: string[],
+    options?: MacChromeUser & { all?: boolean },
+  ) => Promise<MacChromeRouteReply>;
+  resetBrowser: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  /**
+   * Open a host Chrome's Okta Verify link on this Mac: main takes that scheme alone, at most
+   * every few seconds. Absent from shells that predate it.
+   */
+  openOktaVerify?: (url: string) => Promise<{ status: string }>;
+}
+
+/** The bridge with its Chrome browser tab part, or null where the shell has none. */
+export function macChromeViewerBridge(): MacChromeViewerBridge | null {
+  const bridge = macChromeBridge();
+  return bridge !== null &&
+    typeof (bridge as Partial<MacChromeViewerBridge>).attachViewer === "function"
+    ? (bridge as MacChromeViewerBridge)
+    : null;
+}
+
+/** The account this page is signed in as, as the agent relay names it. */
+export function macChromeUser(): MacChromeUser {
+  return { userId: getCurrentUserId() ?? "local" };
 }

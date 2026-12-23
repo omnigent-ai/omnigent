@@ -5,6 +5,12 @@ import { useLayoutEffect, useState } from "react";
 /** Below this width the tree opens as a popover instead of a side column. */
 export const WIDE_REVIEW_MIN_WIDTH = 720;
 
+/** The diff's overlay scrollbar's marker and test ID, apart from the chat's own bar. */
+export const DIFF_REVIEW_SCROLLBAR = {
+  marker: "data-diff-review-scrollbar",
+  testId: "diff-review-scrollbar",
+} as const;
+
 /** The side tree's width until the reader drags it, in pixels. */
 export const REVIEW_TREE_DEFAULT_WIDTH = 240;
 
