@@ -385,7 +385,8 @@ describe("Factory project shared agent defaults", () => {
     expect(screen.getByTestId("new-project-agent-icon")).toBeInTheDocument();
     if (model && agent !== "claude") {
       expect(screen.getByTestId("new-project-model")).toBeDisabled();
-      expect(screen.getByText(/No model catalog available/)).toBeInTheDocument();
+      expect(screen.getByText(/No model catalog available.*Run on/)).toBeInTheDocument();
+      expect(screen.queryByText(/pick a Host default/)).toBeNull();
     }
   });
 
@@ -487,36 +488,76 @@ describe("Factory project shared agent defaults", () => {
   });
 
   it.each([
-    ["cursor", "auto-review", false],
-    ["cursor", "auto-review", true],
-    ["devin", "smart", false],
-    ["devin", "smart", true],
-  ])("saves a safe fallback for %s (incompatible mode: %s)", async (agent, mode, incompatible) => {
-    let saved: unknown;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(
-        factoryRequests((body) => {
-          saved = body;
-        }),
-      ),
-    );
-    openProject();
-    if (incompatible) {
+    ["pi", "Ask before Pi’s changes", "ask"],
+    ["cursor", "Ask", "ask"],
+    ["devin", "Accept edits", "accept-edits"],
+  ])(
+    "saves the offered %s permission mode without stale model defaults",
+    async (agent, label, mode) => {
+      let saved: { config: Record<string, unknown> } | undefined;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          factoryRequests((body) => {
+            saved = body as typeof saved;
+          }),
+        ),
+      );
+      openProject();
       await chooseAgent("claude");
-      chooseDefault("permission-mode", "Auto");
-    }
-    await chooseAgent(String(agent));
-    fireEvent.click(screen.getByTestId("new-project-confirm"));
-    await waitFor(() => expect(saved).toBeDefined());
-    expect(saved).toMatchObject({
-      config: {
-        agent_id: `ag_${agent}`,
-        harness: `${agent}-native`,
-        permission_mode: mode,
-      },
-    });
-  });
+      chooseDefault("model", "Opus");
+      chooseDefault("effort", "High");
+      await chooseAgent(agent);
+      await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+      chooseDefault("permission-mode", label);
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(saved).toBeDefined());
+      expect(saved).toMatchObject({
+        config: {
+          agent_id: `ag_${agent}`,
+          harness: `${agent}-native`,
+          permission_mode: mode,
+        },
+      });
+      expect(saved?.config).not.toHaveProperty("model");
+      expect(saved?.config).not.toHaveProperty("effort");
+    },
+  );
+
+  it.each(["cursor", "devin"])(
+    "saves no permission mode for %s's default when the server declares a role default",
+    async (agent) => {
+      let saved: { config: Record<string, unknown> } | undefined;
+      const fallback = factoryRequests((body) => {
+        saved = body as typeof saved;
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === "/v1/harnesses")
+            return Promise.resolve(
+              Response.json({
+                data: [],
+                factory_role_modes: {
+                  [`${agent}-native`]: agent === "cursor" ? "ask" : "accept-edits",
+                },
+              }),
+            );
+          return fallback(input, init);
+        }),
+      );
+      openProject();
+      await chooseAgent(agent);
+      await waitFor(() => expect(screen.getByTestId("new-project-confirm")).toBeEnabled());
+      chooseDefault("permission-mode", agent === "cursor" ? "Ask" : "Accept edits");
+      chooseDefault("permission-mode", "Agent / harness default");
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+      await waitFor(() => expect(saved).toBeDefined());
+      expect(saved?.config).toMatchObject({ agent_id: `ag_${agent}` });
+      expect(saved?.config).not.toHaveProperty("permission_mode");
+      expect(saved?.config).not.toHaveProperty("harness");
+    },
+  );
 
   it("waits for the role-mode catalog without showing an unsupported-agent error", async () => {
     let resolveCatalog!: (response: Response) => void;

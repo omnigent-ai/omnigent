@@ -6,6 +6,7 @@ import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
 import { MAX_SANDBOX_WORKSPACE_LENGTH } from "@/lib/sandboxRepositories";
 import {
+  clearProjectLaunchDefaults,
   readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
@@ -16,6 +17,8 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
     value: false as boolean | null,
     openLead: null as (() => boolean) | null,
     report: null as ((enabled: boolean) => void) | null,
+    pending: null as ((pending: boolean) => void) | null,
+    prepare: null as (() => Promise<ProjectConfig | undefined>) | null,
   },
   serverInfoMock: {
     value: {
@@ -33,10 +36,22 @@ vi.mock("@/projectHome/FactoryOptInField", async () => {
     FactoryOptInField: ({
       onEnabledChange,
       onOpenLead,
+      onPendingChange,
+      prepareEnable,
     }: {
+      onPendingChange?: (pending: boolean) => void;
+      prepareEnable?: () => Promise<ProjectConfig | undefined>;
       onEnabledChange?: (enabled: boolean) => void;
       onOpenLead: () => boolean;
     }) => {
+      useEffect(() => {
+        factoryEnabledMock.pending = onPendingChange ?? null;
+        factoryEnabledMock.prepare = prepareEnable ?? null;
+        return () => {
+          factoryEnabledMock.pending = null;
+          factoryEnabledMock.prepare = null;
+        };
+      }, [onPendingChange, prepareEnable]);
       useEffect(() => {
         factoryEnabledMock.openLead = onOpenLead;
         factoryEnabledMock.report = onEnabledChange ?? null;
@@ -119,7 +134,7 @@ function renderDialog(projectId = "p_1") {
       </TooltipProvider>
     </QueryClientProvider>,
   );
-  return { ...view, onOpenChange };
+  return { ...view, onOpenChange, client };
 }
 
 function chooseHost(name: string) {
@@ -194,6 +209,110 @@ afterEach(() => {
 });
 
 describe("ProjectSettingsDialog", () => {
+  it.each(["Factory setup", "config refetch"])(
+    "disables all shared agent fields and Clear during %s",
+    async (pending) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+      const project = {
+        id: "p_1",
+        name: "Work",
+        config: {
+          agent_id: "ag_claude",
+          harness: "claude-native",
+          model: "opus",
+          effort: "high",
+          permission_mode: "plan",
+        },
+      };
+      projectGet.mockResolvedValue(project);
+      const { client } = renderDialog();
+      const fields = [
+        "new-chat-landing-agent-select",
+        "project-settings-model",
+        "project-settings-effort",
+        "project-settings-permission-mode",
+      ];
+      await waitFor(() => fields.forEach((id) => expect(screen.getByTestId(id)).toBeEnabled()));
+      let resolveRead!: (project: Project) => void;
+      if (pending === "Factory setup") {
+        act(() => factoryEnabledMock.pending?.(true));
+      } else {
+        projectGet.mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolveRead = resolve;
+          }),
+        );
+        act(() => {
+          void client.invalidateQueries({ queryKey: ["project-config", "p_1"] });
+        });
+      }
+      await waitFor(() => fields.forEach((id) => expect(screen.getByTestId(id)).toBeDisabled()));
+      expect(screen.getByRole("button", { name: /^Clear$/ })).toBeDisabled();
+      await act(async () => {
+        if (pending === "Factory setup") factoryEnabledMock.pending?.(false);
+        else resolveRead(project);
+      });
+      await waitFor(() => fields.forEach((id) => expect(screen.getByTestId(id)).toBeEnabled()));
+      expect(screen.getByRole("button", { name: /^Clear$/ })).toBeEnabled();
+    },
+  );
+
+  it("refreshes open agent defaults when the remembered launch is cleared", async () => {
+    const config = { agent_id: "ag_claude", model: "sonnet" };
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults(
+      "p_1",
+      {
+        agentId: "ag_claude",
+        harnessOptions: { model: "opus", effort: "high" },
+      },
+      config,
+    );
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/opus/i),
+    );
+    const reads = projectGet.mock.calls.length;
+    act(() => clearProjectLaunchDefaults("p_1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent(/sonnet/i),
+    );
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+    expect(projectGet).toHaveBeenCalledTimes(reads);
+  });
+
+  it("saves current agent defaults before enabling Factory without closing settings", async () => {
+    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+    const config = { host_id: "h1", workspace: "/repo", agent_id: "ag_claude" };
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+    writeProjectLaunchDefaults(
+      "p_1",
+      {
+        agentId: "ag_claude",
+        harnessOptions: { model: "opus", effort: "high" },
+      },
+      config,
+    );
+    projectPatch.mockImplementation(async (_id, saved) => {
+      const project = { id: "p_1", name: "Work", config: saved };
+      projectGet.mockResolvedValue(project);
+      return project;
+    });
+    const { onOpenChange } = renderDialog();
+    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
+    let prepared: ProjectConfig | undefined;
+    await act(async () => {
+      prepared = await factoryEnabledMock.prepare?.();
+    });
+    expect(prepared).toMatchObject({ ...config, model: "opus", effort: "high" });
+    expect(projectPatch).toHaveBeenCalledWith("p_1", prepared);
+    expect(readProjectLaunchDefaults("p_1", prepared ?? {})).toBeNull();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(factoryEnabledMock.openLead?.()).toBe(true);
+  });
+
   it("validates a cleared draft host when Factory enables against a saved host", async () => {
     projectGet.mockResolvedValue({
       id: "p_1",

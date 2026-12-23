@@ -62,6 +62,7 @@ interface ProjectAgentFieldsProps {
   entriesFailed?: boolean;
   onDropdownOpenChange: (open: boolean) => void;
   testIdPrefix?: string;
+  modelCatalogEmptyHint?: string;
 }
 
 /** Shared project launch defaults for creation and settings. */
@@ -86,6 +87,7 @@ export function ProjectAgentFields({
   entriesFailed,
   onDropdownOpenChange,
   testIdPrefix = "project-settings",
+  modelCatalogEmptyHint = "No model catalog available — pick a Host default (or connect a host) to choose from its models",
 }: ProjectAgentFieldsProps) {
   const agentList = selectableSessionAgents(agents);
   const harnessEntries = agentList.filter(isNativeCodingAgent);
@@ -243,7 +245,7 @@ export function ProjectAgentFields({
           label="Model"
           hint={
             modelPickerEmpty
-              ? "No model catalog available — pick a Host default (or connect a host) to choose from its models"
+              ? modelCatalogEmptyHint
               : "Default model for new sessions with this agent"
           }
         >

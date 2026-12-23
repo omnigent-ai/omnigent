@@ -78,7 +78,7 @@ import { ProjectAgentFields } from "./ProjectAgentFields";
 import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
-import { homeProjectFallbackMode, homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
+import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import type { PaletteCommand } from "@/store/paletteCommands";
@@ -265,12 +265,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     serverInfo !== "loading" &&
     serverInfo.factory_project_permission_modes === true;
   const permissionModes = supportsProjectModes ? identityPermissionModes(harness, roleModes) : [];
-  // Cursor and Devin have no approval-asking CLI default for Factory roles.
-  const needsSafeMode = harness === "cursor-native" || harness === "devin-native";
-  const savedPermissionMode = supportsProjectModes
-    ? (permissionModes.find(({ value }) => value === permissionMode)?.value ??
-      (needsSafeMode ? (homeProjectFallbackMode(harness, true) ?? undefined) : undefined))
-    : undefined;
+  const savedPermissionMode = permissionModes.find(({ value }) => value === permissionMode)?.value;
   const roleModesLoading = choosingFactoryAgent && agentId !== null && roleModes === undefined;
   const projectLeadIssue =
     choosingFactoryAgent && agentId
@@ -617,6 +612,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           name: trimmed,
           config,
           factory: factoryEnabled,
+          roleModes,
           ...(factoryAvailable && factoryEnabled && agentId
             ? {
                 launch: {
@@ -1151,6 +1147,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           {factoryAvailable && factoryEnabled && (
             <ProjectAgentFields
               testIdPrefix="new-project"
+              modelCatalogEmptyHint="No model catalog available — choose a connected host under Run on to choose from its models"
               agentId={agentId}
               setAgentId={setAgentId}
               model={model}

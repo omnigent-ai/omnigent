@@ -1084,7 +1084,9 @@ describe("New project… in the QuickPick ⌘K palette", () => {
 describe("Factory during project creation", () => {
   it.each([
     { label: "Cursor", modesSaved: false },
+    { label: "Cursor", modesSaved: true },
     { label: "Devin", modesSaved: false },
+    { label: "Devin", modesSaved: true },
   ])(
     "blocks creating a Factory project whose Lead cannot start on $label (modes saved: $modesSaved)",
     async ({ label, modesSaved }) => {
@@ -1128,7 +1130,9 @@ describe("Factory during project creation", () => {
       );
       fireEvent.click(screen.getByTestId("new-project-confirm"));
       expect(await screen.findByRole("alert")).toHaveTextContent(
-        `A project’s Lead can’t run on ${label} yet. Choose a Claude or Codex agent.`,
+        modesSaved
+          ? new RegExp(`A project’s Lead on ${label} needs the .+ permission mode`)
+          : `A project’s Lead can’t run on ${label} yet. Choose a Claude or Codex agent.`,
       );
       expect(mocks.createProject).not.toHaveBeenCalled();
       expect(mocks.createDirectory).not.toHaveBeenCalled();
