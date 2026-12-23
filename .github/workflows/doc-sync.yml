@@ -724,7 +724,8 @@ jobs:
 
           # Nav and redirect edits change the IA, so reviewers see them verbatim.
           nav = subprocess.run(
-              ["git", "-C", "omnigent-site", "diff", "--", "lib/docs-navigation.js", "next.config.mjs"],
+              ["git", "-C", "omnigent-site", "diff", "--", "lib/docs-navigation.js", "next.config.mjs",
+               "lib/section-redirects.js"],
               capture_output=True, text=True).stdout.strip()
           nav_block = f"\n### Sidebar and redirect changes\n\n```diff\n{nav}\n```\n" if nav else ""
           body = f"""<!-- doc-sync -->

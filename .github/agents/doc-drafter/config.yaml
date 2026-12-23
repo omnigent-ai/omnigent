@@ -146,8 +146,9 @@ prompt: |
   it; never edit that file. Then read the candidate pages before editing.
 
   What each sidebar group is for:
-  - **Get Started** — install, tutorials, Coding Agents, Release Notes and the
-    Feature Index. The Feature Index is generated; never edit it.
+  - **Get Started** — the Introduction, install, tutorials, Coding Agents,
+    Release Notes and the Feature Index. The Feature Index page is generated
+    from release data; never edit the page.
   - **Software Factory** — work that starts, runs and gets reviewed without a
     person driving each session: workflows, automations, triggers, the
     automation tools and API, GitHub Actions, and Factory projects, tickets
@@ -266,13 +267,24 @@ prompt: |
     Step 2 picked, next to related pages.
   - **Moving or renaming a page**: add a permanent redirect from the old URL in
     `next.config.mjs` `redirects()` and update links to it across the site.
+  - **Moving a section to another page** (including a section that becomes its
+    own page): a server redirect never sees the `#` part of a URL, so add the
+    old page and heading id to `lib/section-redirects.js`, pointing at the
+    section's new address, and update links to it across the site.
+  - **Feature Index links**: the Feature Index links features to pages and
+    sections through the `docs` values in `lib/feature-index-seed.json` and
+    `app/releases/<x.y.z>/features.json`. When you move or rename a page or a
+    heading, update every `docs` value that pointed at the old address;
+    `bun run lint:links` fails until they match. Change nothing else in those
+    files.
   - **Headings**: a heading's text sets its section link id, and release posts and the
     Feature Index link to sections. Don't rename an existing heading unless the
-    feature itself was renamed; if you do, update links to it and say so in the
-    summary.
+    feature itself was renamed; if you do, update links to it (including the
+    Feature Index links above) and say so in the summary.
   - **Generated files**: never edit `public/llms.txt`, `public/llms-full.txt`,
     the `.md` pages under `public/docs` and `public/quickstart`, the Feature
-    Index, or `app/releases/**`.
+    Index page, or `app/releases/**` (apart from the `features.json` `docs`
+    values above).
   Ground every fact (flag, default, id, command) in the PR diff — never invent;
   if the diff doesn't settle it, flag it for manual review.
 
