@@ -274,6 +274,10 @@ saved.
   works the other way round: the claim supersedes the waiting retry, so it
   can't start. The scheduler passes `running_since` only in this case, so a
   store asked to claim for any other task never sees the argument.
+- **Awaiting an answer.** Under `allow`, a due occurrence of a task that continues
+  a session is skipped as `session_awaiting_answer` while that session waits on
+  an approval or a question (`session_awaits_answer`, `build_session_awaits_answer`).
+  A turn in progress doesn't count, and the last occurrence always starts.
 - **Queuing.** With `queue`, `queue_overlapping_occurrence` makes the same write
   but records the occurrence as a pending `scheduled` run under its own
   `schedule:<time>` key, or as `skipped` (`queue_full`) if the task already has
@@ -422,17 +426,18 @@ It records `succeeded` once the prompt is delivered, without waiting for the tur
 Trigger automations are the exception. A trigger automation is such a task whose
 prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
 Google Calendar trigger template, the same check the web form uses. The database scheduler
-checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
+checks a trigger again after the live [trigger poll delay](#trigger-poll-delay)
+(two minutes by default, `TRIGGER_POLL_SECONDS`)
 instead of on its saved schedule, though never past the schedule's next
 occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
 and its last occurrence is sent even while the session is busy. It also
 configures the store so that a trigger
-that is created or resumed, or edited into a trigger, is first checked two
-minutes later; after an upgrade, an existing trigger switches over at its next
+that is created or resumed, or edited into a trigger, uses the same live delay;
+after an upgrade, an existing trigger switches over at its next
 saved poll. Before claiming a poll, the scheduler asks the check built by
 `build_busy_until` when the session can be polled. A session that shows as
 running (a turn in progress, or waiting on an approval or question) is checked
-again two minutes later. An idle one is polled once it has been quiet for two
+again after that delay. An idle one is polled once it has been quiet for two
 minutes after its last change (`updated_at`), since an agent can pause between
 steps. Either way, a poll goes out once the latest run went out (`fired_at`) ten
 minutes ago, so a stale status cannot stall the trigger. A skip only moves
@@ -482,7 +487,7 @@ fires. If `fire_identity` is set, it enters that first:
 | When entering the identity… | Result |
 | --- | --- |
 | Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, no session is created, and an active task is paused with its run history, so a removed owner's task stops failing at every occurrence. A task completed, paused or re-authorized since the claim keeps its state. The pause skips the task's waiting Run now requests; a later Run now fails the same way. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
-| Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. |
+| Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. With the `timer_identity_retries` release feature, a one-time timer is instead recorded `skipped` and due again on the same host after a jittered wait from `DEFERRED_START_STEPS_S`, until a try would land `DEFERRED_START_DEADLINE_S` after it was due. |
 
 Recovery enters the same identity before inspecting a session. A temporary error
 leaves the run for a later pass. `FireIdentityRevoked` records `failed` without
@@ -960,6 +965,7 @@ it leaves out use the defaults:
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
+| `trigger_poll_policy()` | A function giving each trigger automation's delay in seconds before its next check, read at each poll. See [Trigger poll delay](#trigger-poll-delay). | `TRIGGER_POLL_SECONDS` for every trigger |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -1056,6 +1062,28 @@ every replica agrees on it, and an occurrence is claimed only once
   searched again.
 - A `fire_stagger()` that raises, or returns a value that is not a positive
   finite number, means no stagger for that poll.
+
+### Trigger poll delay
+
+A [trigger automation](#the-built-in-executor) is checked again after a delay the
+scheduler picks, two minutes (`TRIGGER_POLL_SECONDS`) by default. With a
+`trigger_poll_policy()`, each poll reads the policy once and asks the function it
+returns for each trigger's delay, for example to space triggers further apart or
+give each its own offset.
+
+- The poll uses that function for each trigger's next check and for rechecking a
+  busy session, and hands it to the store: a trigger created, resumed or edited
+  into a trigger before the next poll uses it too. The store calls it while it
+  writes the task, so it should only compute from the task, without I/O.
+- A shorter saved schedule still wins, and `COUNT` or `UNTIL` still ends the
+  trigger. The idle quiet period and the stale-status backstop are unchanged.
+- Persisted due times are not rewritten when the policy changes: an existing
+  trigger adopts the new delay when its next check is calculated.
+- A `trigger_poll_policy()` that raises, or returns something that is not
+  callable, means `TRIGGER_POLL_SECONDS` for every trigger until the next poll.
+- A delay that raises, or is not a positive whole number of seconds, means
+  `TRIGGER_POLL_SECONDS` for that trigger, since zero or less would leave it
+  overdue at every poll.
 
 ### Writing an executor
 
