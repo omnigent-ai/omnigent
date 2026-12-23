@@ -18,6 +18,16 @@ to customize.
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
+- `omnigent-events`: with the `session_triggers` feature on,
+  Trigger type also offers **Omnigent events** (a lightning icon). It hides the
+  schedule and shows session and Factory ticket events to pick, an optional
+  title filter, and whether the automation's own sessions count; Save needs at
+  least one event. It saves `trigger_config` with no `rrule` and starts on
+  Continue one session. Editing such an automation reopens on its events and keeps
+  filters set outside the form, such as `agent_ids`, listing them by name, and
+  events this client doesn't offer. Its list row, its page and a workflow's
+  automations list read "Runs on <events>" with no next run. On a sandbox, Save
+  needs Continue one session.
 - `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
   GitHub and PagerDuty intake presets with the project and initial stage filled in.
   A generated title follows the provider; a custom title carries into new provider
@@ -245,9 +255,34 @@ to customize.
   and session instructions. Returning to Schedule restores the schedule draft.
   Choose Run on, Agent, and session mode above Repeat. Expand Advanced to change
   model, effort, permissions, or an ending; for an integration trigger it also has
-  **Start a new session for each match**. With `automations_v2` on a server
+  **Start a new session for each match**. On a server that advertises
+  `scheduled_task_policies`, Advanced also has **Policies**: its + opens the
+  session Info panel's Add Policy dialog, each added policy shows as a chip with
+  a remove button, and every session a run starts is given them. Editing an
+  automation from its row menu or its detail page shows the saved policies;
+  removing chips replaces the list, and removing the last one clears it. A new
+  automation starts with the registry's default policies as chips (an
+  allowlist of tools, Slack reads limited to a Slack channel trigger's public
+  channels, and session containment), under a line saying they can be removed. A Slack trigger that watches
+  direct messages watches no channel, so it starts without the Slack channel
+  chip, which returns when the trigger is switched to a channel. While the tool allowlist is
+  kept, picking an MCP service the allowlist does not list adds a sentence to
+  that line naming the service and saying how to replace the allowlist. Create
+  stays off until those defaults have loaded; if loading fails, the row shows
+  **Couldn't load the policies** with **Retry**. On a
+  server without the capability, an automation that still has policies shows
+  them with **Remove all** only, since it does not run there until they are
+  removed. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
+- **Omnigent events:** with `automations_v2` and `session_triggers` on (both in
+  `OMNIGENT_FEATURES`; `/v1/info` `features.session_triggers` is then true), click
+  New automation and pick **Omnigent events** under Trigger type. Tick at least one
+  event, add instructions, and save; the list row reads "Runs on <events>" with no
+  next run, as do the detail page and a workflow page's automations list. Edit it
+  from the row menu or detail page to change the events; filters set through the API,
+  such as `agent_ids`, are named under the form and saved unchanged. Without the
+  feature the option is absent.
 - **Retries:** when `/v1/info` reports `scheduled_task_retries`, which needs
   `automations_v2` and the `automation_retries` release feature, Advanced has a
   Retries row for a schedule: Off, or 1 to 5 retries, starting at 2 for a new
@@ -343,6 +378,14 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   until the interval reaches sixty.
   Repeat through the row menu and detail page. Without sub-hour support, the
   editor keeps the hourly minimum and displays saved minute rules without rewriting them.
+- Omnigent events: start the server with
+  `OMNIGENT_FEATURES=automations_v2,session_triggers`, create an event automation
+  through `POST /v1/scheduled-tasks` with a `trigger_config` that includes
+  `agent_ids`, and open it: the row and detail page name its events, and its edit
+  form lists `agent_ids` as kept. To see a run, connect a host, create one from the
+  form with **Turn completed**, and finish a turn in another session; a run follows
+  within seconds. `CreateScheduledTaskDialog.test.tsx` (`Omnigent events`) and
+  `web/src/lib/omnigentEventTriggers.test.ts` cover the form and the saved config.
 - `web/src/components/scheduled/triggerTemplates.test.ts` (`Slack thread replies`)
   pins the thread-following prompt rules. To check them live, run a Slack channel
   trigger on a host whose agent has a Slack MCP, post a top-level message, and
@@ -397,10 +440,10 @@ Minute-schedule checks use the server’s advertised sub-hour capability and `au
   harness such as Cursor below Run on. Selecting an agent keeps Advanced collapsed;
   expand it to check that only supported settings appear, model changes
   clear unsupported effort choices, and saved selections survive reopening. A new
-  automation starts Claude on Auto and Codex on Approve for me, because nobody
-  approves an unattended run; choosing Default saves no override. Codex also
-  offers Full Access and Bypass approvals & sandbox, and Antigravity offers Skip
-  permissions; save one and reopen to confirm it persists. Repeat
+  automation starts Claude on Auto, and Codex and Genie on Approve for me, because
+  nobody approves an unattended run; choosing Default saves no override. Codex
+  also offers Full Access and Bypass approvals & sandbox, and Antigravity offers
+  Skip permissions; save one and reopen to confirm it persists. Repeat
   with a sandbox and an offline connected host; saved overrides remain readable.
 - With a provider catalog, create an automation from New automation or a template,
   choose the sandbox and a repository, save, and reopen Edit. Change the repository,
