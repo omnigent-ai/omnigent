@@ -1027,6 +1027,7 @@ def _function_call_output_event(
     step_idx: int,
     output: str,
     call_id: str,
+    cancelled: bool = False,
 ) -> OutboundEvent:
     """
     Build a ``function_call_output`` item for one completed agy tool step.
@@ -1035,13 +1036,18 @@ def _function_call_output_event(
     :param step_idx: Tool-result step index.
     :param output: Human-readable tool result text.
     :param call_id: Pairing id shared with the step's invocation item.
+    :param cancelled: Whether the tool execution was interrupted.
     :returns: One ``external_conversation_item`` event.
     """
     return OutboundEvent(
         event_type="external_conversation_item",
         data={
             "item_type": "function_call_output",
-            "item_data": {"call_id": call_id, "output": output},
+            "item_data": {
+                "call_id": call_id,
+                "output": output,
+                **({"cancelled": True} if cancelled else {}),
+            },
             "response_id": _response_id(conversation_id, step_idx),
         },
         step_index=step_idx,
@@ -1330,6 +1336,7 @@ def map_step_to_events(
                 step_idx=step_idx,
                 output=output,
                 call_id=call_id,
+                cancelled=status == _STATUS_CANCELED,
             ),
         ]
 

@@ -51,6 +51,7 @@ import contextlib
 import copy
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -3408,7 +3409,7 @@ async def test_planner_error_is_suppressed_only_for_its_confirmed_interrupt(
         monkeypatch=monkeypatch,
         iterations=1,
     )
-    assert sink.statuses() == ["running", "idle" if cancelled else "failed"]
+    assert sink.statuses() == ([] if marker else ["running"]) + ["idle" if cancelled else "failed"]
     status_events = [data for kind, data in sink.posts if kind == "external_session_status"]
     assert status_events[-1].get("turn_outcome") == ("cancelled" if cancelled else None)
     assert any("[Request interrupted by user]" in str(data) for _, data in sink.posts) is (
@@ -3503,6 +3504,177 @@ async def test_cancelled_planner_blocks_idle_backstop_until_status_is_emitted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("late_input", [False, True])
+async def test_confirmed_approval_cancel_closes_without_reopening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    late_input: bool,
+) -> None:
+    bridge_dir = _bridge_dir(tmp_path)
+    input_at = "2026-06-01T12:00:01Z"
+    user = _user_input_real_wire(execution_id="cancelled-turn")
+    user["metadata"]["createdAt"] = input_at
+    waiting = _load("run_command_waiting")
+    cancelled = copy.deepcopy(waiting)
+    cancelled["status"] = "CORTEX_STEP_STATUS_CANCELED"
+    cancelled.pop("requestedInteraction", None)
+    next_user = _user_input_real_wire(execution_id="next-turn")
+    next_user["metadata"]["createdAt"] = "2026-06-01T12:01:01Z"
+    next_done = _done_planner("Next answer", step_index=12)
+    sink = _PostSink()
+
+    async def resolved(_client: object, _session: str, _elicitation: str) -> None:
+        return None
+
+    monkeypatch.setattr(reader, "_post_external_elicitation_resolved", resolved)
+    monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
+
+    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+        if late_input:
+            yield _frame([waiting])
+            assert sink.statuses() == []
+        else:
+            yield _frame([user, waiting])
+            assert sink.statuses() == ["running"]
+        assert bridge.record_confirmed_agy_interrupt(
+            bridge_dir,
+            cascade_id=_CASCADE_ID,
+            last_user_input_time=input_at,
+            interrupted_at="2026-06-01T12:00:04Z",
+        )
+        sink.posts.append(("session.interrupted", {}))
+        yield _frame([user, cancelled])
+        # The close must precede a detector tick, not rely on its backstop.
+        assert sink.statuses() == (["idle"] if late_input else ["running", "idle"])
+        assert not any(
+            kind == "external_session_status" and data.get("status") == "running"
+            for kind, data in sink.posts[sink.posts.index(("session.interrupted", {})) + 1 :]
+        )
+        yield _frame([user, cancelled, next_user, next_done])
+
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=stream,
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert sink.statuses() == (
+        ["idle", "running", "idle"] if late_input else ["running", "idle", "running", "idle"]
+    )
+    first_idle = next(
+        data
+        for kind, data in sink.posts
+        if kind == "external_session_status" and data.get("status") == "idle"
+    )
+    assert first_idle["turn_outcome"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_cancelled_tool_does_not_close_recovery_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_discovery: None
+) -> None:
+    user = _user_input_real_wire(execution_id="recovery-turn")
+    cancelled = _load("run_command_waiting")
+    cancelled["status"] = "CORTEX_STEP_STATUS_CANCELED"
+    cancelled.pop("requestedInteraction", None)
+    reply = _done_planner("Recovered", step_index=12)
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
+
+    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+        yield _frame([user, cancelled])
+        assert sink.statuses() == ["running"]
+        yield _frame([reply])
+
+    await _run_stream(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=stream,
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+    assert sink.statuses() == ["running", "idle"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_approval_step_waits_for_pending_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patched_discovery: None
+) -> None:
+    bridge_dir = _bridge_dir(tmp_path)
+    now = datetime.now(UTC)
+    input_at = (now - timedelta(seconds=10)).isoformat()
+    interrupted_at = (now - timedelta(seconds=1)).isoformat()
+    user = _user_input_real_wire(execution_id="cancelled-turn")
+    user["metadata"]["createdAt"] = input_at
+    waiting = _load("run_command_waiting")
+    cancelled = copy.deepcopy(waiting)
+    cancelled["status"] = "CORTEX_STEP_STATUS_CANCELED"
+    cancelled.pop("requestedInteraction", None)
+    sink = _PostSink()
+
+    async def resolved(_client: object, _session: str, _elicitation: str) -> None:
+        return None
+
+    monkeypatch.setattr(reader, "_post_external_elicitation_resolved", resolved)
+    monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
+    waiting_for_confirmation = threading.Event()
+    read_confirmed = reader.read_confirmed_agy_interrupt
+
+    def observed_confirmation(path: Path) -> tuple[str, str, str] | None:
+        result = read_confirmed(path)
+        if bridge.read_pending_agy_interrupt(path) is not None:
+            waiting_for_confirmation.set()
+        return result
+
+    monkeypatch.setattr(reader, "read_confirmed_agy_interrupt", observed_confirmation)
+
+    async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
+        yield _frame([user, waiting])
+        assert bridge.record_pending_agy_interrupt(
+            bridge_dir,
+            cascade_id=_CASCADE_ID,
+            last_user_input_time=input_at,
+            interrupted_at=interrupted_at,
+            expires_at=(now + timedelta(seconds=2)).isoformat(),
+        )
+
+        async def confirm() -> None:
+            await poll_until_async(waiting_for_confirmation.is_set, timeout_s=1)
+            assert sink.statuses() == ["running"]
+            assert bridge.record_confirmed_agy_interrupt(
+                bridge_dir,
+                cascade_id=_CASCADE_ID,
+                last_user_input_time=input_at,
+                interrupted_at=interrupted_at,
+            )
+            sink.posts.append(("session.interrupted", {}))
+            bridge.clear_pending_agy_interrupt(bridge_dir)
+
+        confirmation = asyncio.create_task(confirm())
+        yield _frame([user, cancelled])
+        await confirmation
+        assert sink.statuses() == ["running", "idle"]
+        marker = sink.posts.index(("session.interrupted", {}))
+        assert not any(
+            kind == "external_session_status" and data.get("status") == "running"
+            for kind, data in sink.posts[marker + 1 :]
+        )
+
+    await _run_stream(
+        bridge_dir=bridge_dir,
+        sink=sink,
+        stream=stream,
+        poll_steps=_StepScript([[]]),
+        monkeypatch=monkeypatch,
+        iterations=1,
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled_tool", [True, False])
 async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
     tmp_path: Path,
@@ -3563,7 +3735,7 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
         monkeypatch=monkeypatch,
         iterations=1,
     )
-    assert sink.statuses() == ["running", "idle"]
+    assert sink.statuses() == (["running", "idle"] if cancelled_tool else ["idle"])
     status_events = [data for kind, data in sink.posts if kind == "external_session_status"]
     assert status_events[-1]["turn_outcome"] == "cancelled"
     assert not any("status ERROR" in str(data) for _, data in sink.posts)

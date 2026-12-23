@@ -1909,15 +1909,28 @@ async def _process_committed_step(
         # poll-committed step permanently in-flight, and the server then
         # replays it to each later subscriber as a stale duplicate.
         interrupted = _is_cancelled_planner_error(step)
+        cancelled_tool = (
+            state.turn_active and _is_tool_step(step) and step.get("status") == _STATUS_CANCELED
+        )
         if state.turn_active and step.get("type") == _TYPE_PLANNER_RESPONSE:
             state.planner_seen_for_turn = True
-        if state.turn_active and _is_tool_step(step) and step.get("status") == _STATUS_CANCELED:
+        if cancelled_tool:
             state.cancelled_tool_for_turn = True
-        if interrupted:
+        if interrupted or cancelled_tool:
             state.interrupt_resolution_in_progress = True
         try:
             standalone_cancel = interrupted and await _needs_standalone_cancel_marker(
                 cascade_id, state
+            )
+            # A cancelled tool can also be followed by a recovery planner. Only
+            # the stop marker proves this turn, rather than just the tool, ended.
+            if cancelled_tool:
+                interrupted = not await _needs_standalone_cancel_marker(cascade_id, state)
+            # The reader may discover the user step after the runner stopped it.
+            suppress_running = (
+                _is_user_turn_step(step)
+                and not state.turn_active
+                and not await _needs_standalone_cancel_marker(cascade_id, state)
             )
             await _close_planner_delta_stream(
                 step,
@@ -1936,9 +1949,10 @@ async def _process_committed_step(
                 close_on_reply=close_on_reply,
                 interrupted=interrupted,
                 standalone_cancel=standalone_cancel,
+                suppress_running=suppress_running,
             )
         finally:
-            if interrupted:
+            if interrupted or cancelled_tool:
                 state.interrupt_resolution_in_progress = False
         if was_turn_active and not state.turn_active:
             completion_cascade_id = state.active_turn_cascade_id or cascade_id
@@ -1946,6 +1960,7 @@ async def _process_committed_step(
             if (
                 user_input_at is not None
                 and not _step_is_error_planner(step)
+                and not interrupted
                 and state.turn_completion_recorder is not None
             ):
                 await asyncio.to_thread(
@@ -2738,6 +2753,7 @@ async def _emit_step(
     close_on_reply: bool = True,
     interrupted: bool = False,
     standalone_cancel: bool = False,
+    suppress_running: bool = False,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2753,12 +2769,14 @@ async def _emit_step(
     :param cascade_id: agy cascade id (namespaces response/call ids).
     :param turn_active: Whether a turn is currently considered open on entry.
     :param close_on_reply: Whether a text reply can close the turn without a status check.
-    :param interrupted: Whether agy explicitly reported a user cancellation.
+    :param interrupted: Whether this step ended in a user cancellation.
+    :param suppress_running: Whether this turn was already confirmed interrupted.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
         turn_active = True
-        await _post_event(client, session_id, _status_event(_STATUS_RUNNING))
+        if not suppress_running:
+            await _post_event(client, session_id, _status_event(_STATUS_RUNNING))
 
     events = map_step_to_events(step, conversation_id=cascade_id)
     if standalone_cancel:
@@ -2770,7 +2788,10 @@ async def _emit_step(
         event.data["source_id"] = "agy:" + hashlib.sha256(identity.encode()).hexdigest()
         await _post_event(client, session_id, event)
 
-    if turn_active and _is_turn_close_step(step, close_on_reply=close_on_reply):
+    if turn_active and (
+        _is_turn_close_step(step, close_on_reply=close_on_reply)
+        or (interrupted and _is_tool_step(step) and step.get("status") == _STATUS_CANCELED)
+    ):
         turn_active = False
         # An ERROR planner closes the turn as FAILED, not a clean idle: a model /
         # safety-policy / rate-limit / provider-overload error must surface as a

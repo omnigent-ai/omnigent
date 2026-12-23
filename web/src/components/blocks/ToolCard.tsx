@@ -141,6 +141,7 @@ interface ToolCardProps {
   /** Tool output, or null if not yet available / never produced. */
   output: string | null;
   state: ToolState;
+  explicitlyCancelled?: boolean;
   /** Seconds from the page's performance clock when the tool call rendered. */
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
@@ -153,6 +154,7 @@ export function ToolCard({
   arguments: args,
   output,
   state,
+  explicitlyCancelled = false,
   startedAt,
   duration,
 }: ToolCardProps) {
@@ -197,6 +199,7 @@ export function ToolCard({
         name={name}
         nativeToolType={nativeToolType}
         state={state}
+        explicitlyCancelled={explicitlyCancelled}
         duration={displayDuration}
         lineCounts={lineCounts}
         agentRequestStatus={agentRequestStatus}
@@ -463,7 +466,14 @@ function RawToggleButton({ pressed, onToggle }: { pressed: boolean; onToggle: ()
  * recent ones has been peeled off.
  */
 export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
-  const label = formatToolRunLabel(tools.map(toolRunCall));
+  const completed = tools.filter((item) => item.kind !== "tool" || !item.explicitlyCancelled);
+  const cancelled = tools.length - completed.length;
+  const completedLabel = completed.length > 0 ? formatToolRunLabel(completed.map(toolRunCall)) : "";
+  const cancelledLabel =
+    cancelled > 0 ? `cancelled ${cancelled} tool${cancelled === 1 ? "" : "s"}` : "";
+  const label = completedLabel
+    ? [completedLabel, cancelledLabel].filter(Boolean).join(", ")
+    : cancelledLabel.charAt(0).toUpperCase() + cancelledLabel.slice(1);
   const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
   return (
     // Named `group/tool-summary` so this collapsible only rotates its
@@ -494,6 +504,7 @@ export function ToolGroupSummary({ tools }: { tools: RenderItem[] }) {
                   arguments={item.execution.arguments}
                   output={item.output}
                   state={item.state}
+                  explicitlyCancelled={item.explicitlyCancelled}
                   startedAt={item.startedAt}
                   duration={item.duration}
                 />
@@ -539,6 +550,7 @@ function ToolTriggerRow({
   name,
   nativeToolType,
   state,
+  explicitlyCancelled,
   duration,
   lineCounts,
   agentRequestStatus,
@@ -550,6 +562,7 @@ function ToolTriggerRow({
   name: string;
   nativeToolType: string | undefined;
   state: ToolState;
+  explicitlyCancelled: boolean;
   duration: number | undefined;
   lineCounts: LineCounts | null;
   agentRequestStatus: "pending" | "blocked" | null;
@@ -608,6 +621,7 @@ function ToolTriggerRow({
             {agentRequestStatus === "pending" ? "Request pending" : "Launch blocked"}
           </span>
         )}
+        {explicitlyCancelled && <span className="shrink-0 text-sm">cancelled</span>}
         {duration !== undefined && (
           <span
             className="shrink-0 tabular-nums opacity-70"

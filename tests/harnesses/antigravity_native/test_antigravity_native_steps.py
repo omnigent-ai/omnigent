@@ -1537,6 +1537,16 @@ class TestStreamProjection:
             assert output["output"] == "[exit code: 2]\n"
 
 
+def test_cancelled_tool_output_carries_cancellation() -> None:
+    step = _load("run_command_waiting")
+    assert map_step_to_events(step, conversation_id=_CID) == []
+    step["status"] = "CORTEX_STEP_STATUS_CANCELED"
+    call, output = map_step_to_events(step, conversation_id=_CID)
+    assert _item(call)["call_id"] == _item(output)["call_id"]
+    assert _item(output)["cancelled"] is True
+    assert _item(output)["output"] == "[Cancelled — tool execution was interrupted.]"
+
+
 def test_denied_tool_error_is_not_cancelled() -> None:
     """A denied approval's ERROR payload stays an error, not a cancellation."""
     step = {
