@@ -111,8 +111,12 @@ def main() -> None:
             hook_label="hermes pre_tool_call",
             reauth=reauth,
         )
-    except Exception:  # noqa: BLE001 -- fail open on import / unexpected error
-        json.dump({}, sys.stdout)
+    except Exception as exc:  # noqa: BLE001
+        # The session is governed, so a call the hook could not evaluate is blocked.
+        json.dump(
+            {"decision": "block", "reason": f"Policy evaluation failed: {type(exc).__name__}"},
+            sys.stdout,
+        )
         return
 
     if resp is None:

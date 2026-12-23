@@ -6,6 +6,7 @@ import {
   onChromeBrowserLinkQueued,
   queueChromeBrowserLink,
   registerChromeBrowserLinkHandler,
+  revealChromeBrowser,
   takeChromeBrowserLink,
 } from "@/lib/chromeBrowserLinks";
 import {
@@ -80,6 +81,22 @@ afterEach(() => {
   vi.restoreAllMocks();
   delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
   window.localStorage.clear();
+});
+
+describe("revealChromeBrowser", () => {
+  it("asks the session's workspace to show the tab, with no page", () => {
+    const handler = workspaceTakesLinks();
+    expect(revealChromeBrowser(CONV)).toBe(true);
+    expect(handler).toHaveBeenCalledWith(null);
+    expect(takeChromeBrowserLink(CONV)).toBeNull();
+  });
+
+  it("is false with no workspace for the session, or the feature off", () => {
+    expect(revealChromeBrowser(CONV)).toBe(false);
+    workspaceTakesLinks();
+    offerChromeBrowser(false);
+    expect(revealChromeBrowser(CONV)).toBe(false);
+  });
 });
 
 describe("the default browser preference", () => {
