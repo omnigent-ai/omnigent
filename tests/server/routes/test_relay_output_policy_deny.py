@@ -37,6 +37,7 @@ from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests.budgets import budget
 
 pytestmark = pytest.mark.asyncio
 
@@ -546,7 +547,8 @@ async def test_relay_consumes_deny_marker_and_persists_sentinel(db_uri: str) -> 
         )
         assert handle is not None
         release.set()
-        await asyncio.wait_for(handle.task, timeout=5.0)
+        # A hang guard: a stalled CI worker can freeze the relay's store writes for seconds.
+        await asyncio.wait_for(handle.task, timeout=budget(5.0))
 
         items = store.list_items(session_id).data
         messages = [item for item in items if item.type == "message"]
@@ -563,7 +565,7 @@ async def test_relay_consumes_deny_marker_and_persists_sentinel(db_uri: str) -> 
         _llm_response_denied_turns.pop(session_id, None)
         handle = sessions_module._runner_relay_tasks.get(session_id)
         if handle is not None:
-            await asyncio.wait_for(handle.task, timeout=1.0)
+            await asyncio.wait_for(handle.task, timeout=budget(1.0))
         sessions_module._runner_relay_tasks.clear()
         session_stream.close(session_id)
 
@@ -620,7 +622,7 @@ async def test_output_policy_deny_names_the_deciding_policy(reason: object, show
     from omnigent.server.schemas import SessionEventInput
 
     class _Engine:
-        async def evaluate(self, ctx: Any) -> PolicyResult:
+        async def evaluate(self, ctx: Any, **_kwargs: object) -> PolicyResult:
             return PolicyResult(
                 action=PolicyAction.DENY,
                 reason=reason,  # type: ignore[arg-type]

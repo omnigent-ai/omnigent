@@ -1,6 +1,6 @@
 // Space code opens pages by URL. Inside the app they open in place, through the app's router,
 // so the shell (and a live session) stays mounted.
-import { useCallback } from "react";
+import { useCallback, useLayoutEffect } from "react";
 
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentTransformShareLink } from "@/lib/host";
@@ -8,29 +8,45 @@ import { useNavigate } from "@/lib/routing";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
 import type { SpaceNavigate } from "@/spaces/host/spaceSession";
 
-/** Link state saying whether opening a space full screen leaves the sidebar as it is. */
+/** Link state marking a space page opened from inside Omnigent. */
 export interface SpaceOpenState {
-  keepSidebar?: boolean;
+  inApp?: boolean;
 }
 
 /**
- * The state for every link or navigation inside Omnigent that opens a space's page: the sidebar
- * stays as it is. A host's router can give in-app entries the key of a fresh load, so the key
- * alone can't tell them apart.
+ * The state for every link or navigation inside Omnigent that opens a space's page. A host's
+ * router can give in-app entries the key of a fresh load, so the key alone can't tell them apart.
  */
-export const IN_APP_SPACE_OPEN: SpaceOpenState = { keepSidebar: true };
+export const IN_APP_SPACE_OPEN: SpaceOpenState = { inApp: true };
+
+// The app can remount within one document, so remember its first committed path across mounts.
+let firstAppPath: string | null = null;
+let appMoved = false;
+
+/** Records committed paths, before a space page's passive effects classify its open. */
+export function useSpaceNavigationTracker(pathname: string): void {
+  useLayoutEffect(() => {
+    const path = pathname.replace(/\/+$/, "") || "/";
+    if (firstAppPath === null) firstAppPath = path;
+    else if (path !== firstAppPath) appMoved = true;
+  }, [pathname]);
+}
+
+export function resetSpaceNavigationTrackerForTests(): void {
+  firstAppPath = null;
+  appMoved = false;
+}
 
 /**
- * Whether a space opened full screen leaves the sidebar as it is: yes when the viewer opened it
- * from inside Omnigent, no for a link opened in a new tab or pasted into the address bar, which
- * opens it with the sidebar closed. Link state that says so wins.
+ * Whether a space page was opened from inside Omnigent, rather than as a link opened in a new tab
+ * or pasted into the address bar. Link state that says so wins.
  */
-export function spaceOpenKeepsSidebar(location: { key: string; state: unknown }): boolean {
-  const kept = (location.state as SpaceOpenState | null)?.keepSidebar;
-  if (typeof kept === "boolean") return kept;
-  // The router names the entry the browser loaded "default"; each navigation in the app gets
-  // its own key, which the browser keeps across a reload.
-  return location.key !== "default";
+export function spaceOpenIsInApp(location: { key: string; state: unknown }): boolean {
+  const inApp = (location.state as SpaceOpenState | null)?.inApp;
+  if (typeof inApp === "boolean") return inApp;
+  // A host may discard both state and key. A committed path change still identifies an
+  // in-app open, including when the app shell remounts without a document reload.
+  return location.key !== "default" || appMoved;
 }
 
 /** The app path of a same-origin URL, or the path itself. */

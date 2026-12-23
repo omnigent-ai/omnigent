@@ -34,6 +34,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from starlette.routing import compile_path
+
+from omnigent.planes.routes import PROJECT_ROUTE_HANDLERS
 from omnigent.process_logging import data_dir
 from omnigent.util.server_url import ServerUrl, is_workspace_hosted_url
 
@@ -748,6 +751,24 @@ def _databricks_extra_headers() -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
+_PROJECT_ROUTES = tuple(
+    (method, compile_path(template)[0]) for method, template in PROJECT_ROUTE_HANDLERS
+)
+
+
+def project_routing_key(url: httpx.URL, method: str) -> str | None:
+    """Return the project ID for requests currently served by the project plane."""
+    path = url.path
+    start = path.find("/v1/")
+    if start < 0 or not path.startswith("/v1/projects/", start):
+        return None
+    route = path[start:]
+    for verb, pattern in _PROJECT_ROUTES:
+        if verb == method and (match := pattern.fullmatch(route)):
+            return match["project_id"]
+    return None
+
+
 def databricks_request_headers(
     server_url: str,
     *,
@@ -969,8 +990,10 @@ def open_sdk_client(
 
     Session requests go through :class:`~omnigent.session_host.SessionRoutingTransport`,
     so each reaches its session's host and recovers once from a ``wrong_replica``
-    refusal. Every request carries :func:`databricks_request_headers`, so a client
-    without *auth* still sends the default routing key and any configured selectors.
+    refusal. A rate-limited request is waited out and re-sent for up to a minute
+    (:class:`~omnigent.sdk_rate_limit.RateLimitRetryTransport`). Every request carries
+    :func:`databricks_request_headers`, so a client without *auth* still sends the
+    default routing key and any configured selectors.
 
     :param server_url: The server base URL, e.g.
         ``"https://workspace.example.com/api/2.0/omnigent"``.
@@ -985,6 +1008,7 @@ def open_sdk_client(
     from omnigent_client import OmnigentClient
     from omnigent_client._http import is_loopback_url
 
+    from omnigent.sdk_rate_limit import RateLimitRetryTransport
     from omnigent.session_host import SessionRoutingTransport
 
     pinned = httpx.Headers(headers or {})
@@ -992,7 +1016,12 @@ def open_sdk_client(
     routing = SessionRoutingTransport(
         transport=transport, trust_env=not is_loopback_url(server_url)
     )
-    return OmnigentClient(base_url=server_url, headers=dict(pinned), auth=auth, transport=routing)
+    return OmnigentClient(
+        base_url=server_url,
+        headers=dict(pinned),
+        auth=auth,
+        transport=RateLimitRetryTransport(routing),
+    )
 
 
 def clear_token(server_url: str) -> None:

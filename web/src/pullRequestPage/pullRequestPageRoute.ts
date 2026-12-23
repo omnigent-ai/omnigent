@@ -1,6 +1,6 @@
 // Which PR page a session's pull request tabs show. The new page reads only through the
-// workspace API, so it needs a route whose host serves the PR methods; without one, the
-// classic page shows, as before.
+// workspace API, so it needs a route whose host serves the PR methods, or an offline host, which
+// the page explains. Otherwise, as on a host without them, the classic page shows.
 
 import { useQuery } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
@@ -9,6 +9,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import {
   enabledWorkspaceRoutes,
+  hostOffline,
   servingRoutes,
   workspaceMethodName,
   type Method,
@@ -47,6 +48,13 @@ export interface PullRequestPageDecision {
   route: PullRequestPageRoute | null;
   /** Whether some route answered; a decision none answered is checked again later. */
   answered: boolean;
+  /** Whether none answered because the session's host isn't connected. */
+  offline: boolean;
+}
+
+/** Whether a route's host serves every method the page reads. */
+function servesPage({ served }: { served: ReadonlySet<string> }): boolean {
+  return PULL_REQUEST_PAGE_METHODS.every((method) => served.has(workspaceMethodName(method)));
 }
 
 /** The first route, most direct first, whose host serves every method the page reads. */
@@ -54,8 +62,7 @@ export function pullRequestPageDecision(
   answers: RouteAnswers,
   user: string | null = null,
 ): PullRequestPageDecision {
-  const needed = PULL_REQUEST_PAGE_METHODS.map(workspaceMethodName);
-  const serving = answers.serving.find(({ served }) => needed.every((name) => served.has(name)));
+  const serving = answers.serving.find(servesPage);
   return {
     // Another user's key is another route, so nothing captured for one is sent for the other.
     route: serving
@@ -66,6 +73,7 @@ export function pullRequestPageDecision(
         }
       : null,
     answered: answers.serving.length > 0,
+    offline: hostOffline(answers),
   };
 }
 
@@ -76,13 +84,11 @@ export const pullRequestPageRouteKey = (
 ) => ["pull-request-page-route", sessionId, user, ...routes] as const;
 
 /**
- * The route `sessionId`'s new PR page reads through; null shows the classic page, and
- * "loading" shows neither yet, so neither flashes. It holds while the flags give the same
- * routes, so one failed call never swaps the page.
+ * What `sessionId`'s capability answers decided; null where no route is asked, and "loading"
+ * until they answer. It holds while the flags give the same routes, so one failed call never
+ * swaps the page.
  */
-export function usePullRequestPageRoute(
-  sessionId: string,
-): PullRequestPageRoute | null | "loading" {
+function usePullRequestPageDecision(sessionId: string): PullRequestPageDecision | null | "loading" {
   // Read for its re-render: a flag change can add or drop a route.
   useServerInfo();
   // Signing out or in as someone else decides again, for that user's methods.
@@ -91,7 +97,10 @@ export function usePullRequestPageRoute(
   const decision = useQuery({
     queryKey: pullRequestPageRouteKey(sessionId, routes, user),
     queryFn: async ({ signal }) => {
-      const decided = pullRequestPageDecision(await servingRoutes(sessionId, signal), user);
+      const decided = pullRequestPageDecision(
+        await servingRoutes(sessionId, signal, servesPage),
+        user,
+      );
       if (decided.route) decidedRoutes.set(decidedFor(sessionId, user), decided.route);
       else decidedRoutes.delete(decidedFor(sessionId, user));
       return decided;
@@ -105,8 +114,26 @@ export function usePullRequestPageRoute(
     retry: false,
   });
   if (routes.length === 0 || sessionId === "") return null;
-  if (decision.data) return decision.data.route;
+  if (decision.data) return decision.data;
   return decision.isError ? null : "loading";
+}
+
+/** The route `sessionId`'s new PR page reads through; null where none serves it, or "loading". */
+export function usePullRequestPageRoute(
+  sessionId: string,
+): PullRequestPageRoute | null | "loading" {
+  const decision = usePullRequestPageDecision(sessionId);
+  return decision === null || decision === "loading" ? decision : decision.route;
+}
+
+/**
+ * Whether `sessionId`'s PR tabs show the new page: where its route serves the PR methods, or
+ * where its host is offline. "loading" shows neither, so neither flashes.
+ */
+export function usePullRequestNewPage(sessionId: string): boolean | "loading" {
+  const decision = usePullRequestPageDecision(sessionId);
+  if (decision === "loading") return "loading";
+  return decision !== null && (decision.route !== null || decision.offline);
 }
 
 /** Whether the route `sessionId`'s new page reads through also serves `method`. */
@@ -137,6 +164,19 @@ export function hostChangeRoute(sessionId: string, method: Method): HostChangeRo
   if (!route || !enabledWorkspaceRoutes().includes(route.route)) return null;
   if (!route.served.has(workspaceMethodName(method))) return null;
   return { conversationId: sessionId, key: route.key };
+}
+
+/**
+ * Whether `sessionId`'s host lists `capability` on its page's route now, outside React: the
+ * signed-in user's decided route, while the flags still turn it on. Read at each use.
+ */
+export function pullRequestHostServes(sessionId: string, capability: string): boolean {
+  const route = decidedRoutes.get(decidedFor(sessionId, getCurrentUserId()));
+  return (
+    route !== undefined &&
+    enabledWorkspaceRoutes().includes(route.route) &&
+    route.served.has(capability)
+  );
 }
 
 /** Whether a change captured for `route` would still go there through `method`. */

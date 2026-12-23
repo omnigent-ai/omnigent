@@ -2,12 +2,14 @@
 // for Editors a label editor and an assignee picker. Every change is an ordinary
 // ticket edit, so the server keeps deciding who may add a sign-off, `kind` or `risk`.
 
-import { useId, useState, type FormEvent } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { HandIcon, TagIcon, UserRoundIcon, XIcon } from "lucide-react";
+import { CircleCheckIcon, HandIcon, PlusIcon, UserRoundIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Command, CommandItem, CommandList } from "@/components/ui/command";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -28,14 +30,15 @@ import {
 } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { askAudience } from "./factoryTicketDecision";
+import { askAudience, askNeedsViewer } from "./factoryTicketDecision";
 import {
+  APPROVED_LABEL,
   ASSIGNEE_LABEL,
   NEEDS_HUMAN_LABEL,
   apiRoleId,
+  approvedText,
   assigneeEdit,
   assigneeIsRole,
-  defaultAssigneeRoleId,
   labelAddEdit,
   labelProblem,
   isCommitSha,
@@ -49,10 +52,13 @@ const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
 const UNASSIGNED = "__unassigned__";
-const LABEL_ICONS = new Map<string, typeof TagIcon>([
+const LABEL_ICONS = new Map<string, typeof CircleCheckIcon>([
   [NEEDS_HUMAN_LABEL, HandIcon],
   [ASSIGNEE_LABEL, UserRoundIcon],
+  [APPROVED_LABEL, CircleCheckIcon],
 ]);
+/** The approved sign-off's green tint, on cards and in the panel. */
+const APPROVED_TINT = "bg-success/15 text-success";
 
 /** A ticket edit the panel runs, which refreshes the ticket and the board when it lands. */
 export type TicketEditWrite = UseMutationResult<unknown, Error, TicketEdit>;
@@ -63,9 +69,9 @@ function needsChip(
   viewerId: string | null,
 ): { text: string; mine: boolean } {
   if (!ask) return { text: "Needs a person", mine: false };
+  if (askNeedsViewer(ask, viewerId)) return { text: "Needs you", mine: true };
   const audience = askAudience(ask, viewerId);
-  if (audience.kind === "you") return { text: "Needs you", mine: true };
-  if (audience.kind === "none") return { text: "Needs a person", mine: false };
+  if (audience.kind !== "others") return { text: "Needs a person", mine: false };
   const [first, ...rest] = audience.names;
   return { text: rest.length ? `Needs ${first} +${rest.length}` : `Needs ${first}`, mine: false };
 }
@@ -85,10 +91,12 @@ function LabelChip({
       <Badge
         variant="outline"
         data-testid="factory-label-needs"
-        title={label.value || undefined}
-        className={cn(mine && "border-brand-accent/50 bg-brand-accent/10 text-brand-accent")}
+        className={cn(
+          "max-w-full leading-none",
+          mine && "border-brand-accent/50 bg-brand-accent/10 text-brand-accent",
+        )}
       >
-        {text}
+        <span className="min-w-0 truncate">{text}</span>
       </Badge>
     );
   }
@@ -97,11 +105,10 @@ function LabelChip({
       <Badge
         variant="secondary"
         data-testid="factory-label-assignee"
-        className={cn("max-w-full", label.removed && "text-muted-foreground")}
+        className={cn("max-w-full leading-none", label.removed && "text-muted-foreground")}
       >
         {!label.removed && (
           <FactoryAvatar
-            small
             name={label.value}
             colorKey={label.identity_id && apiRoleId(label.identity_id)}
             className="-ml-1.5 size-4"
@@ -114,14 +121,26 @@ function LabelChip({
       </Badge>
     );
   }
-  // Sign-offs that carry a commit show its short form; the full SHA is on hover.
+  if (label.key === APPROVED_LABEL) {
+    return (
+      <Badge
+        variant="secondary"
+        data-testid="factory-label-approved"
+        title={isCommitSha(label.value) ? `Approved at ${label.value}` : undefined}
+        className={cn("max-w-full leading-none", APPROVED_TINT)}
+      >
+        <CircleCheckIcon aria-hidden />
+        <span className="truncate">{approvedText(label)}</span>
+      </Badge>
+    );
+  }
   return (
     <Badge
       variant="secondary"
       title={isCommitSha(label.value) ? `${label.key}: ${label.value}` : undefined}
-      className="max-w-full whitespace-normal break-words"
+      className="max-w-full leading-none"
     >
-      {labelText(label)}
+      <span className="min-w-0 truncate">{labelText(label)}</span>
     </Badge>
   );
 }
@@ -132,24 +151,75 @@ export function TicketLabelChips({
   ask,
   viewerId,
   compact = false,
+  fullTextTooltips = false,
+  children,
 }: {
   labels: readonly TicketLabel[];
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
   compact?: boolean;
+  /** Only the ticket panel's chips take focus and show their full text, never a card's. */
+  fullTextTooltips?: boolean;
+  children?: ReactNode;
 }) {
+  const visibleLabels = orderedLabels(labels).filter(
+    (label) => !compact || LABEL_ICONS.has(label.key),
+  );
+  if (visibleLabels.length === 0 && !children) return null;
   return (
-    <span className={cn("flex min-w-0 flex-wrap", compact ? "gap-1" : "gap-1.5")}>
-      {orderedLabels(labels).map((label) =>
+    <span
+      className={cn(
+        "flex min-w-0 max-w-full flex-wrap items-center",
+        compact ? "gap-1" : "gap-1.5",
+      )}
+    >
+      {visibleLabels.map((label) =>
         compact ? (
           <CompactLabel key={label.key} label={label} ask={ask} viewerId={viewerId} />
-        ) : (
+        ) : !fullTextTooltips ? (
           <LabelChip key={label.key} label={label} ask={ask} viewerId={viewerId} />
+        ) : (
+          <TooltipProvider key={label.key} delayDuration={0}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span
+                  tabIndex={0}
+                  className={cn(
+                    "inline-flex min-w-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    // Leaves room for the "+" button and its gap on a long chip's line.
+                    children ? "max-w-[calc(100%-1.875rem)]" : "max-w-full",
+                  )}
+                >
+                  <LabelChip label={label} ask={ask} viewerId={viewerId} />
+                </span>
+              </TooltipTrigger>
+              <TooltipContent
+                {...CARD_TOOLTIP_GUARDS}
+                className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+              >
+                {label.value ? `${label.key}: ${label.value}` : label.key}
+              </TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
         ),
       )}
+      {children}
     </span>
   );
 }
+
+const stopAtTooltip = (event: { stopPropagation: () => void }) => event.stopPropagation();
+
+/**
+ * A card tooltip's content is portaled, but its React events still bubble to the card: these
+ * keep a click from opening the ticket and a press from starting a drag.
+ */
+export const CARD_TOOLTIP_GUARDS = {
+  onPointerDown: stopAtTooltip,
+  onMouseDown: stopAtTooltip,
+  onTouchStart: stopAtTooltip,
+  onClick: stopAtTooltip,
+};
 
 /** Each provider keeps an open tooltip from blocking a neighboring label's hover. */
 function CompactLabel({
@@ -161,11 +231,12 @@ function CompactLabel({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
 }) {
-  const text =
-    label.key === NEEDS_HUMAN_LABEL
-      ? `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`
-      : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
-  const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
+  let text = `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
+  if (label.key === NEEDS_HUMAN_LABEL)
+    text = `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`;
+  else if (label.key === APPROVED_LABEL) text = approvedText(label);
+  const Icon = LABEL_ICONS.get(label.key);
+  if (!Icon) return null;
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
@@ -173,7 +244,10 @@ function CompactLabel({
           <span
             role="img"
             aria-label={text}
-            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
+            className={cn(
+              "inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1",
+              label.key === APPROVED_LABEL ? APPROVED_TINT : "bg-muted/60 text-muted-foreground",
+            )}
           >
             <Icon aria-hidden className="size-3.5 shrink-0" />
             <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
@@ -183,10 +257,7 @@ function CompactLabel({
         </TooltipTrigger>
         <TooltipContent
           className="max-w-72 whitespace-pre-wrap wrap-anywhere"
-          onPointerDown={(event) => event.stopPropagation()}
-          onMouseDown={(event) => event.stopPropagation()}
-          onTouchStart={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
+          {...CARD_TOOLTIP_GUARDS}
         >
           {text}
         </TooltipContent>
@@ -195,7 +266,7 @@ function CompactLabel({
   );
 }
 
-/** Add, replace or remove a ticket's labels (Editor); the server refuses what isn't theirs. */
+/** Add, replace or remove a ticket's labels; the server checks protected labels. */
 export function TicketLabelEditor({
   labels,
   write,
@@ -203,31 +274,68 @@ export function TicketLabelEditor({
   labels: readonly TicketLabel[];
   write: TicketEditWrite;
 }) {
-  const formId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const [open, setOpen] = useState(false);
-  const [key, setKey] = useState("");
-  const [value, setValue] = useState("");
+  const [draft, setDraft] = useState({ key: "", value: "" });
+  const draftRef = useRef(draft);
+  const [selected, setSelected] = useState("");
+  const [choices, setChoices] = useState<readonly TicketLabel[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
-  function add(event: FormEvent) {
-    event.preventDefault();
-    const found = labelProblem(labels, key);
+  const key = draft.key.trim();
+  const value = draft.value.trim();
+  const sameKey = labels.find((label) => label.key === key);
+  const rows = new Map(choices.map((label) => [label.key, label]));
+  for (const label of labels) rows.set(label.key, label);
+
+  function changeDraft(next: typeof draft) {
+    draftRef.current = next;
+    setDraft(next);
+    setProblem(null);
+  }
+  function add() {
+    const found =
+      labelProblem(labels, key) ??
+      (key.length > LABEL_KEY_MAX_CHARS
+        ? `Label names can be at most ${LABEL_KEY_MAX_CHARS} characters`
+        : value.length > LABEL_VALUE_MAX_CHARS
+          ? `Label values can be at most ${LABEL_VALUE_MAX_CHARS} characters`
+          : null);
     setProblem(found);
     if (found || write.isPending) return;
+    const submitted = draftRef.current;
     write.mutate(labelAddEdit(key, value), {
       onSuccess: () => {
-        setKey("");
-        setValue("");
+        // Keep edits made while the save was pending.
+        if (draftRef.current === submitted) {
+          changeDraft({ key: "", value: "" });
+          inputRef.current?.focus();
+        }
       },
     });
+  }
+  function toggle(label: TicketLabel) {
+    if (write.isPending) return;
+    setProblem(null);
+    setChoices(Array.from(rows.values()));
+    write.mutate(
+      labels.some((current) => current.key === label.key)
+        ? labelRemoveEdit(label.key)
+        : label.key === ASSIGNEE_LABEL
+          ? assigneeEdit(label.identity_id ? apiRoleId(label.identity_id) : label.value)
+          : labelAddEdit(label.key, label.value),
+    );
   }
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) {
-          setProblem(null);
-          // A write still in flight keeps its state, so its result or refusal still shows.
+        if (next) {
+          setChoices(labels);
+          setSelected(labels[0]?.key ?? "");
+        } else {
+          changeDraft({ key: "", value: "" });
+          // A write still in flight keeps its result or refusal visible.
           if (!write.isPending) write.reset();
         }
       }}
@@ -237,79 +345,136 @@ export function TicketLabelEditor({
           type="button"
           variant="ghost"
           size="icon-xs"
-          aria-label="Edit labels"
-          title="Edit labels"
-          className="text-muted-foreground"
+          aria-label="Add or remove labels"
+          title="Add or remove labels"
+          // Overhangs the 20px chip line by 2px each way, so it centers on the chips.
+          className="-my-0.5 shrink-0 text-muted-foreground"
         >
-          <TagIcon />
+          <PlusIcon />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="flex w-80 flex-col gap-3">
-        <p className="text-sm font-medium">Labels</p>
-        {labels.length > 0 ? (
-          <ul aria-label="Current labels" className="flex flex-col gap-1">
-            {labels.map((label) => (
-              <li key={label.key} className="flex items-center gap-2 text-sm">
-                <span className="min-w-0 flex-1 break-words">
-                  {label.value ? `${label.key}: ${label.value}` : label.key}
-                </span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`Remove ${label.key}`}
-                  disabled={write.isPending}
-                  onClick={() => write.mutate(labelRemoveEdit(label.key))}
-                >
-                  <XIcon />
-                </Button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-sm text-muted-foreground">No labels yet.</p>
-        )}
-        <form onSubmit={add} className="flex flex-col gap-2">
+      <PopoverContent
+        align="start"
+        className="w-80 max-w-[calc(100vw-1rem)] gap-2 p-1"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          inputRef.current?.focus();
+        }}
+      >
+        <form
+          className="flex flex-col gap-2 p-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            add();
+          }}
+        >
           <div className="flex gap-2">
-            <Input
-              id={`${formId}-key`}
-              aria-label="Label"
-              placeholder="Label"
-              value={key}
-              maxLength={LABEL_KEY_MAX_CHARS}
-              disabled={write.isPending}
-              onChange={(event) => setKey(event.target.value)}
-            />
-            <Input
-              aria-label="Value"
-              placeholder="Value (optional)"
-              value={value}
-              maxLength={LABEL_VALUE_MAX_CHARS}
-              disabled={write.isPending}
-              onChange={(event) => setValue(event.target.value)}
-            />
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-sm">
+              Key
+              <Input
+                ref={inputRef}
+                required
+                placeholder="Key"
+                value={draft.key}
+                onChange={(event) => changeDraft({ ...draft, key: event.target.value })}
+              />
+            </label>
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-sm">
+              Value
+              <Input
+                placeholder="Value"
+                value={draft.value}
+                onChange={(event) => changeDraft({ ...draft, value: event.target.value })}
+              />
+            </label>
           </div>
-          <p className="text-xs text-muted-foreground">
-            A label with the same name is replaced. Up to {TICKET_LABELS_MAX} labels.
-          </p>
-          {(problem || write.isError) && (
-            <p role="alert" className="text-sm text-destructive">
-              {problem ?? writeErrorMessage(write.error)}
-            </p>
+          {sameKey && (
+            <p className="text-xs text-muted-foreground">Replaces {labelText(sameKey)}</p>
           )}
-          <Button type="submit" size="sm" className="self-end" disabled={write.isPending}>
-            {write.isPending ? "Saving…" : "Add label"}
-          </Button>
+          <div className="flex gap-2">
+            <Button type="submit" size="sm" disabled={!key || write.isPending}>
+              Add
+            </Button>
+          </div>
         </form>
+        {rows.size > 0 && (
+          <Command
+            shouldFilter={false}
+            value={selected}
+            onValueChange={setSelected}
+            onKeyDownCapture={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              const options = Array.from(
+                event.currentTarget.querySelectorAll<HTMLElement>("[role=option]"),
+              );
+              const activeRow = document.activeElement?.closest<HTMLElement>("[role=option]");
+              const index = activeRow ? options.indexOf(activeRow) : -1;
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                event.stopPropagation();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                options[(index + step + options.length) % options.length]?.focus();
+              } else if (event.key === " " || event.key === "Enter") {
+                event.preventDefault();
+                event.stopPropagation();
+                options[index]?.click();
+              }
+            }}
+          >
+            <CommandList aria-label="Labels">
+              {Array.from(rows.values()).map((label) => {
+                const checked = labels.some((current) => current.key === label.key);
+                return (
+                  <CommandItem
+                    key={label.key}
+                    value={label.key}
+                    tabIndex={0}
+                    onFocus={() => setSelected(label.key)}
+                    disabled={write.isPending}
+                    onSelect={() => toggle(label)}
+                    aria-label={label.value ? `${label.key}: ${label.value}` : label.key}
+                    aria-checked={checked}
+                    className="[&>svg:last-child]:hidden"
+                  >
+                    <Checkbox
+                      checked={checked}
+                      tabIndex={-1}
+                      aria-hidden
+                      disabled={write.isPending}
+                      onClick={(event) => event.stopPropagation()}
+                      onCheckedChange={() => toggle(label)}
+                    />
+                    <span className="max-w-1/2 shrink-0 whitespace-normal wrap-anywhere font-normal">
+                      {label.key}
+                    </span>
+                    <span
+                      title={label.value}
+                      className="ml-auto min-w-0 truncate text-muted-foreground"
+                    >
+                      {label.value}
+                    </span>
+                  </CommandItem>
+                );
+              })}
+            </CommandList>
+          </Command>
+        )}
+        <p className="px-2 pb-1 text-xs text-muted-foreground">
+          A label with the same name is replaced. Up to {TICKET_LABELS_MAX} labels.
+        </p>
+        {(problem || write.isError) && (
+          <p role="alert" className="px-2 pb-1 text-sm text-destructive">
+            {problem ?? writeErrorMessage(write.error)}
+          </p>
+        )}
       </PopoverContent>
     </Popover>
   );
 }
 
 /**
- * Picks the role a ticket is assigned to, shown with its avatar. "(default)" leaves it
- * unassigned, for the role that takes unassigned tickets; picking a role assigns it, the
- * default one included. Retired roles aren't offered; a person or removed role still shows.
+ * Picks a role or leaves the ticket unassigned for the project's default role.
+ * Retired roles aren't offered; a person or removed role still shows.
  */
 export function TicketAssigneePicker({
   labels,
@@ -331,8 +496,6 @@ export function TicketAssigneePicker({
     .sort(
       (left, right) => Number(right.id === LEAD_IDENTITY_ID) - Number(left.id === LEAD_IDENTITY_ID),
     );
-  const defaultRoleId = defaultAssigneeRoleId(identities?.router_identity_id);
-  const defaultRole = roles.find((role) => role.id === defaultRoleId);
   const chosen = assignee ? roles.find((role) => assigneeIsRole(assignee, role)) : undefined;
   if (!canEdit || roles.length === 0) {
     return assignee ? (
@@ -343,11 +506,10 @@ export function TicketAssigneePicker({
   }
   // Unassigned is its own choice, so a ticket assigned to the default role can be cleared.
   let value = "";
-  if (!assignee) value = defaultRole ? UNASSIGNED : "";
+  if (!assignee) value = UNASSIGNED;
   else if (chosen) value = chosen.id;
   let placeholder = "Unassigned";
   if (assignee) placeholder = `${assignee.value}${assignee.retired ? " (retired)" : ""}`;
-  const shown = value === UNASSIGNED ? defaultRole : chosen;
   return (
     <span className="flex min-w-0 flex-col gap-1">
       <Select
@@ -365,29 +527,20 @@ export function TicketAssigneePicker({
         >
           {/* Without a matching role, the select shows its placeholder: who has it instead. */}
           <SelectValue placeholder={placeholder}>
-            {shown && (
+            {chosen && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar small name={shown.name} colorKey={shown.id} />
-                <span className="truncate">
-                  {value === UNASSIGNED ? `${shown.name} (default)` : shown.name}
-                </span>
+                <FactoryAvatar name={chosen.name} colorKey={chosen.id} />
+                <span className="truncate">{chosen.name}</span>
               </span>
             )}
           </SelectValue>
         </SelectTrigger>
         <SelectContent position="popper" side="bottom" align="start">
-          {defaultRole && (
-            <SelectItem value={UNASSIGNED}>
-              <span className="flex items-center gap-1.5">
-                <FactoryAvatar small name={defaultRole.name} colorKey={defaultRole.id} />
-                {defaultRole.name} (default)
-              </span>
-            </SelectItem>
-          )}
+          <SelectItem value={UNASSIGNED}>Unassigned</SelectItem>
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">
-                <FactoryAvatar small name={role.name} colorKey={role.id} />
+                <FactoryAvatar name={role.name} colorKey={role.id} />
                 {role.name}
               </span>
             </SelectItem>

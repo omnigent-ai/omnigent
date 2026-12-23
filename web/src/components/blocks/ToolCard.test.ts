@@ -1231,10 +1231,13 @@ describe("ToolCard shell terminal theme", () => {
     expect(terminal.style.getPropertyValue("--background")).toBe("#0a0a0a");
     // Selected text keeps the terminal's light text, not the light app's dark one.
     expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#e4e4e7");
+    // Setting the selection tokens makes the block a highlight root, so its selections use them.
+    expect(terminal).toHaveAttribute("data-highlight-root");
 
     act(() => writeTerminalThemeMode("light"));
     expect(terminal).toHaveAttribute("data-terminal-theme", "light");
     expect(terminal.style.getPropertyValue("--background")).toBe("");
+    expect(terminal).not.toHaveAttribute("data-highlight-root");
   });
 
   it("repaints a pinned block in the theme's own colors with terminal_theme_colors on", () => {

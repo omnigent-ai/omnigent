@@ -603,7 +603,7 @@ class WorkingCopySnapshots:
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
         if self._closed:  # shut down during the check: the store may be gone
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
-        if self._reusable(state):
+        if self._reusable(state, checkout.top_level):
             # A capture finished seconds ago: answer with it, without running Git.
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         index_state = _index_state(checkout.git_directory)
@@ -637,20 +637,27 @@ class WorkingCopySnapshots:
             if now - state.last_bypass < RETRY_BYPASS_INTERVAL_S:
                 return _answer(CapturePhase.FAILED, problem=state.last_problem)
             state.last_bypass = now
-        elif self._reusable(state):
+        elif self._reusable(state, checkout.top_level):
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         self._start(state, checkout, workspace)
         return self._subscribe(state, Subscription(index_state, head, joined=False))
 
-    def _reusable(self, state: _Checkout) -> bool:
+    def _reusable(self, state: _Checkout, top_level: Path) -> bool:
         """Whether an asked-for capture answers with the last one: idle, current and recent."""
         now = self._clock()
+        snapshot = state.snapshot
         return (
             not state.running()
             and now >= state.retry_after
             and state.finished_at is not None
             and not state.stale
             and now - state.finished_at < REUSE_WITHIN_S
+            # A snapshot's commit is only there while its store is the one kept for it.
+            and (
+                snapshot is None
+                or snapshot.commit is None
+                or self._stores.current(top_level) is state.store_record
+            )
         )
 
     def _subscribe(self, state: _Checkout, subscription: Subscription) -> CaptureHandle:
@@ -695,13 +702,21 @@ class WorkingCopySnapshots:
         A store changed, or removed to make room for another, serves nothing until the next
         capture makes it again. The check reads the store's files, so it runs in a thread.
         """
-        state = self._checkouts.get(checkout.top_level)
-        if state is None or state.store is None or state.store_record is None:
-            return None
-        if not await asyncio.to_thread(state.store_record.intact):
-            state.stale = True
-            return None
-        return state.store
+        while True:
+            state = self._checkouts.get(checkout.top_level)
+            if state is None or state.store is None or state.store_record is None:
+                return None
+            # Identity and files checked together: a store made again at the same path
+            # passes the old record's file check without the snapshot's objects.
+            record = state.store_record
+            usable = await asyncio.to_thread(self._stores.serves, checkout.top_level, record)
+            if state.store_record is not record:
+                continue  # a capture replaced it during the check: check the new one instead
+            if not usable:
+                state.stale = True
+                state.drop_snapshot()
+                return None
+            return state.store
 
     def kept(self, checkout: GitRepository) -> list[str]:
         """The snapshot commits of ``checkout`` its store can still read, newest first."""
@@ -805,12 +820,21 @@ class WorkingCopySnapshots:
                     on_head=on_head,
                 )
                 if snapshot is not None:
-                    state.kept = await publish(
-                        repository, snapshot, state.snapshot, deadline, state.kept
-                    )
-                    state.snapshot = snapshot
-                    state.store = repository
-                    state.stale = False
+                    kept = state.kept
+                    if state.store_record is store:
+                        kept = await publish(
+                            repository, snapshot, state.snapshot, deadline, state.kept
+                        )
+                    # Checked again after publish's await, with nothing awaited before the
+                    # assignments: a read that found this store changed while it captured or
+                    # published leaves none of it offered, and the next read captures again.
+                    if state.store_record is not store:
+                        state.stale = True
+                    else:
+                        state.kept = kept
+                        state.snapshot = snapshot
+                        state.store = repository
+                        state.stale = False
                 # Finished, with or without a first commit to capture: no failure in a row,
                 # and no wait left from one; a stop at the rerun cap sets its own below.
                 state.failures = 0

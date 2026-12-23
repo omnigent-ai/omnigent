@@ -10,6 +10,12 @@ from fastapi import Request
 from fastapi.testclient import TestClient
 
 from tests.server.helpers import build_agent_bundle
+
+# Import the helper's app factory before setup_app temporarily replaces it.
+from tests.server.integration.test_session_host_launch import (
+    _serve_one_launch,
+    _websocket_scope,
+)
 from tests.server.test_accounts import _build_accounts_app, _login
 
 
@@ -397,7 +403,8 @@ def test_daily_budget_write_obeys_account_lifecycle(
         writer_name = "set_daily_ask_approved"
     else:
         body = {"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.2}}
-        writer_name = "add_daily_cost"
+        # A native usage report writes its daily cost with its usage, in one transaction.
+        writer_name = "set_session_usage"
 
     reached, resume = Event(), Event()
     original = getattr(conversations, writer_name)
@@ -447,6 +454,10 @@ def test_daily_budget_write_obeys_account_lifecycle(
         "ask_approved_usd": 0.0,
     }, response.text
     assert response.status_code == (401 if actor == "owner" else 409), response.text
+    if operation == "cost":
+        # The rejected report's usage rolls back with its daily cost: still the first report's.
+        saved = conversations.get_conversation(session_id)
+        assert saved is not None and saved.session_usage["total_cost_usd"] == pytest.approx(0.1)
     if revocation == "delete":
         replacement = replace_account()
     new_session = create_session(replacement, guardrails=guardrails).json()["session_id"]
@@ -1328,10 +1339,6 @@ async def test_existing_session_transfers_between_hosts(setup_app, workflow):
     from omnigent.host.daemon_launch import launch_or_reuse_daemon_runner
     from omnigent.host.frames import HostHelloFrame, encode_host_frame
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
-    from tests.server.integration.test_session_host_launch import (
-        _serve_one_launch,
-        _websocket_scope,
-    )
 
     admin, alice, stores, _ = setup_app
     app = admin.app

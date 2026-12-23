@@ -1,4 +1,4 @@
-"""Scratch databases for tests pinned to an earlier Alembic revision."""
+"""Connections and scratch databases for Alembic migration tests."""
 
 from __future__ import annotations
 
@@ -12,6 +12,18 @@ from alembic import command
 from sqlalchemy.engine import Engine
 
 from omnigent.db.utils import _build_alembic_config
+
+
+@contextmanager
+def migration_connection(engine: Engine) -> Iterator[sa.Connection]:
+    """Let Alembic commit each revision so catalog reads don't span unrelated schema changes."""
+    with engine.connect() as connection:
+        if engine.dialect.name == "cockroachdb":
+            connection.execution_options(isolation_level="SERIALIZABLE")
+        yield connection
+        # A final revision that commits internally can leave its version stamp uncommitted.
+        if connection.in_transaction():
+            connection.commit()
 
 
 @contextmanager
