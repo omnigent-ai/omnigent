@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_right_rail, open_session_tool
 from tests.e2e_ui.desktop._mac_shell import MAC_SHELL_INIT_SCRIPT
 
 _VIEWPORT = {"width": 1440, "height": 900}
@@ -174,7 +174,8 @@ def test_a_narrow_desktop_window_keeps_the_selected_tool_reachable(
     base_url, session_id = seeded_session
     page.add_init_script(MAC_SHELL_INIT_SCRIPT)
     _open(page, base_url, session_id, scheme="light")
-    open_right_rail(page)
+    # A new strip opens on its New tab, which no tool owns, so pick one for the strip to select.
+    open_session_tool(page, "Files")
     _workspace_width(page)
     close = page.locator(_WORKSPACE).get_by_role("button", name="Close right panel", exact=True)
     sidebar_widths: dict[int, int] = {}
