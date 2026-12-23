@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -613,36 +614,6 @@ def test_configured_kind_policy_grid() -> None:
         assert not applies(rules, rule, labels | mismatch, OWNER, OWNER, "open")
     assert applies(rules, rule, {"kind": "bug"}, EDITOR, OWNER, "open")
 
-    from pydantic import ValidationError
-
-    from omnigent.factory.ticket_routes import TicketSignOff
-
-    for field in ("id", "key"):
-        action = TicketSignOff.model_validate({field: "product-ok", "snapshot": "a" * 64})
-        assert action.id == "product-ok" and "key" not in action.model_dump()
-        approval = ApprovalRule.model_validate(
-            {field: "product-ok", "name": "Product", "when": [{}]}
-        )
-        assert approval.id == "product-ok"
-    for identity in (
-        {},
-        {"id": "product-ok", "key": "risk-ok"},
-        {"id": "product-ok", "enabled": False},
-        {"id": "product-ok", "required": False},
-    ):
-        with pytest.raises(ValidationError):
-            TicketSignOff.model_validate({**identity, "snapshot": "a" * 64})
-    assert (
-        TicketSignOff.model_validate(
-            {"id": "product-ok", "key": "product-ok", "snapshot": "a" * 64}
-        ).id
-        == "product-ok"
-    )
-    with pytest.raises(ValidationError):
-        ApprovalRule.model_validate(
-            {"id": "product-ok", "key": "risk-ok", "name": "Product", "when": [{}]}
-        )
-
     paired = ApprovalRule(
         name="Stage and kind",
         when=[
@@ -743,6 +714,45 @@ def test_configured_kind_policy_grid() -> None:
         )
         assert settled.cleared_by == cleared_by
         assert (tickets.needs_human(settled.labels) is None) == (cleared_by is not None)
+
+    project.config["factory"] = {
+        "work_rules": {
+            "format": 3,
+            "kinds": [],
+            "approvals": [
+                {"id": key, "name": key, "when": [{"stages": ["review"]}]}
+                for key in ("product-ok", "approved")
+            ],
+        }
+    }
+    for reason, order in (
+        ("product-ok", ("product-ok", "approved")),
+        ("product-ok", ("approved", "product-ok")),
+        ("approved", ("product-ok", "approved")),
+        ("approved", ("approved", "product-ok")),
+    ):
+        labels = list(before)
+        raised = replace(raised, payload={**named.payload(), "reason": reason})
+        for sign_off in order:
+            person = MANAGER if reason == "product-ok" and sign_off == "product-ok" else OWNER
+            settled = tickets._settle(
+                FactoryCaller(person, project, LEVEL_MANAGE),
+                tickets._Reads(),
+                before=labels,
+                after=[
+                    *labels,
+                    {"key": sign_off, "value": "a" * 40 if sign_off == "approved" else ""},
+                ],
+                requested_by=EDITOR,
+                stage_id="review",
+                latest_ask=raised,
+                comment=None,
+                explicit=False,
+            )
+            labels = settled.labels
+            given = {label["key"] for label in labels}
+            cleared = "product-ok" in given and (reason != "approved" or "approved" in given)
+            assert (tickets.needs_human(labels) is None) == cleared, (reason, order, sign_off)
 
     assert (
         pending_sign_offs(

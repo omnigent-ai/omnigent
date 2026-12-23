@@ -152,8 +152,6 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     for invalid in (
         {**submission, "id": "product-ok"},
         {"snapshot": submission["snapshot"]},
-        {**submission, "enabled": False},
-        {**submission, "required": False},
     ):
         assert (await client.post(action, json=invalid, headers=AS_BOB)).status_code == 422
     for row in read.json()["approvals"]:

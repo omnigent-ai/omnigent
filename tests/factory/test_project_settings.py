@@ -1014,6 +1014,7 @@ def test_work_rules_settings_validation_grid(
     projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
 ) -> None:
     from omnigent.factory.work_rules import (
+        OWNER_CONFIRMATION_KEY,
         TicketKindChange,
         default_work_rules,
         project_work_rules,
@@ -1058,6 +1059,14 @@ def test_work_rules_settings_validation_grid(
     ):
         with pytest.raises(OmnigentError):
             validate_work_rules({**template, **invalid})
+    with pytest.raises(OmnigentError, match="Reload work rules before saving") as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": template})
+    assert refused.value.code == ErrorCode.CONFLICT
+    unchanged = projects.get(project_id, user_id=OWNER)
+    assert (
+        unchanged
+        and project_work_rules(factory_settings(unchanged.config)) == default_work_rules()
+    )
     saved = settings.update(
         project_id,
         actor_user_id=OWNER,
@@ -1161,18 +1170,21 @@ def test_work_rules_settings_validation_grid(
                 + [{"id": "approved", "name": "Extra", "when": [{}]}],
             }
         )
-    # Converted approvals retain the owner restrictions in the smaller format.
+    # New owner restrictions stay separate when merging would overflow the registry.
     for index, rule in enumerate(full):
         rule.update(name=f"{index}" + "é" * 77, required=True)
     full[0]["key"] = "owner-ok"
+    for rule in full[1:3]:
+        rule["when"] = [{} for _ in range(8)]
     configured = {
         "work_rules": {"format": 1, "kinds": saved_profiles},
         "work_rules_approvals": full,
     }
     store_work_rules(configured, TicketKindChange(action="add", value="Memo"), owner=False)
     approvals = configured["work_rules"]["approvals"]
-    assert approvals[0]["id"] == "owner-ok" and len(approvals[0]["when"]) > 1
-    assert len(approvals) == 20
+    assert approvals[0]["id"] == "owner-ok" and len(approvals[0]["when"]) == 1
+    assert len(approvals) == 21 and approvals[-1]["id"] == OWNER_CONFIRMATION_KEY
+    assert "bug" in approvals[-1]["when"][0]["kinds"]
     # A saved registry must not lose explicit decisions or acquire fresh defaults.
     previous = {
         "work_rules": {

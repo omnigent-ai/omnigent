@@ -6,7 +6,8 @@ event naming the people it's routed to. Routing follows what the ticket still ow
 - an outside contribution owed ``owner-ok`` waits on the owner;
 - a ``risk`` ticket owed ``risk-ok``, or another requester's feature owed
   ``product-ok``, waits on the owner and the project's Managers;
-- Technical review waits on the owner for an agent's ask, with named people for context;
+- Technical review waits on the owner for an agent's ask without choices;
+  named people provide context and cannot answer it;
   a person's own ask is a question;
 - anything else is a question, for the people it ``@``-mentions, else the ticket's
   requester, else the owner.

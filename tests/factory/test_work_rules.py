@@ -114,6 +114,37 @@ def test_saved_approval_conversion(review_stage_kind: str, version: int) -> None
 
 def test_approval_api_alias_validation() -> None:
     """Legacy aliases accept matching identities and active flags only."""
+    from pydantic import ValidationError
+
+    from omnigent.factory.ticket_routes import TicketSignOff
+    from omnigent.factory.work_rules import ApprovalRule
+
+    for field in ("id", "key"):
+        action = TicketSignOff.model_validate({field: "product-ok", "snapshot": "a" * 64})
+        assert action.id == "product-ok" and "key" not in action.model_dump()
+        approval = ApprovalRule.model_validate(
+            {field: "product-ok", "name": "Product", "when": [{}]}
+        )
+        assert approval.id == "product-ok"
+    for identity in (
+        {},
+        {"id": "product-ok", "key": "risk-ok"},
+        {"id": "product-ok", "enabled": False},
+        {"id": "product-ok", "required": False},
+    ):
+        with pytest.raises(ValidationError):
+            TicketSignOff.model_validate({**identity, "snapshot": "a" * 64})
+    assert (
+        TicketSignOff.model_validate(
+            {"id": "product-ok", "key": "product-ok", "snapshot": "a" * 64}
+        ).id
+        == "product-ok"
+    )
+    with pytest.raises(ValidationError):
+        ApprovalRule.model_validate(
+            {"id": "product-ok", "key": "risk-ok", "name": "Product", "when": [{}]}
+        )
+
     compatible = {
         "id": "product-ok",
         "key": "product-ok",

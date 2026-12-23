@@ -918,6 +918,8 @@ def _settle(
                 settings=settings,
             )
         )
+        if current.reason != APPROVED_LABEL:
+            owed.discard(APPROVED_LABEL)
         if current.reason in SIGN_OFFS and current.reason not in label_values(after):
             owed.add(current.reason)
         if owed:
