@@ -1487,6 +1487,56 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
+  // A last start on another harness fills the agent, model and effort, not the saved harness.
+  it.each<[string, Record<string, string>]>([
+    ["ag_claude", { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" }],
+    [
+      "ag_codex_custom",
+      { agent_id: "ag_codex_custom", harness: "codex-native", model: "gpt-5.5", effort: "low" },
+    ],
+  ])(
+    "resets last-start defaults by the harness they belong to when picking %s",
+    async (pick, saved) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({
+        data: [
+          claudeAgent(),
+          codexAgent(),
+          pickerAgent({
+            id: "ag_codex_custom",
+            name: "codex-custom",
+            display_name: "Codex custom",
+            harness: "codex-native",
+            builtin: true,
+          }),
+        ],
+      });
+      hostModelOptionsMock.mockReturnValue({
+        data: [{ id: "gpt-5.5", displayName: "GPT-5.5", supportedReasoningEfforts: ladder("low") }],
+      });
+      const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
+      projectGet.mockResolvedValue({ id: "p_1", name: "Work", config });
+      writeProjectLaunchDefaults(
+        "p_1",
+        {
+          agentId: "ag_codex",
+          pickedHarness: null,
+          harness: "codex-native",
+          harnessOptions: { model: "gpt-5.5", effort: "low", mode: "" },
+        },
+        config,
+      );
+      renderDialog();
+      await waitFor(() =>
+        expect(screen.getByTestId("project-settings-model")).toHaveTextContent("GPT-5.5"),
+      );
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      fireEvent.click(screen.getByTestId(`new-chat-landing-agent-${pick}`));
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", saved));
+    },
+  );
+
   it("validates a last-start runtime that differs from the stored Factory target", async () => {
     factoryEnabledMock.value = true;
     projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_1" } });

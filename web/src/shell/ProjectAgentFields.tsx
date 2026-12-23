@@ -128,13 +128,18 @@ export function ProjectAgentFields({
   };
   const agentHarness = (agent: AvailableAgent | null) =>
     nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
+  const sameHarness = (left: string | null, right: string | null) =>
+    canonicalNativeHarness(left ?? "") === canonicalNativeHarness(right ?? "");
   const selectAgent = (agent: AvailableAgent | null) => {
     if (agent && agent.id === agentId) return;
     const nextHarness = agentHarness(agent);
-    const currentHarness = permissionHarness || agentHarness(selectedAgent) || "";
-    if (canonicalNativeHarness(nextHarness ?? "") !== canonicalNativeHarness(currentHarness)) {
+    // Model and effort belong to the shown agent's harness, which a last start can
+    // change; the mode belongs to the saved harness when there is one.
+    if (!sameHarness(nextHarness, agentHarness(selectedAgent))) {
       setModel(NONE);
       setEffort(NONE);
+    }
+    if (!sameHarness(nextHarness, permissionHarness || agentHarness(selectedAgent))) {
       setPermissionMode(NONE);
       onHarnessChange?.(nextHarness);
     }
