@@ -29,6 +29,7 @@ import { Sidebar } from "./Sidebar";
 import { SIDEBAR_ACTIVE_HIGHLIGHT } from "./sidebarStyles";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "./sidebarNav";
 import { FactoryTeamPanel } from "@/projectHome/FactoryTeamPanel";
+import { useSidebarSharedTeamSessions } from "@/projectHome/useFactorySessionRole";
 
 const activeHighlight = SIDEBAR_ACTIVE_HIGHLIGHT.split(" ");
 
@@ -114,12 +115,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function AdditionalRosterWatch({ projectId }: { projectId: string }) {
+  useSidebarSharedTeamSessions(projectId, true, "owner@example.test");
+  return null;
+}
+
 function renderSharedProjects(
   ownerFilter?: "mine" | "shared" | "all",
   factoryOn = false,
   stream = false,
   teamScope?: "owned" | "shared",
   showHarness = false,
+  additionalProjects?: string[],
 ) {
   localStorage.clear();
   writeSidebarViewPreferences({ ...DEFAULT_SIDEBAR_VIEW, show: showHarness ? ["harness"] : [] });
@@ -269,6 +276,9 @@ function renderSharedProjects(
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const content = (
     <>
+      {additionalProjects?.map((projectId) => (
+        <AdditionalRosterWatch key={projectId} projectId={projectId} />
+      ))}
       <Sidebar open onClose={() => {}} />
       <OpenProject />
       {teamScope && <TeamPinControls projectId={teamScope === "shared" ? other.id : namesake.id} />}
@@ -327,7 +337,12 @@ function renderSharedProjects(
 it.each(["shared", "owned"] as const)(
   "shows %s project activity for a Lead-only roster and hidden working roles without new reads",
   async (scope) => {
-    const { other, namesake, mine, sharing, updateFeatures } = renderSharedProjects("all", true);
+    vi.stubGlobal("WebSocket", SidebarSocket);
+    const { other, namesake, mine, sharing, updateFeatures } = renderSharedProjects(
+      "all",
+      true,
+      true,
+    );
     await screen.findByText(mine.title);
     const sharedLink = await screen.findByTitle(`Shared project: ${other.name}`);
     const projectId = scope === "shared" ? other.id : namesake.id;
@@ -478,9 +493,16 @@ it("uses loaded role activity before visibility filtering with a summary-less ro
     expect(within(leadRow).queryByTestId("running-dot")).toBeNull();
     expect(within(header).getByLabelText("Session running")).toBeVisible();
   });
+  // Component tests do not apply Tailwind hover rules; assert their scope directly.
+  const spinnerSlot = within(header).getByTestId("running-dot").closest(".w-6")!;
+  expect(spinnerSlot).toHaveClass("md:group-hover/header:opacity-0");
+  expect(spinnerSlot).not.toHaveClass("md:group-hover/section:opacity-0");
   expect(screen.queryByText(worker.title!)).toBeNull();
   fireEvent.click(header.querySelector("[data-section-toggle]")!);
   expect(within(header).getByLabelText("Session running")).toBeVisible();
+  expect(within(header).getByTestId("running-dot").closest(".w-6")).toHaveClass(
+    "md:group-hover/section:opacity-0",
+  );
   sharing.loadedOwnedSessions = sharing.loadedOwnedSessions.map((session) => ({
     ...session,
     status: "idle",
@@ -498,7 +520,8 @@ it.each([
 ] as const)(
   "shows running %s project activity over %s rows, except collapsed awaiting (expanded: %s)",
   async (scope, marker, expanded) => {
-    const { mine, namesake, other, sharing } = renderSharedProjects("all", true);
+    vi.stubGlobal("WebSocket", SidebarSocket);
+    const { mine, namesake, other, sharing } = renderSharedProjects("all", true, true);
     await screen.findByText(mine.title);
     const shared = scope === "shared";
     const projectId = shared ? other.id : namesake.id;
@@ -996,7 +1019,15 @@ it.each(["shared", "owned"] as const)(
 
 it("reserves roster watches across two folders within the shared 500-id cap", async () => {
   vi.stubGlobal("WebSocket", SidebarSocket);
-  const { other, namesake, mine, sharing } = renderSharedProjects("all", true, true);
+  const additionalProjects = Array.from({ length: 4 }, (_, index) => `budget-project-${index}`);
+  const { other, namesake, mine, sharing } = renderSharedProjects(
+    "all",
+    true,
+    true,
+    undefined,
+    false,
+    additionalProjects,
+  );
   const role = (id: string) => ({
     id: "orchestrator",
     name: "Lead",
@@ -1056,6 +1087,67 @@ it("reserves roster watches across two folders within the shared 500-id cap", as
   );
   act(() => socket.emit({ type: "removed", ids: ["owned-roster"] }));
   expect(client.getQueryData<IdentityPage>(ownedKey)?.data[0].active_session).toBeNull();
+
+  const roster = (prefix: string) =>
+    Array.from({ length: 100 }, (_, index) => ({
+      ...role(`${prefix}-${index}`),
+      id: index === 0 ? "orchestrator" : `worker-${index}`,
+      is_lead: index === 0,
+    }));
+  const sharedRoles = roster("shared-budget");
+  sharedRoles[99].active_session.state = "running";
+  sharing.identities = sharedRoles;
+  sharing.ownedIdentities = roster("owned-budget");
+  act(() => {
+    client.setQueryData(sharedKey, { data: sharedRoles, next_cursor: null });
+    client.setQueryData(ownedKey, { data: sharing.ownedIdentities, next_cursor: null });
+  });
+  const sharedHeader = screen.getByTitle(`Shared project: ${other.name}`);
+  await waitFor(() => expect(socket.sent.at(-1)?.session_ids).toContain("shared-budget-99"));
+  await waitFor(() => expect(within(sharedHeader).getByLabelText("Session running")).toBeVisible());
+
+  // Four more roster observers exhaust the same budget as the two expanded folders.
+  act(() => {
+    additionalProjects.forEach((projectId, index) => {
+      client.setQueryData(factoryKeys.identities(projectId), {
+        data: roster(`budget-${index}`),
+        next_cursor: null,
+      });
+    });
+  });
+  await waitFor(() => {
+    const admitted = socket.sent.at(-1)!.session_ids;
+    expect(admitted).toHaveLength(500);
+    expect(admitted).toContain("budget-3-99");
+    expect(admitted).toContain("owned-budget-99");
+    expect(admitted).not.toContain("shared-budget-99");
+  });
+  await waitFor(() => expect(within(sharedHeader).queryByTestId("running-dot")).toBeNull());
+  expect(client.getQueryData<IdentityPage>(sharedKey)?.data[99].active_session?.state).toBe(
+    "running",
+  );
+  const rosterAndDetailReads = () =>
+    sharing.requests.filter((path) => /\/(identities|factory)(\?|$)|\/sessions\//.test(path));
+  const before = rosterAndDetailReads();
+  const admittedRunning = { id: "owned-budget-99", status: "running" };
+  act(() => socket.emit({ type: "changed", items: [admittedRunning] }));
+  await waitFor(() => expect(within(ownedHeader).getByLabelText("Session running")).toBeVisible());
+  act(() => socket.emit({ type: "changed", items: [{ ...admittedRunning, status: "idle" }] }));
+  await waitFor(() => expect(within(ownedHeader).queryByTestId("running-dot")).toBeNull());
+  expect(rosterAndDetailReads()).toEqual(before);
+  const excludedOwnedRoles = roster("unwatched-owned");
+  excludedOwnedRoles[0].active_session.state = "running";
+  sharing.ownedIdentities = excludedOwnedRoles;
+  act(() => client.setQueryData(ownedKey, { data: excludedOwnedRoles, next_cursor: null }));
+  await waitFor(() => {
+    expect(socket.sent.at(-1)?.session_ids).toContain("shared-budget-99");
+    expect(socket.sent.at(-1)?.session_ids).not.toContain("unwatched-owned-0");
+  });
+  expect(within(ownedHeader).queryByTestId("running-dot")).toBeNull();
+  fireEvent.click(ownedHeader.querySelector("[data-section-toggle]")!);
+  expect(ownedHeader).toHaveAttribute("aria-expanded", "false");
+  expect(within(ownedHeader).queryByTestId("running-dot")).toBeNull();
+  for (const message of socket.sent) expect(message.session_ids.length).toBeLessThanOrEqual(500);
 });
 
 it.each([false, true])(
@@ -1576,7 +1668,8 @@ it("keeps shared projects listed after New session from all", async () => {
 it.each(["project home", "Factory Lead session"])(
   "temporarily shows only the open shared project in mine on a %s without listing shared projects",
   async (page) => {
-    const { own, other, sharing } = renderSharedProjects("mine", true);
+    vi.stubGlobal("WebSocket", SidebarSocket);
+    const { own, other, sharing } = renderSharedProjects("mine", true, true);
     await screen.findByRole("button", { name: own.name });
     if (page === "Factory Lead session") {
       // The session header has already loaded this project's display record.

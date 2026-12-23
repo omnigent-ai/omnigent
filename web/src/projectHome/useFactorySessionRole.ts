@@ -18,6 +18,7 @@ import {
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { WatchedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
@@ -278,7 +279,6 @@ export function useSidebarProjectRunning(
   projectId: string | null,
   rows: Conversation[],
   sharedExpanded?: boolean,
-  folderProjectId: string | null = null,
 ) {
   const info = useServerInfo();
   const available = useFactoryFeature();
@@ -287,15 +287,10 @@ export function useSidebarProjectRunning(
   const refused = useRefusedTeams(projects);
   const settings = useQuery({ ...roleSettings(projectId ?? ""), enabled: false });
   const roster = useQuery({ ...roleIdentities(projectId ?? ""), enabled: false });
+  const watchedIds = useContext(WatchedSessionIdsContext);
   const sessions = useMemo(() => {
     if (!enabled || !projectId || refused.has(projectId) || settings.data?.enabled === false)
       return [];
-    const team = sidebarTeamProjects(rows, folderProjectId);
-    const summariesWatched =
-      sharedExpanded !== undefined
-        ? sharedExpanded && !roster.isError
-        : team.projects.includes(projectId) &&
-          (team.labelled.has(projectId) || settings.data?.enabled === true);
     const loaded = new Map(
       rows.filter((row) => !isFactorySessionSummary(row)).map((row) => [row.id, row]),
     );
@@ -304,7 +299,7 @@ export function useSidebarProjectRunning(
       if (row.project_id === projectId && !row.archived && isFactoryRoleSession(row))
         byId.set(row.id, row);
     }
-    for (const [index, role] of (roster.data?.data ?? []).entries()) {
+    for (const role of roster.data?.data ?? []) {
       const sessionId = role.active_session_id;
       if (!sessionId) continue;
       // A retired role's loaded session must not keep the project busy.
@@ -313,8 +308,9 @@ export function useSidebarProjectRunning(
       const row = loaded.get(sessionId);
       const session: Conversation | null =
         row ??
-        (summariesWatched &&
-        index < SIDEBAR_WATCHED_SUMMARY_LIMIT &&
+        (sharedExpanded !== false &&
+        !roster.isError &&
+        watchedIds.has(sessionId) &&
         role.active_session?.id === sessionId
           ? identitySessionRow(role.active_session, projectId, null)
           : null);
@@ -331,7 +327,7 @@ export function useSidebarProjectRunning(
     roster.data,
     roster.isError,
     sharedExpanded,
-    folderProjectId,
+    watchedIds,
   ]);
   return sessions.some((session) => {
     const state = rowSessionState(session);

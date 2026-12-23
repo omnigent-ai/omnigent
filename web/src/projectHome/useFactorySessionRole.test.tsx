@@ -4,6 +4,7 @@ import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-libr
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
+import { WatchedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
@@ -25,7 +26,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-it("drops cached running summaries when the project leaves the owned team watch", () => {
+it("drops unadmitted running summaries while preserving loaded role activity", () => {
   const projectId = "example-project";
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
@@ -65,18 +66,32 @@ it("drops cached running summaries when the project leaves the owned team watch"
     const running = useSidebarProjectRunning(projectId, rows);
     return <output aria-label="Project activity">{running ? "Working" : null}</output>;
   }
-  function App({ rows }: { rows: Conversation[] }) {
+  const noWatches = new Set<string>();
+  const summaryWatch = new Set(["builder-session"]);
+  function App({
+    rows,
+    watched = noWatches,
+  }: {
+    rows: Conversation[];
+    watched?: ReadonlySet<string>;
+  }) {
     return (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider
           info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
         >
-          <Activity rows={rows} />
+          <WatchedSessionIdsContext.Provider value={watched}>
+            <Activity rows={rows} />
+          </WatchedSessionIdsContext.Provider>
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
   }
-  const view = render(<App rows={[row]} />);
+  const view = render(<App rows={[row]} watched={summaryWatch} />);
+  expect(screen.getByLabelText("Project activity")).toHaveTextContent("Working");
+  view.rerender(<App rows={[row]} />);
+  expect(screen.getByLabelText("Project activity")).toBeEmptyDOMElement();
+  view.rerender(<App rows={[{ ...row, status: "running" }]} />);
   expect(screen.getByLabelText("Project activity")).toHaveTextContent("Working");
   view.rerender(<App rows={[]} />);
   expect(screen.getByLabelText("Project activity")).toBeEmptyDOMElement();

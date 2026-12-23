@@ -88,6 +88,9 @@ const DEBOUNCE_MS = 250;
 /** Rows in the current connection's latest snapshot, after the server's watch cap. */
 export const StreamedSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
 
+/** Session ids admitted to the shared watch budget before sending to the socket. */
+export const WatchedSessionIdsContext = createContext<ReadonlySet<string>>(new Set());
+
 /**
  * How long an unchanged sub-agent row stops snapshots from refetching its
  * parent's child list, which bounds how long a missed new sibling stays hidden.
@@ -396,6 +399,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   reducedPollingRef.current = reducedPolling;
   const queryClient = useQueryClient();
   const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
+  const [admittedSessionIds, setAdmittedSessionIds] = useState<ReadonlySet<string>>(new Set());
   // Retain card-only exclusions until a local list, route or child list names the id.
   const ticketOnlyIdsRef = useRef(new Set<string>());
   const sidebarData = useContext(SidebarDataContext);
@@ -511,9 +515,13 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     const prioritized = [
       ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
     ];
-    sessionUpdatesSocket.setWatched(
-      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    const admittedIds = prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED);
+    setAdmittedSessionIds((previous) =>
+      previous.size === admittedIds.length && admittedIds.every((id) => previous.has(id))
+        ? previous
+        : new Set(admittedIds),
     );
+    sessionUpdatesSocket.setWatched(admittedIds);
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -861,7 +869,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
 
   return (
     <StreamedSessionIdsContext.Provider value={streamedIds}>
-      {children}
+      <WatchedSessionIdsContext.Provider value={admittedSessionIds}>
+        {children}
+      </WatchedSessionIdsContext.Provider>
     </StreamedSessionIdsContext.Provider>
   );
 }

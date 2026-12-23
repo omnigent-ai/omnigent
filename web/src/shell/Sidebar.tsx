@@ -2478,7 +2478,6 @@ function ProjectFolder({
     projectId,
     activityRows,
     shared ? expanded : undefined,
-    shared ? null : projectId,
   );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
@@ -2586,13 +2585,8 @@ function ProjectFolder({
   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
   const isHidden = (_row: unknown, index: number) =>
     !heldIds.has(conversations[index].id) &&
-    // Collapsed shared folders no longer watch their cached roster summaries.
-    !(
-      shared &&
-      !expanded &&
-      isFactorySessionSummary(conversations[index]) &&
-      states[index]?.kind === "running"
-    );
+    // The watch-aware project activity calculation handles running roster summaries.
+    !(isFactorySessionSummary(conversations[index]) && states[index]?.kind === "running");
   const marker = hiddenRowsMarkerState(
     conversations.filter(isHidden),
     states.filter(isHidden),
@@ -5517,12 +5511,13 @@ function SectionHeader({
         ? "md:-mr-1"
         : "md:mr-1"
       : "md:mr-2";
-  const markerFade =
-    "md:group-hover/section:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0";
   // The bell fades only when the header's own controls take its place —
   // hovering a child row reveals nothing and must not hide the bell.
   const muteBellFade =
     "md:group-hover/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0";
+  const markerFade = collapsed
+    ? "md:group-hover/section:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
+    : muteBellFade;
   const actionFocusFade = actionFocusVisible
     ? "md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0"
     : "md:group-has-[[data-header-controls]:focus-within]/header:opacity-0";
