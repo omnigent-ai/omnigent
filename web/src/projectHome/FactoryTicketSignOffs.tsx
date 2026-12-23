@@ -1,5 +1,5 @@
 // Formal sign-offs use their own server contract; an ordinary answer never grants one.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
 import { TicketAttentionCard } from "./FactoryTicketDecisionPanel";
 import { readFactorySettings } from "./useFactoryProject";
@@ -33,6 +33,7 @@ export function FactoryTicketSignOffs({
   active,
   updating,
   approve,
+  renderAsk,
 }: {
   projectId: string;
   ticket: Pick<Ticket, "id" | "last_position">;
@@ -40,6 +41,8 @@ export function FactoryTicketSignOffs({
   active: boolean;
   updating: boolean;
   approve: UseMutationResult<unknown, Error, TicketSignOffSubmission>;
+  /** Render the sign-off ask, sharing its card with pending formal sign-off rows. */
+  renderAsk?: (pending?: ReactNode, hasSignableApproval?: boolean) => ReactNode;
 }) {
   const client = useQueryClient();
   const settings = useQuery({
@@ -72,7 +75,7 @@ export function FactoryTicketSignOffs({
       });
     }
   }, [ahead, client, projectId, ticket.id, ticket.last_position]);
-  if (!active) return null;
+  if (!active) return renderAsk?.() ?? null;
   const ready =
     data !== undefined &&
     data.last_position === ticket.last_position &&
@@ -82,9 +85,12 @@ export function FactoryTicketSignOffs({
     signedSnapshot !== data.snapshot;
   if (query.isPending)
     return (
-      <p role="status" className="text-sm text-muted-foreground">
-        Loading sign-offs…
-      </p>
+      <>
+        {renderAsk?.()}
+        <p role="status" className="text-sm text-muted-foreground">
+          Loading sign-offs…
+        </p>
+      </>
     );
   if (
     !query.isError &&
@@ -93,7 +99,7 @@ export function FactoryTicketSignOffs({
     (data.approvals !== undefined || data.stored_commits.length === 0) &&
     !approve.isSuccess
   )
-    return null;
+    return renderAsk?.() ?? null;
   const body = (
     <>
       {query.isError ? (
@@ -246,22 +252,28 @@ export function FactoryTicketSignOffs({
     </>
   );
   // Only pending requirements in a successful read block; stored SHAs, results and errors don't.
-  if (!query.isError && data?.pending.length)
+  if (!query.isError && data?.pending.length) {
+    const hasSignableApproval = data.pending.some(signable);
+    if (renderAsk) return renderAsk(body, hasSignableApproval);
     return (
       <TicketAttentionCard
-        title={data.pending.some(signable) ? "Your sign-off is needed" : "Sign-offs are needed"}
+        title={hasSignableApproval ? "Your sign-off is needed" : "Sign-offs are needed"}
         className="text-sm"
       >
         {body}
       </TicketAttentionCard>
     );
+  }
   return (
-    <section
-      aria-label={data?.approvals ? "Approvals" : "Formal sign-offs"}
-      className="flex flex-col gap-2 rounded-md border p-3 text-sm"
-    >
-      <p className="font-medium">{data?.approvals ? "Approvals" : "Sign-offs"}</p>
-      {body}
-    </section>
+    <>
+      {renderAsk?.()}
+      <section
+        aria-label={data?.approvals ? "Approvals" : "Formal sign-offs"}
+        className="flex flex-col gap-2 rounded-md border p-3 text-sm"
+      >
+        <p className="font-medium">{data?.approvals ? "Approvals" : "Sign-offs"}</p>
+        {body}
+      </section>
+    </>
   );
 }

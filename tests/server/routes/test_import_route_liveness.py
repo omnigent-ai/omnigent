@@ -13,6 +13,7 @@ from unittest import mock
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostHelloFrame
 from omnigent.server.host_registry import HostRegistry, WebSocketLike
+from omnigent.server.routes import _host_launch
 from omnigent.server.routes import imports as imports_module
 from omnigent.session_import.errors import ImportErrorCode, LocalImportError
 from tests._helpers.import_host_harness import (
@@ -46,21 +47,92 @@ def _error_event(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class HostLivenessTest(ImportPatchTestCase):
+    # ── one liveness window ─────────────────────────────────────────────────────
+
+    def test_absent_host_uses_the_configured_liveness_window(self) -> None:
+        # Heartbeat 120 s ago: stale under the 90 s module default, live under a
+        # configured 180 s window, so a sharded deployment must re-address, not 409.
+        host = host_record(age_s=120)
+        assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.CONFLICT
+        self.setattr(_host_launch, "_host_liveness_ttl_resolver", None)
+        _host_launch.configure_host_liveness_ttl(lambda: 180.0)
+        assert _host_launch.host_liveness_ttl_s() == 180
+        assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.WRONG_REPLICA
+        _host_launch.configure_host_liveness_ttl(None)
+        assert _host_launch.host_liveness_ttl_s() is None
+        assert _host_launch.host_absent_error(host, sharded=True).code == ErrorCode.CONFLICT
+
+    def test_a_bad_liveness_hook_falls_back_to_the_default_window(self) -> None:
+        # The module reader validates the hook as the other readers do: one that
+        # raises, or returns NaN or a non-positive value, counts as unset. A host heard
+        # 120 s ago is then stale under the 90 s default, so the import answers 409.
+        def raising() -> float:
+            raise RuntimeError("hook failed")
+
+        host = host_record(age_s=120)
+        for name, hook in (
+            ("raises", raising),
+            ("nan", lambda: float("nan")),
+            ("zero", lambda: 0.0),
+        ):
+            with self.subTest(name):
+                _host_launch.configure_host_liveness_ttl(hook)
+                try:
+                    with self.assertLogs(_host_launch._logger, "WARNING"):
+                        assert _host_launch.host_liveness_ttl_s() is None
+                        assert (
+                            _host_launch.host_absent_error(host, sharded=True).code
+                            == ErrorCode.CONFLICT
+                        )
+                    asyncio.run(self._offline_scenario(120, "is offline (last seen 2 min ago)"))
+                finally:
+                    _host_launch.configure_host_liveness_ttl(None)
+
+    def test_live_host_on_another_replica_still_wrong_replica(self) -> None:
+        # Stored 120 s ago: live under the configured 180 s window, so a sharded
+        # replica without the host's tunnel re-addresses the client.
+        _host_launch.configure_host_sharding(True)
+        self.addCleanup(_host_launch.configure_host_sharding, False)
+        _host_launch.configure_host_liveness_ttl(lambda: 180.0)
+        self.addCleanup(_host_launch.configure_host_liveness_ttl, None)
+
+        async def scenario() -> None:
+            app = imports_app(
+                self.new_store(),
+                host_registry=HostRegistry(),
+                host_store=self.stores.host_store(age_s=120),
+            )
+            async with client(app) as http:
+                response = await http.post("/v1/imports/local/stream", json=_stream_body())
+            assert response.status_code == 400
+            assert response.json()["error"]["code"] == ErrorCode.WRONG_REPLICA
+
+        asyncio.run(scenario())
+
     # ── host_offline names the machine ───────────────────────────────────────────
 
     def test_offline_host_409_names_machine_and_last_seen(self) -> None:
-        for age_s, expected in [
-            (600, "is offline (last seen 10 min ago)"),
-            (20, "isn't connected right now"),
+        for age_s, window_s, expected in [
+            (600, None, "is offline (last seen 10 min ago)"),
+            (20, None, "isn't connected right now"),
+            (120, None, "is offline (last seen 2 min ago)"),
+            # A configured window decides, as the host list's does.
+            (120, 180.0, "isn't connected right now"),
         ]:
-            with self.subTest(age_s=age_s):
-                asyncio.run(self._offline_scenario(age_s, expected))
+            with self.subTest(age_s=age_s, window_s=window_s):
+                _host_launch.configure_host_liveness_ttl(
+                    None if window_s is None else (lambda w=window_s: w)
+                )
+                try:
+                    asyncio.run(self._offline_scenario(age_s, expected))
+                finally:
+                    _host_launch.configure_host_liveness_ttl(None)
 
     async def _offline_scenario(self, age_s: int, expected: str) -> None:
         app = imports_app(
             self.new_store(),
             host_registry=HostRegistry(),
-            host=host_record(name="studio-mac", age_s=age_s),
+            host_store=self.stores.host_store(name="studio-mac", age_s=age_s),
         )
         async with client(app) as http:
             response = await http.post("/v1/imports/local/stream", json=_stream_body())
@@ -215,6 +287,8 @@ class HostLivenessTest(ImportPatchTestCase):
                 host=host_record(),
                 ping_interval_s=60.0,
             )
+            # Pings go out at most half the liveness window apart, so 60 s needs 120 s.
+            app.state.host_liveness_ttl_s = lambda: 120.0
             events = await _stream(app)
             error = _error_event(events)
             assert error["code"] == ImportErrorCode.HOST_UNREACHABLE
@@ -235,12 +309,56 @@ class HostLivenessTest(ImportPatchTestCase):
                 host=host_record(),
                 ping_interval_s=60.0,
             )
+            # Pings go out at most half the liveness window apart, so 60 s needs 120 s.
+            app.state.host_liveness_ttl_s = lambda: 120.0
             with patch_local_sessions({"s0": local_session("s0")}):
                 async with pair:
                     events = await _stream(app)
             assert events[-1] == {**events[-1], "event": "done", "imported": 1, "failed": 0}
 
         asyncio.run(scenario())
+
+    def test_a_cadence_cut_applies_once_the_tunnel_pings_at_it(self) -> None:
+        # The hook is cut from 60 s to 30 s while the tunnel sleeps out a 60 s ping.
+        # The import judges the host by the pings it is actually sent: within 1.5 x
+        # 60 s it is reached, as while the pong to the last 60 s-paced ping is on its
+        # way. Once 30 s pings have gone out unanswered, 50 s of silence is a dead host.
+        for name, ticks_s, silent_s, reached in (
+            ("60s-sleep-in-flight", [60.0], 50, True),
+            ("first-30s-sleep", [60.0, 30.0], 85, True),
+            ("30s-pings-unanswered", [60.0, 30.0, 30.0], 50, False),
+        ):
+            with self.subTest(name):
+                asyncio.run(self._cadence_cut_scenario(name, ticks_s, silent_s, reached=reached))
+
+    async def _cadence_cut_scenario(
+        self, session_id: str, ticks_s: list[float], silent_s: int, *, reached: bool
+    ) -> None:
+        from omnigent.server.routes.host_tunnel import _PingSilenceWindow
+
+        # The gap the ping loop publishes after these ticks.
+        window = _PingSilenceWindow(60.0)
+        for tick_s in ticks_s:
+            window.next_tick(tick_s)
+        pair = TunnelPair()
+        pair.conn.ping_gap_s = window.gap_s
+        pair.conn.last_frame_monotonic = time.monotonic() - silent_s
+        app = imports_app(
+            self.new_store(),
+            host_registry=pair.registry,
+            host=host_record(),
+            ping_interval_s=30.0,
+        )
+        if not reached:
+            error = _error_event(await _stream(app))
+            assert error["code"] == ImportErrorCode.HOST_UNREACHABLE
+            assert pair.conn.outbound_queue.empty()  # no import request was sent
+            return
+        # Each case its own session: the cases share this test's database.
+        with patch_local_sessions({session_id: local_session(session_id)}):
+            async with pair:
+                events = await _stream(app)
+        assert events[-1] == {**events[-1], "event": "done", "imported": 1, "failed": 0}
 
     # ── Stall detection ──────────────────────────────────────────────────────────
 
