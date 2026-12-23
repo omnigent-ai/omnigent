@@ -62,3 +62,64 @@ def record_file_access(
     monkeypatch.setattr(os, "scandir", recording_scandir)
     monkeypatch.setattr(os, "listdir", recording_listdir)
     return opened, scanned
+
+
+class _CountingReader:
+    """A file handle that adds what each read returns to *counts* under *key*."""
+
+    def __init__(self, handle: Any, counts: dict[str, int], key: str) -> None:
+        self._handle, self._counts, self._key = handle, counts, key
+
+    def _count(self, data: Any) -> Any:
+        self._counts[self._key] = self._counts.get(self._key, 0) + len(data)
+        return data
+
+    def read(self, *args: Any) -> Any:
+        return self._count(self._handle.read(*args))
+
+    def readline(self, *args: Any) -> Any:
+        return self._count(self._handle.readline(*args))
+
+    def readlines(self, *args: Any) -> list[Any]:
+        return [self._count(line) for line in self._handle.readlines(*args)]
+
+    def readinto(self, buffer: Any) -> int:
+        size = self._handle.readinto(buffer) or 0
+        self._counts[self._key] = self._counts.get(self._key, 0) + size
+        return size
+
+    def __iter__(self) -> _CountingReader:
+        return self
+
+    def __next__(self) -> Any:
+        return self._count(next(self._handle))
+
+    def __enter__(self) -> _CountingReader:
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> Any:
+        return self._handle.__exit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+
+def count_bytes_read(monkeypatch: pytest.MonkeyPatch, root: Path) -> dict[str, int]:
+    """Count what each file under *root* returns to readers opened via ``open``/``io.open``,
+    keyed by its ``/``-separated path relative to *root*; *monkeypatch* undoes the counting."""
+    counts: dict[str, int] = {}
+    real_open = io.open
+
+    def counting_open(file: Any, mode: str = "r", *args: Any, **keywords: Any) -> Any:
+        handle = real_open(file, mode, *args, **keywords)
+        if "r" not in mode or not isinstance(file, (str, bytes, os.PathLike)):
+            return handle
+        candidate = Path(os.fsdecode(file))
+        if not candidate.is_relative_to(root):
+            return handle
+        return _CountingReader(handle, counts, candidate.relative_to(root).as_posix())
+
+    monkeypatch.setattr(io, "open", counting_open)
+    monkeypatch.setattr(builtins, "open", counting_open)
+    return counts

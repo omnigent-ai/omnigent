@@ -27,6 +27,7 @@ import contextlib
 import json
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 #: Append-only log of per-turn outcomes written by the cursor ``stop`` hook.
@@ -66,17 +67,41 @@ def record_turn_end(bridge_dir: Path, payload: object | None = None) -> None:
         handle.write("\n" + json.dumps(line, sort_keys=True) + "\n")
 
 
-def count_turn_ends(bridge_dir: Path) -> int:
+@dataclass
+class TurnEndCursor:
+    """Where :func:`count_turn_ends` stopped: the offset after the last complete
+    marker line and the markers counted before it."""
+
+    byte_offset: int = 0
+    markers: int = 0
+
+
+def count_turn_ends(bridge_dir: Path, cursor: TurnEndCursor | None = None) -> int:
     """Return how many turn-end markers have been recorded (0 if none/unreadable).
 
     The marker file is append-only, so the line count is the number of turns that
-    have ended since the terminal was (re-)created.
+    have ended since the terminal was (re-)created. A *cursor* kept across calls
+    makes each call read only the bytes appended since the previous one; a file
+    now shorter than its offset is counted again from the start.
     """
+    if cursor is None:
+        cursor = TurnEndCursor()
     try:
-        text = (bridge_dir / TURN_END_FILE).read_text(encoding="utf-8")
+        with open(bridge_dir / TURN_END_FILE, "rb") as handle:
+            if os.fstat(handle.fileno()).st_size < cursor.byte_offset:
+                cursor.byte_offset = cursor.markers = 0
+            handle.seek(cursor.byte_offset)
+            appended = handle.read()
+    except FileNotFoundError:
+        cursor.byte_offset = cursor.markers = 0
+        return 0
     except OSError:
         return 0
-    return sum(1 for raw in text.splitlines() if raw.strip())
+    complete, _, partial = appended.rpartition(b"\n")
+    cursor.markers += sum(1 for raw in complete.split(b"\n") if raw.strip())
+    cursor.byte_offset += len(appended) - len(partial)
+    # A marker still being written counts now, as a full read would count it.
+    return cursor.markers + (1 if partial.strip() else 0)
 
 
 def read_turn_outcome(bridge_dir: Path, turn_end: int) -> str:

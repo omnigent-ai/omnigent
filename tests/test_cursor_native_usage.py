@@ -21,6 +21,7 @@ import httpx
 import pytest
 
 from omnigent.harnesses.cursor_native import usage
+from tests._helpers.file_access import count_bytes_read
 
 # A representative cursor ``stop``-hook payload (live-captured field set).
 _TURN1 = {
@@ -199,11 +200,25 @@ class TestReadUsageLines:
             + json.dumps({"generation_id": "g2", "output_tokens": 2})
             + "\n"
         )
-        lines = usage._read_usage_lines(tmp_path)
+        lines, offset = usage._read_usage_lines(tmp_path)
         assert [line["generation_id"] for line in lines] == ["g1", "g2"]
+        assert offset == (tmp_path / usage.USAGE_FILE).stat().st_size
+
+    def test_reads_complete_lines_after_the_offset(self, tmp_path: Path) -> None:
+        log = tmp_path / usage.USAGE_FILE
+        log.write_text(json.dumps({"generation_id": "g1"}) + '\n{"generation_id": "g2"')
+        lines, offset = usage._read_usage_lines(tmp_path)
+        assert [line["generation_id"] for line in lines] == ["g1"]
+        with log.open("a") as handle:
+            handle.write("}\n")
+        lines, offset = usage._read_usage_lines(tmp_path, offset)
+        assert [line["generation_id"] for line in lines] == ["g2"]
+        log.write_text(json.dumps({"generation_id": "g3"}) + "\n")
+        lines, _ = usage._read_usage_lines(tmp_path, offset)
+        assert [line["generation_id"] for line in lines] == ["g3"]
 
     def test_missing_file_is_empty(self, tmp_path: Path) -> None:
-        assert usage._read_usage_lines(tmp_path) == []
+        assert usage._read_usage_lines(tmp_path, 10) == ([], 0)
 
 
 class TestUsagePostBody:
@@ -321,15 +336,26 @@ class TestForwardLoop:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         usage.record_usage_payload(tmp_path, _TURN1)
+        log_size = (tmp_path / usage.USAGE_FILE).stat().st_size
+        bytes_read = count_bytes_read(monkeypatch, tmp_path)
+        loop = asyncio.get_running_loop()
+        idle_until = loop.time() + 0.2
+        # Keep polling after the first POST; with no new turns there must be no
+        # 2nd usage POST and no re-read of the unchanged log.
         client = await _run_loop_until(
             monkeypatch,
             tmp_path,
-            lambda c: _usage_posts(c) and usage._read_usage_state(tmp_path).seen == {"g1"},
+            lambda c: (
+                _usage_posts(c)
+                and usage._read_usage_state(tmp_path).seen == {"g1"}
+                and loop.time() >= idle_until
+            ),
         )
-        # Let several more polls run; with no new turns there must be no 2nd
-        # usage POST.
-        await asyncio.sleep(0.1)
         assert len(_usage_posts(client)) == 1
+        reread = bytes_read.get(usage.USAGE_FILE, 0)
+        assert reread < 3 * log_size, (
+            f"0.2 s of idle polls read {reread} bytes of an unchanged {log_size}-byte usage log"
+        )
 
     async def test_new_turn_triggers_followup_post(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

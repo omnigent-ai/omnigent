@@ -4962,6 +4962,41 @@ def _transcript_model_pricing(
     return pricing
 
 
+@dataclass
+class TranscriptCostTally:
+    """
+    Per-response costs priced from one transcript's complete records so far.
+
+    :func:`tally_transcript_cost` updates it in place from the records appended
+    after ``byte_offset``, so a growing transcript is not re-read from its start.
+
+    :param include_sidechains: Whether sidechain records were priced.
+    :param provider_config_fingerprint: Digest of the provider configuration the
+        costs were priced under; a change re-prices the transcript from its start.
+    :param byte_offset: Byte offset after the last complete record priced.
+    :param line_cursor: Count of complete records read before ``byte_offset``.
+    :param cost_by_response: USD cost per deduplicated response key.
+    :param message_keys_by_request: Message key linked to each ``requestId``.
+    :param unpriced_models: Models skipped for lack of pricing; once one of them
+        can be priced, the transcript is re-priced from its start.
+    """
+
+    include_sidechains: bool
+    provider_config_fingerprint: bytes = b""
+    byte_offset: int = 0
+    line_cursor: int = 0
+    cost_by_response: dict[tuple[str, str | int], float] = field(default_factory=dict)
+    message_keys_by_request: dict[str, tuple[str, str | int]] = field(default_factory=dict)
+    unpriced_models: set[str] = field(default_factory=set)
+
+    @property
+    def cost_usd(self) -> float | None:
+        """Total USD cost, or ``None`` when no record could be priced."""
+        if not self.cost_by_response:
+            return None
+        return sum(self.cost_by_response.values())
+
+
 def compute_transcript_cumulative_cost(
     transcript_path: Path,
     *,
@@ -5004,20 +5039,66 @@ def compute_transcript_cumulative_cost(
         for every model present) — distinct from ``0.0``, which means
         priced messages summed to zero.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
-    )
+    return tally_transcript_cost(transcript_path, include_sidechains=include_sidechains).cost_usd
+
+
+def tally_transcript_cost(
+    transcript_path: Path,
+    *,
+    include_sidechains: bool,
+    tally: TranscriptCostTally | None = None,
+) -> TranscriptCostTally:
+    """
+    Price the complete records appended to a Claude transcript since *tally*.
+
+    Prices records as :func:`compute_transcript_cumulative_cost` describes. The
+    transcript is re-priced from its start when there is no *tally*, the file is
+    now shorter than the tallied offset, the sidechain mode or provider
+    configuration changed, or a previously unpriced model can now be priced.
+
+    :param transcript_path: Path to a Claude transcript JSONL.
+    :param include_sidechains: Whether sidechain records count toward the cost.
+    :param tally: The tally returned by the previous call for this transcript.
+    :returns: The updated tally: *tally* itself, or a new one when it restarted.
+    """
     from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
 
     provider_config = load_config()
     provider_config_fingerprint = hashlib.sha256(repr(provider_config).encode("utf-8")).digest()
+    if (
+        tally is None
+        or tally.include_sidechains != include_sidechains
+        or tally.provider_config_fingerprint != provider_config_fingerprint
+        or any(
+            _transcript_model_pricing(
+                model,
+                provider_config=provider_config,
+                provider_config_fingerprint=provider_config_fingerprint,
+            )
+            is not None
+            for model in tally.unpriced_models
+        )
+    ):
+        tally = TranscriptCostTally(
+            include_sidechains=include_sidechains,
+            provider_config_fingerprint=provider_config_fingerprint,
+        )
+    read_result = _read_complete_jsonl_records(
+        transcript_path,
+        byte_offset=tally.byte_offset,
+        start_line=tally.line_cursor,
+    )
+    if read_result.os_error is not None or read_result.byte_offset < tally.byte_offset:
+        # Gone, or shorter than what was priced: the earlier costs no longer apply.
+        tally = TranscriptCostTally(
+            include_sidechains=include_sidechains,
+            provider_config_fingerprint=provider_config_fingerprint,
+        )
+        if read_result.os_error is not None:
+            return tally
 
-    cost_by_response: dict[tuple[str, str | int], float] = {}
-    message_keys_by_request: dict[str, tuple[str, str | int]] = {}
-    for index, record in enumerate(read_result.records):
+    for record in read_result.records:
         if record.text is None:
             continue
         try:
@@ -5040,6 +5121,7 @@ def compute_transcript_cumulative_cost(
             provider_config_fingerprint=provider_config_fingerprint,
         )
         if pricing is None:
+            tally.unpriced_models.add(model)
             continue
         message = entry.get("message")
         message_id = message.get("id") if isinstance(message, dict) else None
@@ -5049,19 +5131,19 @@ def compute_transcript_cumulative_cost(
         if not isinstance(request_id, str) or not request_id:
             request_id = None
         if message_id is not None:
-            key = ("message", message_id)
+            key: tuple[str, str | int] = ("message", message_id)
             if request_id is not None:
                 # A later fragment can supply the identity missing from earlier ones.
-                cost_by_response.pop(("request", request_id), None)
-                message_keys_by_request[request_id] = key
+                tally.cost_by_response.pop(("request", request_id), None)
+                tally.message_keys_by_request[request_id] = key
         elif request_id is not None:
-            key = message_keys_by_request.get(request_id, ("request", request_id))
+            key = tally.message_keys_by_request.get(request_id, ("request", request_id))
         else:
-            key = ("record", index)
-        cost_by_response[key] = compute_llm_cost(usage, pricing)
-    if not cost_by_response:
-        return None
-    return sum(cost_by_response.values())
+            key = ("record", record.line_number)
+        tally.cost_by_response[key] = compute_llm_cost(usage, pricing)
+    tally.byte_offset = read_result.byte_offset
+    tally.line_cursor = read_result.line_cursor
+    return tally
 
 
 def count_hook_events(bridge_dir: Path) -> int:

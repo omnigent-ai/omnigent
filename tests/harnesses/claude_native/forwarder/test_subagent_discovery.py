@@ -20,6 +20,7 @@ import omnigent.util.http_retry as http_retry
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
+from tests._helpers.file_access import count_bytes_read, record_file_access
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _seed_subagent_on_disk,
@@ -32,6 +33,7 @@ from tests.harnesses.claude_native.forwarder._support import (
 def _fresh_spawn_id_memo(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test with an empty spawn-id memo so entries never leak between tests."""
     monkeypatch.setattr(forwarder, "_SPAWN_TOOL_USE_ID_CACHE", {})
+    monkeypatch.setattr(forwarder, "_UNRESOLVED_SUBAGENT_METAS", {})
 
 
 def _count_transcript_scans(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
@@ -39,9 +41,9 @@ def _count_transcript_scans(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     scans: list[Path] = []
     real_scan = forwarder._tool_use_ids_in_transcript
 
-    def counting_scan(path: Path, *, include_sidechains: bool) -> set[str] | None:
+    def counting_scan(path: Path, **kwargs: Any) -> tuple[set[str], int] | None:
         scans.append(path)
-        return real_scan(path, include_sidechains=include_sidechains)
+        return real_scan(path, **kwargs)
 
     monkeypatch.setattr(forwarder, "_tool_use_ids_in_transcript", counting_scan)
     return scans
@@ -667,6 +669,85 @@ async def test_subagent_watcher_defers_and_logs_when_no_transcript_owns_the_spaw
     assert "toolu_missing" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "meta_text",
+    [
+        pytest.param(
+            json.dumps({"agentType": "in_process_teammate", "description": "Teammate reviewer"}),
+            id="teammate",
+        ),
+        pytest.param('{"agentType": "general-purpose", "descr', id="malformed"),
+        pytest.param(
+            json.dumps(
+                {"agentType": "Explore", "description": "lost spawn", "toolUseId": "toolu_lost"}
+            ),
+            id="spawn-never-lands",
+        ),
+    ],
+)
+async def test_unresolvable_subagent_meta_is_set_aside_with_one_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    meta_text: str,
+) -> None:
+    """A meta that never resolves stops being re-read after a bounded number of polls,
+    and one WARNING names it instead of a silent or per-poll DEBUG retry."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    _seed_subagent_on_disk(
+        transcript_path=transcript_path,
+        subagent_id="a-registered",
+        agent_type="general-purpose",
+        description="registered helper",
+        tool_use_id="toolu_registered",
+    )
+    subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
+    (subagents_dir / "agent-a-stuck.meta.json").write_text(meta_text, encoding="utf-8")
+
+    def response_for(item: dict[str, Any]) -> dict[str, Any]:
+        if item.get("type") != "external_subagent_start":
+            return {"item_id": "ack"}
+        return {"queued": False, "child_session_id": f"conv_{item['data']['subagent_id']}"}
+
+    caplog.set_level(logging.DEBUG, logger="omnigent.harnesses.claude_native.forwarder")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_batch_safe_handler(response_for)),
+        base_url="http://ap",
+    ) as client:
+        poll_kwargs: dict[str, Any] = {
+            "client": client,
+            "parent_session_id": "conv_root",
+            "bridge_dir": bridge_dir,
+            "transcript_path": transcript_path,
+            "agent_name": "claude-native-ui",
+            "start_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+            "item_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+            "status_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+        }
+        state = forwarder.SubagentForwardState(subagents={})
+        for _ in range(20):
+            state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
+        opened, _ = record_file_access(monkeypatch, tmp_path, relative=True)
+        for _ in range(20):
+            state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
+
+    assert state.subagents["a-registered"].child_conversation_id == "conv_a-registered"
+    meta_reads = [path for path in opened if path.endswith(".meta.json")]
+    assert meta_reads == [], f"polls 21-40 still re-read sub-agent metas: {len(meta_reads)} opens"
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and "a-stuck" in record.getMessage()
+    ]
+    registered = "a-stuck" in state.subagents
+    assert registered or len(warnings) == 1, (
+        f"a-stuck was neither registered nor warned about once ({len(warnings)} warnings, "
+        f"{caplog.text.count('a-stuck')} log mentions)"
+    )
+
+
 def _batch_safe_handler(
     response_for: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> Callable[[httpx.Request], httpx.Response]:
@@ -1001,16 +1082,24 @@ async def test_spawn_record_landing_after_idle_polls_registers_the_subagent(
     monkeypatch: pytest.MonkeyPatch,
     spawn_owner: str,
 ) -> None:
-    """Idle polls reuse unchanged transcripts; a later root or helper spawn registers."""
+    """Idle polls reuse unchanged transcripts; a later root or helper spawn registers
+    after reading only what was appended."""
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
-    transcript_path.write_text("", encoding="utf-8")
+    history = [
+        {"type": "user", "message": {"role": "user", "content": f"earlier turn {index} " * 20}}
+        for index in range(300)
+    ]
+    transcript_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in history), encoding="utf-8"
+    )
     helper_path = _seed_subagent_on_disk(
         transcript_path=transcript_path,
         subagent_id="a-finished",
         agent_type="general-purpose",
         description="finished helper",
         tool_use_id="toolu_finished",
+        transcript_records=[{**record, "isSidechain": True} for record in history],
     )
     subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
     (subagents_dir / "agent-a-late.meta.json").write_text(
@@ -1056,17 +1145,69 @@ async def test_spawn_record_landing_after_idle_polls_registers_the_subagent(
         assert scans == [], "idle polls re-scanned unchanged transcripts"
 
         spawn_path = transcript_path if spawn_owner == "root" else helper_path
-        with spawn_path.open("a", encoding="utf-8") as handle:
-            record = _spawn_record(
+        scanned_size = spawn_path.stat().st_size
+        appended = json.dumps(
+            _spawn_record(
                 "toolu_late", "spawn record lands later", sidechain=spawn_owner == "helper"
             )
-            handle.write(json.dumps(record) + "\n")
+        )
+        with spawn_path.open("a", encoding="utf-8") as handle:
+            handle.write(appended + "\n")
+        bytes_read = count_bytes_read(monkeypatch, tmp_path)
         state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
 
     assert scans == [spawn_path], "only the changed transcript should be re-scanned"
+    reread = bytes_read.get(spawn_path.relative_to(tmp_path).as_posix(), 0)
+    assert reread < scanned_size // 4, (
+        f"re-read {reread} bytes of a {scanned_size}-byte transcript it had already scanned "
+        f"to find a {len(appended)}-byte spawn record"
+    )
     late = state.subagents["a-late"]
     assert late.child_conversation_id == "conv_a-late"
     assert late.parent_subagent_id == (None if spawn_owner == "root" else "a-finished")
+
+
+async def test_set_aside_subagent_registers_when_its_spawn_record_lands(tmp_path: Path) -> None:
+    """A meta set aside after its resolve budget is retried once a transcript grows."""
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
+    subagents_dir.mkdir(parents=True)
+    meta_path = subagents_dir / "agent-a-late.meta.json"
+    meta_path.write_text(
+        json.dumps({"agentType": "Explore", "description": "late", "toolUseId": "toolu_late"}),
+        encoding="utf-8",
+    )
+
+    def response_for(item: dict[str, Any]) -> dict[str, Any]:
+        if item.get("type") != "external_subagent_start":
+            return {"item_id": "ack"}
+        return {"queued": False, "child_session_id": f"conv_{item['data']['subagent_id']}"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_batch_safe_handler(response_for)),
+        base_url="http://ap",
+    ) as client:
+        poll_kwargs: dict[str, Any] = {
+            "client": client,
+            "parent_session_id": "conv_root",
+            "bridge_dir": tmp_path / "bridge",
+            "transcript_path": transcript_path,
+            "agent_name": "claude-native-ui",
+            "start_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+            "item_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+            "status_retry_tracker": forwarder._PostRetryTracker(base_delay_s=0.0),
+        }
+        state = forwarder.SubagentForwardState(subagents={})
+        for _ in range(forwarder._SUBAGENT_RESOLVE_ATTEMPTS + 2):
+            state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
+        assert forwarder._UNRESOLVED_SUBAGENT_METAS[meta_path].set_aside_inputs is not None
+        with transcript_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_spawn_record("toolu_late", "late", sidechain=False)) + "\n")
+        state = await forwarder._forward_available_subagents(state=state, **poll_kwargs)
+
+    assert state.subagents["a-late"].child_conversation_id == "conv_a-late"
+    assert meta_path not in forwarder._UNRESOLVED_SUBAGENT_METAS
 
 
 def test_spawn_id_memo_rescans_only_changed_files_and_stays_bounded(
@@ -1142,16 +1283,16 @@ def test_transient_read_failure_is_not_memoized_as_an_empty_scan(
         tool_use_id="toolu_child",
     )
     subagents_dir = transcript_path.parent / transcript_path.stem / "subagents"
-    real_read_text = Path.read_text
+    real_open = Path.open
     failures_left = [1]
 
-    def flaky_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+    def flaky_open(self: Path, *args: Any, **kwargs: Any) -> Any:
         if self == transcript_path and failures_left[0]:
             failures_left[0] -= 1
             raise OSError(errno.EIO, "transient read failure")
-        return real_read_text(self, *args, **kwargs)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(Path, "open", flaky_open)
 
     assert forwarder._subagent_parents_by_tool_use(transcript_path, subagents_dir) == {}
     assert transcript_path not in forwarder._SPAWN_TOOL_USE_ID_CACHE
