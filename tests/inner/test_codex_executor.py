@@ -7846,6 +7846,74 @@ def test_builtin_provider_rate_limit_fails_once_retries_are_exhausted():
     _run(_t())
 
 
+def test_codex_rate_limit_variant_is_retried():
+    """Codex's ``rateLimitExceeded`` verdict is waited out like its retry-limit one."""
+
+    async def _t():
+        session, turn_starts = _session_with_scripted_turns(
+            [
+                [
+                    _app_server_error_event("Rate limit reached", "rateLimitExceeded"),
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "turn-1", "status": "failed"}},
+                    },
+                ],
+                _replied_turn_events("turn-2", "Recovered."),
+            ],
+            provider="openai",
+        )
+
+        events = await _run_turn_with_events(session, [])
+
+        assert len([event for event in events if isinstance(event, TurnRetrying)]) == 1, events
+        assert isinstance(events[-1], TurnComplete)
+        assert len(turn_starts) == 2
+
+    _run(_t())
+
+
+@pytest.mark.parametrize(
+    ("message", "codex_error_info"),
+    [
+        # Codex didn't classify it: a 429 known only from its text may be permanent.
+        ("unexpected status 429 Too Many Requests", "other"),
+        ("Too many requests", None),
+        # A spend limit is a 429 that waiting won't clear.
+        ("API key spend limit reached", {"apiKeySpendLimitExceeded": {"httpStatusCode": 429}}),
+    ],
+)
+def test_429_codex_did_not_call_a_rate_limit_is_not_waited_out(
+    message: str, codex_error_info: object
+):
+    """Only Codex's own rate-limit verdict is retried; any other 429 fails the turn at once."""
+
+    async def _t():
+        session, turn_starts = _session_with_scripted_turns(
+            [
+                [
+                    _app_server_error_event(message, codex_error_info),
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "turn-1", "status": "failed"}},
+                    },
+                ],
+                _replied_turn_events("turn-2", "Should not be reached."),
+            ],
+            provider="openai",
+        )
+
+        events = await _run_turn_with_events(session, [])
+
+        assert not any(isinstance(event, TurnRetrying) for event in events), events
+        errors = [event for event in events if isinstance(event, ExecutorError)]
+        assert len(errors) == 1, events
+        assert message in errors[0].message
+        assert len(turn_starts) == 1
+
+    _run(_t())
+
+
 @pytest.mark.parametrize("provider", [None, "omnigent_databricks"])
 def test_rate_limit_is_not_retried_for_providers_codex_retries_itself(provider: str | None):
     """Codex applies the retry policy to configured providers, so the turn fails at once."""
@@ -7944,6 +8012,13 @@ def test_interrupt_during_rate_limit_backoff_cancels_the_turn():
             None,
             "OpenAI quota exhausted",
             "exceeded your current quota",
+        ),
+        # Codex's own wording for the same exhausted quota.
+        (
+            "Quota exceeded. Check your plan and billing details.",
+            "other",
+            "OpenAI quota exhausted",
+            "Quota exceeded",
         ),
     ],
 )

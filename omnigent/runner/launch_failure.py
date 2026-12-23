@@ -561,7 +561,9 @@ def is_codex_usage_limit_error(message: str) -> bool:
 OPENAI_QUOTA_TITLE = "OpenAI quota exhausted"
 # OpenAI reports an exhausted API-key quota as a 429 too, but waiting won't clear it.
 _OPENAI_QUOTA_ERROR = re.compile(
-    r"\binsufficient_quota\b|\bexceeded your current quota\b", re.IGNORECASE
+    r"\binsufficient_quota\b|\bexceeded your current quota\b"
+    r"|\bquota exceeded\. check your plan and billing details\b",
+    re.IGNORECASE,
 )
 
 

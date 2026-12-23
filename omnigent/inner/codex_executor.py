@@ -607,6 +607,18 @@ def _unwrap_provider_error_json(text: str) -> str:
 
 _CODEX_USAGE_LIMIT_ERRORS = frozenset({"usageLimitExceeded", "usage_limit_exceeded"})
 _CODEX_RATE_LIMIT_ERRORS = frozenset({"rateLimitExceeded", "rate_limit_exceeded"})
+# Codex's own verdict that its retries ran out on a plain rate limit: it reports
+# quota, spend and plan limits under their own variants instead.
+_CODEX_RETRY_LIMIT_ERROR = "responseTooManyFailedAttempts"
+_CODEX_SPEND_LIMIT_ERRORS = frozenset(
+    {
+        "sessionBudgetExceeded",
+        "apiKeySpendLimitExceeded",
+        "projectSpendLimitExceeded",
+        "organizationSpendLimitExceeded",
+        "gatewaySpendLimitExceeded",
+    }
+)
 _RATE_LIMIT_ERROR_CODE = "rate_limit_exceeded"
 _FAILED_TURN_COMPLETION_TIMEOUT_S = 5.0
 
@@ -5166,10 +5178,16 @@ class _CodexAppServerSession:
                         or is_codex_usage_limit_error(detail)
                         or quota_exhausted
                     )
-                    rate_limited = not usage_limited and (
+                    # Only Codex's structured rate-limit verdict is waited out; a 429
+                    # known only from its text may be permanent, so it is reported.
+                    transient_rate_limit = not usage_limited and (
                         error_kind in _CODEX_RATE_LIMIT_ERRORS
-                        or http_status == 429
-                        or is_rate_limit_error(detail)
+                        or (error_kind == _CODEX_RETRY_LIMIT_ERROR and http_status == 429)
+                    )
+                    rate_limited = transient_rate_limit or (
+                        not usage_limited
+                        and error_kind not in _CODEX_SPEND_LIMIT_ERRORS
+                        and (http_status == 429 or is_rate_limit_error(detail))
                     )
                     if self._turn_stderr:
                         detail = f"{detail}; stderr: {' | '.join(self._turn_stderr[-5:])}"
@@ -5188,7 +5206,8 @@ class _CodexAppServerSession:
                         # Codex applies the retry policy to custom providers itself,
                         # but built-in providers fail on the first 429.
                         self._resumable_failed_turn = (
-                            self._thread_uses_builtin_provider()
+                            transient_rate_limit
+                            and self._thread_uses_builtin_provider()
                             and await self._await_failed_turn_completed(active_turn_id)
                         )
                         yield ExecutorError(
