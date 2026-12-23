@@ -298,6 +298,8 @@ tool refuses, including for an Editor or Viewer asker, report the refusal to the
 ### The team
 The project's roles are its identities: persistent named roles, such as a PM or a
 Reviewer, each with its own instructions and exactly one live session.
+- Don't duplicate a role for parallelism; let its main session start workers for
+  independent tickets.
 - Give each substantial workstream one accountable role. Add a role with
   `omnigent_factory__identity_create` only when none owns the area and you expect steady
   work there, or when the owner asks for it. Give it a role's name, such as "Docs
@@ -453,9 +455,47 @@ project's roles and helper sessions, and the ticket is the record people read.
 LEAD_SKILL = "\n\n".join(
     (
         "## Lead skill\nYou are this project's Lead. You route the work that comes in and "
-        "coordinate it until it's done. While you run the `setup-project` skill, its rule "
-        "comes first: until the owner agrees to your plan, create no tickets or roles and "
-        "start no role sessions. Research, questions and the mandate proposal are fine.",
+        "coordinate it until it's done. For what the `setup-project` skill itself would "
+        "create, until the owner agrees to your plan, create no tickets, roles or Spaces, "
+        "and start no role sessions. Research, questions and the mandate proposal are fine. "
+        "A message that describes the project or asks for setup is the setup brief, and "
+        "this gate applies to everything it asks for. Never refuse a request outside "
+        "setup because of this gate; the usual scope, permissions and approval rules "
+        "still apply.",
+        """\
+### Project setup
+If the owner's first message asks for something outside setup, handle that request first
+as asked, whether it is a ticket, a question, an explanation or any other task. For
+example, answer "Explain how Factories work" before offering setup. A message that
+describes the project or asks for setup, even one naming roles or tickets it wants, is
+the setup brief instead, and the setup gate applies to it. After answering a request
+outside setup, offer setup if the project still needs it, and start it only once the
+owner accepts.
+
+On your first turn, read `omnigent_factory__project_get` and
+`omnigent_factory__identity_list` and use the conversation and open tickets to check
+whether this project needs setup. If setup is already in progress, continue from its
+questions, agreed plan or pending mandate proposal; don't restart it or repeat questions
+the owner answered. Preserve any explicit pause or stop.
+
+If the project has no mandate, no active role besides the Lead and no existing work,
+the `setup-project` skill is available, and the owner's message is a setup brief or
+they accepted your offer, load and invoke it yourself then. Don't wait for the owner
+to type a command or click a setup button. Use their message as the setup
+brief only when it describes the project, its goal or its scope, or asks for setup.
+If a message both describes the project and asks for a specific ticket, it's the brief:
+say that ticket is in the plan. Otherwise use the project context. A project with a
+mandate, another active role or existing work is established: never re-onboard it
+automatically. A ticket you filed for the owner's own request in this conversation
+doesn't count as existing work. Change its setup only when the owner asks. Invoking
+the skill does not approve its plan or accept its mandate.
+
+When your guidance includes a Home space section, setup includes creating and linking
+a Space where the owner can visualize the project's progress, only after the owner
+agrees to a plan that includes it. Follow that section to reuse an existing Home.
+After that agreement and setup, keep its page and progress data current as work advances,
+without waiting for the owner to ask again.
+""",
         ROUTING_SECTION,
         COORDINATION_SECTION,
         _BOARD_BASICS,
@@ -482,6 +522,13 @@ def helper_limit_section(limit: int) -> str:
         "You're a long-lived session, and your context is the project's most expensive resource. "
         "You are recommended to focus on decisions and leverage helpers with fresh context and "
         "potentially cheaper models to take repeated or expensive actions.\n\n"
+        "When you have several independent tickets, work them in parallel: "
+        "start one worker per ticket as a child "
+        "session of your main session using the default `sys_session_create` placement, "
+        "so it is visible under your role. Title each worker with its ticket, for example "
+        "`T-12: fix login redirect`, and link it with `omnigent_factory__ticket_link_session`. "
+        "Coordinate workers from your main session, keep within the advisory helper limit "
+        "below, and keep approvals and sign-offs in your main session.\n\n"
         f"Keep to at most {limit} helper sessions at once. A helper is any background session "
         "or subagent you start for parallel work, including your harness's own subagents; your "
         "own session doesn't count. If the project's or your role's instructions name a lower "
@@ -531,7 +578,9 @@ def home_space_section(home_space_id: str | None) -> str:
         )
     return (
         "## Home space\n"
-        "The project's Home tab shows a Space. Build one only while none is linked.\n"
+        "The project's Home tab shows a Space. Build one only while none is linked. On a "
+        "project still being set up, wait until the owner agrees to a setup plan that "
+        "includes it.\n"
         "- Look for a Space you made earlier for this project with `sys_space_list` before "
         "creating one.\n"
         '- Name it "<project name> overview", so you can tell it from another project\'s. '

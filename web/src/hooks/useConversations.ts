@@ -368,6 +368,8 @@ export interface Conversation {
    * list surfaces show it while the host is offline. Absent on older servers.
    */
   pull_request?: SessionPullRequestSummary | null;
+  /** The remaining linked PR numbers in display order. Absent on older servers. */
+  additional_pull_request_numbers?: number[] | null;
   /**
    * Whether the server has imported the session's PRs from its host, so a
    * missing `pull_request` means "none" rather than "not known yet". Absent on

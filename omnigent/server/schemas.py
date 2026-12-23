@@ -4166,6 +4166,8 @@ class SessionListItem(BaseModel):
         when only the title matched.
     :param pull_request: The session's first linked pull request, or
         ``None`` when it has none.
+    :param additional_pull_request_numbers: Numbers of the other linked pull
+        requests, in display order, for finding sessions by PR number.
     :param pull_requests_synced: Whether the server has imported the session's
         PRs from its host, so a missing ``pull_request`` means "none" rather than
         "not known yet". ``None`` on servers without PR storage.
@@ -4212,6 +4214,7 @@ class SessionListItem(BaseModel):
     # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
+    additional_pull_request_numbers: tuple[int, ...] | None = None
     pull_requests_synced: bool | None = None
 
 
