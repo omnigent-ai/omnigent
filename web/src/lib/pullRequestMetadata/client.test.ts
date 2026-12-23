@@ -473,7 +473,11 @@ describe("readers", () => {
       data: { title: "Other repository" },
       fields: ["title"],
     });
-    client.recordRead(OTHER_HOST, URL, { readAt: 10, data: { title: "Other host" }, fields: ["title"] });
+    client.recordRead(OTHER_HOST, URL, {
+      readAt: 10,
+      data: { title: "Other host" },
+      fields: ["title"],
+    });
     await client.flush();
 
     client.forgetRepository("GitHub.com", "Example-Org/Example-Repo", "host-1");

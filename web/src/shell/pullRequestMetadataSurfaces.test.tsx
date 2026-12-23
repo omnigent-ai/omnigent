@@ -233,14 +233,14 @@ function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
     () =>
       usePullRequestListEntries(
         {
-        conversationId: SESSION,
-        active: true,
-        associations: [association],
-        hostOffline: false,
-        sandboxAsleep: false,
-        onSelect: () => {},
-        unlinkPending: false,
-        managesSessionLinks: false,
+          conversationId: SESSION,
+          active: true,
+          associations: [association],
+          hostOffline: false,
+          sandboxAsleep: false,
+          onSelect: () => {},
+          unlinkPending: false,
+          managesSessionLinks: false,
         },
         options,
       ),
