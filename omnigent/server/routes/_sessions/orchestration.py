@@ -165,7 +165,7 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, shutdown_state
+from omnigent.server import session_live_state, session_pull_requests, shutdown_state
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -567,6 +567,7 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
+from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import anon_user_id as _tel_anon_user_id
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon
@@ -1648,8 +1649,7 @@ def _build_session_list_item(
     child_session_ids: list[str],
     comments_fingerprint: CommentsFingerprint | None,
     harness: str | None = None,
-    pull_request: SessionPullRequestSummary | None = None,
-    pull_requests_synced: bool | None = None,
+    pull_requests: SessionSummary | None = None,
     project_level: int | None = None,
     pending_revision: int = 0,
 ) -> SessionListItem:
@@ -1698,10 +1698,8 @@ def _build_session_list_item(
         ``comments_updated_at=None`` so the two states look identical
         on the wire.
     :param harness: Resolved session harness from the batch's cached agent specs.
-    :param pull_request: The conversation's first linked pull request,
-        from the server's PR store; ``None`` when it has none.
-    :param pull_requests_synced: Whether the server has imported the
-        conversation's PRs, or ``None`` without PR storage.
+    :param pull_requests: The conversation's stored PR summary, or ``None``
+        when PR storage is unavailable.
     :param project_level: The level the session's project gives *user_id*, if any.
     :returns: The assembled :class:`SessionListItem`.
     """
@@ -1783,8 +1781,19 @@ def _build_session_list_item(
         search_snippet=conv.search_snippet,
         parent_session_id=conv.parent_conversation_id,
         project_id=conv.project_id,
-        pull_request=pull_request,
-        pull_requests_synced=pull_requests_synced,
+        pull_request=(
+            SessionPullRequestSummary(
+                **session_pull_requests.primary_summary(pull_requests.primary)
+            )
+            if pull_requests and pull_requests.primary
+            else None
+        ),
+        additional_pull_request_numbers=(
+            pull_requests.additional_numbers
+            if pull_requests and pull_requests.additional_numbers
+            else None
+        ),
+        pull_requests_synced=pull_requests.synced if pull_requests else None,
     )
 
 
