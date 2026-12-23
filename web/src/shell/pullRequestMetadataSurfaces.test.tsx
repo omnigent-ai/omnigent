@@ -503,9 +503,9 @@ describe("the Pull Requests list on the catalog", () => {
     let wants = 0;
     let releases = 0;
     const want = scheduler.want.bind(scheduler);
-    scheduler.want = (target, need) => {
+    scheduler.want = (wanted, need) => {
       wants += 1;
-      const release = want(target, need);
+      const release = want(wanted, need);
       return () => {
         releases += 1;
         release();
