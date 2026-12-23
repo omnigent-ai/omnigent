@@ -92,21 +92,25 @@ MCP independent creation.
   modes that skip approval are refused, and on a server that doesn't advertise
   `session_create_permission_modes` the tool refuses the call before creating anything.
   Without one, an independent session that runs its creator's harness, Claude
-  Code or Codex, starts in the mode the creator is in, so a workflow run's
+  Code, Codex or Genie, starts in the mode the creator is in, so a workflow run's
   nested agents work as unattended as the run; a mode that skips approval comes
   only from the creator's launch settings and carries over only onto its own
-  host. An automation that sets a mode gives it to its run's workers first (see
+  host. Genie's Full Access never carries over: a Genie session an agent starts
+  asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.
-  A child of a Claude Code or Codex session takes its parent's mode at creation.
-  A later switch affects only new children. Automatic review maps between harnesses
-  (Claude Code Auto ↔ Codex Approve for me). Explicit request, automation, agent
-  and Factory settings take precedence. Named sub-agents and `config_path` uploads
-  inherit before applying headless defaults.
-  A mode that skips approval requires the parent's launch settings, the same
-  harness and a request from the parent's runner for a child on that runner.
-  Sharing edit access or using an active Factory project prevents that inheritance.
-  An editable mode label or a `parent_session_id` alone cannot grant Full Access.
+  A child created with `parent_session_id` takes its Claude Code, Codex or Genie
+  parent's mode at creation. A later switch affects only new children. Review
+  modes map between harnesses (Claude Code Auto ↔ Codex Approve for me).
+  Explicit request, automation, agent and Factory settings take precedence.
+  Named sub-agents and `config_path` uploads inherit before headless defaults.
+  Codex ignores stale presets that conflict with launch settings, except that
+  switching away from Full Access restores review immediately. Flags after
+  `--` count as prompt text.
+  Skipping approval requires the parent's launch settings, the same harness
+  and a request from the parent's runner for a child on that runner. Sharing
+  edit access or using an active Factory project prevents that inheritance.
+  An editable mode label or a parent link alone cannot grant Full Access.
   Covered by `tests/server/integration/test_session_orchestration.py::test_sub_agent_starts_in_its_parents_permission_mode`
   and `::test_uploaded_child_starts_in_its_parents_permission_mode`.
   An optional `workflow_id` (agent_id only) starts the session as a run of one

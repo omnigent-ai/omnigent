@@ -1182,11 +1182,12 @@ class SysSessionCreateTool(Tool):
                                 "'approve-for-me' (agent_id only). Modes that skip "
                                 "approval, such as 'bypassPermissions' or 'full-access', "
                                 "are refused. Omit it to let an unconfigured child "
-                                "inherit the current Claude Code or Codex mode, mapped "
-                                "to its harness when possible. A mode that skips approval "
-                                "can carry over only to the same harness on the private "
-                                "parent's runner. Independent sessions inherit the same "
-                                "harness's mode (approval skipping only on your host)."
+                                "inherit the current Claude Code, Codex or Genie mode, "
+                                "mapped to its harness when possible. A mode that skips "
+                                "approval can carry over only to the same harness on the "
+                                "private parent's runner. Independent sessions inherit "
+                                "the same harness's mode (approval skipping only on your "
+                                "host). Genie never passes on Full Access."
                             ),
                         },
                         "workflow_id": {
