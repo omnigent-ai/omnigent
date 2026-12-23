@@ -351,6 +351,7 @@ def test_factory_off_never_reads_storage(policy):
     [
         ("/items", "GET", {}, "read"),
         ("/mcp", "POST", {}, "own"),
+        ("/mcp/pi-ask", "POST", {}, "own"),
         ("/policies/evaluate", "POST", {}, "own"),
         ("/hooks/route-turn", "POST", {}, "own"),
         ("/recovery/admit", "POST", {}, "own"),
@@ -392,6 +393,33 @@ async def test_route_classification(policy, path, method, body, expected, monkey
     monkeypatch.setattr(scope, "require", checked)
     await scope.dependency()(request)
     checked.assert_called_once_with(request, sessions["source"].id, expected)
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/pi-ask"])
+@pytest.mark.parametrize(("target", "status"), [("source", 200), ("peer", 403)])
+async def test_a_session_runs_tools_only_as_itself(policy, path, target, status):
+    """A session can change a peer in its project, but can't run that peer's tools."""
+    from starlette.requests import Request
+
+    scope, sessions, _, connection, _ = policy
+    session_id = sessions[target].id
+    state = dict(connection("named").scope)
+    state.update(
+        method="POST",
+        path=f"/v1/sessions/{session_id}{path}",
+        query_string=b"",
+        path_params={"session_id": session_id},
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}"}
+
+    try:
+        await scope.dependency()(Request(state, receive))
+        answered = 200
+    except OmnigentError as exc:
+        answered = exc.http_status
+    assert answered == status
 
 
 @pytest.mark.parametrize(
@@ -491,7 +519,7 @@ def test_event_classification_uses_explicit_contract_examples(policy, monkeypatc
         ("external_conversation_item", "own"),
         ("external_btw_dismiss", "own"),
         ("message", "change"),
-        ("session_message", "change"),
+        ("session_message", "peer_message"),
         ("unrecognized_event", "change"),
     ]:
         checked.reset_mock()

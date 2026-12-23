@@ -127,6 +127,7 @@ from omnigent.harnesses.claude_native.status_file import (
     find_background_holder,
     session_has_live_process,
 )
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     daemon_poll_intervals,
     error_text,
@@ -4391,7 +4392,6 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
@@ -4399,9 +4399,14 @@ def _run_with_local_server(
 
     startup_profiler = startup_profiler or StartupProfiler(name="omnigent claude", enabled=False)
     startup_profiler.mark("local server selecting port")
-    port = _find_free_port()
+    port, listener = local_server.reserve_local_server_port()
     startup_profiler.mark("local server port selected", detail=f"port={port}")
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     startup_profiler.mark("local server process started")
     base_url = f"http://127.0.0.1:{port}"
     try:
@@ -6165,21 +6170,25 @@ def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> s
 
     Claude Code refuses to resume a session one of its background jobs still
     runs, and rebuilding that session's transcript would rewrite the file the
-    job appends to. Such a session resumes on a copy instead, rebuilt from the
-    same Omnigent history. The copy id is stable per Omnigent session, so
-    repeated resumes reuse one copy transcript, unless a live Claude still has
-    that copy open. The Omnigent session keeps its ``external_session_id``, so
-    a later resume checks the original again.
+    job appends to; so would an interactive pane that has it open. Such a session
+    resumes on a copy instead, rebuilt from the same Omnigent history. The copy id is
+    stable per Omnigent session, so repeated resumes reuse one copy transcript, unless
+    a live Claude still has that copy open. The Omnigent session keeps its
+    ``external_session_id``, so a later resume checks the original again.
 
     :param external_session_id: The session's Claude id, e.g.
         ``"02857840-6362-408f-b41f-309e396ed7c6"``.
     :param session_id: Omnigent conversation id the resume is for, e.g.
         ``"conv_abc123"``.
-    :returns: *external_session_id*, or a copy id when a background job
+    :returns: *external_session_id*, or a copy id when a live Claude process
         holds it.
     """
     try:
         holder = find_background_holder(external_session_id)
+        # An interactive pane holds it too, e.g. the continuation a rewind moved the
+        # live terminal to: both sessions keep the one native id, and rebuilding its
+        # transcript would swap the file under that pane.
+        live = holder is not None or session_has_live_process(external_session_id)
     except Exception:  # A registry probe must not change how a resume launches.
         _logger.warning(
             "Could not check Claude's session registry for %s; resuming it in place",
@@ -6188,7 +6197,7 @@ def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> s
             extra={"session_id": session_id},
         )
         return external_session_id
-    if holder is None:
+    if not live:
         return external_session_id
     copy_session_id = str(
         uuid.uuid5(_CLAUDE_RESUME_COPY_NAMESPACE, f"{session_id}:{external_session_id.lower()}")
@@ -6201,12 +6210,12 @@ def _claude_resume_session_id(external_session_id: str, *, session_id: str) -> s
         # Rebuilding that transcript would swap the file under the live Claude.
         copy_session_id = str(uuid.uuid4())
     _logger.info(
-        "Claude session %s is running in a background job (pid=%s kind=%s job=%s); "
+        "Claude session %s is held by a live process (background job pid=%s kind=%s job=%s); "
         "resuming a copy as %s",
         external_session_id,
-        holder.pid,
-        holder.kind,
-        holder.job_id,
+        holder.pid if holder else None,
+        holder.kind if holder else None,
+        holder.job_id if holder else None,
         copy_session_id,
         extra={"session_id": session_id},
     )

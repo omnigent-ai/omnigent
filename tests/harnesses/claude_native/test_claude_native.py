@@ -2106,7 +2106,9 @@ def test_local_run_persists_launch_state_on_fresh_session(
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12345)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12345, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2217,7 +2219,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12346)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12346, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2304,7 +2308,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_cold
         return True
 
     monkeypatch.chdir(workspace)
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12347)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12347, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -2401,7 +2407,9 @@ def test_local_resume_does_not_print_redundant_resume_hint(
         del attach_url, headers, terminal_gone_probe
         return True
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12346)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12346, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -7162,6 +7170,41 @@ def test_resume_copy_id_is_fresh_while_a_live_claude_has_the_copy_open(
         holder.wait()
 
     assert fresh_copy not in {stable_copy, "claude-uuid-abc"}
+
+
+def test_resume_copy_id_is_distinct_while_an_interactive_pane_holds_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A pane that has the native id open, as a rewind's continuation does, keeps its file.
+
+    Rewind leaves the source and the continuation on one native id. Resuming the source
+    then has to rebuild into another id, and an id no live Claude holds resumes in place.
+    """
+    config_dir = tmp_path / "claude-config"
+    sessions = config_dir / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
+    pane = subprocess.Popen(["sleep", "30"])
+    try:
+        (sessions / f"{pane.pid}.json").write_text(
+            json.dumps({"sessionId": "claude-uuid-abc", "kind": "interactive"}), encoding="utf-8"
+        )
+        resumed = claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+    finally:
+        pane.kill()
+        pane.wait()
+
+    assert resumed not in {"", "claude-uuid-abc"}
+    assert (
+        claude_native._claude_resume_session_id("claude-uuid-abc", session_id="conv_abc")
+        == "claude-uuid-abc"
+    )
 
 
 @pytest.mark.asyncio

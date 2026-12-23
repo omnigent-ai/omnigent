@@ -49,6 +49,24 @@ class TurnDeliveryReply(BaseModel):
     result: Literal["delivering", "saved"]
 
 
+class SessionInterruptRequest(BaseModel):
+    """Request the ordinary Stop for a session in this project."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    session_id: str
+
+
+class SessionInterruptReply(BaseModel):
+    """Whether Stop reached the runner or the plane predates this operation."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    result: Literal["stopped", "unsupported"]
+
+
 class WithdrawForwardsRequest(BaseModel):
     """Drop a session's queued forwards that came through one removed Slack link."""
 
@@ -74,6 +92,7 @@ class TurnDelivery(Protocol):
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         """Return True for saved, False to drop, or None to retry.
 
+        A delivery must refuse a closed or archived session and save no input to it.
         Receipt capacity raises FactoryDeliveryDeferred with the admission wait.
         """
         ...
@@ -84,6 +103,23 @@ class TurnDelivery(Protocol):
         """Drop the session's unclaimed forwards through a removed link; how many.
 
         A session plane that predates this request drops nothing, which is logged.
+        """
+        ...
+
+
+class CrossReplicaInterrupt(Protocol):
+    """A delivery that can reach the replica holding the session's runner implements this.
+
+    A delivery advertising this capability must authenticate the router,
+    because the receiver acts as the session owner.
+    """
+
+    interrupt_reaches_other_replicas: bool
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        """Return stopped when Stop reached the runner, or unsupported for an older plane.
+
+        Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
 
@@ -147,6 +183,36 @@ class SessionEvents(Protocol):
 
 class SessionEventsUnsupported(RuntimeError):
     """The receiver definitively cannot apply this batch; local dispatch is safe."""
+
+
+MAX_TICKET_ACTIVITY_IDS = 100
+
+
+class TicketActivityRequest(BaseModel):
+    """One post-commit ticket activity hint for a project; ``None`` names every ticket."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    ticket_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(
+        default=None, max_length=MAX_TICKET_ACTIVITY_IDS
+    )
+
+
+class TicketActivityPeer(Protocol):
+    """Deliver a hint to the server holding a project's open board sockets."""
+
+    def send(self, project_id: str, request: TicketActivityRequest) -> None:
+        """Accept the hint, or raise if it was lost."""
+        ...
+
+
+class TicketActivityUnsupported(RuntimeError):
+    """The peer has no ticket activity route; stop sending to it for a while."""
+
+
+class TicketActivityProjectUnavailable(RuntimeError):
+    """The peer does not serve this project now; drop its hints, other projects still send."""
 
 
 class RoleSessionAuthority(BaseModel):
@@ -253,6 +319,7 @@ class TicketUpdateRequest(TicketWriteRequest):
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None
     comment: str | None = None
+    ask_options: list[str] | None = None
     audience: str | None = None
     final: bool = False
     outputs: list[dict[str, JsonValue]] = Field(default_factory=list)

@@ -18,7 +18,7 @@ import { createProjectFolder } from "@/lib/projectFolder";
 import type { Project } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { queueProjectSetup } from "@/projectHome/FactorySetupProject";
-import { friendlyDirectoryError, friendlyProjectError } from "@/shell/NewProjectButton";
+import { friendlyDirectoryError, friendlyProjectError } from "@/shell/projectCreationErrors";
 
 export interface HomeProjectDraft {
   /** The starter card's title, which marks the chosen card. */
@@ -52,10 +52,16 @@ function duplicateProjectMessage(): string {
   return friendlyProjectError(new Error("already exists"));
 }
 
-const FACTORY_OFF_MESSAGE = "The project was created, but Factory is off, so no Lead was started.";
+const FACTORY_OFF_MESSAGE =
+  "The project was created, but Factory was off so no lead session was started.";
 
 const ONE_REPOSITORY_MESSAGE =
-  "A project works in one repository. Keep one in the sandbox's repositories to create it.";
+  "A project works in one repository. Keep one in the sandbox’s repositories to create it.";
+
+// The notice's own Try again link follows this.
+const CREATE_FAILED_MESSAGE = "The project couldn’t be created.";
+// Names the folder menu's "Choose another folder…" item; home has no checkbox.
+const OTHER_FOLDER_HINT = "Choose another folder.";
 
 /** The chosen starter card's project: its name and folder, then its creation. */
 export function useHomeProject({
@@ -133,7 +139,7 @@ export function useHomeProject({
     ) {
       setError({ message: failure.message, retryable: false });
     } else {
-      const message = friendlyProjectError(failure);
+      const message = friendlyProjectError(failure, CREATE_FAILED_MESSAGE);
       setError({ message, retryable: message !== duplicateProjectMessage() });
     }
   };
@@ -233,7 +239,7 @@ export function useHomeProject({
     } catch (failure) {
       if (isCurrent()) {
         setPhase(null);
-        setError({ message: friendlyDirectoryError(failure), retryable: true });
+        setError({ message: friendlyDirectoryError(failure, OTHER_FOLDER_HINT), retryable: true });
       }
       return null;
     }
