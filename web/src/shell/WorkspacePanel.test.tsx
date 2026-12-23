@@ -2952,11 +2952,13 @@ describe("WorkspacePanel mobile side chats", () => {
     },
   );
 
-  // Owner level either way: an admin has it without owning the session.
+  // At owner level the server decides: an admin has the level without owning the session.
+  // A read-level panel (a viewer, or a closed or read-only sub-agent session) offers none.
   it.each([
-    [true, true],
-    [false, false],
-  ])("offers a new side chat when the server allows it (%s)", (sideChatAllowed, offered) => {
+    [true, 4, true],
+    [false, 4, false],
+    [true, 1, false],
+  ])("offers a new side chat if the server allows it (%s, level %i)", (allowed, level, offered) => {
     isMobileMock.mockReturnValue(true);
     const before = useChatStore.getState();
     useChatStore.setState({ sessionHarness: "claude-native" });
@@ -2968,13 +2970,13 @@ describe("WorkspacePanel mobile side chats", () => {
       createdAt: 0,
       labels: {},
       permissionLevel: 4,
-      sideChatAllowed,
+      sideChatAllowed: allowed,
     });
     try {
       renderWorkspace({
         rightRailTab: "sidechat",
         mobileSideChatsOpen: true,
-        permissionLevel: 4,
+        permissionLevel: level,
         queryClient,
       });
 

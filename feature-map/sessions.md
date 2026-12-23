@@ -1723,7 +1723,8 @@ from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
 see none of these. In a read-only sub-agent session (a Claude Code sub-agent, or
 a closed sub-agent other than a Codex side chat), the owner gets no
-**Workspace → + → Side chat** either. Hovering an assistant response in the parent also offers **Side
+**Workspace → + → Side chat** either; the tabbed workspace sidebar
+(`workspace_sidebar_v2`) doesn't apply this yet. Hovering an assistant response in the parent also offers **Side
 chat from here**, which starts a side chat whose copied history ends at that
 response. The parent then shows **1 side chat** (or **N side chats**, which opens a
 menu) under the response a side chat branched from; clicking opens its tab, also
@@ -1782,7 +1783,8 @@ devices keep their tabs and queued work. Closing still stops the chat's running
 turn, as before. A closed Codex side chat resumes on its next message or Resume,
 restoring its saved context if its native thread is gone. Below edit access, and
 in a read-only sub-agent session, a side-chat tab (including one restored after a
-reload or from another device) opens read-only, so it can't send or resume.
+reload or from another device) opens read-only, so it can't send or resume; the
+tabbed workspace sidebar (`workspace_sidebar_v2`) doesn't apply this yet.
 Editors keep the behavior above. A chat-only
 side chat can also send messages from its direct URL without choosing a
 workspace. The side-chat composer opens the same `/` menu
