@@ -927,7 +927,7 @@ class SqlAlchemyProjectIdentityStore:
             return _identity(row, self._session_ids) if row is not None else None
 
     def bound_session_ids(self, conversations: Sequence[Conversation]) -> set[str]:
-        """Verify at most one access batch against current identity bindings in one PK read.
+        """Verify one access batch against current bindings in one bounded indexed read.
 
         Only ids and active bindings are selected, without opening identity envelopes.
         A continuation qualifies after it replaces its source's active-session binding.

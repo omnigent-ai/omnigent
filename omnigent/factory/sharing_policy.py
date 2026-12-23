@@ -222,7 +222,7 @@ class SharingPolicyProvider:
         *,
         loaded_role_sessions: Mapping[str, Conversation] | None = None,
     ) -> dict[str, int]:
-        """Cap ordinary sessions by sharing mode; uncapped projects also share role input.
+        """Cap ordinary sessions; verify uncapped role input against the live binding.
 
         ``loaded_role_sessions`` contains request-local rows whose identity label was
         loaded (including a known absence). Omit rows with unloaded identity labels.

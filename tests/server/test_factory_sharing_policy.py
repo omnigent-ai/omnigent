@@ -10,15 +10,16 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from omnigent.entities import Project
 from omnigent.errors import OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore, retired_identities
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.runtime.policies.builder import build_policy_engine
@@ -511,6 +512,73 @@ async def test_unbound_role_markers_never_exempt_session_authorization(
                 SqlAlchemyPermissionStore(db_uri),
                 store,
             )
+
+
+@pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+def test_retired_role_session_retains_only_live_project_grants(db_uri: str, mode: str) -> None:
+    """Retirement leaves a running session bound; its access still follows project grants."""
+    project, (session_id,) = _project_with_sessions(db_uri, ["/home/alice"])
+    _bind_role(db_uri, project.id, session_id, lead=False)
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identity_id = conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
+    shares = SqlProjectShareProvider(db_uri)
+    policy = _policy(db_uri, shares, MODES[mode], cap=_uncapped)
+    assert policy.session_levels(BOB, [session_id]) == {session_id: LEVEL_EDIT}
+
+    retired_project = SqlAlchemyFactorySettingsStore(db_uri).set_retired(
+        project.id,
+        identity_id,
+        actor_user_id=ALICE,
+        retirement={"retired_at": int(time.time()), "reason": "Work finished"},
+    )
+    assert retired_project is not None
+    assert identity_id in retired_identities(factory_settings(retired_project.config))
+    identity = identities.get_identity(project.id, identity_id)
+    assert identity is not None and identity.active_session_id == session_id
+    assert policy.session_levels(BOB, [session_id]) == {session_id: LEVEL_EDIT}
+    shares.grant(project, BOB, LEVEL_READ, actor=ALICE)
+    assert policy.session_levels(BOB, [session_id]) == {session_id: LEVEL_READ}
+    shares.revoke(project, BOB, actor=ALICE)
+    assert policy.session_levels(BOB, [session_id]) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["read_only", "restricted_read_only"])
+async def test_role_binding_verifier_failure_withholds_access(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    app.state.factory_cap_project_levels = False
+    store = SqlAlchemyConversationStore(db_uri)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
+        role = store.create_conversation(
+            agent_id=AGENT_ID, project_id=project_id, workspace=SHAREABLE
+        )
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, role.id, LEVEL_OWNER)
+        _bind_role(db_uri, project_id, role.id)
+        app.state.factory_sharing_mode = MODES[mode]
+        assert await _level(client, role.id) == LEVEL_EDIT
+
+        verifier = Mock(side_effect=RuntimeError("Binding verification unavailable"))
+        monkeypatch.setattr(app.state.factory.identities, "bound_session_ids", verifier)
+        opened = await client.get(f"/v1/sessions/{role.id}", headers=AS_BOB)
+        assert opened.status_code == 500, opened.text
+        verifier.assert_called_once()
+        sent = await client.post(
+            f"/v1/sessions/{role.id}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
+            },
+            headers=AS_BOB,
+        )
+        assert sent.status_code == 500, sent.text
+        assert verifier.call_count == 2
 
 
 @pytest.mark.asyncio
