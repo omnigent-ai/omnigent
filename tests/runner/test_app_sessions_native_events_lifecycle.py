@@ -3511,6 +3511,22 @@ async def test_events_interrupt_before_an_antigravity_turn_reaches_harness_fence
     input_at = (datetime.now(UTC) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
 
     def _rpc_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/GetCascadeTrajectorySteps"):
+            return httpx.Response(
+                200,
+                json={
+                    "steps": [
+                        {
+                            "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                        },
+                        {
+                            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                            "status": "CORTEX_STEP_STATUS_DONE",
+                        },
+                    ]
+                },
+            )
         assert request.url.path.endswith("/GetAllCascadeTrajectories")
         with status_lock:
             status = rpc_statuses.pop(0) if rpc_statuses else "IDLE"
