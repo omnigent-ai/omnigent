@@ -50,6 +50,7 @@ import {
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { factoryRoleAccessRefused } from "@/lib/factoryRoleAccess";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import {
   useFactorySessionRole,
   useSidebarTeamSessions,
@@ -597,6 +598,7 @@ const SidebarShowContext = createContext<readonly SidebarShowField[]>([]);
 const EnclosingProjectFolderContext = createContext<{
   id: string | null;
   name: string;
+  factory: boolean;
   rolesBySessionId: ReadonlyMap<string, ProjectIdentity>;
 } | null>(null);
 // Row-invariant values resolved once at the list owner and shared, so a row
@@ -2351,7 +2353,7 @@ function ProjectFolder({
   shared,
 }: {
   /** Shared folders use the roster summaries and keep their existing link and menu. */
-  shared?: { ownerId: string | null; header: ReactNode };
+  shared?: { ownerId: string | null; header: (marker: SessionState | null) => ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2664,10 +2666,18 @@ function ProjectFolder({
     !!projectId &&
     !factoryRoleAccessRefused(projectId, "settings") &&
     !factoryRoleAccessRefused(projectId, "identities");
+  const factoryFolder =
+    canShowRoles &&
+    (!!shared ||
+      settings?.enabled === true ||
+      !!roster?.data.length ||
+      mergedRows.some(isFactoryRoleSession));
+  const showHarness = useContext(SidebarShowContext).includes("harness");
   const enclosingFolder = useMemo(
     () => ({
       id: projectId,
       name,
+      factory: factoryFolder,
       rolesBySessionId: new Map(
         canShowRoles
           ? (roster?.data ?? []).flatMap((role) =>
@@ -2678,7 +2688,7 @@ function ProjectFolder({
           : [],
       ),
     }),
-    [projectId, name, roster, canShowRoles],
+    [projectId, name, roster, canShowRoles, factoryFolder],
   );
   const sessionError = shared ? sharedRows.isError : query.isError;
   const sessionFetching = shared ? sharedRows.isFetching : query.isFetching;
@@ -2760,7 +2770,7 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            shared?.header ??
+            shared?.header(marker) ??
             (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
@@ -2840,7 +2850,7 @@ function ProjectFolder({
               </span>
             )
           }
-          indentRows
+          indentRows={!factoryFolder || showHarness}
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions
@@ -2901,7 +2911,7 @@ function SharedProjectFolder({
   );
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
-    const projectLink = (
+    const projectLink = (marker: SessionState | null) => (
       <Link
         key={project.id}
         to={projectHomePath(project.name, project.id)}
@@ -2929,20 +2939,26 @@ function SharedProjectFolder({
             {personName(project.owner_id)}
           </span>
         )}
-        {!temporary && (
-          <UsersIcon
-            aria-label="Shared project"
-            className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
-          />
+        {!expanded && marker ? (
+          <span className="ml-auto shrink-0 transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0">
+            <SessionStateBadge state={marker} inSidebar />
+          </span>
+        ) : (
+          !temporary && (
+            <UsersIcon
+              aria-label="Shared project"
+              className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
+            />
+          )
         )}
       </Link>
     );
-    const header = (
+    const header = (marker: SessionState | null) => (
       <div
         key={project.id}
         className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
       >
-        {projectLink}
+        {projectLink(marker)}
         <button
           type="button"
           aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}
@@ -7935,8 +7951,8 @@ function ConversationRowImpl({
       ? enclosingFolder?.rolesBySessionId.get(conversation.id)
       : null);
   const showRowIcon = showHarness || !!factoryRole;
-  // With Harness hidden, the avatar occupies the folder gutter, preserving title alignment.
-  const iconInGutter = !!factoryRole && enclosingFolder !== null && !showHarness;
+  const iconInGutter =
+    !!factoryRole && enclosingFolder !== null && !enclosingFolder.factory && !showHarness;
   const iconInFlow = showRowIcon && !iconInGutter;
   const inOwnProjectFolder =
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);

@@ -273,8 +273,11 @@ the header menu), and each place is a separate entry point.
   a normal full-session link for new-tab and modified-click actions.
   Pinned roles appear first under **Pinned**, with the remaining roles under
   **Other roles**. With nothing pinned, the list has no section headings.
-  Chat and pin actions overlay the row's right edge on hover or keyboard focus;
-  desktop rows reserve no column or extra width while they are hidden. On touch,
+  Chat and pin actions overlay the row's right edge on hover or keyboard focus,
+  with transparent backgrounds in every state. The status and chevron fade out
+  while the actions show on fine-pointer devices; the status stays in the row's
+  accessible description. Desktop rows reserve no column or extra width while the
+  actions are hidden. On touch,
   the actions stay visible with room to keep the status and chevron clear. A role
   without a session says **No session**, opens the same role editor, and has only
   the pin action. The pin's tooltip says **Pin to sidebar** or **Unpin from sidebar**.

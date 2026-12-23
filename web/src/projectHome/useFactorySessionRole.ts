@@ -405,8 +405,9 @@ export function useSidebarSharedTeamSessions(
   const featureOn = useFactoryFeature();
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
   const refused = useRefusedTeams(projects);
-  const canRead = featureOn && expanded && !!projectId && !refused.has(projectId);
-  const { isPinned } = useFactoryRolePins(projects, viewerId, canRead);
+  const canReadPins = featureOn && !!projectId && !refused.has(projectId);
+  const canRead = canReadPins && expanded;
+  const { isPinned } = useFactoryRolePins(projects, viewerId, canReadPins);
   const roster = useQuery({
     ...roleIdentities(projectId ?? ""),
     ...sidebarObserver,

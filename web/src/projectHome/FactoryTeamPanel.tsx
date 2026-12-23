@@ -45,7 +45,7 @@ const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
   "cursor-pointer hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 const ROW_OVERLAY_ACTION_CLASS =
-  "pointer-events-none absolute top-1/2 -translate-y-1/2 bg-background text-muted-foreground opacity-0 transition-opacity group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100";
+  "pointer-events-none absolute top-1/2 -translate-y-1/2 bg-transparent text-muted-foreground opacity-0 transition-opacity hover:bg-transparent aria-expanded:bg-transparent dark:hover:bg-transparent group-hover/team-member:pointer-events-auto group-hover/team-member:opacity-100 group-has-[:focus-visible]/team-member:pointer-events-auto group-has-[:focus-visible]/team-member:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100";
 
 // Unchanged pages keep their index across stream deltas and across Team surfaces.
 const pageIndexes = new WeakMap<Conversation[], Map<string, Conversation>>();
@@ -364,7 +364,11 @@ export function FactoryTeamPanel({
                             disabled={viewerId === null}
                             aria-label={`Pin ${identity.name}`}
                             aria-pressed={pinned}
-                            className={`${ROW_OVERLAY_ACTION_CLASS} right-1`}
+                            className={cn(
+                              ROW_OVERLAY_ACTION_CLASS,
+                              "right-1",
+                              pinned && "text-foreground",
+                            )}
                             onClick={(event) => {
                               const button = event.currentTarget;
                               // Moving a focused row can blur its button.
@@ -407,6 +411,11 @@ function TeamMemberRow({
   const sessionId = identity.active_session_id;
   const status = useTeamSessionStatus(sessionId, listed);
   const statusId = useId();
+  const statusClassName = cn(
+    "shrink-0",
+    (hasPinAction || sessionId) &&
+      "pointer-fine:group-hover/team-member:opacity-0 pointer-fine:group-has-[:focus-visible]/team-member:opacity-0",
+  );
   const rowClassName = cn(
     ROW_CLASS,
     ROW_ACTION_CLASS,
@@ -441,20 +450,26 @@ function TeamMemberRow({
         {status === "Needs response" ? (
           <Badge
             id={statusId}
-            className="shrink-0 border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning"
+            className={cn(
+              statusClassName,
+              "border-transparent bg-warning/15 text-[#8f5c0a] dark:text-warning",
+            )}
           >
             {status}
           </Badge>
         ) : status === "Failed" ? (
-          <Badge id={statusId} variant="destructive" className="shrink-0">
+          <Badge id={statusId} variant="destructive" className={statusClassName}>
             {status}
           </Badge>
         ) : (
-          <span id={statusId} className="shrink-0 text-xs text-muted-foreground">
+          <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
             {sessionId ? status : "No session"}
           </span>
         )}
-        <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <ChevronRightIcon
+          aria-hidden
+          className={cn(statusClassName, "size-4 text-muted-foreground")}
+        />
       </button>
       {sessionId && (
         <Button
