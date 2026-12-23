@@ -12436,12 +12436,14 @@ async def _relay_runner_stream_once(
                     # narration the user watched persists at the terminal flush.
                     if session_id in _interrupt_fenced_sessions:
                         fenced_runner = _interrupt_fence_runners.get(session_id)
-                        if evt_type == "session.status" and event.get("status") == "running":
-                            _lift_interrupt_fence(session_id)
-                        elif evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
-                            # Terminal proves the stopped turn is over (completed =
-                            # the stop lost the race); process it normally.
-                            _lift_interrupt_fence(session_id)
+                        if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES or (
+                            evt_type == "session.status" and event.get("status") == "running"
+                        ):
+                            # The fenced runner's turn edge proves its stopped turn is over (a
+                            # terminal may mean the stop lost the race). Another runner's edge
+                            # leaves it: output drops and child recovery honor only the pin.
+                            if fenced_runner is None or runner_id in (None, fenced_runner):
+                                _lift_interrupt_fence(session_id)
                         elif (
                             evt_type.startswith("response.")
                             and evt_type not in _FENCE_EXEMPT_EVENT_TYPES
