@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -297,9 +298,15 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
 )
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
+)
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.chrome_sign_in_copy import SignInCopier
@@ -316,6 +323,9 @@ _FS_READER_CACHE_SIZE = 8
 _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
 
 _logger = logging.getLogger(__name__)
+
+# How long one ``cursor-agent models`` listing serves New Chat pickers on this host.
+_CURSOR_MODEL_CATALOG_TTL_S = 60.0
 _T = TypeVar("_T")
 
 
@@ -937,6 +947,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
         # Preserve the Claude config-edit guard switch in spawned runners.
         "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        # The runner's tunnel connect reads this non-secret listener-owner kill switch, so it
+        # must survive both hops.
+        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK",
         "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
@@ -970,14 +983,26 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # linux_bwrap's relative-grant kill switch; the runner that resolves the
         # sandbox policy must see a host-set value.
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The non-secret switch that gives sandboxed goose, qwen and kimi a private copy of
+        # their CLI state. The runner that spawns those harnesses reads it, so it must
+        # survive the host filter.
+        "OMNIGENT_PRIVATE_HARNESS_HOME",
+        # Deferred-wake actor switch: a host-set value must reach the runners that read it.
+        "OMNIGENT_DEFERRED_WAKE_ACTOR",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # The local-Ollama listener owner-check mode; the runner prewarms provider detection.
+        "OMNIGENT_OLLAMA_LISTENER_CHECK",
         # Opt-in that puts Git's own message back into workspace git failure
         # details; the runner-side reads honor it too.
         "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
         # Antigravity's hidepid refusal switch; the runner runs the agy
         # launch check, so a host-set value must reach it.
         "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
+        # The opencode-native relay-only policy switch, a non-secret boolean. The
+        # runner reads it at launch, so a host that set it must reach the runner or
+        # the fallback bearer is still provisioned.
+        "OMNIGENT_OPENCODE_POLICY_RELAY_ONLY",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
@@ -994,12 +1019,24 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Non-secret switches for runner downloads, read by the runner: "0"
+        # turns off the policy mask check, "1" restores path-based opens.
+        "OMNIGENT_DOWNLOAD_MASK_CHECK",
+        "OMNIGENT_DOWNLOAD_PATH_OPEN",
+        # Non-secret boolean kill switch read by the runner's sys_terminal tools,
+        # so it must survive both hops.
+        "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
@@ -1566,6 +1603,12 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        from omnigent.runner import pull_request_metadata
+
+        # Every pull request metadata stamp names the host that read it. Whether this gh can
+        # name a saved account's token is checked once, on a thread of its own.
+        pull_request_metadata.set_host_id(identity.host_id)
+        pull_request_metadata.start_capability_check()
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between
@@ -1741,6 +1784,10 @@ class HostProcess:
         # lifetime. A tunnel reconnect retains successful or in-flight work;
         # a completed failed attempt may be retried.
         self._model_options_prewarm_task: asyncio.Task[bool] | None = None
+        # One ``cursor-agent models`` run serves every picker open at once, and a
+        # good listing is reused briefly; failures are never kept.
+        self._cursor_model_catalog_task: asyncio.Task[list[CursorModelOption]] | None = None
+        self._cursor_model_catalog: tuple[float, list[CursorModelOption]] | None = None
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
         self._capability_init_task: asyncio.Task[None] | None = None
@@ -4612,7 +4659,9 @@ class HostProcess:
                 ),
             )
         result = await (
-            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+            copier.preview()
+            if frame.preview
+            else copier.copy(frame.session_id, frame.domains, all_sites=frame.all_sites)
         )
         return HostChromeCopySignInsResultFrame(
             request_id=frame.request_id,
@@ -4626,6 +4675,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -5280,6 +5331,69 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
+    async def _cursor_cli_model_catalog(
+        self, list_models: Callable[[], list[CursorModelOption]]
+    ) -> list[CursorModelOption]:
+        """Return this host's Cursor catalog, sharing one ``cursor-agent models`` run.
+
+        Concurrent requests wait on the same run, and a successful listing is reused for
+        :data:`_CURSOR_MODEL_CATALOG_TTL_S`. A failed run raises to every waiter and isn't kept,
+        so the next open tries again, e.g. right after ``cursor-agent login``.
+
+        :param list_models: Runs the CLI and returns its model options.
+        :returns: The model options, e.g. ``[{"id": "composer-2.5", ...}]``.
+        """
+        cached = self._cursor_model_catalog
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        task = self._cursor_model_catalog_task
+        if task is None or task.done():
+            task = asyncio.ensure_future(asyncio.to_thread(list_models))
+            self._cursor_model_catalog_task = task
+        # Shielded: one caller giving up must not cancel the run the others wait on.
+        options = await asyncio.shield(task)
+        if self._cursor_model_catalog_task is task:
+            self._cursor_model_catalog = (time.monotonic() + _CURSOR_MODEL_CATALOG_TTL_S, options)
+        return options
+
+    async def _cursor_model_options_result(
+        self,
+        request_id: str,
+        with_source: Callable[[list[dict[str, object]]], list[dict[str, object]]],
+    ) -> HostModelOptionsResultFrame:
+        """Preview the Cursor picker by running ``cursor-agent models`` on this host.
+
+        Same discovery and base ids as the in-session picker; a pick is a valid ``--model``."""
+        from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
+
+        def failed(error: str) -> HostModelOptionsResultFrame:
+            return HostModelOptionsResultFrame(request_id=request_id, status="failed", error=error)
+
+        try:
+            options = await self._cursor_cli_model_catalog(list_cursor_cli_model_options)
+        except click.ClickException as exc:
+            # A missing optional CLI is an expected picker result, not a host fault.
+            return failed(str(exc))
+        except subprocess.TimeoutExpired:
+            _logger.warning("Cursor model catalog timed out", exc_info=True)
+            return failed("cursor-agent models timed out on this host")
+        except subprocess.CalledProcessError as exc:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed(
+                f"cursor-agent models exited with status {exc.returncode}; "
+                "if Cursor is signed out on this host, run 'cursor-agent login'"
+            )
+        except Exception:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed("failed to resolve Cursor model options")
+        models: list[dict[str, object]] = [dict(option) for option in options]
+        return HostModelOptionsResultFrame(
+            request_id=request_id,
+            status="ok",
+            models=with_source(models),
+            routable_models=[option["id"] for option in options],
+        )
+
     async def _handle_model_options(
         self,
         frame: HostModelOptionsFrame,
@@ -5363,6 +5477,9 @@ class HostProcess:
                 status="ok",
                 models=with_source(devin_models),
             )
+
+        if harness == "cursor-native":
+            return await self._cursor_model_options_result(frame.request_id, with_source)
 
         if is_claude_sdk_harness_name(harness):
             # SDK-mode Claude is a pass-through client with no model catalog
@@ -6571,11 +6688,17 @@ class HostProcess:
         # Fresh per-connection markers for the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
-        if self._server_still_ours is not None and not self._server_still_ours():
-            # Our local server exited; another data dir's server may now own the
-            # port, and registering there steals that host's same-name row.
+        # The listener check reads /proc or runs psutil, so keep it off the event loop.
+        if self._server_still_ours is not None and not await asyncio.to_thread(
+            self._server_still_ours
+        ):
+            # Our local server exited, or its listener is not ours; another data dir's or
+            # user's server may now own the port, and registering there steals that host's
+            # same-name row or hands it the token.
             raise ConnectionRefusedError(
-                errno.ECONNREFUSED, f"the local server at {self._server_url} is no longer running"
+                errno.ECONNREFUSED,
+                f"the local server at {self._server_url} is no longer running or its listener "
+                "is not verifiably ours",
             )
         url = self._tunnel_url()
         # Credential discovery may invoke the Databricks CLI. Keep it off the
@@ -6583,7 +6706,6 @@ class HostProcess:
         # same time instead of starting only after authentication completes.
         headers = await self._run_host_subprocess_in_thread(self._build_connect_headers)
 
-        _logger.info("Connecting to %s", url)
         # Build a verifying SSL context from a real CA bundle for wss:// — a bare
         # default context loads zero roots on uv / python-build-standalone Pythons
         # (no OpenSSL default cert path), which fails handshake verification.
@@ -6595,6 +6717,25 @@ class HostProcess:
 
         user_agent = pop_client_user_agent(ws_headers)
         open_timeout = self._open_timeout_s
+        # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+        # handing its socket to websockets, so nothing in between can leak it.
+        proxy_url = ws_env_proxy_url(url)
+        proxy_sock: socket.socket | None = None
+        if proxy_url is None:
+            _logger.info("Connecting to %s", url)
+        else:
+            _logger.info("Connecting to %s via CONNECT proxy %s", url, redact_proxy_url(proxy_url))
+            # The CONNECT phase and the upgrade each get a full open_timeout on
+            # purpose: deducting dial time would starve TLS + upgrade behind a
+            # slow proxy and turn one slow attempt into a guaranteed retry.
+            try:
+                proxy_sock = await open_proxy_connect_socket(proxy_url, url, timeout=open_timeout)
+            except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    # A slow proxy gets a longer budget on the next attempt.
+                    self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+                # Fall back to a direct dial when the proxy cannot reach the server.
+                _logger.warning("CONNECT proxy failed (%s); connecting to %s directly", exc, url)
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -6602,6 +6743,9 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
+                # Pre-connected through the mandatory egress proxy (None dials
+                # direct); TLS for wss:// is layered on top by connect().
+                sock=proxy_sock,
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library
@@ -6611,20 +6755,25 @@ class HostProcess:
                 ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
             )
             ws = await ws_cm.__aenter__()
-        except TimeoutError:
-            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
-            raise
-        except (InvalidURI, InvalidStatus) as exc:
-            if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
-                # Rediscover repaired credentials instead of reusing a rejected SDK cache.
-                self._auth_token_factory = None
-                self._auth_token_factory_resolved = False
-            # The upgrade itself was rejected. Fail loud on permanent
-            # failures (auth / authorization / outdated server); let the
-            # reconnect loop retry transient ones.
-            fatal = self._fatal_upgrade_error(exc)
-            if fatal is not None:
-                raise fatal from exc
+        except BaseException as exc:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            if isinstance(exc, TimeoutError):
+                self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+            elif isinstance(exc, InvalidURI | InvalidStatus):
+                if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
+                    # Rediscover repaired credentials instead of reusing a rejected SDK cache.
+                    self._auth_token_factory = None
+                    self._auth_token_factory_resolved = False
+                # The upgrade itself was rejected. Fail loud on permanent
+                # failures (auth / authorization / outdated server); let the
+                # reconnect loop retry transient ones.
+                fatal = self._fatal_upgrade_error(exc)
+                if fatal is not None:
+                    raise fatal from exc
             raise
         upgrade_response = getattr(ws, "response", None)
         self._server_capabilities = parse_server_capabilities(

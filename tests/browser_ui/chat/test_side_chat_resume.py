@@ -179,7 +179,9 @@ def test_side_chat_resume_conflict_refetches_metadata_and_seals_pane(
     page.reload()
     workspace_state = page.evaluate("localStorage.getItem('omnigent:session-workspace-state')")
     assert workspace_state is not None and '"browser-side-child"' in workspace_state
-    panel_toggle = page.get_by_role("button", name=re.compile("right panel", re.IGNORECASE))
+    panel_toggle = page.locator("header.chat-header").get_by_role(
+        "button", name=re.compile(r"^(Expand|Collapse) right panel$")
+    )
     if panel_toggle.get_attribute("aria-label") == "Expand right panel":
         panel_toggle.click()
     expect(page.get_by_role("tab", name="Side chat 1")).to_be_visible(timeout=10_000)

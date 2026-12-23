@@ -10,6 +10,7 @@ import omnigent.config as _config_module
 from omnigent.config import (
     _merge_effective_config,
     github_account_preference,
+    github_pull_request_metadata_limits,
     global_config_path,
     load_effective_config,
     load_global_config,
@@ -468,3 +469,18 @@ def test_adopted_preferences_keep_legacy_project_clears(harness, project):
         "base",
         "--invocation",
     ]
+
+
+def test_github_pull_request_metadata_limits_keep_only_positive_integers(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.yaml"
+    assert github_pull_request_metadata_limits(cfg) == {}
+    cfg.write_text(
+        "github:\n"
+        "  pull_request_metadata:\n"
+        "    rest_requests_per_minute: 120\n"
+        "    concurrent_requests: 0\n"
+        "    gh_processes: true\n"
+        "    graphql_queries_per_minute: '6'\n"
+    )
+
+    assert github_pull_request_metadata_limits(cfg) == {"rest_requests_per_minute": 120}

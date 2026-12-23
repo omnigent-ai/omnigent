@@ -1,3 +1,7 @@
+import { ApiError } from "@/lib/apiError";
+import type * as ConversationsModule from "@/hooks/useConversations";
+import type * as ReactQueryModule from "@tanstack/react-query";
+import type * as ProjectsApi from "@/lib/projectsApi";
 import { testAgent } from "@/test/agentFixtures";
 // Tests for the manual create dialog: submit stays disabled until the required
 // fields are filled, the workspace-without-host pairing rule surfaces inline,
@@ -122,10 +126,15 @@ const savedWorkflowsList = vi.hoisted(() => ({
 vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: savedWorkflowsList.current, refresh: () => {} }),
 }));
+// Ids the server declares workspace_trust_preanswered for on /v1/harnesses.
+const workspaceTrustCapability = vi.hoisted(() => ({
+  harnesses: new Set<string>(["claude-native", "codex-native", "cursor-native", "kimi-native"]),
+}));
 // Partial: the policy picker's module graph reads the rest of this module.
 vi.mock("@/lib/agentLabels", async (original) => ({
   ...(await original<typeof AgentLabelsModule>()),
   useBrainHarnessLabels: () => ({}),
+  useWorkspaceTrustPreAnsweredHarnesses: () => workspaceTrustCapability.harnesses,
 }));
 // The project field (and the shared ProjectPicker inside it) lists projects
 // from this hook.
@@ -136,11 +145,22 @@ const PROJECTS = [
 const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
-const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+vi.mock("@tanstack/react-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof ReactQueryModule>()),
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+}));
+vi.mock("@/lib/projectsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof ProjectsApi>()),
+  createProject: (...args: unknown[]) => createProject(...args),
+  listProjects: (...args: unknown[]) => listProjects(...args),
+}));
+const createProject = vi.hoisted(() => vi.fn());
+const listProjects = vi.hoisted(() => vi.fn());
 const setConversationMuted = vi.hoisted(() => vi.fn());
-vi.mock("@/hooks/useConversations", () => ({
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof ConversationsModule>()),
   useProjects: () => projectsQuery.current,
-  useResolveOrCreateProjectId: () => resolveOrCreateProjectId,
+  useCreateProject: () => ({ isPending: false }),
   useSetConversationMuted: () => ({ mutateAsync: setConversationMuted }),
 }));
 vi.mock("@/shell/WorkspacePicker", () => ({
@@ -371,7 +391,10 @@ beforeEach(() => {
   projectsQuery.current = { data: PROJECTS, isPending: false, isSuccess: true, isError: false };
   mutateAsync.mockReset().mockResolvedValue({ id: "st_new" });
   updateMutateAsync.mockReset().mockResolvedValue({ id: "st_1" });
-  resolveOrCreateProjectId.mockReset();
+  listProjects.mockReset().mockResolvedValue([]);
+  createProject
+    .mockReset()
+    .mockResolvedValue({ id: "proj_automation", name: "Omnigent Automation" });
   setConversationMuted.mockReset().mockResolvedValue(undefined);
   vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
     data: AGENTS,
@@ -559,6 +582,159 @@ function scheduledTask(overrides: Partial<ScheduledTasksApiModule.ScheduledTask>
     ...overrides,
   } satisfies ScheduledTasksApiModule.ScheduledTask;
 }
+
+describe("workspace-trust notice", () => {
+  beforeEach(() => {
+    workspaceTrustCapability.harnesses = new Set([
+      "claude-native",
+      "codex-native",
+      "cursor-native",
+      "kimi-native",
+    ]);
+  });
+
+  it("stays hidden when the server does not declare the capability for the harness", () => {
+    workspaceTrustCapability.harnesses = new Set();
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick claude harness" }));
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it("stays hidden for an agent whose harness asks its own trust", () => {
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick polly" }));
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it.each([
+    ["pi-native", "pi-native-ui"],
+    ["goose-native", "goose-native-ui"],
+  ])("stays hidden for %s", (harness, name) => {
+    vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
+      data: [...AGENTS, testAgent(`ag_${harness}`, name, { harness })],
+    } as ReturnType<typeof agentsHook.useAvailableAgents>);
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: `pick ${harness}` }));
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it("collapses the disclosure into one short line that opens the full copy", () => {
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick claude harness" }));
+
+    const trigger = screen.getByTestId("task-workspace-trust-trigger");
+    expect(trigger).toHaveTextContent("Claude Code trusts this folder automatically");
+    expect(trigger).toHaveTextContent("Details");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("task-workspace-trust")).toBeNull();
+
+    fireEvent.click(within(trigger).getByText("Details"));
+    const notice = screen.getByTestId("task-workspace-trust");
+    expect(notice).toHaveTextContent(
+      "Omnigent automatically trusts this folder for Claude Code and skips its trust prompt",
+    );
+    expect(notice).toHaveTextContent(
+      "the repository's Claude Code config and hooks (including future changes to them) run without asking you first",
+    );
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(trigger).toHaveTextContent("Hide");
+    // A new automation's folder is not known yet, so no dismissal is offered.
+    expect(screen.queryByTestId("task-workspace-trust-dismiss")).toBeNull();
+  });
+
+  it("follows the harness the automation runs with", () => {
+    vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
+      data: [...AGENTS, testAgent("ag_codex", "codex-native-ui", { harness: "codex-native" })],
+    } as ReturnType<typeof agentsHook.useAvailableAgents>);
+    renderDialog();
+
+    fireEvent.click(screen.getByRole("button", { name: "pick codex-native" }));
+    const trigger = screen.getByTestId("task-workspace-trust-trigger");
+    expect(trigger).toHaveTextContent("Codex trusts this folder automatically");
+    fireEvent.click(trigger);
+    const notice = screen.getByTestId("task-workspace-trust");
+    expect(notice).toHaveTextContent("trusts this folder for Codex");
+    expect(notice).toHaveTextContent("the repository's Codex config and hooks");
+  });
+
+  it("shows the disclosure while editing a saved automation", () => {
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ agentId: "ag_claude_native" })}
+        />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.getByTestId("task-workspace-trust-trigger")).toHaveTextContent(
+      "trusts this folder automatically",
+    );
+  });
+
+  it("dismisses for the edited automation's folder", () => {
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: "ag_claude_native",
+            hostId: "host_1",
+            workspace: "/home/me/repo",
+          })}
+        />
+      </CapabilitiesProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("task-workspace-trust-trigger"));
+    fireEvent.click(screen.getByTestId("task-workspace-trust-dismiss"));
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(
+      localStorage.getItem("omnigent:workspace-trust:dismissed:host:host_1|/home/me/repo"),
+    ).toBe("true");
+  });
+
+  it("honours a dismissal recorded for the same folder", () => {
+    localStorage.setItem("omnigent:workspace-trust:dismissed:host:host_1|/home/me/repo", "true");
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({
+            agentId: "ag_claude_native",
+            hostId: "host_1",
+            workspace: "/home/me/repo",
+          })}
+        />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.queryByTestId("task-workspace-trust-trigger")).toBeNull();
+    expect(screen.queryByTestId("task-workspace-trust-field-trigger")).toBeNull();
+  });
+
+  it("puts the full disclosure beside the workspace field in advanced settings", () => {
+    // The test render helper opens Advanced settings, where the workspace field lives.
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "pick claude harness" }));
+
+    const fieldTrigger = screen.getByTestId("task-workspace-trust-field-trigger");
+    expect(fieldTrigger).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(fieldTrigger);
+    expect(screen.getByTestId("task-workspace-trust-field")).toHaveTextContent(
+      "Omnigent automatically trusts this folder for Claude Code",
+    );
+  });
+});
 
 describe("cost limit", () => {
   it.each(["", "2.5"])("creates with an optional cost limit (%s)", async (value) => {
@@ -3356,14 +3532,37 @@ describe("CreateScheduledTaskDialog project", () => {
     return mutateAsync.mock.calls[0][0];
   }
 
+  it("finds the default project in the first-class list before attempting a create", async () => {
+    listProjects.mockResolvedValueOnce([{ id: "proj_existing", name: "Omnigent Automation" }]);
+    renderWithProjects();
+    fillRequired();
+    expect(await submitCreate()).toMatchObject({ projectId: "proj_existing" });
+    expect(listProjects).toHaveBeenCalledTimes(1);
+    expect(createProject).not.toHaveBeenCalled();
+  });
+
   it("files new automations in the default project at save time", async () => {
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    createProject.mockResolvedValueOnce({ id: "proj_automation" });
     renderWithProjects();
     fillRequired();
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
     expect(await submitCreate()).toMatchObject({ projectId: "proj_automation" });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+    expect(createProject).toHaveBeenCalledWith("Omnigent Automation");
+  });
+
+  it("reuses the default project after a create conflict on a stale list", async () => {
+    createProject.mockRejectedValueOnce(new ApiError("Project already exists", 409, null));
+    const refresh = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(
+        Response.json({ data: [{ id: "proj_existing", name: "Omnigent Automation" }] }),
+      );
+    renderWithProjects();
+    fillRequired();
+    expect(await submitCreate()).toMatchObject({ projectId: "proj_existing" });
+    expect(createProject).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledWith("/v1/projects");
   });
 
   it("allows opting out of the default project", async () => {
@@ -3373,7 +3572,7 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: /Remove from/ }));
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("No project");
     expect(await submitCreate()).not.toHaveProperty("projectId");
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("files runs into an existing project picked from the menu", async () => {
@@ -3393,9 +3592,9 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    let finishCreate: (id: string) => void = () => undefined;
-    resolveOrCreateProjectId.mockReturnValueOnce(
-      new Promise<string>((resolve) => {
+    let finishCreate: (project: { id: string }) => void = () => undefined;
+    createProject.mockReturnValueOnce(
+      new Promise<{ id: string }>((resolve) => {
         finishCreate = resolve;
       }),
     );
@@ -3403,9 +3602,9 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(submit);
     await waitFor(() => expect(submit).toBeDisabled());
     fireEvent.click(submit);
-    finishCreate("proj_new");
+    finishCreate({ id: "proj_new" });
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
-    expect(resolveOrCreateProjectId).toHaveBeenCalledTimes(1);
+    expect(createProject).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the picked project when it is renamed before saving", async () => {
@@ -3430,7 +3629,7 @@ describe("CreateScheduledTaskDialog project", () => {
     // The trigger follows the picked project's new name.
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Bugs");
     expect(await submitCreate()).toMatchObject({ projectId: "proj_1" });
-    expect(resolveOrCreateProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("keeps the dialog open and retryable when creating its project fails", async () => {
@@ -3441,14 +3640,14 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    resolveOrCreateProjectId.mockRejectedValueOnce(new Error("500 Internal Server Error"));
+    createProject.mockRejectedValueOnce(new Error("500 Internal Server Error"));
     const submit = screen.getByTestId("create-scheduled-task-submit");
     fireEvent.click(submit);
     expect(await screen.findByTestId("create-error")).toHaveTextContent(
       "500 Internal Server Error",
     );
     expect(mutateAsync).not.toHaveBeenCalled();
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_new");
+    createProject.mockResolvedValueOnce({ id: "proj_new" });
     await waitFor(() => expect(submit).toBeEnabled());
     fireEvent.click(submit);
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
@@ -3463,9 +3662,9 @@ describe("CreateScheduledTaskDialog project", () => {
       target: { value: "Nightly reports" },
     });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Create\s+Nightly reports/ }));
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_new");
+    createProject.mockResolvedValueOnce({ id: "proj_new" });
     expect(await submitCreate()).toMatchObject({ projectId: "proj_new" });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Nightly reports");
+    expect(createProject).toHaveBeenCalledWith("Nightly reports");
   });
 
   function renderEditingFiledTask() {
@@ -4656,6 +4855,142 @@ describe("automation trigger type", () => {
       render(dialog({ editingTask: { ...slackTask, prompt: savedPrompt } }));
       expect(screen.queryByTestId("task-trigger-type")).not.toBeInTheDocument();
       expect(screen.getByTestId("task-prompt-input")).toBeInTheDocument();
+    });
+  });
+
+  describe("Omnigent events", () => {
+    const events = {
+      features: { automations_v2: true, session_orchestration: true, session_triggers: true },
+    };
+
+    async function triggerTypeOptions() {
+      fireEvent.keyDown(screen.getByTestId("task-trigger-type"), { key: "Enter" });
+      const options = (await screen.findAllByRole("option")).map((option) => option.textContent);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+      return options;
+    }
+
+    it("creates an automation that runs on the picked events, without a schedule", async () => {
+      // Offered only with the server's session_triggers feature on.
+      const { unmount } = render(dialog());
+      expect(await triggerTypeOptions()).not.toContain("Omnigent events");
+      unmount();
+      render(dialog({}, events));
+      await choose("Omnigent events");
+      expect(screen.queryByTestId("schedule-preset-trigger")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      type("task-name-input", "Watch my turns");
+      type("task-prompt-input", "Summarize what happened.");
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeDisabled();
+      fireEvent.click(screen.getByTestId("task-event-turn-failed"));
+      fireEvent.click(screen.getByTestId("task-event-turn-completed"));
+      type("task-event-title-contains", "deploy");
+      fireEvent.click(submit);
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      const input = mutateAsync.mock.calls[0][0];
+      expect(input).toMatchObject({
+        name: "Watch my turns",
+        prompt: "Summarize what happened.",
+        sessionMode: "continue",
+        triggerConfig: {
+          provider: "omnigent",
+          events: ["turn.completed", "turn.failed"],
+          title_contains: "deploy",
+        },
+      });
+      expect(input.rrule).toBeUndefined();
+      expect(input).not.toHaveProperty("templateId");
+    });
+
+    it("continues one session on a sandbox, where a new session per run can't be saved", async () => {
+      render(dialog({}, { ...events, managed_sandboxes_enabled: true }));
+      expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Sandbox");
+      await choose("Omnigent events");
+      type("task-name-input", "Watch my turns");
+      type("task-prompt-input", "Summarize what happened.");
+      fireEvent.click(screen.getByTestId("task-event-turn-failed"));
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeEnabled();
+      openAutomationSection("Controls");
+      fireEvent.keyDown(screen.getByTestId("task-session-mode-trigger"), { key: "Enter" });
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "New session each run" }));
+      expect(submit).toBeDisabled();
+      await userEvent.hover(screen.getByRole("group", { name: "Create" }));
+      await waitFor(() =>
+        expect(screen.getByRole("tooltip")).toHaveTextContent(
+          "On a sandbox, an event trigger continues one session.",
+        ),
+      );
+    });
+
+    // The server keeps a weekly rule for servers without event triggers.
+    const eventTask = scheduledTask({
+      rrule: "FREQ=WEEKLY",
+      sessionMode: "continue",
+      triggerConfig: { provider: "omnigent", events: ["turn.failed"], agent_ids: ["ag_2"] },
+    });
+
+    it("reopens a saved trigger on its events and saves other edits without resending it", async () => {
+      // A prompt that reads like a template's still opens on the events.
+      const task = {
+        ...eventTask,
+        prompt: "This automation watches Jira and starts one Omnigent session for each new item.",
+      };
+      render(dialog({ editingTask: task }, events));
+      expect(screen.queryByTestId("task-trigger-type")).not.toBeInTheDocument();
+      expect(screen.getByTestId("task-prompt-input")).toBeInTheDocument();
+      expect(screen.getByTestId("task-event-turn-failed")).toBeChecked();
+      expect(screen.getByTestId("task-event-kept-filters")).toHaveTextContent("agent_ids");
+      expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
+      type("task-name-input", "Renamed");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Renamed");
+      expect(input).not.toHaveProperty("triggerConfig");
+      expect(input.rrule).toBeUndefined();
+    });
+
+    it("keeps a saved trigger's events fixed while the server has event triggers off", async () => {
+      // An edit made while the feature was on isn't sent once it turns off.
+      const view = render(dialog({ editingTask: eventTask }, events));
+      fireEvent.click(screen.getByTestId("task-event-input-requested"));
+      view.rerender(dialog({ editingTask: eventTask }));
+      expect(screen.getByTestId("task-event-unavailable")).toBeInTheDocument();
+      expect(screen.getByTestId("task-event-turn-failed")).toBeDisabled();
+      expect(screen.getByTestId("task-event-input-requested")).not.toBeChecked();
+      type("task-name-input", "Renamed");
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Renamed");
+      // The server checks a saved trigger again when any of these is sent.
+      for (const field of ["triggerConfig", "sessionMode", "executionTarget"]) {
+        expect(input).not.toHaveProperty(field);
+      }
+      expect(input.rrule).toBeUndefined();
+    });
+
+    it("saves changed events with the filters and events the form doesn't show", async () => {
+      const task = {
+        ...eventTask,
+        triggerConfig: { ...eventTask.triggerConfig!, events: ["turn.failed", "turn.someday"] },
+      };
+      render(dialog({ editingTask: task }, events));
+      expect(screen.getByTestId("task-event-kept-events")).toHaveTextContent("turn.someday");
+      type("task-name-input", "Unblock my sessions");
+      fireEvent.click(screen.getByTestId("task-event-input-requested"));
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input.name).toBe("Unblock my sessions");
+      expect(input.triggerConfig).toEqual({
+        provider: "omnigent",
+        events: ["turn.failed", "input.requested", "turn.someday"],
+        agent_ids: ["ag_2"],
+      });
+      expect(input.rrule).toBeUndefined();
     });
   });
 });
@@ -6775,7 +7110,7 @@ describe("automation harness settings", () => {
     ["codex-native", true, true, true],
     ["pi-native", true, true, false],
     ["devin-native", true, true, true],
-    ["cursor-native", false, false, true],
+    ["cursor-native", true, false, true],
     ["antigravity-native", false, false, true],
     ["opencode-native", false, false, false],
   ])("shows independent settings for %s", (harness, model, effort, permission) => {
@@ -6961,9 +7296,11 @@ describe("automation harness settings", () => {
 
   it("clears Codex overrides when switching to a permission-only harness", async () => {
     const codex = mockHarness("codex-native");
-    const cursor = testAgent("cursor-agent", "cursor-native-ui", { harness: "cursor-native" });
+    const antigravity = testAgent("antigravity-agent", "antigravity-native-ui", {
+      harness: "antigravity-native",
+    });
     vi.mocked(agentsHook.useAvailableAgents).mockReturnValue({
-      data: [codex, cursor],
+      data: [codex, antigravity],
     } as ReturnType<typeof agentsHook.useAvailableAgents>);
     render(
       <CreateScheduledTaskDialog
@@ -6977,15 +7314,15 @@ describe("automation harness settings", () => {
         })}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "pick cursor-native" }));
+    fireEvent.click(screen.getByRole("button", { name: "pick antigravity-native" }));
     expect(screen.queryByTestId("task-model-trigger")).not.toBeInTheDocument();
     expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Default");
-    await choose("permission", "Auto-review");
+    await choose("permission", "Skip permissions");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
-      agentId: cursor.id,
-      permissionMode: "auto-review",
+      agentId: antigravity.id,
+      permissionMode: "skip",
     });
     expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("modelOverride");
   });
@@ -7129,7 +7466,7 @@ describe("automation harness settings", () => {
   );
 
   it("clears sandbox model settings when the connected-host harness has no model controls", async () => {
-    const agent = mockHarness("cursor-native");
+    const agent = mockHarness("antigravity-native");
     vi.mocked(sandboxModelsHook.useSandboxModelOptions).mockReturnValue({
       data: { models, configured: false, status: "ready" },
     } as ReturnType<typeof sandboxModelsHook.useSandboxModelOptions>);
@@ -7628,7 +7965,7 @@ describe("creating an automation from a session", () => {
   });
 
   it("files the session's automation in the default project unless another is picked", async () => {
-    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    createProject.mockResolvedValueOnce({ id: "proj_automation" });
     renderFromSession({ info: { scheduled_task_projects: true } });
 
     expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
@@ -7636,7 +7973,7 @@ describe("creating an automation from a session", () => {
       sourceSessionId: "conv_src",
       projectId: "proj_automation",
     });
-    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+    expect(createProject).toHaveBeenCalledWith("Omnigent Automation");
   });
 
   it.each<[string, Record<string, string>]>([

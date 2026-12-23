@@ -18,6 +18,7 @@ import json
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
@@ -951,9 +952,27 @@ def test_reported_pull_request_reaches_the_session_list_and_stream(
             "state_checked_at": 2.0,
         }
         assert changed["items"][0]["pull_requests_synced"] is True
+        # Linking an older PR changes the searchable numbers, even with the same primary PR.
+        older = replace(
+            report,
+            url="https://github.com/example/one/pull/7",
+            number=7,
+            first_seen_at=0.5,
+            last_seen_at=0.5,
+        )
+        pull_requests.apply_report(s1, [older])
+        linked = _recv_until(ws, {"changed"})["items"][0]
+        assert linked["pull_request"] == changed["items"][0]["pull_request"]
+        assert linked["additional_pull_request_numbers"] == [7]
+        listed = TestClient(app).get("/v1/sessions", headers={"X-Forwarded-Email": ALICE})
+        [item] = [item for item in listed.json()["data"] if item["id"] == s1]
+        assert item["additional_pull_request_numbers"] == [7]
+        pull_requests.remove(s1, older.url)
+        assert _recv_until(ws, {"changed"})["items"][0]["additional_pull_request_numbers"] is None
     listed = TestClient(app).get("/v1/sessions", headers={"X-Forwarded-Email": ALICE})
     [item] = [item for item in listed.json()["data"] if item["id"] == s1]
     assert item["pull_request"] == changed["items"][0]["pull_request"]
+    assert "additional_pull_request_numbers" not in item
 
 
 def test_runner_reported_pull_requests_are_stored_without_a_read(

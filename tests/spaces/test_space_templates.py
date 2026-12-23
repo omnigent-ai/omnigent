@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
@@ -12,7 +15,8 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
-from tests.spaces.conftest import READ, Fixture, person
+from tests._helpers.file_access import posix_path
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -875,28 +879,65 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     assert seen == [b, c]
 
 
-def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
+@ON_PRODUCTION_HANDLES
+def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.spaces import service as service_module
-
     owner = spaces.service(1)
     app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    real = service_module.SpaceService._save_settings
 
-    def fail_name(self, space, **changes):  # type: ignore[no-untyped-def]
-        if "name" in changes:
-            raise OSError("synthetic failure after the metadata was renamed")
-        return real(self, space, **changes)
+    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
+        # The settings are written first; the filesystem refuses that commit, so nothing else runs.
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target) and "Second name" in Path(
+                source
+            ).read_text(errors="replace"):
+                raise OSError("synthetic failure at the filesystem commit of the settings")
+            return real(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(service_module.SpaceService, "_save_settings", fail_name)
+        return commit
+
+    monkeypatch.setattr(os, "replace", refuse_settings_commit(os.replace))
+    monkeypatch.setattr(os, "link", refuse_settings_commit(os.link))
     with pytest.raises(OSError):
         owner.rename(app["id"], {"name": "Second name"})
-    monkeypatch.setattr(service_module.SpaceService, "_save_settings", real)
 
-    assert owner.get(app["id"])["name"] == "Second name"
+    # The settings are written first, so a refused rename changes no metadata.
+    assert owner.get(app["id"])["name"] == "First name"
+    assert owner.template(app["template_id"])["name"] == "First name"
+
+
+@ON_PRODUCTION_HANDLES
+def test_a_rename_whose_metadata_write_fails_after_its_settings_is_repaired_on_the_next_read(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The settings name ran ahead of the metadata; the next read brings the settings back in line
+    # with the metadata, so the rename is undone and the template follows. A retry then succeeds.
+    owner = spaces.service(1)
+    app = owner.create("First name", as_template=True)
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    real_replace = os.replace
+    armed = {"on": True}
+
+    def failing_metadata_commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        # The settings are saved first; the metadata commit then fails at the filesystem.
+        if armed["on"] and posix_path(target).endswith("/space.json"):
+            armed["on"] = False
+            raise OSError("synthetic failure committing the metadata after the settings")
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_metadata_commit)
+    with pytest.raises(OSError):
+        owner.rename(app["id"], {"name": "Second name"})
+    assert armed["on"] is False
+
+    # The next read repairs the settings to the metadata's name, and the template follows.
+    assert owner.get(app["id"])["name"] == "First name"
+    assert owner.template(app["template_id"])["name"] == "First name"
+    assert owner.rename(app["id"], {"name": "Second name"})["name"] == "Second name"
     assert owner.template(app["template_id"])["name"] == "Second name"
 
 

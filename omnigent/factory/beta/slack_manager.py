@@ -48,9 +48,10 @@ from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
 )
+from omnigent.stores.conversation_store import failed_unbound_startup
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -241,7 +242,11 @@ def manager_state(
         return "needs_repair"
     if task.session_id is None or _unbound_first_start(factory, task, saved.payload):
         return _sessionless_state(task, saved.payload, binding)
-    if _usable_manager_session(factory, task) is None:
+    conversations = factory.conversation_store
+    source = conversations.get_conversation(task.session_id) if conversations else None
+    if source is None or _usable_manager_session(factory, task, source=source) is None:
+        return "needs_repair"
+    if task.execution_target == "managed_sandbox" and failed_unbound_startup(source):
         return "needs_repair"
     if task.state != binding.get("desired_state", task.state):
         return "needs_repair"
@@ -469,18 +474,21 @@ def _pause_unbound_task(
     tasks.update(task.id, state="paused", guard=unchanged)
 
 
-def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
+def _usable_manager_session(
+    factory: FactoryRuntime, task: ScheduledTask, *, source: Conversation | None = None
+) -> str | None:
     """Keep a private continuation with the expected agent, origin and target label."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
     from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
-    conversations = factory.conversation_store
-    source = (
-        conversations.get_conversation(task.session_id)
-        if conversations and task.session_id
-        else None
-    )
+    if source is None:
+        conversations = factory.conversation_store
+        source = (
+            conversations.get_conversation(task.session_id)
+            if conversations and task.session_id
+            else None
+        )
     if (
         source is None
         or source.archived
@@ -515,15 +523,12 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
 def _prepare_manager_session(
     factory: FactoryRuntime,
     task: ScheduledTask,
-    target: tuple[str, str],
+    project: Project,
 ) -> PreparedManagerSession:
-    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
-
     create = factory.slack_manager_create_session
     if create is None:
         raise OmnigentError("Slack manager preparation is unavailable", code=ErrorCode.CONFLICT)
-    labels = {MANAGER_TARGET_LABEL: ":".join(target)}
-    return create(task, labels)
+    return create(task, project)
 
 
 MANAGER_GRANT_PAGE_SIZE = 100
@@ -1091,9 +1096,7 @@ def ensure_manager(
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
             if not marked:
-                prepared_session = _prepare_manager_session(
-                    factory, created, (project.id, binding_id)
-                )
+                prepared_session = _prepare_manager_session(factory, created, project)
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )
