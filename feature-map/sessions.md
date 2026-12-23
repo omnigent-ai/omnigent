@@ -1009,24 +1009,24 @@ browser.
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
   counted in a warning; the owner and Managers **Accept** one to make it the
-  mandate (not while edits are unsaved) or **Dismiss** it, and others only read
+  mandate (not while edits are unsaved) or **Reject** it, and others only read
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
   When a session proposes again, the server resolves its earlier waiting proposal as
   replaced, so only the newest is listed and counted, and the owner has nothing to
-  dismiss. One an older server still lists as replaced is left out too.
+  reject. One an older server still lists as replaced is left out too.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
-  count re-reads every minute and clears as each one is accepted or dismissed.
+  count re-reads every minute and clears as each one is accepted or rejected.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
   **Mandate proposal** card. The card loads the text by id from the session's own
   project, shows it rendered with **What changed** (not for a first mandate), and
   lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
-  **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
-  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  **Reject**; others read it. It reads Waiting for review, Replaced by a newer
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Rejected, or
   No longer waiting; once resolved, replaced included, it offers no actions and its
   text folds under **Proposed text**. An edit closed because the proposal was
   replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
