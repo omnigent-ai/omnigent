@@ -2286,7 +2286,7 @@ def test_interrupt_does_not_cancel_new_input_on_the_observed_root(
     agy_status.entries = [_summary("RUNNING")]
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
     monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_args, **_kw: _PORT)
-    newer_input = (_TYPED_AT + timedelta(seconds=1)).isoformat()
+    newer_input = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
     cancels: list[str] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -3657,3 +3657,65 @@ def test_cancelled_turn_joins_bridge_state_read_before_releasing_ownership(
 
     asyncio.run(_drive())
     assert typed == []
+
+
+@pytest.mark.parametrize("source", ["steer", "terminal"])
+def test_interrupt_cancels_latest_input_before_stop(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    """A newer input already running when Stop is requested belongs to that stop."""
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    _seed_state(tmp_path)
+    agy_status.entries = [_summary("RUNNING")]
+    clock = [_TYPED_AT]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return clock[0]
+
+    monkeypatch.setattr(executor_mod, "datetime", Clock)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 10.0)
+    monkeypatch.setattr(interrupt, "_STOP_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)
+    latest = (_TYPED_AT + timedelta(seconds=1)).isoformat()
+    cancels: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            cancels.append(json.loads(request.content)["cascadeId"])
+            return httpx.Response(200, json={})
+        status = "IDLE" if cancels else "RUNNING"
+        return httpx.Response(
+            200, json={"trajectorySummaries": {_CONVERSATION_ID: _summary(status, latest)}}
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    executor = _executor(tmp_path)
+
+    async def drive() -> tuple[bool, list[ExecutorEvent]]:
+        turn = asyncio.create_task(_run(executor, "first"))
+        await poll_until_async(
+            lambda: (
+                executor._turn_interrupt is not None
+                and executor._turn_interrupt.running_input_at is not None
+            ),
+            timeout_s=5,
+        )
+        if source == "steer":
+            clock[0] = _TYPED_AT + timedelta(milliseconds=500)
+            assert await executor.enqueue_session_message("main", "steer")
+        clock[0] = _TYPED_AT + timedelta(seconds=2)
+        stopped = await executor.interrupt_session("main")
+        return stopped, await asyncio.wait_for(turn, 5)
+
+    stopped, events = asyncio.run(drive())
+    assert stopped
+    assert cancels == [_CONVERSATION_ID]
+    assert isinstance(events[0], TurnCancelled)

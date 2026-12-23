@@ -385,6 +385,7 @@ def test_new_user_turn_is_not_cancelled(tmp_path: Path, monkeypatch: pytest.Monk
             deadline=time.monotonic() + 1,
             expected_cascade_id=_RUNNING_CASCADE_ID,
             expected_input_at=datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+            interrupted_at="2026-06-01T12:00:01Z",
         )
         is None
     )

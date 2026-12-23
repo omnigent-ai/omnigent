@@ -59,6 +59,7 @@ def stop_running_agy_turn(
     """
     if time.monotonic() >= deadline:
         return None
+    interrupted_at = interrupted_at or datetime.now(UTC).isoformat()
     state = read_bridge_state(bridge_dir)
     if (
         state is None
@@ -119,7 +120,9 @@ def _stop_with_lock(
     input_time: str | None = None
     cancel_sent = False
     marker_written = False
-    interrupted_at = interrupted_at or datetime.now(UTC).isoformat()
+    stop_time = _parse_activity_timestamp(interrupted_at)
+    if stop_time is None:
+        return None
     try:
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
@@ -162,6 +165,7 @@ def _stop_with_lock(
                 current = read_bridge_state(bridge_dir)
                 if (
                     observed_input == expected_input_at
+                    and observed_input < stop_time
                     and (not_before is None or expected_input_at >= not_before)
                     and _typed_root_cascade(summaries) == expected_cascade_id
                     and _running_root_cascade_id(summaries) is None
@@ -208,7 +212,16 @@ def _stop_with_lock(
                         return None
                     time.sleep(min(_STOP_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
                     continue
-                if expected_input_at is not None and parsed_input != expected_input_at:
+                if (
+                    parsed_input is None
+                    or parsed_input >= stop_time
+                    or (expected_input_at is not None and parsed_input < expected_input_at)
+                    or (
+                        expected_cascade_id is not None
+                        and not wait_for_running
+                        and _running_root_cascade_id(summaries) != expected_cascade_id
+                    )
+                ):
                     return None
                 input_time = observed_input
                 remaining = deadline - time.monotonic()

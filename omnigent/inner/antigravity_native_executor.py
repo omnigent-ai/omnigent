@@ -380,7 +380,9 @@ class AntigravityNativeExecutor(Executor):
         deadline = time.monotonic() + _INTERRUPT_CONFIRM_TIMEOUT_S
         turn.deadline = deadline if turn.deadline is None else min(turn.deadline, deadline)
         if turn.interrupted_at is None:
-            turn.interrupted_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            turn.interrupted_at = (
+                datetime.fromtimestamp(time.time(), UTC).isoformat().replace("+00:00", "Z")
+            )
         turn.requested.set()
         turn.typing_stop.set()
         try:
