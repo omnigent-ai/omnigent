@@ -72,6 +72,9 @@ export function describeApprovers(approvers: Approvers) {
 }
 
 export interface ApprovalRule {
+  /** Deprecated format-2 flags, preserved on save; remove in 0.30.0. */
+  enabled?: boolean;
+  required?: boolean;
   approvers?: Approvers;
   id: string;
   name: string;
@@ -680,6 +683,7 @@ function normalizeWorkRules(rules: FactoryWorkRules): FactoryWorkRules {
     ...rules,
     approvals: rules.approvals?.map((rule) => ({
       ...normalizeApproval(rule),
+      ...(rules.format === 2 && { enabled: rule.enabled, required: rule.required }),
       when: rule.when.map((group) => ({ ...group, stages: group.stages ?? [] })),
     })),
   };
@@ -886,8 +890,8 @@ export async function updateWorkRules(
           approvals: rules.approvals?.map(({ id, when, ...rule }) => ({
             ...rule,
             key: id,
-            enabled: true,
-            required: true,
+            enabled: rule.enabled ?? true,
+            required: rule.required ?? true,
             ask_at: rule.ask_at ?? "completion",
             when: when.map(({ stages: _stages, ...condition }) => condition),
           })),

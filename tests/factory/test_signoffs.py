@@ -684,6 +684,16 @@ def test_configured_kind_policy_grid() -> None:
     project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
     assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
     assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+    human = route_ask(
+        [{"key": "needs-human"}],
+        **(moving | {"stage_id": "review"}),
+        members={OWNER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
+        asker=OWNER,
+        question=f"@{EDITOR} please check the release",
+    )
+    assert human.reason == "question" and human.responders == (EDITOR,)
+    assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), human)
+    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), human)
     from omnigent.factory.ticket_store import EventActor, TicketEvent
 
     project.config["factory"] = moving["settings"]

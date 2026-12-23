@@ -168,7 +168,7 @@ def route_ask(
     lone_approval = pending == [APPROVED_LABEL]
     if OWNER_OK_LABEL in pending:
         reason, routed = OWNER_OK_LABEL, [owner]
-    elif lone_approval:
+    elif lone_approval and asker is None:
         reason, routed = APPROVED_LABEL, [owner, *named]
     elif pending and not product_question and not lone_approval:
         reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL

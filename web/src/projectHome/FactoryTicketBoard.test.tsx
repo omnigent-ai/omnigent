@@ -14118,6 +14118,38 @@ describe("Config contents", () => {
                   ask_at: "completion",
                   when: [{ kinds: ["bug"], no_kind: false, requester: "external", risk: false }],
                 },
+                {
+                  key: "product-ok",
+                  name: "Optional product",
+                  enabled: true,
+                  required: false,
+                  ask_at: "start",
+                  when: [{ kinds: [], requester: "any", risk: null }],
+                },
+                {
+                  key: "risk-ok",
+                  name: "Paused risk",
+                  enabled: false,
+                  required: true,
+                  ask_at: "completion",
+                  when: [{ kinds: [], requester: "any", risk: null }],
+                },
+              ],
+            },
+          });
+          fireEvent.click(section.getByText("Add approval"));
+          fireEvent.change(section.getByLabelText("Approval name"), {
+            target: { value: "Legal" },
+          });
+          fireEvent.click(section.getByText("Save"));
+          await section.findByRole("button", { name: "Edit Legal" });
+          expect(writes()[1]).toMatchObject({
+            work_rules: {
+              approvals: [
+                { key: "approved", enabled: true, required: true },
+                { key: "product-ok", enabled: true, required: false },
+                { key: "risk-ok", enabled: false, required: true },
+                { key: "", name: "Legal", enabled: true, required: true },
               ],
             },
           });
@@ -14187,8 +14219,13 @@ describe("Config contents", () => {
             })),
           ],
         };
-        renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+        const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
         const section = within(await screen.findByRole("region", { name: "Approvals" }));
+        expect(section.getAllByRole("button", { name: /^Edit / })).toHaveLength(20);
+        expect(
+          client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID))?.approval_limits
+            ?.confirmation_id,
+        ).toBe(confirmation.id);
         const add = section.getByText("Add approval");
         expect(add).toBeEnabled();
         fireEvent.click(add);
@@ -14254,6 +14291,22 @@ describe("Config contents", () => {
                       name: "Technical review",
                       required: true,
                       enabled: true,
+                      when: [{ kinds: [], requester: "any", risk: null }],
+                    },
+                    {
+                      key: "product-ok",
+                      name: "Optional product",
+                      enabled: true,
+                      required: false,
+                      ask_at: "start",
+                      when: [{ kinds: [], requester: "any", risk: null }],
+                    },
+                    {
+                      key: "risk-ok",
+                      name: "Paused risk",
+                      enabled: false,
+                      required: true,
+                      ask_at: "completion",
                       when: [{ kinds: [], requester: "any", risk: null }],
                     },
                   ],

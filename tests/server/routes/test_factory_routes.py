@@ -2050,6 +2050,27 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
                 ticket, headers=AS_ALICE, json={"add_labels": [{"key": "product-ok"}]}
             )
             assert signed.status_code == 200, signed.text
+            _share(db_uri, project, LEVEL_EDIT)
+            question = await client.patch(
+                ticket,
+                headers=AS_ALICE,
+                json={
+                    "add_labels": [{"key": "needs-human", "value": "Check release wording"}],
+                    "comment": f"@{BOB} is the release wording clear?",
+                },
+            )
+            assert question.status_code == 200, question.text
+            assert question.json()["ask"]["reason"] == "question"
+            assert question.json()["ask"]["responders"] == [BOB]
+            answered = await client.post(
+                ticket + "/comments", headers=AS_BOB, json={"text": "The wording is clear."}
+            )
+            assert answered.status_code == 200, answered.text
+            assert answered.json()["ticket"]["ask"] is None
+            pending = await client.get(ticket + "/sign-offs", headers=AS_ALICE)
+            assert pending.status_code == 200, pending.text
+            assert {row["id"] for row in pending.json()["pending"]} == {"approved"}
+            _share(db_uri, project, LEVEL_MANAGE)
 
     ended = [dict(stage) for stage in saved.json()["stages"]["stages"]]
     for stage in ended:
