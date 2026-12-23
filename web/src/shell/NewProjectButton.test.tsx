@@ -1084,9 +1084,7 @@ describe("New project… in the QuickPick ⌘K palette", () => {
 describe("Factory during project creation", () => {
   it.each([
     { label: "Cursor", modesSaved: false },
-    { label: "Cursor", modesSaved: true },
     { label: "Devin", modesSaved: false },
-    { label: "Devin", modesSaved: true },
   ])(
     "blocks creating a Factory project whose Lead cannot start on $label (modes saved: $modesSaved)",
     async ({ label, modesSaved }) => {
@@ -1098,7 +1096,9 @@ describe("Factory during project creation", () => {
       renderButton();
       chooseName();
       const picker = screen.getByTestId("new-project-agent");
-      await userEvent.click(within(picker).getByRole("button"));
+      await userEvent.click(
+        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
+      );
       if (label === "Devin") {
         const more = screen.getByTestId("new-chat-landing-harness-more");
         fireEvent.click(more);
@@ -1136,7 +1136,9 @@ describe("Factory during project creation", () => {
       expect(startLead).not.toHaveBeenCalled();
       expect(mocks.onCreated).not.toHaveBeenCalled();
 
-      await userEvent.click(within(picker).getByRole("button"));
+      await userEvent.click(
+        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
+      );
       await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
       fireEvent.click(screen.getByTestId("new-project-confirm"));
       await waitFor(() => expect(mocks.onCreated).toHaveBeenCalled());
@@ -1149,9 +1151,13 @@ describe("Factory during project creation", () => {
     async (factory) => {
       offerFactory();
       const picker = screen.getByTestId("new-project-agent");
-      await userEvent.click(within(picker).getByRole("button"));
+      await userEvent.click(
+        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
+      );
       await userEvent.click(await screen.findByTestId("new-chat-landing-agent-ag_codex"));
-      expect(within(picker).getByRole("button")).toHaveTextContent("Codex");
+      expect(
+        within(picker).getByRole("button", { name: /No default|Claude Code|Codex|Cursor|Devin/ }),
+      ).toHaveTextContent("Codex");
       const milestones: string[] = [];
       let createdConfig: Record<string, unknown> | undefined;
       mocks.createProject.mockImplementationOnce((input, options) => {

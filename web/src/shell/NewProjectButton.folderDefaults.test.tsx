@@ -1,7 +1,8 @@
 // Guards per-host folder defaults and successful-create memory through the HTTP boundary.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as AvailableAgentsModule from "@/hooks/useAvailableAgents";
@@ -35,6 +36,14 @@ vi.mock("@/hooks/useAvailableAgents", async (importOriginal) => ({
         description: null,
         skills: [],
       },
+      ...["cursor", "devin", "kiro", "pi"].map((name) => ({
+        id: `ag_${name}`,
+        name: `${name}-native-ui`,
+        display_name: name === "pi" ? "Pi" : name[0].toUpperCase() + name.slice(1),
+        harness: `${name}-native`,
+        description: null,
+        skills: [],
+      })),
     ],
     isPending: false,
     isError: false,
@@ -58,6 +67,7 @@ function openProject(factory = true) {
           info={{
             ...FALLBACK_SERVER_INFO,
             features: { factory, project_repository_creation: true },
+            factory_project_permission_modes: true,
           }}
         >
           <TooltipProvider>
@@ -311,5 +321,227 @@ describe("NewProjectButton remembered folder defaults", () => {
       name: "Garden",
       config: { host_id: "host_1", workspace: "/home/example/repo" },
     });
+  });
+});
+
+async function chooseAgent(name: string) {
+  await userEvent.click(
+    within(screen.getByTestId("new-project-agent")).getByRole("button", {
+      name: /No default|Claude Code|Codex|Cursor|Devin|Kiro|Pi/,
+    }),
+  );
+  const item = `new-chat-landing-agent-ag_${name}`;
+  if (!screen.queryByTestId(item)) {
+    const more = screen.getByTestId("new-chat-landing-harness-more");
+    fireEvent.click(more);
+    fireEvent.keyDown(more, { key: "ArrowRight" });
+  }
+  await userEvent.click(await screen.findByTestId(item));
+}
+
+function chooseDefault(field: string, label: string) {
+  fireEvent.pointerDown(screen.getByTestId(`new-project-${field}`), {
+    button: 0,
+    pointerType: "mouse",
+  });
+  fireEvent.click(screen.getByRole("option", { name: label }));
+}
+
+function factoryRequests(onCreate?: (body: unknown) => void) {
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith("/v1/sessions/projects")) return Response.json([]);
+    if (url === "/v1/harnesses")
+      return Response.json({ data: [], factory_role_modes: { "pi-native": "ask" } });
+    if (url.endsWith("/model-options")) return Response.json({ models: [] });
+    if (url.endsWith("/directories")) return Response.json({ path: "/home/example/garden" });
+    if (url === "/v1/projects" && init?.method === "POST") {
+      onCreate?.(JSON.parse(String(init.body)));
+      return Response.json({ id: "project_1", name: "Garden", config: {} });
+    }
+    return Response.json({ data: [], has_more: false, enabled: true });
+  };
+}
+
+describe("Factory project shared agent defaults", () => {
+  it.each([
+    ["claude", true, true, true],
+    ["codex", true, true, true],
+    ["cursor", true, false, true],
+    ["devin", false, false, true],
+    ["pi", true, true, true],
+    ["kiro", false, false, false],
+  ])("shows the supported fields for %s", async (agent, model, effort, permission) => {
+    vi.stubGlobal("fetch", vi.fn(factoryRequests()));
+    openProject();
+    expect(screen.queryByTestId("new-project-model")).toBeNull();
+    expect(screen.queryByTestId("new-project-effort")).toBeNull();
+    expect(screen.queryByTestId("new-project-permission-mode")).toBeNull();
+    await chooseAgent(String(agent));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(Boolean(screen.queryByTestId("new-project-model"))).toBe(model);
+    expect(Boolean(screen.queryByTestId("new-project-effort"))).toBe(effort);
+    expect(Boolean(screen.queryByTestId("new-project-permission-mode"))).toBe(permission);
+    expect(screen.getByTestId("new-project-agent-icon")).toBeInTheDocument();
+    if (model && agent !== "claude") {
+      expect(screen.getByTestId("new-project-model")).toBeDisabled();
+      expect(screen.getByText(/No model catalog available/)).toBeInTheDocument();
+    }
+  });
+
+  it("saves all selected launch defaults through project creation", async () => {
+    let saved: unknown;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        factoryRequests((body) => {
+          saved = body;
+        }),
+      ),
+    );
+    openProject();
+    await chooseAgent("claude");
+    chooseDefault("model", "Opus");
+    chooseDefault("effort", "High");
+    chooseDefault("permission-mode", "Plan");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(saved).toBeDefined());
+    expect(saved).toMatchObject({
+      config: {
+        agent_id: "ag_claude",
+        model: "opus",
+        effort: "high",
+        harness: "claude-native",
+        permission_mode: "plan",
+      },
+    });
+  });
+
+  it("uses the host model catalog and saves its model-specific effort", async () => {
+    let saved: unknown;
+    const fallback = factoryRequests((body) => {
+      saved = body;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes("/codex-native/model-options"))
+          return Promise.resolve(
+            Response.json({
+              models: [
+                {
+                  id: "example-large",
+                  displayName: "Example large",
+                  isDefault: true,
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "low" },
+                    { reasoningEffort: "high" },
+                  ],
+                },
+                {
+                  id: "example-small",
+                  displayName: "Example small",
+                  supportedReasoningEfforts: [{ reasoningEffort: "low" }],
+                },
+              ],
+            }),
+          );
+        return fallback(input, init);
+      }),
+    );
+    openProject();
+    await chooseAgent("codex");
+    await waitFor(() => expect(screen.getByTestId("new-project-model")).toBeEnabled());
+    chooseDefault("model", "Example large");
+    chooseDefault("effort", "High");
+    chooseDefault("model", "Example small");
+    expect(screen.getByTestId("new-project-effort")).toHaveTextContent("No default");
+    chooseDefault("effort", "Low");
+    chooseDefault("permission-mode", "Ask for approval");
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(saved).toBeDefined());
+    expect(saved).toMatchObject({
+      config: {
+        agent_id: "ag_codex",
+        model: "example-small",
+        effort: "low",
+        harness: "codex-native",
+        permission_mode: "ask-for-approval",
+      },
+    });
+  });
+
+  it("resets model and effort on agent changes and clears the selected agent", async () => {
+    vi.stubGlobal("fetch", vi.fn(factoryRequests()));
+    openProject();
+    await chooseAgent("claude");
+    chooseDefault("model", "Opus");
+    chooseDefault("effort", "High");
+    await chooseAgent("codex");
+    await chooseAgent("claude");
+    expect(screen.getByTestId("new-project-model")).toHaveTextContent("No default");
+    expect(screen.getByTestId("new-project-effort")).toHaveTextContent("No default");
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByTestId("new-project-model")).toBeNull();
+    expect(screen.queryByTestId("new-project-effort")).toBeNull();
+  });
+
+  it.each([
+    ["cursor", "auto-review", false],
+    ["cursor", "auto-review", true],
+    ["devin", "smart", false],
+    ["devin", "smart", true],
+  ])("saves a safe fallback for %s (incompatible mode: %s)", async (agent, mode, incompatible) => {
+    let saved: unknown;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        factoryRequests((body) => {
+          saved = body;
+        }),
+      ),
+    );
+    openProject();
+    if (incompatible) {
+      await chooseAgent("claude");
+      chooseDefault("permission-mode", "Auto");
+    }
+    await chooseAgent(String(agent));
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(saved).toBeDefined());
+    expect(saved).toMatchObject({
+      config: {
+        agent_id: `ag_${agent}`,
+        harness: `${agent}-native`,
+        permission_mode: mode,
+      },
+    });
+  });
+
+  it("waits for the role-mode catalog without showing an unsupported-agent error", async () => {
+    let resolveCatalog!: (response: Response) => void;
+    const catalog = new Promise<Response>((resolve) => {
+      resolveCatalog = resolve;
+    });
+    const fallback = factoryRequests();
+    let saved: unknown;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/v1/harnesses") return catalog;
+        if (String(input) === "/v1/projects" && init?.method === "POST") saved = init.body;
+        return fallback(input, init);
+      }),
+    );
+    openProject();
+    await chooseAgent("cursor");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading agent permissions");
+    expect(screen.getByTestId("new-project-confirm")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    expect(saved).toBeUndefined();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => resolveCatalog(Response.json({ data: [] })));
+    await waitFor(() => expect(screen.getByTestId("new-project-confirm")).toBeEnabled());
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });

@@ -32,8 +32,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { EmojiPicker } from "@/components/ProjectIconPicker";
 import { useProjects } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { useFactoryRoleModes } from "@/lib/agentLabels";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import {
@@ -75,9 +74,11 @@ import {
   sandboxRepoProblem,
 } from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
-import { AgentHarnessPicker } from "./NewChatDialog";
+import { ProjectAgentFields } from "./ProjectAgentFields";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
-import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
+import { homeProjectFallbackMode, homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 import type { PaletteCommand } from "@/store/paletteCommands";
@@ -93,53 +94,6 @@ interface WorkspaceSelection {
 const NO_RUN_ON_TARGET = "__none__";
 
 type ProjectSource = "folder" | "repository";
-
-function FactoryProjectAgentPicker({
-  agentId,
-  onChange,
-  host,
-  sandboxSelected,
-  disabled,
-  onOpenChange,
-}: {
-  agentId: string | null;
-  onChange: (id: string) => void;
-  host: Host | undefined;
-  sandboxSelected: boolean;
-  disabled: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const available = useAvailableAgents({ pinnedAgentIds: agentId ? [agentId] : [] });
-  const agents = selectableSessionAgents(available.data ?? []);
-  const selected = agents.find((agent) => agent.id === agentId);
-  return (
-    <div className="flex flex-col gap-1" data-testid="new-project-agent">
-      <span className="text-ui">Agent</span>
-      <AgentHarnessPicker
-        agentEntries={agents.filter((agent) => !isNativeCodingAgent(agent))}
-        harnessEntries={agents.filter(isNativeCodingAgent)}
-        effectiveAgentId={agentId}
-        agentLabel={selected?.display_name ?? "Project default"}
-        hasAgents={agents.length > 0}
-        loading={available.isPending}
-        entriesFailed={available.isError}
-        host={host}
-        disabled={disabled}
-        onSelectAgent={(agent) => onChange(agent.id)}
-        pendingAgent={null}
-        pendingAgentId="__unused_pending_agent__"
-        onSelectPending={() => {}}
-        onCreateCustomAgent={() => {}}
-        allowCreateCustomAgent={false}
-        sandboxSelected={sandboxSelected}
-        dropdownModal
-        onOpenChange={onOpenChange}
-        contentClassName="max-h-80 w-80"
-        contentAlign="start"
-      />
-    </div>
-  );
-}
 
 const PROJECT_SOURCE_OPTIONS: readonly CardRadioOption<ProjectSource>[] = [
   {
@@ -284,6 +238,9 @@ export const NewProjectButton = memo(function NewProjectButton({
   const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
   const [factoryProject, setFactoryProject] = useState<Project | null>(null);
   const [agentId, setAgentId] = useState<string | null>(null);
+  const [model, setModel] = useState(NO_RUN_ON_TARGET);
+  const [effort, setEffort] = useState(NO_RUN_ON_TARGET);
+  const [permissionMode, setPermissionMode] = useState(NO_RUN_ON_TARGET);
   const agentPickerOpen = useRef(false);
   const agentPickerClosedAt = useRef(0);
   const submissionGeneration = useRef(0);
@@ -301,14 +258,28 @@ export const NewProjectButton = memo(function NewProjectButton({
   const roleModes = useFactoryRoleModes(choosingFactoryAgent && agentId !== null);
   const selectedAgent = availableAgents.data?.find((agent) => agent.id === agentId);
   const nativeAgent = nativeCodingAgentForAvailableAgent(selectedAgent);
+  const harness = nativeAgent?.harness ?? selectedAgent?.harness ?? null;
+  const supportsProjectModes =
+    factoryAvailable &&
+    factoryEnabled &&
+    serverInfo !== "loading" &&
+    serverInfo.factory_project_permission_modes === true;
+  const permissionModes = supportsProjectModes ? identityPermissionModes(harness, roleModes) : [];
+  // Cursor and Devin have no approval-asking CLI default for Factory roles.
+  const needsSafeMode = harness === "cursor-native" || harness === "devin-native";
+  const savedPermissionMode = supportsProjectModes
+    ? (permissionModes.find(({ value }) => value === permissionMode)?.value ??
+      (needsSafeMode ? (homeProjectFallbackMode(harness, true) ?? undefined) : undefined))
+    : undefined;
+  const roleModesLoading = choosingFactoryAgent && agentId !== null && roleModes === undefined;
   const projectLeadIssue =
     choosingFactoryAgent && agentId
       ? homeProjectLeadIssue({
-          harness: nativeAgent?.harness ?? selectedAgent?.harness ?? null,
+          harness,
           agentName: selectedAgent?.display_name ?? "this agent",
-          permissionMode: undefined,
-          modesSaved: false,
-          roleModes: roleModes ?? {},
+          permissionMode: savedPermissionMode,
+          modesSaved: supportsProjectModes,
+          roleModes,
         })
       : null;
   const repositoryCreation =
@@ -336,6 +307,14 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runsOnSandbox = sandboxProvider !== undefined;
   const hostTarget = runOn !== null && !runsOnSandbox ? runOn : null;
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
+  const modelChoices = useAgentModelChoices(
+    choosingFactoryAgent ? (selectedAgent ?? null) : null,
+    hostTarget ?? onlineHosts[0]?.host_id ?? null,
+  );
+  const shownEffort = modelChoices.shownEffort(
+    effort === NO_RUN_ON_TARGET ? null : effort,
+    model === NO_RUN_ON_TARGET ? null : model,
+  );
   // Folder UI applies to host targets (and the legacy folder-only dialog).
   const folderMode = !runsOnSandbox && (!repositoryCreation || sourceMode === "folder");
   const workingDirectoryRequired =
@@ -484,6 +463,7 @@ export const NewProjectButton = memo(function NewProjectButton({
       if (factoryAvailable) await retryFactorySetup(factoryProject);
       return;
     }
+    if (roleModesLoading) return;
     if (projectLeadIssue) {
       setSubmitError(projectLeadIssue);
       return;
@@ -636,7 +616,21 @@ export const NewProjectButton = memo(function NewProjectButton({
           name: trimmed,
           config,
           factory: factoryEnabled,
-          ...(factoryAvailable && factoryEnabled && agentId ? { launch: { agentId } } : {}),
+          ...(factoryAvailable && factoryEnabled && agentId
+            ? {
+                launch: {
+                  agentId,
+                  harness,
+                  model:
+                    modelChoices.harnessTakesModel && model !== NO_RUN_ON_TARGET
+                      ? model
+                      : undefined,
+                  effort:
+                    shownEffort.options !== null ? (shownEffort.value ?? undefined) : undefined,
+                  permissionMode: savedPermissionMode,
+                },
+              }
+            : {}),
         },
         {
           isCurrent,
@@ -693,6 +687,9 @@ export const NewProjectButton = memo(function NewProjectButton({
     setFactoryEnabledChoice(null);
     setFactoryProject(null);
     setAgentId(null);
+    setModel(NO_RUN_ON_TARGET);
+    setEffort(NO_RUN_ON_TARGET);
+    setPermissionMode(NO_RUN_ON_TARGET);
     agentPickerOpen.current = false;
     agentPickerClosedAt.current = 0;
     setIcon(undefined);
@@ -1151,17 +1148,36 @@ export const NewProjectButton = memo(function NewProjectButton({
             />
           )}
           {factoryAvailable && factoryEnabled && (
-            <FactoryProjectAgentPicker
+            <ProjectAgentFields
+              testIdPrefix="new-project"
               agentId={agentId}
-              onChange={setAgentId}
+              setAgentId={setAgentId}
+              model={model}
+              setModel={setModel}
+              effort={effort}
+              setEffort={setEffort}
+              permissionMode={permissionMode}
+              setPermissionMode={setPermissionMode}
+              agents={availableAgents.data ?? []}
+              choices={modelChoices}
+              permissionHarness={harness}
+              supportsProjectModes={supportsProjectModes}
+              roleModes={roleModes}
+              loading={availableAgents.isPending || availableAgents.isPlaceholderData}
+              entriesFailed={availableAgents.isError}
               host={hosts.find((host) => host.host_id === hostTarget)}
               sandboxSelected={runsOnSandbox}
               disabled={isPending || configurationDisabled}
-              onOpenChange={(next) => {
+              onDropdownOpenChange={(next) => {
                 agentPickerOpen.current = next;
                 if (!next) agentPickerClosedAt.current = Date.now();
               }}
             />
+          )}
+          {roleModesLoading && (
+            <p role="status" className="text-ui text-muted-foreground">
+              Loading agent permissions…
+            </p>
           )}
           {runtimeIssue && (
             <p className="text-ui text-destructive" role="alert">
@@ -1191,6 +1207,7 @@ export const NewProjectButton = memo(function NewProjectButton({
               (factoryProject === null && name.trim() === "") ||
               isPending ||
               repositorySubmitting ||
+              (factoryProject === null && roleModesLoading) ||
               (factoryProject !== null && !factoryAvailable)
             }
             onClick={() => void submit()}
