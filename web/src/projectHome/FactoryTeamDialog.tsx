@@ -1,3 +1,4 @@
+import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // A Factory project's Team: its Lead and its roles with their instructions for this
 // project, and the owner's way into each role's session.
@@ -160,11 +161,29 @@ export function FactoryTeamDialog({
   initialSelection?: string;
   onClose: () => void;
 }) {
+  const dropdownOpenCount = useRef(0);
+  const dropdownClosedAt = useRef(0);
+  const onDropdownOpenChange = (open: boolean) => {
+    dropdownOpenCount.current = Math.max(0, dropdownOpenCount.current + (open ? 1 : -1));
+    if (!open) dropdownClosedAt.current = Date.now();
+  };
+  const guardDismiss = (event: { target: EventTarget | null; preventDefault: () => void }) => {
+    if (
+      shouldGuardDialogDismiss(event.target, {
+        selectOpen: dropdownOpenCount.current > 0,
+        msSinceSelectClose: Date.now() - dropdownClosedAt.current,
+      })
+    )
+      event.preventDefault();
+  };
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
         className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl"
         data-testid="factory-team-dialog"
+        onInteractOutside={guardDismiss}
+        onPointerDownOutside={guardDismiss}
+        onFocusOutside={guardDismiss}
         // Opened on Routing to choose a reviewer, the dialog starts at the reviewer picker.
         onOpenAutoFocus={(event) => {
           if (initialSelection !== TEAM_ROUTING) return;
@@ -187,6 +206,7 @@ export function FactoryTeamDialog({
           reviewStageName={reviewStageName}
           projectId={projectId}
           access={access}
+          onDropdownOpenChange={onDropdownOpenChange}
           focusOnEntry={initialSelection === TEAM_ROUTING}
           initialSelection={initialSelection}
         />
@@ -205,6 +225,7 @@ export function FactoryTeamEditor({
   initialSelection = LEAD_IDENTITY_ID,
   rulesRefusal = false,
   onSelectionChange,
+  onDropdownOpenChange,
 }: {
   projectId: string;
   reviewStageName?: string | null;
@@ -216,6 +237,7 @@ export function FactoryTeamEditor({
   initialSelection?: string;
   /** Turns identity-route denials into the durable Rules refusal state. */
   rulesRefusal?: boolean;
+  onDropdownOpenChange?: (open: boolean) => void;
   onSelectionChange?: (selection: string, replace?: boolean) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -429,6 +451,7 @@ export function FactoryTeamEditor({
             >
               {editorPane === NEW_ROLE && (
                 <NewMemberForm
+                  onDropdownOpenChange={onDropdownOpenChange}
                   projectId={projectId}
                   owner={access.owner}
                   agentSelectionSupported={agentSelectionSupported}
@@ -437,6 +460,7 @@ export function FactoryTeamEditor({
               )}
               {editorPane !== NEW_ROLE && current && (
                 <IdentityPane
+                  onDropdownOpenChange={onDropdownOpenChange}
                   key={current.id}
                   projectId={projectId}
                   identity={current}
@@ -724,10 +748,12 @@ function NewMemberForm({
   owner,
   agentSelectionSupported,
   onCreated,
+  onDropdownOpenChange,
 }: {
   projectId: string;
   owner: boolean;
   agentSelectionSupported: boolean;
+  onDropdownOpenChange?: (open: boolean) => void;
   onCreated: (identityId: string) => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
@@ -771,6 +797,7 @@ function NewMemberForm({
       />
       <AgentAndModel custom={agentId !== null || Object.keys(submittedOverrides).length > 0}>
         <IdentitySessionSettings
+          onDropdownOpenChange={onDropdownOpenChange}
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
@@ -1022,7 +1049,9 @@ function IdentityPane({
   access,
   leadSessionControls,
   onDeleted,
+  onDropdownOpenChange,
 }: {
+  onDropdownOpenChange?: (open: boolean) => void;
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
@@ -1148,6 +1177,7 @@ function IdentityPane({
             />
           )}
           <IdentitySessionSettings
+            onDropdownOpenChange={onDropdownOpenChange}
             projectId={projectId}
             overrides={overrides}
             agentId={fromProjectDefault ? null : agentId}

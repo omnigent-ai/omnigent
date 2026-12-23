@@ -76,7 +76,7 @@ import {
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { ProjectAgentFields } from "./ProjectAgentFields";
 import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { identityPermissionModes } from "@/lib/factoryPermissionModes";
 import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
 import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { joinPath } from "./WorkspacePicker";

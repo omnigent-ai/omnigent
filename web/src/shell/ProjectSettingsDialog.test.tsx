@@ -967,6 +967,12 @@ describe("ProjectSettingsDialog", () => {
     renderDialog();
     const icon = await screen.findByTestId("project-settings-agent-icon");
     expect(icon.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+    expect(screen.getByTestId("project-settings-model")).toHaveTextContent("No default");
+    expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
+    expect(screen.getByRole("button", { name: "Clear" })).toBeEnabled();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(screen.queryByRole("menuitem", { name: /^Project default/ })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
   });
 
   it("round-trips a stored model default on save", async () => {

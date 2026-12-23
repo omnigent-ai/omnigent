@@ -3,9 +3,7 @@
 // what runs with their credentials and where, and no mode that skips approval.
 
 import type { ReactNode } from "react";
-import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -16,15 +14,8 @@ import {
 import { useProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import type { ProjectIdentity } from "@/lib/factoryApi";
-import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import {
-  AGY_NATIVE_SKIP_MODES,
   APPROVAL_SKIPPING_PERMISSION_MODES,
-  CODEX_NATIVE_APPROVAL_MODES,
-  CURSOR_NATIVE_EXEC_MODES,
-  DEVIN_NATIVE_PERMISSION_MODES,
-  PI_NATIVE_PERMISSION_MODES,
   canonicalNativeHarness,
   nativePermissionOptions,
 } from "@/lib/nativeHarnessModes";
@@ -35,7 +26,13 @@ import {
   nativeCodingAgentForHarness,
   nativeCodingAgentForAvailableAgent,
 } from "@/lib/nativeCodingAgents";
+import { identityPermissionModes, OFFERED_MODES } from "@/lib/factoryPermissionModes";
 import { cn } from "@/lib/utils";
+import { ProjectAgentFields, ProjectSettingsField } from "@/shell/ProjectAgentFields";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { useHosts } from "@/hooks/useHosts";
+
+export { identityPermissionModes } from "@/lib/factoryPermissionModes";
 
 export type SessionOverrides = Record<string, unknown>;
 
@@ -66,56 +63,6 @@ const OWNER_SETTING_LABELS: Record<string, string> = {
 /** Modes that skip approval, as the server lists them; none is ever offered. */
 export const APPROVAL_SKIPPING_MODES = APPROVAL_SKIPPING_PERMISSION_MODES;
 
-/**
- * The modes offered for each native harness, from most to least careful. Auto, or
- * the harness's own reviewer, is the most hands-off; a harness not listed offers none.
- * A ``declared`` harness offers its modes only once the server declares its role mode.
- */
-const OFFERED_MODES: Record<
-  string,
-  { modes: { value: string; label: string }[]; offer: string[]; declared?: boolean }
-> = {
-  "claude-native": {
-    modes: CLAUDE_NATIVE_PERMISSION_MODES,
-    offer: ["default", "plan", "acceptEdits", "auto"],
-  },
-  "codex-native": {
-    modes: CODEX_NATIVE_APPROVAL_MODES,
-    offer: ["read-only", "ask-for-approval", "approve-for-me"],
-  },
-  "cursor-native": {
-    modes: CURSOR_NATIVE_EXEC_MODES,
-    offer: ["ask", "plan", "auto-review"],
-  },
-  "devin-native": {
-    modes: DEVIN_NATIVE_PERMISSION_MODES,
-    offer: ["accept-edits", "smart"],
-  },
-  "antigravity-native": { modes: AGY_NATIVE_SKIP_MODES, offer: [] },
-  "pi-native": { modes: PI_NATIVE_PERMISSION_MODES, offer: ["ask"], declared: true },
-};
-
-/**
- * The permission modes a role on *harness* may be given; none that skips approval.
- *
- * @param harness - The role's harness, e.g. ``"pi-native"``.
- * @param roleModes - The server's declared role modes (``useFactoryRoleModes``); a
- *   server that doesn't declare one for Pi can't launch Pi in a mode that asks.
- *   `undefined`, while they load, offers Pi none.
- */
-export function identityPermissionModes(
-  harness: string | null | undefined,
-  roleModes: Readonly<Record<string, string>> = {},
-): { value: string; label: string }[] {
-  const canonical = harness ? canonicalNativeHarness(harness) : "";
-  const entry = OFFERED_MODES[canonical];
-  if (!entry || (entry.declared && !roleModes[canonical])) return [];
-  return entry.offer.flatMap((value) => {
-    const mode = entry.modes.find((option) => option.value === value);
-    return mode && !APPROVAL_SKIPPING_MODES.has(value) ? [{ value, label: mode.label }] : [];
-  });
-}
-
 /** *overrides* with *key* set to *value*, or without it when *value* is empty. */
 function withOverride(overrides: SessionOverrides, key: string, value: unknown): SessionOverrides {
   const kept = Object.entries(overrides).filter(([name]) => name !== key);
@@ -144,7 +91,8 @@ export function sameOverrides(first: SessionOverrides, second: SessionOverrides)
   return canonical(first) === canonical(second);
 }
 
-const INHERIT = "__inherit__";
+const INHERIT = "__none__";
+const ignoreDropdownChange = () => {};
 
 type IdentityPermissionView = Pick<
   ProjectIdentity,
@@ -192,6 +140,7 @@ export function IdentitySessionSettings({
   owner,
   canEdit,
   className,
+  onDropdownOpenChange = ignoreDropdownChange,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -205,6 +154,7 @@ export function IdentitySessionSettings({
   owner: boolean;
   canEdit: boolean;
   className?: string;
+  onDropdownOpenChange?: (open: boolean) => void;
 }) {
   const info = useServerInfo();
   const project = useProjectConfig(owner ? projectId : null);
@@ -221,22 +171,6 @@ export function IdentitySessionSettings({
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   const routingEnabled = info !== "loading" && info.smart_routing_enabled;
-  const modelFields = (
-    <>
-      <TextSetting
-        label="Model"
-        value={text("model")}
-        readOnly={!canEdit}
-        onChange={(value) => set("model", value)}
-      />
-      <TextSetting
-        label="Effort"
-        value={text("effort")}
-        readOnly={!canEdit}
-        onChange={(value) => set("effort", value)}
-      />
-    </>
-  );
   const routingFields = (harness: string | null | undefined) => {
     const canonical = canonicalNativeHarness(harness ?? "");
     const costControl = text("cost_control") || (owner ? project.data?.cost_control : undefined);
@@ -256,6 +190,7 @@ export function IdentitySessionSettings({
         {(text("cost_control") || (routingEnabled && canonical !== "genie")) && (
           <SwitchSetting
             label="Cost control"
+            onDropdownOpenChange={onDropdownOpenChange}
             description="Picks a cheaper model per turn."
             inactive={info !== "loading" && !routingEnabled}
             value={text("cost_control")}
@@ -266,6 +201,7 @@ export function IdentitySessionSettings({
         {(text("subagent_routing") || (routingEnabled && subagentEligible)) && (
           <SwitchSetting
             label="Subagent routing"
+            onDropdownOpenChange={onDropdownOpenChange}
             description="Sends the agent’s sub-agent spawns to cheaper models."
             inactive={info !== "loading" && !routingEnabled}
             value={text("subagent_routing")}
@@ -303,21 +239,45 @@ export function IdentitySessionSettings({
         </p>
       )}
       {!owner && (
-        <div className="grid gap-3 sm:grid-cols-2">
-          {modelFields}
+        <div className="flex flex-col gap-3">
+          <RoleAgentFields
+            overrides={overrides}
+            onChange={onChange}
+            harness={permission?.effective_harness ?? ""}
+            agentId={null}
+            agents={[]}
+            setAgentId={() => {}}
+            agentDisabled
+            permissionModeDisabled
+            permissionMode={INHERIT}
+            permissionModeOptions={[
+              {
+                value: INHERIT,
+                label: effectiveHint(
+                  permission?.effective_harness,
+                  permission?.effective_permission_mode,
+                  !configuredByOwner.some((key) =>
+                    ["agent_id", "harness", "permission_mode"].includes(key),
+                  ),
+                ),
+              },
+            ]}
+            inheritLabels={{
+              agent:
+                ownerLines.includes("agent_id") || ownerLines.includes("harness")
+                  ? "Set by owner"
+                  : "Project defaults are hidden",
+              model: "Project default",
+              effort: "Project default",
+            }}
+            canEdit={canEdit}
+            onDropdownOpenChange={onDropdownOpenChange}
+          />
           {permission && permissionShown && (
             <PermissionReadOnly
               saved={permission.saved_permission_mode ?? null}
               availableModes={permission.available_permission_modes}
               harness={permission.effective_harness}
-              hint={effectiveHint(
-                permission.effective_harness,
-                permission.effective_permission_mode,
-                permission.saved_permission_mode == null &&
-                  !configuredByOwner.some((key) =>
-                    ["agent_id", "harness", "permission_mode"].includes(key),
-                  ),
-              )}
             />
           )}
           {routingFields(permission?.effective_harness)}
@@ -343,83 +303,11 @@ export function IdentitySessionSettings({
           agentSelectionSupported={agentSelectionSupported}
           onChange={onChange}
           canEdit={canEdit}
-          modelFields={modelFields}
+          onDropdownOpenChange={onDropdownOpenChange}
           routingFields={routingFields}
         />
       )}
     </fieldset>
-  );
-}
-
-function TextSetting({
-  label,
-  value,
-  readOnly,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  readOnly: boolean;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <label className="flex flex-col gap-1">
-      <span>{label}</span>
-      <Input
-        aria-label={label}
-        value={value}
-        maxLength={200}
-        readOnly={readOnly}
-        placeholder="Project default"
-        onChange={(event) => onChange(event.target.value)}
-        onBlur={() => {
-          if (!readOnly && value !== value.trim()) onChange(value.trim());
-        }}
-      />
-    </label>
-  );
-}
-
-function SettingSelect({
-  label,
-  value,
-  disabled,
-  onChange,
-  options,
-  hint,
-  description,
-}: {
-  label: string;
-  value: string;
-  disabled: boolean;
-  onChange: (value: string) => void;
-  options: { value: string; label: string; icon?: ReactNode }[];
-  hint?: string;
-  description?: string;
-}) {
-  return (
-    <label className="flex flex-col gap-1">
-      <span>{label}</span>
-      <Select
-        value={value || INHERIT}
-        disabled={disabled}
-        onValueChange={(next) => onChange(next === INHERIT ? "" : next)}
-      >
-        <SelectTrigger aria-label={label} className="w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {options.map((option) => (
-            <SelectItem key={option.value} value={option.value}>
-              {option.icon}
-              {option.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
-      {description && <span className="text-xs text-muted-foreground">{description}</span>}
-    </label>
   );
 }
 
@@ -430,7 +318,9 @@ function SwitchSetting({
   value,
   disabled,
   onChange,
+  onDropdownOpenChange,
 }: {
+  onDropdownOpenChange: (open: boolean) => void;
   label: string;
   description: string;
   inactive: boolean;
@@ -438,32 +328,36 @@ function SwitchSetting({
   disabled: boolean;
   onChange: (value: string) => void;
 }) {
+  const fieldId = `factory-${label.toLowerCase().replaceAll(" ", "-")}`;
   return (
-    <SettingSelect
-      label={label}
-      description={description}
-      hint={inactive ? "No effect on this server" : undefined}
-      value={value}
-      disabled={disabled}
-      onChange={onChange}
-      options={[
-        { value: INHERIT, label: "Project default" },
-        { value: "on", label: "On" },
-        { value: "off", label: "Off" },
-      ]}
-    />
+    <ProjectSettingsField label={label} hint={description} htmlFor={fieldId}>
+      <Select
+        value={value || INHERIT}
+        disabled={disabled}
+        onValueChange={(next) => onChange(next === INHERIT ? "" : next)}
+        onOpenChange={onDropdownOpenChange}
+      >
+        <SelectTrigger aria-label={label} className="w-full" id={fieldId}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={INHERIT}>Project default</SelectItem>
+          <SelectItem value="on">On</SelectItem>
+          <SelectItem value="off">Off</SelectItem>
+        </SelectContent>
+      </Select>
+      {inactive && <span className="text-xs text-muted-foreground">No effect on this server</span>}
+    </ProjectSettingsField>
   );
 }
 
 /** A non-owner's read-only view of a role's saved permission mode. */
 function PermissionReadOnly({
   saved,
-  hint,
   availableModes,
   harness,
 }: {
   saved: string | null;
-  hint: string;
   availableModes?: string[];
   harness?: string | null;
 }) {
@@ -471,8 +365,6 @@ function PermissionReadOnly({
   const emptyModes = !harness || harness === "auto" ? "Decided when the session starts" : "None";
   return (
     <div className="flex flex-col gap-1 text-muted-foreground">
-      <p className="font-medium text-foreground">Permission mode</p>
-      <p>{hint}</p>
       <p>Saved: {saved ?? "inherited"}</p>
       <p>Available modes: {modes?.join(", ") || emptyModes}</p>
       <p>Only the project owner can change this.</p>
@@ -491,7 +383,7 @@ function OwnerSettings({
   onAgentChange,
   agentSelectionSupported,
   canEdit,
-  modelFields,
+  onDropdownOpenChange,
   routingFields,
 }: {
   permission?: IdentityPermissionView;
@@ -503,7 +395,7 @@ function OwnerSettings({
   onAgentChange: (next: string | null) => void;
   agentSelectionSupported: boolean;
   canEdit: boolean;
-  modelFields: ReactNode;
+  onDropdownOpenChange: (open: boolean) => void;
   routingFields: (harness: string) => ReactNode;
 }) {
   const projectConfig = project.data;
@@ -571,30 +463,12 @@ function OwnerSettings({
       harnessOf(projectConfig?.agent_id || "") ||
       "",
   );
-  const agentOptions = [
-    {
-      value: INHERIT,
-      label: projectDefaultLabel(
-        defaultAgent?.display_name ||
-          defaultAgent?.name ||
-          nativeCodingAgentForHarness(defaultHarness)?.displayName ||
-          BRAIN_HARNESS_LABELS[defaultHarness],
-      ),
-      icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
-    },
-    ...selectableSessionAgents(agents).map((agent) => ({
-      value: agent.id,
-      label: agent.display_name || agent.name,
-      icon: <ComposerAgentIcon agent={agent} />,
-    })),
-  ];
-  if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {
-    agentOptions.push({
-      value: ownAgent,
-      label: ownAgent,
-      icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
-    });
-  }
+  const agentInheritLabel = projectDefaultLabel(
+    defaultAgent?.display_name ||
+      defaultAgent?.name ||
+      nativeCodingAgentForHarness(defaultHarness)?.displayName ||
+      BRAIN_HARNESS_LABELS[defaultHarness],
+  );
   const canRemoveMode =
     APPROVAL_SKIPPING_MODES.has(mode) || unsupportedMode || (resolved && modes.length === 0);
   const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
@@ -629,21 +503,33 @@ function OwnerSettings({
   }
   return (
     <div className="flex flex-col gap-3">
-      <div className="grid gap-3 sm:grid-cols-2">
-        <SettingSelect
-          label="Agent"
-          value={ownAgent}
-          disabled={!canEdit || !resolved || !agentSelectionSupported}
-          onChange={chooseAgent}
-          options={agentOptions}
-        />
-        {modelFields}
-        <SettingSelect
-          label="Permission mode"
-          value={unsupportedMode ? "" : displayedMode}
-          disabled={!canEdit || !resolved || modes.length === 0}
-          onChange={(next) => onChange(withOverride(overrides, "permission_mode", next))}
-          options={modeOptions}
+      <div className="flex flex-col gap-3">
+        <RoleAgentFields
+          overrides={overrides}
+          onChange={onChange}
+          harness={harness}
+          agentId={ownAgentId}
+          setAgentId={(next) => chooseAgent(next ?? "")}
+          agents={agents}
+          agentDisabled={!resolved || !agentSelectionSupported}
+          permissionModeDisabled={!resolved || modes.length === 0}
+          permissionModeOptions={modeOptions}
+          permissionMode={unsupportedMode ? "" : displayedMode || INHERIT}
+          inheritLabels={{
+            agent: agentInheritLabel,
+            model: projectDefaultLabel(projectConfig?.model ?? undefined),
+            effort: projectDefaultLabel(
+              typeof projectConfig?.effort === "string" ? projectConfig.effort : undefined,
+            ),
+            permissionMode: defaultLabel,
+          }}
+          canEdit={canEdit}
+          hostId={
+            typeof overrides.host_id === "string" ? overrides.host_id : projectConfig?.host_id
+          }
+          loading={!resolved}
+          entriesFailed={available.isError}
+          onDropdownOpenChange={onDropdownOpenChange}
         />
         {routingFields(harness)}
       </div>
@@ -700,5 +586,86 @@ function OwnerSettings({
         </ul>
       )}
     </div>
+  );
+}
+
+/** Adapts the sparse role overlay to the shared project fields without saving inherited values. */
+function RoleAgentFields({
+  overrides,
+  onChange,
+  harness,
+  canEdit,
+  hostId,
+  ...fields
+}: {
+  overrides: SessionOverrides;
+  onChange: (next: SessionOverrides) => void;
+  harness: string;
+  canEdit: boolean;
+  hostId?: string | null;
+} & Pick<
+  React.ComponentProps<typeof ProjectAgentFields>,
+  | "agentId"
+  | "setAgentId"
+  | "agents"
+  | "agentDisabled"
+  | "permissionModeDisabled"
+  | "permissionModeOptions"
+  | "inheritLabels"
+  | "onDropdownOpenChange"
+  | "loading"
+  | "entriesFailed"
+> & { permissionMode?: string }) {
+  // The page already owns host discovery; this observer reads its shared cache only.
+  const hosts = useHosts({ enabled: false });
+  const onlineHosts = (hosts.data ?? []).filter((entry) => entry.status === "online");
+  const host = onlineHosts.find((entry) => entry.host_id === hostId) ?? onlineHosts[0] ?? null;
+  const agent = fields.agents.find((entry) => entry.id === fields.agentId);
+  const choiceAgent = harness
+    ? { name: nativeCodingAgentForHarness(harness)?.agentName ?? harness, harness }
+    : (agent ?? null);
+  const choices = useAgentModelChoices(choiceAgent, host?.host_id ?? null, { poll: false });
+  const text = (key: string) =>
+    typeof overrides[key] === "string" && overrides[key] ? overrides[key] : INHERIT;
+  let pending = overrides;
+  const set = (key: string, value: string) => {
+    pending = withOverride(pending, key, value === INHERIT ? undefined : value);
+    onChange(pending);
+  };
+  const roleChoices = {
+    ...choices,
+    harnessTakesModel: choices.harnessTakesModel || text("model") !== INHERIT || !harness,
+    shownEffort: (effort: string | null, model: string | null) => {
+      const shown = choices.shownEffort(effort, model);
+      return {
+        ...shown,
+        options: shown.options ?? (effort || !harness ? [] : null),
+        value: effort,
+        dropped: false,
+        missing:
+          effort !== null && !(shown.options ?? []).some((option) => option.value === effort),
+      };
+    },
+  };
+  return (
+    <ProjectAgentFields
+      {...fields}
+      model={text("model")}
+      setModel={(value) => set("model", value)}
+      effort={text("effort")}
+      setEffort={(value) => set("effort", value)}
+      permissionMode={fields.permissionMode ?? text("permission_mode")}
+      setPermissionMode={(value) => set("permission_mode", value)}
+      choices={roleChoices}
+      permissionHarness={harness}
+      supportsProjectModes
+      roleModes={undefined}
+      host={host}
+      sandboxSelected={false}
+      disabled={!canEdit}
+      prefetchAgentDetails={false}
+      testIdPrefix="factory-identity"
+      modelCatalogEmptyHint="No model catalog available."
+    />
   );
 }

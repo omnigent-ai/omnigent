@@ -1,7 +1,7 @@
 // Whether a project created from the home composer can start its Lead on the chosen agent.
 
 import { canonicalNativeHarness, nativeDefaultPermissionMode } from "@/lib/nativeHarnessModes";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { identityPermissionModes } from "@/lib/factoryPermissionModes";
 
 // Harnesses whose Factory roles start in an approval-asking mode when none is saved,
 // on a server that doesn't declare its role modes.

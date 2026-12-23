@@ -17,7 +17,7 @@ import {
   canonicalNativeHarness,
 } from "@/lib/nativeHarnessModes";
 import type { Project, ProjectConfig } from "@/lib/projectsApi";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { identityPermissionModes } from "@/lib/factoryPermissionModes";
 import { useStartFactoryLead } from "@/projectHome/useFactoryLead";
 
 /** How the project's sessions, its Lead included, start by default. */

@@ -41,7 +41,7 @@ import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/rout
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation } from "@/canvas/canvasNavigation";
 import { projectHomePath, projectLeadHomePath } from "@/projectHome/projectHomeNavigation";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { identityPermissionModes } from "@/lib/factoryPermissionModes";
 import { MobileHeaderControlPortal, SessionControlPortal } from "./MobileHeaderControlsSlot";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
 import {
@@ -1352,6 +1352,8 @@ export function AgentHarnessPicker({
   onSelectPending,
   onCreateCustomAgent,
   sandboxSelected,
+  inheritOption,
+  prefetchAgentDetails = true,
   allowCreateCustomAgent = true,
   onOpenChange,
   open: controlledOpen,
@@ -1404,6 +1406,10 @@ export function AgentHarnessPicker({
    *  embedder that only picks an existing agent (e.g. project settings) can
    *  hide it since it has no interactive create flow. */
   allowCreateCustomAgent?: boolean;
+  /** A first row that clears the choice back to an inherited default. */
+  inheritOption?: { label: string; selected: boolean; onSelect: () => void };
+  /** Whether opening the menu prefetches each entry's agent details. Defaults true. */
+  prefetchAgentDetails?: boolean;
   // ── Optional reuse hooks (all default-undefined) ─────────────────────────
   // These let a host OTHER than the composer footer embed the picker without
   // changing its default behavior. The interactive New Chat call site passes
@@ -1805,11 +1811,20 @@ export function AgentHarnessPicker({
     }
     if (prefetchedOpenNonce.current === openNonce) return;
     prefetchedOpenNonce.current = openNonce;
-    for (const agent of [...harnessEntries, ...agentEntries]) {
+    for (const agent of prefetchAgentDetails ? [...harnessEntries, ...agentEntries] : []) {
       void prefetchAvailableAgentDetails(agent, queryClient);
     }
     onPrefetchEntries?.(prefetchIds);
-  }, [open, openNonce, harnessEntries, agentEntries, queryClient, onPrefetchEntries, prefetchIds]);
+  }, [
+    open,
+    openNonce,
+    harnessEntries,
+    agentEntries,
+    queryClient,
+    onPrefetchEntries,
+    prefetchIds,
+    prefetchAgentDetails,
+  ]);
   const selectedOtherHarness = moreHarnessEntries.find((agent) => agent.id === effectiveAgentId);
   const otherHarnessLabel =
     selectedOtherHarness && !autoHarnessActive
@@ -2015,6 +2030,17 @@ export function AgentHarnessPicker({
             }
       }
     >
+      {inheritOption && !showConfig && !showMore && !showCustom && (
+        <>
+          <DropdownMenuItem
+            data-active={inheritOption.selected ? "true" : undefined}
+            onSelect={inheritOption.onSelect}
+          >
+            {inheritOption.label}
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+        </>
+      )}
       {showConfig ? (
         <HarnessPickerConfigPage
           backTestId="new-chat-landing-page-back"

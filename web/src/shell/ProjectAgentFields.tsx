@@ -10,7 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { identityPermissionModes } from "@/lib/factoryPermissionModes";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { isNativeCodingAgent, nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
@@ -43,6 +43,11 @@ export function ProjectSettingsField({
 }
 
 interface ProjectAgentFieldsProps {
+  inheritLabels?: Partial<Record<"agent" | "model" | "effort" | "permissionMode", string>>;
+  agentDisabled?: boolean;
+  permissionModeDisabled?: boolean;
+  permissionModeOptions?: readonly { value: string; label: string }[];
+  prefetchAgentDetails?: boolean;
   agentId: string | null;
   setAgentId: (value: string | null) => void;
   model: string;
@@ -69,6 +74,11 @@ interface ProjectAgentFieldsProps {
 
 /** Shared project launch defaults for creation and settings. */
 export function ProjectAgentFields({
+  inheritLabels,
+  agentDisabled,
+  permissionModeDisabled,
+  permissionModeOptions,
+  prefetchAgentDetails,
   agentId,
   setAgentId,
   model,
@@ -96,10 +106,12 @@ export function ProjectAgentFields({
   const harnessEntries = agentList.filter(isNativeCodingAgent);
   const agentEntries = agentList.filter((agent) => !isNativeCodingAgent(agent));
   const selectedAgent = agentList.find((agent) => agent.id === agentId) ?? null;
-  const agentLabel = selectedAgent?.display_name ?? "No default";
-  const permissionModes = supportsProjectModes
-    ? identityPermissionModes(permissionHarness, roleModes)
-    : [];
+  const agentLabel =
+    selectedAgent?.display_name ??
+    (inheritLabels?.agent ? (agentId ?? inheritLabels.agent) : "No default");
+  const permissionModes =
+    permissionModeOptions ??
+    (supportsProjectModes ? identityPermissionModes(permissionHarness, roleModes) : []);
   const modeUnavailable =
     permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
   const { modelOptions } = choices;
@@ -140,17 +152,30 @@ export function ProjectAgentFields({
   };
   return (
     <>
-      <ProjectSettingsField label="Agent" hint="Default agent / harness for new sessions">
+      <ProjectSettingsField
+        label="Agent"
+        hint={inheritLabels?.agent ? undefined : "Default agent / harness for new sessions"}
+      >
         <div className="flex flex-col items-end gap-1" data-testid={`${testIdPrefix}-agent`}>
           <AgentHarnessPicker
             agentEntries={agentEntries}
             harnessEntries={harnessEntries}
             effectiveAgentId={agentId}
             agentLabel={agentLabel}
-            hasAgents={agentList.length > 0}
+            hasAgents={agentList.length > 0 || Boolean(inheritLabels?.agent)}
             loading={loading}
             entriesFailed={entriesFailed}
-            disabled={disabled}
+            disabled={disabled || agentDisabled}
+            prefetchAgentDetails={prefetchAgentDetails}
+            inheritOption={
+              inheritLabels?.agent
+                ? {
+                    label: inheritLabels.agent,
+                    selected: agentId === null,
+                    onSelect: () => selectAgent(null),
+                  }
+                : undefined
+            }
             host={warningHost}
             onSelectAgent={selectAgent}
             pendingAgent={null}
@@ -183,10 +208,10 @@ export function ProjectAgentFields({
               ) : undefined
             }
           />
-          {agentId && (
+          {agentId && !inheritLabels?.agent && (
             <Button
               type="button"
-              disabled={disabled}
+              disabled={disabled || agentDisabled}
               variant="ghost"
               size="sm"
               className="h-auto p-0 text-muted-foreground text-sm hover:bg-transparent"
@@ -198,17 +223,21 @@ export function ProjectAgentFields({
         </div>
       </ProjectSettingsField>
 
-      {permissionModes.length > 0 && (
+      {(permissionModes.length > 0 || permissionModeOptions !== undefined) && (
         <ProjectSettingsField
-          label="Default permission mode"
+          label={permissionModeOptions ? "Permission mode" : "Default permission mode"}
           htmlFor={`${testIdPrefix}-permission-mode`}
-          hint="Applies to roles without their own agent, harness or permission mode."
+          hint={
+            permissionModeOptions
+              ? undefined
+              : "Applies to roles without their own agent, harness or permission mode."
+          }
         >
           <Select
             value={modeUnavailable ? "" : permissionMode}
             onValueChange={setPermissionMode}
             onOpenChange={onDropdownOpenChange}
-            disabled={disabled}
+            disabled={disabled || permissionModeDisabled}
           >
             <SelectTrigger
               className="w-full"
@@ -218,10 +247,14 @@ export function ProjectAgentFields({
               <SelectValue placeholder="Unavailable" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={NONE}>Agent / harness default</SelectItem>
+              {!permissionModeOptions && (
+                <SelectItem value={NONE}>
+                  {inheritLabels?.permissionMode ?? "Agent / harness default"}
+                </SelectItem>
+              )}
               {permissionModes.map(({ value, label }) => (
                 <SelectItem key={value} value={value}>
-                  {label}
+                  {value === NONE ? (inheritLabels?.permissionMode ?? label) : label}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -232,6 +265,7 @@ export function ProjectAgentFields({
       {supportsModelDefault && (
         <ProjectSettingsField
           label="Model"
+          htmlFor={`${testIdPrefix}-model`}
           hint={
             modelPickerEmpty
               ? modelCatalogEmptyHint
@@ -244,11 +278,16 @@ export function ProjectAgentFields({
             onOpenChange={onDropdownOpenChange}
             disabled={disabled || modelPickerEmpty}
           >
-            <SelectTrigger className="w-full" data-testid={`${testIdPrefix}-model`}>
+            <SelectTrigger
+              className="w-full"
+              aria-label="Model"
+              id={`${testIdPrefix}-model`}
+              data-testid={`${testIdPrefix}-model`}
+            >
               <SelectValue placeholder="No default" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={NONE}>No default</SelectItem>
+              <SelectItem value={NONE}>{inheritLabels?.model ?? "No default"}</SelectItem>
               {modelOptions.map((m) => (
                 <SelectItem key={m.id} value={m.id}>
                   {m.label}
@@ -263,6 +302,7 @@ export function ProjectAgentFields({
       {supportsEffortDefault && (
         <ProjectSettingsField
           label="Effort"
+          htmlFor={`${testIdPrefix}-effort`}
           hint={
             effortDropped
               ? `The saved effort (${normalizeEffortLabel(effort)}) isn't available for this model; saving clears it.`
@@ -277,11 +317,16 @@ export function ProjectAgentFields({
             onOpenChange={onDropdownOpenChange}
             disabled={disabled || effortPickerEmpty}
           >
-            <SelectTrigger className="w-full" data-testid={`${testIdPrefix}-effort`}>
+            <SelectTrigger
+              className="w-full"
+              aria-label="Effort"
+              id={`${testIdPrefix}-effort`}
+              data-testid={`${testIdPrefix}-effort`}
+            >
               <SelectValue placeholder="No default" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={NONE}>No default</SelectItem>
+              <SelectItem value={NONE}>{inheritLabels?.effort ?? "No default"}</SelectItem>
               {(effortOptions ?? []).map((e) => (
                 <SelectItem key={e.value} value={e.value}>
                   {e.label}

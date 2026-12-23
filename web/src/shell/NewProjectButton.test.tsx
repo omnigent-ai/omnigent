@@ -1081,6 +1081,9 @@ describe("Factory during project creation", () => {
 
   it("offers the settings toggle and copy, defaulting to on while the flag is enabled", () => {
     offerFactory();
+    expect(screen.getByTestId("new-project-agent")).toHaveTextContent("No agents");
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /^Project default/ })).toBeNull();
     expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked();
     expect(
       screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
