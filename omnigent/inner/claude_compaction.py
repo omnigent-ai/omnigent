@@ -202,9 +202,12 @@ def compaction_transport(
                     and request.get("subtype") == "elicitation"
                 ):
                     if not closing:
-                        elicitation_tasks[request_id] = asyncio.create_task(
-                            self._answer_elicitation(request_id, request, elicitation_handler)
-                        )
+                        if request_id in elicitation_tasks:
+                            logger.warning("Ignoring duplicate Claude MCP elicitation request ID")
+                        else:
+                            elicitation_tasks[request_id] = asyncio.create_task(
+                                self._answer_elicitation(request_id, request, elicitation_handler)
+                            )
                     continue
                 if frame.get("type") == "control_cancel_request" and isinstance(request_id, str):
                     pending = elicitation_tasks.get(request_id)

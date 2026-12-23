@@ -115,8 +115,11 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "slack_thread_reply_record": BetaTool(
         "Record a reserved Slack post's outcome. Only the current router session may call. "
-        "Pass reservation, ok, and Slack's slack_ts when successful. "
-        "Never retry a failed or uncertain posting attempt.",
+        "Pass the returned reservation, ok, and Slack's slack_ts when successful. "
+        "Pass attempt back only if the slot returned one. "
+        "For a 429 after_waiting refusal before send, pass ok=false, "
+        "refused_before_send=true and retry_after seconds; reserve again after waiting. "
+        "Other failed or uncertain attempts are never retryable.",
         ReplyRecord.model_json_schema(),
         record_slack_reply,
         min_level=LEVEL_EDIT,
@@ -170,7 +173,7 @@ TOOLS: dict[str, BetaTool] = {
     ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
-        "Needs Editor access.",
+        "It replaces this session's earlier proposals that still wait. Needs Editor access.",
         {
             "type": "object",
             "properties": {"text": {"type": "string"}},
@@ -339,8 +342,10 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         raise BetaStoreError("Only the current session of a project role can change memory.")
     path = _memory_path(options.path, role)
     if writing:
+        if in_prefix(path, "/project") and role != "orchestrator":
+            raise BetaStoreError("Only the Lead writes shared memory; send it a suggestion.")
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
-            raise BetaStoreError("A role writes only shared memory and its own role's memory")
+            raise BetaStoreError("A role cannot change another role's memory")
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
             return "Memory saved."
@@ -350,7 +355,8 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 
 
 _PATH_HELP = (
-    "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
+    "Only the Lead writes under /project/; other roles send the Lead a suggestion. "
+    "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
 )

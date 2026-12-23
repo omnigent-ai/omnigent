@@ -13,8 +13,10 @@ from omnigent.server.scheduled.schedule import (
     next_scheduled_time,
     occurrence_host_id,
     sandbox_host_id,
+    strip_trigger_header,
     timer_interval,
     timer_rule,
+    trigger_service_name,
 )
 
 
@@ -74,6 +76,18 @@ def test_sandbox_identity_is_pinned_for_any_task_id_form(
     assert continued_sandbox_host_id(other, 1) != continued_host
 
 
+def test_trigger_header_is_only_the_first_complete_line() -> None:
+    body = "Watch for updates."
+    assert strip_trigger_header("<!-- omnigent-trigger v12 {} -->\n" + body) == body
+    for header in (
+        "<!-- omnigent-trigger v1 -->\n",
+        "<!-- omnigent-trigger vx {} -->\n",
+        "<!-- omnigent-trigger v1 {} -->",
+        "<!-- omnigent-trigger v1 {}\n -->\n",
+    ):
+        assert strip_trigger_header(header + body) == header + body
+
+
 @pytest.mark.parametrize(
     "source", ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]
 )
@@ -85,6 +99,7 @@ def test_trigger_automations_are_recognized_by_their_opening_sentence(task, sour
     # The trigger form's saved state line can come first.
     saved = f'<!-- omnigent-trigger v1 {{"source": "{source.lower()}"}} -->\n{opening}'
     assert is_trigger_automation(replace(task, prompt=saved, session_mode="continue"))
+    assert trigger_service_name(saved) == source
     # A trigger keeps one session, and the sentence has to open the prompt.
     assert not is_trigger_automation(replace(task, prompt=opening, session_mode="new"))
     assert not is_trigger_automation(

@@ -1,7 +1,17 @@
 // A Factory project's home: its tickets in the project's stage lanes, with a
 // ticket's detail open in a side panel. Filing needs Editor; the server decides.
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { DocumentTitle, joinTitle, useDocumentTitle } from "@/lib/documentTitle";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   DndContext,
   DragOverlay,
@@ -12,6 +22,8 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import {
+  type InfiniteData,
+  type UseInfiniteQueryResult,
   skipToken,
   useInfiniteQuery,
   useMutation,
@@ -19,7 +31,6 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
-  AlignLeftIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
@@ -29,7 +40,9 @@ import {
   ScrollTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -92,15 +105,25 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
-import { FactoryProjectSummary } from "./FactoryProjectSummary";
+import { FactoryProjectMemory } from "./FactoryProjectMemory";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
+import {
+  FactorySetupProject,
+  FactorySetupProjectSender,
+  LEAD_STARTING_STATUS,
+  useLeadTranscriptEmpty,
+  useSetupCommandQueued,
+  useSetupPromptVisible,
+} from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
-import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
@@ -112,6 +135,7 @@ import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
+import { useFactoryUpdatesProject } from "./useTicketActivityPush";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
@@ -137,6 +161,7 @@ import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
+  liveRoleForSession,
   projectBoardSessionPanelSearch,
   projectToolSearch,
   withLegacyFilesTool,
@@ -149,7 +174,8 @@ import {
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
 import { useFactoryLead } from "./useFactoryLead";
-import { isProjectSessionPanelOpen } from "./ProjectLeadButton";
+import { isProjectSessionPanelOpen, useProjectLeadRequest } from "./ProjectLeadButton";
+import { usePreviousPanelSession } from "./usePreviousPanelSession";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -174,6 +200,9 @@ function FactoryBoardPlaceholder({
     </div>
   );
 }
+/** A project page's views, as its tabs and the browser tab title name them. */
+const PROJECT_VIEW_LABELS = { home: "Home", board: "Board", rules: "Config" } as const;
+
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
 export function FactoryProjectGate({
   projectName,
@@ -189,9 +218,19 @@ export function FactoryProjectGate({
   overlayClearance?: string;
 }) {
   const { projectId, owner, pending, error, retry } = useFactoryProject(projectName);
+  useFactoryUpdatesProject(projectId);
+  // Until the project's settings load, name the view the link asks for.
+  const [searchParams] = useSearchParams();
+  const requestedView = searchParams.get("tab");
+  const placeholderView =
+    requestedView === "home" || requestedView === "rules" ? requestedView : "board";
+  const placeholderTitle = (
+    <DocumentTitle title={joinTitle(projectName, PROJECT_VIEW_LABELS[placeholderView])} />
+  );
   if (pending) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div className="flex flex-1 justify-center py-10">
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading project" />
         </div>
@@ -201,6 +240,7 @@ export function FactoryProjectGate({
   if (error) {
     return (
       <FactoryBoardPlaceholder composer={composer}>
+        {placeholderTitle}
         <div role="alert" className="flex flex-1 flex-col items-center gap-3 p-6">
           <p>
             {error instanceof AmbiguousFactoryProjectError
@@ -244,6 +284,7 @@ function FactoryProjectHome({
   overlayClearance?: string;
 }) {
   const viewerId = useViewerId();
+  const spacesEnabled = useSpacesEnabled();
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
@@ -265,10 +306,26 @@ function FactoryProjectHome({
   }, [eligibilityViewerId, viewerId, refetchSettings]);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const replaceSearchParams = useReplaceSearchParams();
+  // @deprecated Old Summary links open the Board without their Summary-only parameters.
+  // Remove this redirect in 0.29.0.
+  useEffect(() => {
+    if (searchParams.get("tab") !== "summary") return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("tab");
+    next.delete("section");
+    replaceSearchParams(next);
+  }, [searchParams, replaceSearchParams]);
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
+  const teamNeedsResponse = useTeamAttention(
+    projectId,
+    settings.data?.enabled ? identities.data?.data : undefined,
+  );
+  useProjectLeadRequest(projectId);
   const sessionPanelIdentity =
     identities.data?.data.find(
       (identity) =>
@@ -278,6 +335,9 @@ function FactoryProjectHome({
         isProjectSessionPanelOpen(searchParams, requestedSessionId),
     ) ?? null;
   const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
+  // The team chat the panel moved here from, while the roster still has it.
+  const previousPanelSessionId = usePreviousPanelSession(sessionPanelId);
+  const previousPanelIdentity = liveRoleForSession(identities.data?.data, previousPanelSessionId);
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const sessionPanelRef = useRef<HTMLElement>(null);
@@ -286,6 +346,8 @@ function FactoryProjectHome({
   const previousSessionPanel = useRef<string | null>(null);
   const previousSessionWasLead = useRef(true);
   const teamOpenedSession = useRef<string | null>(null);
+  // Config's Back to a chat moves focus into the chat panel it reopens.
+  const chatReturnTakesFocus = useRef(false);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -302,7 +364,16 @@ function FactoryProjectHome({
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
-  const unavailableTools = useUnavailableProjectTools();
+  const unavailableAutomationTools = useUnavailableProjectTools();
+  const unavailableTools = useMemo(() => {
+    const unavailable = new Set(unavailableAutomationTools);
+    if (settings.data?.beta_available !== true) unavailable.add("memory");
+    return unavailable;
+  }, [unavailableAutomationTools, settings.data?.beta_available]);
+  const [memorySelection, setMemorySelection] = useState<{
+    projectId: string;
+    path: string;
+  } | null>(null);
   const requestedTool = availableProjectTool(
     searchParams.get(PROJECT_TOOL_PARAM) ?? (searchParams.get("view") === "files" ? "files" : null),
     unavailableTools,
@@ -360,7 +431,6 @@ function FactoryProjectHome({
     },
   );
   const queryClient = useQueryClient();
-  const spacesEnabled = useSpacesEnabled();
   const homeSpaceId =
     owner && spacesEnabled && settings.data?.beta_available === true
       ? (settings.data.home_space_id ?? null)
@@ -370,20 +440,17 @@ function FactoryProjectHome({
     homeSpaceId !== null &&
     searchParams.get("tab") === "home" &&
     !composerOpen;
-  const summaryOpen =
-    sessionPanelId === null &&
-    settings.data?.beta_available === true &&
-    searchParams.get("tab") === "summary" &&
-    !composerOpen;
   const rulesOpen =
     sessionPanelId === null &&
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "rules" &&
     !composerOpen;
-  const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  const selectedView = homeOpen ? "home" : rulesOpen ? "rules" : "board";
+  useDocumentTitle(joinTitle(projectName, PROJECT_VIEW_LABELS[selectedView]));
   // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   if (
     homeSpaceDialogOpen &&
     (!owner || !spacesEnabled || settings.data?.beta_available === false)
@@ -400,6 +467,7 @@ function FactoryProjectHome({
   const unlinkHomeSpace = useMutation({
     mutationFn: () => setHomeSpace(projectId, null),
     onSuccess: (updated) => {
+      setRemoveHomeSpaceFor(null);
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       if (activeHomeProject.current !== projectId) return;
@@ -413,12 +481,19 @@ function FactoryProjectHome({
       toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
     },
   });
+  if (
+    removeHomeSpaceFor !== null &&
+    removeHomeSpaceFor !== homeSpaceId &&
+    !unlinkHomeSpace.isPending
+  ) {
+    setRemoveHomeSpaceFor(null);
+  }
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
   if (
     rulesDialog !== null &&
-    (settings.data?.beta_available === false ||
+    ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||
       (rulesDialog === "settings" && !owner) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
@@ -434,7 +509,7 @@ function FactoryProjectHome({
   const mainAreaVisible =
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
-  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
+  const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
       const teamTab = toolTabs.current?.querySelector<HTMLElement>(
@@ -456,7 +531,7 @@ function FactoryProjectHome({
     const sessionPanelTakesFocus =
       sessionPanelId !== null &&
       previousSessionPanel.current === null &&
-      (phone || teamOpenedSession.current === sessionPanelId);
+      (phone || teamOpenedSession.current === sessionPanelId || chatReturnTakesFocus.current);
     if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
@@ -508,7 +583,11 @@ function FactoryProjectHome({
     boardHidden,
     sessionPanelReturnTarget,
   ]);
-  function viewHref(view: "home" | "board" | "summary" | "rules") {
+  // Back's focus is for the entry it lands on, with or without a panel; runs after the above.
+  useLayoutEffect(() => {
+    chatReturnTakesFocus.current = false;
+  }, [location.key]);
+  function viewHref(view: "home" | "board" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else {
@@ -684,6 +763,31 @@ function FactoryProjectHome({
     owner,
     hasReviewWorkflow(settings.data?.review_stage),
   );
+  const canManageMandate =
+    settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
+  const mandateProposals = usePendingMandateProposalsState(
+    projectId,
+    canManageMandate,
+    settings.data?.beta_available === true,
+  );
+  // Team setup needs beta; writing a mandate does not.
+  const setupEligible = settings.data?.beta_available === true && canManageMandate;
+  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const mandateEmpty =
+    typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
+  const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
+  const mandateNotice =
+    canManageMandate &&
+    mandateProposals.known &&
+    (proposalWaiting || (setupVisible === false && mandateEmpty));
+  // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
+  const leadTranscriptEmpty = useLeadTranscriptEmpty(
+    sessionPanelIdentity?.is_lead ? sessionPanelId : null,
+  );
+  // Only while the sender below is mounted, so a send or a failure always ends it.
+  const setupQueued =
+    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+    setupEligible;
 
   if (settings.isPending) {
     return (
@@ -721,7 +825,14 @@ function FactoryProjectHome({
       // Covering the ticket, the tool takes Escape before a covered chat's approval can.
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
-      attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
+      attention={{
+        team: [
+          teamNeedsResponse && "Needs response",
+          reviewerSetupNeeded && reviewerEmptyStateText(true),
+        ]
+          .filter(Boolean)
+          .join(", "),
+      }}
       onLeadOpen={() => useProjectComposerStore.getState().setOpen(false)}
       renderTool={(tool) =>
         tool === "files" ? (
@@ -731,6 +842,15 @@ function FactoryProjectHome({
             projectName={projectName}
             canEdit={canEditBoard(level)}
             level={level}
+            onClose={closeTool}
+          />
+        ) : tool === "memory" ? (
+          <FactoryProjectMemory
+            key={projectId}
+            projectId={projectId}
+            selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
+            onSelectPath={(path) => setMemorySelection({ projectId, path })}
+            focusOnOpen={loadedTool !== "memory"}
             onClose={closeTool}
           />
         ) : tool === "automations" ? (
@@ -775,11 +895,45 @@ function FactoryProjectHome({
           projectId={projectId}
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}
+          canEdit={canEditBoard(level)}
+          // The Lead links the Home space from its own session, so no event says so: the
+          // board's clock looks again while an owner's project has none.
+          refreshSettings={
+            owner &&
+            spacesEnabled &&
+            "home_space_id" in settings.data &&
+            !settings.data.home_space_id
+          }
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
+              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
+              setupPrompt={
+                mandateNotice ? (
+                  <div className="mx-4 mb-3">
+                    <Alert
+                      role="note"
+                      aria-label="Project mandate"
+                      className="flex flex-wrap items-center gap-3"
+                    >
+                      <AlertDescription className="min-w-0 flex-1">
+                        {proposalWaiting
+                          ? mandateProposals.count === 1
+                            ? "A mandate proposal is waiting."
+                            : `${mandateProposals.count} mandate proposals are waiting.`
+                          : "No mandate yet. The team has no instructions."}
+                      </AlertDescription>
+                      <Button size="sm" onClick={() => setRulesDialog("mandate")}>
+                        {proposalWaiting ? "Review" : "Write a mandate"}
+                      </Button>
+                    </Alert>
+                  </div>
+                ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
+                  <FactorySetupProject projectId={projectId} placement="board" />
+                ) : null
+              }
               viewerId={viewerId}
               ownerEligibilityReady={eligibilityViewerId === viewerId}
               ownerCandidatesAvailable={
@@ -813,12 +967,11 @@ function FactoryProjectHome({
                   >
                     {(
                       [
-                        ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
-                        ["board", "Board", PanelsTopLeftIcon],
-                        ["summary", "Summary", AlignLeftIcon],
-                        ["rules", "Rules", ScrollTextIcon],
+                        ...(homeSpaceId !== null ? ([["home", HouseIcon]] as const) : []),
+                        ["board", PanelsTopLeftIcon],
+                        ["rules", ScrollTextIcon],
                       ] as const
-                    ).map(([view, label, Icon]) => (
+                    ).map(([view, Icon]) => (
                       <Link
                         key={view}
                         to={viewHref(view)}
@@ -828,7 +981,7 @@ function FactoryProjectHome({
                         onClick={() => useProjectComposerStore.getState().setOpen(false)}
                       >
                         <Icon className="size-3.5" aria-hidden="true" />
-                        {label}
+                        {PROJECT_VIEW_LABELS[view]}
                       </Link>
                     ))}
                   </nav>
@@ -845,11 +998,10 @@ function FactoryProjectHome({
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
                     onChangeSpace={() => setHomeSpaceDialogOpen(true)}
-                    onUnlink={() => unlinkHomeSpace.mutate()}
+                    onUnlink={() => setRemoveHomeSpaceFor(homeSpaceId)}
                   />
                 ) : null
               }
-              summaryOpen={summaryOpen}
               rulesOpen={rulesOpen}
               rulesView={
                 settings.data.beta_available === true ? (
@@ -865,17 +1017,9 @@ function FactoryProjectHome({
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
-                  />
-                ) : null
-              }
-              summaryView={
-                settings.data.beta_available === true ? (
-                  <FactoryProjectSummary
-                    key={projectId}
-                    projectId={projectId}
-                    permissionLevel={level}
-                    owner={owner}
-                    active={summaryOpen && mainAreaVisible}
+                    onBackToChat={() => {
+                      chatReturnTakesFocus.current = true;
+                    }}
                   />
                 ) : null
               }
@@ -885,6 +1029,7 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
+      {setupEligible && <FactorySetupProjectSender projectId={projectId} />}
       {sessionPanelId !== null && sessionPanelIdentity !== null && (
         <aside
           id="project-session-panel"
@@ -907,6 +1052,24 @@ function FactoryProjectHome({
           <ProjectSessionPanel
             sessionId={sessionPanelId}
             panelTitle={sessionPanelIdentity.name}
+            notice={
+              setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
+                <FactorySetupProject projectId={projectId} placement="chat" />
+              ) : undefined
+            }
+            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            back={
+              previousPanelIdentity
+                ? {
+                    label: `Back to ${previousPanelIdentity.name}`,
+                    onBack: () => {
+                      // The panel stays, so focus does too once this button goes.
+                      sessionPanelRef.current?.focus();
+                      void navigate(-1);
+                    },
+                  }
+                : undefined
+            }
             onClose={closeSessionPanel}
           />
         </aside>
@@ -947,6 +1110,7 @@ function FactoryProjectHome({
           >
             {ticketId === FACTORY_NEW_TICKET ? (
               <FactoryNewTicketPanel
+                kinds={settings.data.work_rules?.kinds ?? []}
                 projectId={projectId}
                 canEdit={canEditBoard(level)}
                 level={level}
@@ -958,6 +1122,7 @@ function FactoryProjectHome({
             ) : (
               <FactoryTicketPanel
                 key={ticketId}
+                kinds={settings.data.work_rules?.kinds}
                 projectId={projectId}
                 ticketId={ticketId}
                 stages={stages}
@@ -993,16 +1158,14 @@ function FactoryProjectHome({
           onClose={() => setTeamDialogMember(null)}
         />
       )}
-      {rulesDialog === "mandate" &&
-        settings.data.beta_available === true &&
-        teamAccess(owner, level).canManage && (
-          <FactoryMandateDialog
-            projectId={projectId}
-            projectName={projectName}
-            owner={owner}
-            onClose={() => setRulesDialog(null)}
-          />
-        )}
+      {rulesDialog === "mandate" && teamAccess(owner, level).canManage && (
+        <FactoryMandateDialog
+          projectId={projectId}
+          projectName={projectName}
+          owner={owner}
+          onClose={() => setRulesDialog(null)}
+        />
+      )}
       {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
         <FactoryStagesDialog
           projectId={projectId}
@@ -1020,6 +1183,14 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {removeHomeSpaceFor !== null && (
+        <FactoryRemoveHomeSpaceDialog
+          projectName={projectName}
+          pending={unlinkHomeSpace.isPending}
+          onClose={() => setRemoveHomeSpaceFor(null)}
+          onConfirm={() => unlinkHomeSpace.mutate()}
+        />
+      )}
       {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
         <FactoryHomeSpaceDialog
           projectId={projectId}
@@ -1073,11 +1244,10 @@ function usableOwner(
 
 export function FactoryTicketBoard({
   betaViews,
+  setupPrompt = null,
   viewNavigation,
   homeOpen = false,
   homeView = null,
-  summaryOpen,
-  summaryView,
   rulesOpen,
   rulesView,
   projectId,
@@ -1096,6 +1266,8 @@ export function FactoryTicketBoard({
   scrollPaused,
   overlayClearance,
 }: {
+  /** A prompt above the lanes for a project that still needs setup. */
+  setupPrompt?: ReactNode;
   projectId: string;
   projectName: string;
   stages: FactoryStage[];
@@ -1114,8 +1286,6 @@ export function FactoryTicketBoard({
   viewNavigation: ReactNode;
   homeOpen?: boolean;
   homeView?: ReactNode;
-  summaryOpen: boolean;
-  summaryView: ReactNode;
   rulesOpen: boolean;
   rulesView: ReactNode;
   searchQuery: string;
@@ -1462,7 +1632,7 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
-  const tabOpen = homeOpen || summaryOpen || rulesOpen;
+  const tabOpen = homeOpen || rulesOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
   const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
@@ -1577,6 +1747,8 @@ export function FactoryTicketBoard({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
+      {/* Hidden, not unmounted, under a tab, so a click's send survives a tab switch. */}
+      {setupPrompt !== null && <div hidden={tabOpen}>{setupPrompt}</div>}
       <div
         key={viewId}
         hidden={tabOpen}
@@ -1586,12 +1758,6 @@ export function FactoryTicketBoard({
       </div>
       <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {homeView}
-      </div>
-      <div
-        hidden={!summaryOpen}
-        className={summaryOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}
-      >
-        {summaryView}
       </div>
       <div hidden={!rulesOpen} className={rulesOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
         {rulesView}
@@ -1869,8 +2035,9 @@ function TicketLane({
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
+  const laneKey = [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id];
   const lane = useInfiniteQuery({
-    queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
+    queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
@@ -1944,33 +2111,204 @@ function TicketLane({
       scrollReady={lane.data !== undefined}
       overlayClearance={overlayClearance}
     >
-      {content}
-      {lane.isError && lane.data !== undefined && (
+      {(scrollRoot) => (
+        <>
+          {content}
+          <LanePageLoader key={JSON.stringify(laneKey)} query={lane} scrollRoot={scrollRoot} />
+        </>
+      )}
+    </LaneShell>
+  );
+}
+
+function LanePageLoader({
+  query,
+  scrollRoot,
+}: {
+  query: UseInfiniteQueryResult<InfiniteData<LanePage>>;
+  scrollRoot: RefObject<HTMLDivElement | null>;
+}) {
+  // Each user scroll toward the end permits one page, even if the sentinel stays visible.
+  const budget = useRef<AutoLoadBudget>({ scope: "lane", count: 0 });
+  const [scrollEpoch, setScrollEpoch] = useState(0);
+  const [controlFocused, setControlFocused] = useState(false);
+  const [continuationFailed, setContinuationFailed] = useState(false);
+  const [retryRequested, setRetryRequested] = useState(false);
+  const [resizeEpoch, setResizeEpoch] = useState(0);
+  const [scrollMeasurement, setScrollMeasurement] = useState<{
+    data: typeof query.data;
+    updatedAt: number;
+    canScroll: boolean;
+    atBottom: boolean;
+  } | null>(null);
+  // Measure the new page before the fallback can add its own height to the scroll box.
+  const canScroll =
+    scrollMeasurement === null ||
+    scrollMeasurement.data !== query.data ||
+    scrollMeasurement.updatedAt !== query.dataUpdatedAt ||
+    scrollMeasurement.canScroll;
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (root && !query.isFetching) {
+      setScrollMeasurement({
+        data: query.data,
+        updatedAt: query.dataUpdatedAt,
+        canScroll: root.scrollHeight > root.clientHeight,
+        atBottom: root.scrollTop + root.clientHeight >= root.scrollHeight - 1,
+      });
+    }
+  }, [scrollRoot, query.data, query.dataUpdatedAt, query.isFetching, resizeEpoch]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || typeof ResizeObserver === "undefined") return;
+    let previousHeight: number | undefined;
+    const observer = new ResizeObserver((entries) => {
+      const height = entries[0]?.contentRect.height;
+      // A scrollbar can change the width when the fallback becomes visible.
+      if (height === undefined || height === previousHeight) return;
+      previousHeight = height;
+      // Hide the fallback before measuring so its own height cannot create overflow.
+      setScrollMeasurement(null);
+      setResizeEpoch((value) => value + 1);
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [scrollRoot]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage) return;
+    let frame: number | null = null;
+    const measureBottom = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const atBottom = root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
+        setScrollMeasurement((measurement) =>
+          measurement === null || measurement.atBottom === atBottom
+            ? measurement
+            : { ...measurement, atBottom },
+        );
+      });
+    };
+    root.addEventListener("scroll", measureBottom, { passive: true });
+    return () => {
+      root.removeEventListener("scroll", measureBottom);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [scrollRoot, query.hasNextPage]);
+  const fetchNextPage = query.fetchNextPage;
+  const fetchMore = useCallback(async () => {
+    try {
+      const result = await fetchNextPage();
+      if (result.isError) setContinuationFailed(true);
+      return result;
+    } catch (error) {
+      setContinuationFailed(true);
+      throw error;
+    }
+  }, [fetchNextPage]);
+  const paused = query.isError || continuationFailed;
+  const { sentinelRef, load } = useLoadMoreWhenVisible<HTMLDivElement>({
+    hasMore: query.hasNextPage,
+    isFetching: query.isFetching,
+    fetchMore,
+    scrollRoot,
+    budget,
+    limit: 1,
+    scopeKey: String(scrollEpoch),
+    paused,
+  });
+  useEffect(() => {
+    if (!retryRequested || query.isFetching) return;
+    setRetryRequested(false);
+    budget.current.count = 1;
+    setContinuationFailed(false);
+    load(false);
+  }, [retryRequested, query.isFetching, load]);
+  useEffect(() => {
+    const root = scrollRoot.current;
+    if (!root || !query.hasNextPage || paused) return;
+    let previousScrollTop = root.scrollTop;
+    let userInputAt: number | null = null;
+    const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    const recordUserInput = () => {
+      userInputAt = performance.now();
+    };
+    const resumeLoading = () => {
+      const movedTowardEnd = root.scrollTop > previousScrollTop;
+      previousScrollTop = root.scrollTop;
+      const followsUserInput = userInputAt !== null && performance.now() - userInputAt < 1000;
+      userInputAt = null;
+      if (
+        !movedTowardEnd ||
+        !followsUserInput ||
+        query.isFetchingNextPage ||
+        budget.current.count === 0
+      )
+        return;
+      budget.current.count = 0;
+      setScrollEpoch((value) => value + 1);
+    };
+    for (const event of inputEvents) {
+      root.addEventListener(event, recordUserInput, { passive: true });
+    }
+    root.addEventListener("scroll", resumeLoading, { passive: true });
+    return () => {
+      for (const event of inputEvents) root.removeEventListener(event, recordUserInput);
+      root.removeEventListener("scroll", resumeLoading);
+    };
+  }, [scrollRoot, query.hasNextPage, paused, query.isFetchingNextPage]);
+  const actionAvailable = query.hasNextPage && !query.isFetching && !paused;
+  const atBottom =
+    scrollMeasurement?.data === query.data &&
+    scrollMeasurement?.updatedAt === query.dataUpdatedAt &&
+    scrollMeasurement?.atBottom;
+  const visibleFallback = (!canScroll || atBottom) && actionAvailable && budget.current.count > 0;
+  return (
+    <>
+      {paused && query.data !== undefined && (
         <div role="alert" className="px-1.5 text-sm text-muted-foreground">
-          {lane.isFetchNextPageError
+          {continuationFailed || query.isFetchNextPageError
             ? "Couldn’t load more tickets."
             : "Couldn’t refresh these tickets."}
           <Button
             variant="ghost"
             size="xs"
-            onClick={() => void (lane.isFetchNextPageError ? lane.fetchNextPage() : lane.refetch())}
+            onClick={() => {
+              if (continuationFailed || query.isFetchNextPageError) setRetryRequested(true);
+              else void query.refetch();
+            }}
           >
             Try again
           </Button>
         </div>
       )}
-      {lane.hasNextPage && (
-        <Button
-          variant="ghost"
-          size="xs"
-          className="mt-1 self-start text-muted-foreground"
-          disabled={lane.isFetchingNextPage}
-          onClick={() => void lane.fetchNextPage()}
-        >
-          {lane.isFetchingNextPage ? "Loading…" : "Load more"}
-        </Button>
+      {query.isFetchingNextPage && (
+        <p role="status" className="px-1.5 text-sm text-muted-foreground">
+          Loading more tickets…
+        </p>
       )}
-    </LaneShell>
+      {query.hasNextPage && !paused && (
+        <div ref={sentinelRef} aria-hidden="true" className="h-px shrink-0" />
+      )}
+      {(query.hasNextPage || controlFocused) && (
+        <button
+          type="button"
+          className={`${visibleFallback ? "mt-1 underline underline-offset-2 " : "sr-only "}self-start rounded-sm text-sm text-muted-foreground focus-visible:not-sr-only focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+          aria-disabled={!actionAvailable}
+          aria-busy={query.isFetching}
+          onFocus={() => setControlFocused(true)}
+          onBlur={() => setControlFocused(false)}
+          onClick={() => {
+            if (!actionAvailable) return;
+            budget.current.count = 1;
+            load(false);
+          }}
+        >
+          {query.hasNextPage ? "Show more tickets" : "All tickets shown"}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -2004,7 +2342,7 @@ function LaneShell({
   inTab?: boolean;
   scrollKey?: string | null;
   scrollReady?: boolean;
-  children: ReactNode;
+  children: ReactNode | ((scrollRoot: RefObject<HTMLDivElement | null>) => ReactNode);
   overlayClearance?: string;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -2114,7 +2452,7 @@ function LaneShell({
         className="-mx-2 flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pt-0.5 pb-2"
         style={{ paddingBottom: overlayClearance }}
       >
-        {children}
+        {typeof children === "function" ? children(scrollRef) : children}
       </div>
     </section>
   );
