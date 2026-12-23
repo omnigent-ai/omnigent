@@ -738,6 +738,76 @@ def test_run_turn_uses_reader_completion_only_for_its_input(
         assert "terminal exited before" in events[0].message
 
 
+@pytest.mark.parametrize(
+    ("status_cascade", "marker_cascade", "expected_complete"),
+    [
+        (None, _CONVERSATION_ID, True),
+        (None, _NEXT_CASCADE_ID, False),
+        (_CONVERSATION_ID, _NEXT_CASCADE_ID, False),
+        (_NEXT_CASCADE_ID, _CONVERSATION_ID, False),
+        (_NEXT_CASCADE_ID, _NEXT_CASCADE_ID, True),
+    ],
+    ids=[
+        "bridge-cascade",
+        "wrong-bridge-cascade",
+        "wrong-status-cascade",
+        "old-cascade",
+        "new-cascade",
+    ],
+)
+def test_reader_completion_must_match_the_turn_cascade(
+    tmp_path: Path,
+    injected: dict[str, object],
+    agy_status: _AgyStatusScript,
+    status_cascade: str | None,
+    marker_cascade: str,
+    expected_complete: bool,
+) -> None:
+    """Only the observed root cascade, or the bridge binding without a status, can close."""
+    _seed_state(tmp_path)
+    if status_cascade is None:
+        agy_status.entries = [httpx.ConnectError("connection refused")]
+    else:
+        agy_status.cascade_id = status_cascade
+        agy_status.entries = [_summary("RUNNING"), httpx.ConnectError("connection refused")]
+    agy_status.alive = False
+    record_completed_agy_turn(
+        tmp_path, cascade_id=marker_cascade, last_user_input_time=_FRESH_INPUT_AT
+    )
+
+    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+
+    assert len(events) == 1
+    if expected_complete:
+        assert isinstance(events[0], TurnComplete)
+    else:
+        assert isinstance(events[0], ExecutorError)
+        assert "terminal exited before" in events[0].message
+
+
+def test_reader_completion_cannot_precede_latest_observed_input(
+    tmp_path: Path, injected: dict[str, object], agy_status: _AgyStatusScript
+) -> None:
+    """A clean close for an earlier input cannot confirm a newer observed input."""
+    _seed_state(tmp_path)
+    later_input_at = (_TYPED_AT + timedelta(seconds=1)).isoformat()
+    agy_status.entries = [
+        _summary("RUNNING"),
+        _summary("RUNNING", later_input_at),
+        httpx.ConnectError("connection refused"),
+    ]
+    agy_status.alive = False
+    record_completed_agy_turn(
+        tmp_path, cascade_id=_CONVERSATION_ID, last_user_input_time=_FRESH_INPUT_AT
+    )
+
+    events = asyncio.run(_run(_executor(tmp_path), "edit the file"))
+
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert "terminal exited before" in events[0].message
+
+
 def test_reader_history_completion_does_not_finish_a_new_turn(
     tmp_path: Path,
     injected: dict[str, object],
@@ -1424,21 +1494,15 @@ def test_run_turn_ignores_the_pre_steer_completion_while_status_is_unreadable(
     assert "terminal exited before" in events[0].message
 
 
-@pytest.mark.parametrize(
-    "steer_delivered", [False, True], ids=["refused-steer", "delivered-steer"]
-)
+@pytest.mark.parametrize("input_source", ["refused-steer", "delivered-steer", "direct-terminal"])
 def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
     tmp_path: Path,
     agy_status: _AgyStatusScript,
     monkeypatch: pytest.MonkeyPatch,
-    steer_delivered: bool,
+    input_source: str,
 ) -> None:
     """
-    Once agy's status is unreadable and its terminal exits, the reader's record completes.
-
-    The real reader closes the turn: a delivered steer into it is the input it
-    records, while a steer agy refused before any submit key never reaches it and
-    the original input still identifies the turn.
+    The reader's clean close confirms the last input even if it came directly from the TUI.
     """
     _seed_state(tmp_path)
     clock = [_TYPED_AT]
@@ -1469,7 +1533,7 @@ def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
         )
         steps = [_recorded_step("user_input")]
         steps[0]["metadata"]["createdAt"] = _FRESH_INPUT_AT
-        if steer_delivered:
+        if input_source != "refused-steer":
             steps.append(_recorded_step("user_input"))
             steps[1]["metadata"]["createdAt"] = steer_input_at
             steps[1]["metadata"]["executionId"] = "steer"
@@ -1491,25 +1555,32 @@ def test_run_turn_completes_on_the_reader_record_for_the_last_delivered_input(
             agy_status.alive = False
 
     def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
-        if content == "also update the docs" and not steer_delivered:
+        if content == "also update the docs" and input_source == "refused-steer":
             raise AgyMessageNotSentError("agy's input box was not empty")
 
     agy_status.before_read = _before_read
     monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
     executor = _executor(tmp_path)
 
-    async def _drive() -> tuple[list[ExecutorEvent], bool]:
+    async def _drive() -> tuple[list[ExecutorEvent], bool | None]:
         turn = asyncio.create_task(_run(executor, "edit the file"))
         await poll_until_async(lambda: agy_status.reads >= 1 or turn.done(), timeout_s=10)
         assert not turn.done(), "the turn completed before agy reported its status"
         clock[0] = _TYPED_AT + timedelta(seconds=1)
-        steered = await executor.enqueue_session_message("main", "also update the docs")
+        steered = None
+        if input_source != "direct-terminal":
+            steered = await executor.enqueue_session_message("main", "also update the docs")
         steer_done.set()
         return await turn, steered
 
     events, steered = asyncio.run(_drive())
-    assert steered is steer_delivered
-    assert recorded_inputs == [steer_input_at if steer_delivered else _FRESH_INPUT_AT]
+    assert (
+        steered
+        is {"refused-steer": False, "delivered-steer": True, "direct-terminal": None}[input_source]
+    )
+    assert recorded_inputs == [
+        _FRESH_INPUT_AT if input_source == "refused-steer" else steer_input_at
+    ]
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
 

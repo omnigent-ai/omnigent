@@ -496,6 +496,7 @@ class AntigravityNativeExecutor(Executor):
         last_read = began
         started = False
         expected_input_at: datetime | None = None
+        expected_cascade_id: str | None = None
         idle_reads = 0
         quiet_reads = 0
         start_clock = began
@@ -530,22 +531,26 @@ class AntigravityNativeExecutor(Executor):
                     completed_turn = await _read_within(
                         deadline, read_completed_agy_turn, self._bridge_dir
                     )
-                    # Checked after the read, so a steer that began meanwhile still counts.
+                    cascade_id = expected_cascade_id
+                    if completed_turn is not None and cascade_id is None:
+                        state = await _read_within(deadline, read_bridge_state, self._bridge_dir)
+                        cascade_id = state.conversation_id if state is not None else None
+                    # Check delivery after all reads so a steer that began meanwhile counts.
                     steered_at = (
                         self._last_delivery_typed_at if self._deliveries != deliveries else None
                     )
                     if completed_turn is not None and not self._send_lock.locked():
                         completed_input_at = _parse_activity_timestamp(completed_turn[1])
-                        if completed_input_at is None:
-                            matches_expected_input = False
-                        elif steered_at is not None:
-                            # The steer's turn, or a later one, closed; not the input before it.
-                            matches_expected_input = completed_input_at >= steered_at
-                        elif expected_input_at is not None:
-                            matches_expected_input = completed_input_at == expected_input_at
-                        else:
-                            matches_expected_input = completed_input_at >= typed_at
-                        if matches_expected_input:
+                        if (
+                            completed_turn[0] == cascade_id
+                            and completed_input_at is not None
+                            and completed_input_at >= typed_at
+                            and (
+                                expected_input_at is None
+                                or completed_input_at >= expected_input_at
+                            )
+                            and (steered_at is None or completed_input_at >= steered_at)
+                        ):
                             return None
                     # Without the reader's clean-completion record, an exit is not a success.
                     if not await _read_within(deadline, agy_terminal_alive, self._bridge_dir):
@@ -561,8 +566,15 @@ class AntigravityNativeExecutor(Executor):
                     acknowledged = (
                         status.user_input_at is not None and status.user_input_at >= typed_at
                     )
-                    if expected_input_at is None and acknowledged:
+                    if (
+                        acknowledged
+                        and status.user_input_at is not None
+                        and (
+                            expected_input_at is None or status.user_input_at >= expected_input_at
+                        )
+                    ):
                         expected_input_at = status.user_input_at
+                        expected_cascade_id = status.cascade_id
                     # A delivered steer agy has not recorded yet would be lost to an
                     # idle read of the input before it, so it holds the turn open.
                     steer_unseen = (
