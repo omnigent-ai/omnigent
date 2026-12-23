@@ -27,7 +27,7 @@ from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, PINNED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
@@ -149,6 +149,74 @@ async def test_ordinary_worker_can_find_and_message_its_creator_across_projects(
     assert creator not in _listed(await client.get(_LIST, headers=headers))
     assert (await client.post(f"{path}/events", headers=headers, json=message)).status_code == 404
     assert len(store.list_pending_inputs(creator)) == 1
+
+
+@pytest.mark.parametrize(
+    "operation,mode",
+    [
+        (operation, mode)
+        for operation in ("organize", "fork", "delete")
+        for mode in ("off", "ordinary", "factory_target")
+    ]
+    + [("fork", "missing_target"), ("fork", "missing_off")],
+)
+async def test_ordinary_route_actions_match_factory_off(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    operation: str,
+    mode: str,
+) -> None:
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.get_conversation(alice["agent"][ORCHESTRATION_SOURCE_HEADER])
+    target = store.get_conversation(alice["other_session"])
+    strict = mode == "factory_target"
+    missing = mode in {"missing_target", "missing_off"}
+    if strict:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            target.project_id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+    elif missing:
+        store.set_conversation_project(target.id, "e" * 32)
+    _set_factory(multi_user_app, mode not in {"off", "missing_off"})
+    headers = alice["agent"]
+    if operation == "organize":
+        assert (target.id in _listed(await client.get(_LIST, headers=headers))) == (not strict)
+        for body in (
+            {"title": "Changed"},
+            {"labels": {PINNED_LABEL_KEY: "true"}},
+            {"archived": True},
+        ):
+            with recorded_statements(db_uri) as statements:
+                response = await client.patch(
+                    f"/v1/sessions/{target.id}", headers=headers, json=body
+                )
+            assert response.status_code == (404 if strict else 200), response.text
+            assert sum("FROM projects" in sql for sql in statements) == int(mode != "off")
+    elif operation == "fork":
+        direct_project = None if missing else target.project_id
+        for session_id, project_id in ((alice["other_child"], None), (target.id, direct_project)):
+            response = await client.post(
+                f"/v1/sessions/{session_id}/fork", headers=headers, json={}
+            )
+            assert response.status_code == (404 if strict else 201), response.text
+            if not strict:
+                assert store.get_conversation(response.json()["id"]).project_id == project_id
+    else:
+        parent = alice["own_session"]
+        child = _session(
+            db_uri,
+            source.agent_id,
+            parent_conversation_id=parent,
+            project_id=target.project_id,
+            kind="sub_agent",
+        )
+        response = await client.delete(f"/v1/sessions/{parent}", headers=headers)
+        assert response.status_code == (404 if strict else 200), response.text
+        assert (store.get_conversation(parent) is None) == (not strict)
+        assert (store.get_conversation(child) is None) == (not strict)
 
 
 @pytest.mark.parametrize("caller_factory", [True, False], ids=["static", "caller_off"])

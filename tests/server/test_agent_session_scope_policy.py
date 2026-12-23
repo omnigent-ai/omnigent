@@ -324,6 +324,9 @@ def test_unresolved_ancestry_is_bounded(policy, shape):
             parent = session(f"ancestor_{index}")
             node.parent_conversation_id = parent.id
             node = parent
+    assert not scope.ordinary_fork(connection("named"), target)
+    assert store.get_conversation.call_count <= _MAX_LINEAGE + 3
+    store.get_conversation.reset_mock()
     with pytest.raises(OmnigentError) as error:
         scope.require(connection("named"), target.id, "read")
     assert error.value.http_status == 404
@@ -381,6 +384,7 @@ def test_factory_off_never_reads_storage(policy):
         scope.require(caller, sessions["foreign"].id, operation)
     assert scope.project_for_create(caller, None, "Q", True) == "Q"
     assert scope.hidden_ids(caller, list(sessions.values())) == set()
+    assert scope.ordinary_fork(caller, sessions["foreign"])
     store.get_conversation.assert_not_called()
     store.list_conversations_by_runner_id.assert_not_called()
 
@@ -395,6 +399,7 @@ def test_factory_off_never_reads_storage(policy):
         ("/hooks/route-turn", "POST", {}, "own"),
         ("/recovery/admit", "POST", {}, "own"),
         ("/new-operation", "POST", {}, "change"),
+        ("/fork", "POST", {}, "fork"),
         ("/browser/action_request", "POST", {"action": "snapshot"}, "read"),
         ("/browser/action_request", "POST", {"action": "screenshot"}, "read"),
         ("/browser/action_request", "POST", {"action": "click"}, "change"),

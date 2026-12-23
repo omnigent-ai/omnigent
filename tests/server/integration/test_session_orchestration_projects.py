@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
@@ -358,9 +359,12 @@ async def test_worker_handles_unavailable_source_project(
         (False, "other"),
         (False, "none"),
         (False, "source"),
+        (False, "tool_none"),
         # With Factory available, only a project other than the source's takes a new path.
         (True, "other"),
         (True, "none"),
+        # The tool's null argument stays an omission with Factory available.
+        (True, "tool_none"),
     ],
 )
 async def test_a_project_named_in_the_request_wins_over_the_source_project(
@@ -371,7 +375,7 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
     triage = await _project(auth_client, "Triage")
     await _file(auth_client, db_uri, source["id"], triage)
     other = await _project(auth_client, "Elsewhere")
-    project_id = {"other": other, "none": None, "source": triage}[requested]
+    project_id = {"other": other, "none": None, "source": triage, "tool_none": None}[requested]
 
     if factory:
         flags = (
@@ -381,14 +385,16 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
         )
         auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
 
+    placement = {"tool_args" if requested == "tool_none" else "body": {"project_id": project_id}}
     worker_id = await _start_worker(
-        auth_client, auth_app, db_uri, monkeypatch, source, body={"project_id": project_id}
+        auth_client, auth_app, db_uri, monkeypatch, source, **placement
     )
 
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
-    assert worker.project_id == project_id
+    # The tool's existing null argument means omission; the raw route preserves explicit null.
+    assert worker.project_id == (triage if requested == "tool_none" else project_id)
     # Only the source's own project keeps the worker in the source's family.
-    nested = orchestration_environment and requested == "source"
+    nested = orchestration_environment and requested in {"source", "tool_none"}
     assert worker.family_id == (source["id"] if nested else None)
 
 
@@ -713,6 +719,20 @@ async def test_project_tools_list_and_file_running_sessions(
     )
     assert unfiled["status"] == "updated" and unfiled["project"] is None
     assert store.get_conversation(target["id"]).project_id is None
+    if factory:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            existing_id, actor_user_id="alice", changes={"enabled": True}
+        )
+        refused = await _project_tool(
+            auth_client,
+            source,
+            "sys_session_update",
+            session_id=source["id"],
+            project="Refused move",
+        )
+        assert "error" in refused, refused
+        projects = (await auth_client.get("/v1/projects")).json()["data"]
+        assert "Refused move" not in {project["name"] for project in projects}
 
 
 @_ONE_ENVIRONMENT

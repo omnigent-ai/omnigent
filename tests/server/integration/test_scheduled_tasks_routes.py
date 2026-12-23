@@ -8576,10 +8576,15 @@ async def test_owner_agent_creates_a_recurring_automation_in_its_project(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-async def test_a_manager_agents_event_trigger_stays_in_its_project(auth_app, auth_client, db_uri):
+@pytest.mark.parametrize("factory_project", [False, True])
+async def test_a_manager_agents_event_trigger_stays_in_its_project(
+    auth_app, auth_client, db_uri, factory_project
+):
     """A project-scoped agent may watch events only in its own projects."""
     project_id = await _make_project(auth_client, "Manager project")
-    _turn_factory_on(db_uri, project_id)
+    if factory_project:
+        _turn_factory_on(db_uri, project_id)
+    other_project = await _make_project(auth_client, "Other project")
     headers = _agent_headers(db_uri)
     SqlAlchemyConversationStore(db_uri).set_conversation_project(
         headers[ORCHESTRATION_SOURCE_HEADER], project_id
@@ -8613,6 +8618,10 @@ async def test_a_manager_agents_event_trigger_stays_in_its_project(auth_app, aut
         "/v1/scheduled-tasks", json=body(project_ids=[project_id]), headers=headers
     )
     assert created.status_code == 200, created.text
+    cross_project = await auth_client.post(
+        "/v1/scheduled-tasks", json=body(project_ids=[project_id, other_project]), headers=headers
+    )
+    assert cross_project.status_code == (403 if factory_project else 200), cross_project.text
     # Widening it by an edit is refused too.
     widened = await auth_client.patch(
         f"/v1/scheduled-tasks/{created.json()['id']}",

@@ -7124,7 +7124,10 @@ def register_core_routes(
         )
 
         source_project_id = source.project_id
-        if agent_scope_enabled(request):
+        scoped_fork = agent_scope_enabled(request) and not await asyncio.to_thread(
+            request.app.state.agent_session_scope.ordinary_fork, request, source
+        )
+        if scoped_fork:
             source_project_id = await asyncio.to_thread(
                 request.app.state.agent_session_scope.project_for_create,
                 request,
@@ -7155,11 +7158,7 @@ def register_core_routes(
                 project_store=project_store,
             )
         except OmnigentError as exc:
-            if (
-                agent_scope_enabled(request)
-                or source_project_id is None
-                or exc.code != ErrorCode.NOT_FOUND
-            ):
+            if scoped_fork or source_project_id is None or exc.code != ErrorCode.NOT_FOUND:
                 raise
         else:
             fork_project_id = fork_resolution.project_id
