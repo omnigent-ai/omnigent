@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import faulthandler
 import json
 import logging
 import os
-import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -20,7 +18,6 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
-from _pytest.faulthandler import fault_handler_stderr_fd_key
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 from starlette.datastructures import Headers
@@ -46,6 +43,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.e2e.conftest import configure_mock_llm
 from tests.e2e.conftest import mock_llm_server_url as mock_llm_server_url
 from tests.server.integration.test_runner_tunnel_route import _connect_route
@@ -239,7 +237,7 @@ async def _recovery_stack(
         # Control polling must not race the mock server closing an idle socket.
         httpx.AsyncClient(
             base_url=mock_llm_server_url,
-            timeout=5,
+            timeout=budget(5),
             limits=httpx.Limits(max_keepalive_connections=0),
         ) as mock,
     ):
@@ -300,9 +298,6 @@ async def _recovery_stack(
 
 @pytest_asyncio.fixture
 async def recovery(
-    pytestconfig: pytest.Config,
-    case: str,
-    features: str,
     budget_app: FastAPI,
     db_uri: str,
     tmp_path: Path,
@@ -317,28 +312,7 @@ async def recovery(
         monkeypatch,
         receipt_timeout_s=0.5,
     ) as env:
-        # Temporary hang diagnostic. Remove with the recovery fix.
-        delay = 120
-        stderr = pytestconfig.stash.get(fault_handler_stderr_fd_key, 2)
-        label = f"Recovery grid hang dump: case={case} flag={'on' if features else 'off'}"
-
-        def dump_tasks() -> None:
-            with open(stderr, "w", closefd=False) as stream:
-                print(f"\n{label} asyncio tasks", file=stream)
-                for task in asyncio.all_tasks():
-                    task.print_stack(file=stream)
-
-        # Label the native dump independently of the potentially blocked event loop.
-        header = threading.Timer(delay - 1, os.write, args=(stderr, f"\n{label}\n".encode()))
-        header.start()
-        tasks = asyncio.get_running_loop().call_later(delay + 1, dump_tasks)
-        try:
-            faulthandler.dump_traceback_later(delay, file=stderr, exit=False)
-            yield env
-        finally:
-            faulthandler.cancel_dump_traceback_later()
-            header.cancel()
-            tasks.cancel()
+        yield env
 
 
 @pytest.mark.asyncio
@@ -437,6 +411,7 @@ async def test_saved_message_recovery(
     # Real delivery, receipts and reconnects expose stranded work that empty-queue budgets miss.
     env = recovery
     enabled = bool(features)
+    expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     conv = env.session()
     text = f"saved-target-{uuid4().hex}"
     if case in {"tunnel_drop", "retry_waiting_only", "scheduled_first", "other_replica"}:
@@ -552,14 +527,13 @@ async def test_saved_message_recovery(
             assert response.status_code == 202, response.text
         else:
             await env.connect()
-        limit = _DELIVERY_WINDOW_SECONDS
-        if not enabled or case in {"stopped", "other_replica"}:
-            limit = _DISABLED_WINDOW_SECONDS
+        limit = _DELIVERY_WINDOW_SECONDS if expected else _DISABLED_WINDOW_SECONDS
         delivered = False
         elapsed = None
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(max(0, limit - (time.monotonic() - started))):
-                while True:
+                # Bound the window even if an observer request consumes cancellation.
+                while time.monotonic() < started + limit:
                     if any(text in json.dumps(row) for row in await env.requests()):
                         delivered = True
                         elapsed = time.monotonic() - started
@@ -580,7 +554,6 @@ async def test_saved_message_recovery(
     if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
         with Path(output).open("a") as stream:
             stream.write(json.dumps(result) + "\n")
-    expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     assert delivered == expected, result
     submitted = [json.dumps(row) for row in await env.requests()]
     assert sum(text in row for row in submitted) == (1 if expected else 0), result

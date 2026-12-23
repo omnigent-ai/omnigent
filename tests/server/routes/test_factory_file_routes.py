@@ -296,6 +296,7 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
         if change.ticket_id == ticket["id"]
     ] == [(project_id, event["position"]) for event in outputs]
     assert outputs[1]["payload"] == {
+        "ticket_owner_id": ALICE,
         "type": "file",
         "file_id": second["id"],
         "filename": "shot.png",

@@ -9,6 +9,7 @@ vi.mock("./sessionUpdatesSocket", () => ({
     start: vi.fn(),
     stop: vi.fn(),
   },
+  setFactoryUpdatesProject: vi.fn(),
 }));
 
 beforeEach(() => {
