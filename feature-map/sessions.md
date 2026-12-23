@@ -383,6 +383,8 @@ the header menu), and each place is a separate entry point.
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  The last ticket/session panel is remembered per viewer and project, restored on initial
+  arrival or an in-app link (not Back or Forward), and forgotten when closed.
   When the panel moves from one team chat to another, its header gets **Back to
   {name}**, which returns to the earlier chat as the browser's Back does.
   It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
