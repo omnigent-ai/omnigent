@@ -12,6 +12,27 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.stores import AgentStore
 
 
+def resolve_continuation_harness(
+    conversation: Conversation,
+    *,
+    agent: Agent | None = None,
+    agent_store: AgentStore | None = None,
+    agent_cache: AgentCache | None = None,
+) -> str | None:
+    """The harness a continuation keeps, including legacy native wrappers."""
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    wrapped = native_coding_agent_for_wrapper_label(conversation.labels.get(WRAPPER_LABEL_KEY))
+    return (
+        wrapped.harness
+        if wrapped is not None
+        else resolve_session_harness(
+            conversation, agent=agent, agent_store=agent_store, agent_cache=agent_cache
+        )
+    )
+
+
 def resolve_session_harness(
     conv: Conversation | None,
     *,

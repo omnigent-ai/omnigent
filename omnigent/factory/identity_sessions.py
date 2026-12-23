@@ -66,7 +66,10 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
-from omnigent.planes.session_harness import resolve_session_harness
+from omnigent.planes.session_harness import (
+    resolve_continuation_harness,
+    resolve_session_harness,
+)
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
@@ -590,6 +593,7 @@ async def replace_identity_session(
 
         launch_settings = identity_launch_settings(current_project, current_target_identity)
         model_override = launch_settings.get("model")
+        role_agent: Agent | None = None
         if model_override is not None:
             explicit, automatic = split_agent_reference(
                 current_project, current_target_identity.id, current_target_identity.agent_id
@@ -612,7 +616,7 @@ async def replace_identity_session(
                 agent_cache=factory.agent_cache,
             )
             source_harness = await asyncio.to_thread(
-                resolve_session_harness,
+                resolve_continuation_harness,
                 current_session,
                 agent=role_agent,
                 agent_store=factory.agent_store,
@@ -632,6 +636,7 @@ async def replace_identity_session(
             revalidate,
             release,
             model_override,
+            role_agent,
         )
 
     async def replace_current() -> tuple[str, bool]:

@@ -38,9 +38,15 @@ from omnigent.harnesses.pi_native.bridge import (
     write_extension_files,
 )
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
-from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+from omnigent.native.native_coding_agents import (
+    CLAUDE_NATIVE_AGENT_NAME,
+    CLAUDE_NATIVE_CODING_AGENT,
+)
 from omnigent.planes.routes import iter_effective_routes
-from omnigent.planes.session_harness import resolve_session_harness
+from omnigent.planes.session_harness import (
+    resolve_continuation_harness,
+    resolve_session_harness,
+)
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -1402,8 +1408,8 @@ def restart_case(client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch):
                 _RUNNER_ID,
                 harnesses=[
                     "claude-sdk",
+                    "claude-native",
                     *([harness] if harness else []),
-                    *(["claude-native"] if automatic_copy else []),
                 ],
                 owner=ALICE,
             )
@@ -1521,11 +1527,26 @@ async def test_restart_preserves_work_and_owner_before_archiving(
 
 @pytest.mark.parametrize(
     "model_source",
-    ["role", "role-null", "project", "inherit", "harness-change", "automatic-copy"],
+    [
+        "role",
+        "role-null",
+        "project",
+        "inherit",
+        "harness-change",
+        "automatic-copy",
+        "legacy-wrapper",
+    ],
 )
 async def test_restart_uses_current_model(
     restart_case, model_source: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if model_source == "legacy-wrapper":
+        monkeypatch.delitem(AGENT_SPECS, NATIVE_AGENT_ID)
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            IDENTITY_AGENT_ID,
+            (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-sdk\n    permission_mode: default"),
+        )
     if model_source == "automatic-copy":
         codex_agent_id = uuid.uuid4().hex
         monkeypatch.setitem(
@@ -1545,6 +1566,10 @@ async def test_restart_uses_current_model(
             model_override="example-model-b" if model_source != "role-null" else None,
             _unset_model_override=model_source == "role-null",
         )
+        if model_source == "legacy-wrapper":
+            source = case.store.get_conversation(case.source)
+            assert source.harness_override is None
+            assert source.labels["omnigent.wrapper"] == CLAUDE_NATIVE_CODING_AGENT.wrapper_label
         if model_source == "automatic-copy":
             source = case.store.get_conversation(case.source)
             assert source.agent_id == native_copy_id(
@@ -1571,12 +1596,20 @@ async def test_restart_uses_current_model(
                     "model": "example-codex-model",
                 },
             )
-        elif model_source.startswith("role"):
+        elif model_source.startswith("role") or model_source == "legacy-wrapper":
             identity = case.app.state.factory.identities.get_identity(case.project, case.role)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}/identities/{case.role}",
                 json={
-                    "session_overrides": {**identity.session_overrides, "model": "example-model-c"}
+                    "session_overrides": {
+                        **identity.session_overrides,
+                        "model": "example-model-c",
+                        **(
+                            {"harness": "claude-native"}
+                            if model_source == "legacy-wrapper"
+                            else {}
+                        ),
+                    }
                 },
                 headers=HEADERS,
             )
@@ -1612,8 +1645,10 @@ async def test_restart_uses_current_model(
         replace_session = case.app.state.role_session_replace
 
         async def record_preparation(*args: Any, **kwargs: Any) -> Any:
-            preparation_statements.extend(statements)
-            return await replace_session(*args, **kwargs)
+            try:
+                return await replace_session(*args, **kwargs)
+            finally:
+                preparation_statements.extend(statements)
 
         monkeypatch.setattr(case.app.state, "role_session_replace", record_preparation)
         with recorded_statements(db_uri, own_work_only=True) as statements:
@@ -1626,6 +1661,10 @@ async def test_restart_uses_current_model(
             else "example-model-c"
         )
         assert successor.model_override == expected_model
+        if model_source == "legacy-wrapper":
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override is None
+            assert resolve_continuation_harness(successor) == "claude-native"
         if model_source in {"harness-change", "automatic-copy"}:
             source = case.store.get_conversation(case.source)
             assert successor.agent_id == source.agent_id
@@ -1638,7 +1677,7 @@ async def test_restart_uses_current_model(
                 )
                 == "claude-native"
             )
-        if model_source in {"role", "automatic-copy"}:
+        if model_source in {"role", "automatic-copy", "legacy-wrapper"}:
             role_lookup = next(
                 index
                 for index, sql in enumerate(preparation_statements)
@@ -1647,8 +1686,35 @@ async def test_restart_uses_current_model(
             agent_reads = [
                 sql for sql in preparation_statements[role_lookup:] if "FROM agents" in sql
             ]
-            expected_reads = 2 if model_source == "automatic-copy" else 1
-            assert len(agent_reads) == expected_reads, agent_reads
+            main_fork_statements: list[str] = []
+
+            async def record_main_fork(*args: Any, **kwargs: Any) -> Any:
+                start = len(baseline_statements)
+                try:
+                    # Without the prepared row, delegation performs main's fork-only reads.
+                    return await replace_session(*args[:-1], None, **kwargs)
+                finally:
+                    main_fork_statements.extend(baseline_statements[start:])
+
+            monkeypatch.setattr(case.app.state, "role_session_replace", record_main_fork)
+            with recorded_statements(db_uri, own_work_only=True) as baseline_statements:
+                baseline_failed, baseline_result = await _call(
+                    case.client,
+                    case.lead,
+                    "identity_session",
+                    identity_id=case.role,
+                    restart=True,
+                    session_id=successor.id,
+                )
+            assert not baseline_failed, baseline_result
+            main_fork_reads = sum("FROM agents" in sql for sql in main_fork_statements)
+            # An automatic copy also resolves the distinct, newly selected project agent.
+            extra_agents = int(model_source == "automatic-copy")
+            print(
+                f"Restart {model_source}: {len(agent_reads)} agent reads; "
+                f"main fork: {main_fork_reads}"
+            )
+            assert len(agent_reads) == main_fork_reads + extra_agents, agent_reads
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
