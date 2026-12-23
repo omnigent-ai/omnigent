@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import gc
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import cache, partial
@@ -93,6 +94,7 @@ from omnigent.harness_plugins import (
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.planes.routes import iter_effective_routes
+from omnigent.process_logging import log_once
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
@@ -289,6 +291,8 @@ if TYPE_CHECKING:
     )
 
 _logger = logging.getLogger(__name__)
+
+_DEFAULT_FACTORY_CONNECTION_PROVIDERS = ("slack", "jira", "linear", "github", "pagerduty")
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
@@ -2702,7 +2706,8 @@ def create_app(
     *,
     plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
-    factory_connection_providers: Callable[[Request], list[str]] | None = None,
+    factory_connection_providers: Callable[[Request], list[str] | Awaitable[list[str]]]
+    | None = None,
     default_agents_seeded: bool = False,
     suppressed_agent_names: frozenset[str] = frozenset(),
     preference_store: PreferenceStore | None = None,
@@ -2946,10 +2951,12 @@ def create_app(
         ``GET /v1/info`` as ``sharing_mode`` so the web app can gate its
         Share controls to match.
     :param factory_connection_providers: Resolve the Factory Connections create-provider
-        list for each ``GET /v1/info`` request. Deployments can read live, workspace-scoped
-        flags here. Existing connections remain manageable regardless of the list.
-        Defaults to Slack, Jira, Linear, GitHub and PagerDuty. This endpoint is
-        probed before login, so overrides must tolerate missing identity/workspace context.
+        list for each ``GET /v1/info`` request. May be sync or async; it must not block
+        the event loop (use an async resolver for I/O). Deployments can read live,
+        workspace-scoped flags here. Must tolerate unauthenticated pre-login probes
+        without identity/workspace context.
+        Failures or invalid results fall back to Slack, Jira, Linear, GitHub and PagerDuty.
+        Existing connections remain manageable regardless of the list.
     :param sidebar_owner_filter_all_default: Optional override for the sidebar owner
         default. A callable is evaluated on each /v1/info request. If omitted, use
         the frontend feature value from the current feature provider.
@@ -4035,7 +4042,7 @@ def create_app(
     app.state.factory_connection_providers = (
         factory_connection_providers
         if factory_connection_providers is not None
-        else lambda _request: ["slack", "jira", "linear", "github", "pagerduty"]
+        else lambda _request: list(_DEFAULT_FACTORY_CONNECTION_PROVIDERS)
     )
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
@@ -5559,12 +5566,28 @@ def create_app(
             frontend_features[Feature.WORKFLOWS.value]
             and workflows.open_store(conversation_store) is not None
         )
+        try:
+            factory_connection_providers = app.state.factory_connection_providers(request)
+            if inspect.isawaitable(factory_connection_providers):
+                factory_connection_providers = await factory_connection_providers
+            if not isinstance(factory_connection_providers, list) or not all(
+                isinstance(provider, str) for provider in factory_connection_providers
+            ):
+                raise TypeError("factory_connection_providers must return list[str]")
+        except Exception:  # noqa: BLE001 — a failing resolver must not fail /v1/info
+            log_once(
+                _logger,
+                logging.WARNING,
+                "factory_connection_providers resolver failed; using defaults",
+                exc_info=True,
+            )
+            factory_connection_providers = list(_DEFAULT_FACTORY_CONNECTION_PROVIDERS)
         return ServerInfoResponse.model_validate(
             {
                 "factory_available": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
-                "factory_connection_providers": app.state.factory_connection_providers(request),
+                "factory_connection_providers": factory_connection_providers,
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,
