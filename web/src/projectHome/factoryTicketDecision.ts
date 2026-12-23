@@ -9,7 +9,11 @@ export type AskAudience = { kind: "you" } | { kind: "others"; names: string[] } 
 
 export function askAudience(ask: TicketAsk, viewerId: string | null): AskAudience {
   // The server never routes an ask to the person who raised it.
-  const responders = (ask.responders ?? []).filter((id) => id !== ask.raised_by_user_id);
+  const responders = (
+    (ask.reason === "approved" ? ask.deciders : undefined) ??
+    ask.responders ??
+    []
+  ).filter((id) => id !== ask.raised_by_user_id);
   if (viewerId !== null && responders.includes(viewerId)) return { kind: "you" };
   if (responders.length === 0) return { kind: "none" };
   return { kind: "others", names: responders.map(personName) };
@@ -26,6 +30,15 @@ export function askNeedsViewer(
 /** A ticket ask's kind and actual audience; this offers no sign-off or permission action. */
 export function askAttentionText(ask: TicketAsk, viewerId: string | null): string {
   const audience = askAudience(ask, viewerId);
+  if (
+    ask.reason === "approved" &&
+    ask.deciders !== undefined &&
+    viewerId !== null &&
+    viewerId !== ask.raised_by_user_id &&
+    ask.responders?.includes(viewerId) &&
+    audience.kind !== "you"
+  )
+    return `You're named for context · ${waitingOnText(audience)}`;
   if (audience.kind === "you")
     return ask.reason === "question" ? "Question for you" : "Your sign-off is needed";
   if (audience.kind === "none")

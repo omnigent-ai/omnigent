@@ -716,7 +716,7 @@ def _with_ask(
         )
     return {
         **_shown(factory, caller.project, ticket),
-        "ask": ask.view() if ask is not None else None,
+        "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
@@ -1722,7 +1722,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     )
     return {
         **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
-        "ask": ask.view() if ask is not None else None,
+        "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 

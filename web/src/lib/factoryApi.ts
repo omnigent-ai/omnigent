@@ -290,6 +290,8 @@ export interface TicketAsk {
   options?: string[];
   /** The people the server routed it to. */
   responders?: string[];
+  /** People who can settle a Technical review ask; older servers omit it. */
+  deciders?: string[];
   /** Where its `ask` event sits in the ticket's activity. */
   position?: number | null;
   raised_at?: number | null;

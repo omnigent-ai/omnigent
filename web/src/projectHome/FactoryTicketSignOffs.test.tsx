@@ -272,6 +272,12 @@ it("highlights a named approver outside the ask's responders and retains read-er
           },
         ];
   }, true);
+  expect(screen.getByRole("status")).toHaveTextContent("Loading sign-offs");
+  expect(
+    screen.queryByRole("region", {
+      name: /^(Approvals|Formal sign-offs|Your sign-off is needed)$/,
+    }),
+  ).toBeNull();
   const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
   expect(card).toHaveAttribute("data-testid", "factory-ticket-decision");
