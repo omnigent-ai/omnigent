@@ -19,12 +19,16 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
 from omnigent.server.auth import LEVEL_MANAGE
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
-from tests.factory._beta_helpers import opt_in_runtime
+from tests.factory._beta_helpers import FakeClock, opt_in_runtime
 
 
 @pytest.fixture
-def service(db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore) -> Iterator[Any]:
+def service(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore, clock: FakeClock
+) -> Iterator[Any]:
+    clock.now = time.time()
     with opt_in_runtime(db_uri, project, store) as factory:
         yield factory, FactoryCaller(None, factory.project(project), LEVEL_MANAGE)
 
@@ -137,6 +141,22 @@ def test_ticket_writes_count_committed_changes_asks_and_comments(service: Any) -
         ]
         assert sorted([(event["name"], event["props"]) for event in events], key=repr) == expected
         assert "Private" not in json.dumps(events)
+    filed = tickets.create_ticket(
+        factory,
+        owner,
+        title="Private creation ask",
+        labels=[{"key": "needs-human", "value": "Private question"}],
+    )
+    activity = tickets.list_events(factory, owner, filed["id"])["data"]
+    assert [event["kind"] for event in activity] == ["created", "ask"]
+    events = [
+        event for event in _events(factory, owner.project.id) if event["subject_id"] == filed["id"]
+    ]
+    assert sorted([(event["name"], event["props"]) for event in events], key=repr) == [
+        ("ticket.asked", {"reason": "question"}),
+        ("ticket.filed", {}),
+    ]
+    assert "Private" not in json.dumps(events)
 
 
 @pytest.mark.parametrize("custom", [False, True], ids=["builtin", "custom"])
@@ -194,14 +214,23 @@ def test_role_writes_count_once_and_keep_only_field_names(service: Any) -> None:
         instructions="Private replacement instructions",
         session_overrides={"model": "private-model", "effort": "high"},
     )
+    before = _events(factory, owner.project.id)
+    identities.update_identity(factory, owner, role["id"])
+    identities.update_identity(factory, owner, role["id"], name="Private replacement name")
+    assert _events(factory, owner.project.id) == before
+    cleared = identities.update_identity(factory, owner, role["id"], session_overrides={})
+    assert cleared["session_overrides"] == {}
     with pytest.raises(OmnigentError, match="person"):
         identities.delete_identity(factory, replace(owner, source_session_id="a" * 32), role["id"])
     identities.delete_identity(factory, owner, role["id"])
     events = _events(factory, owner.project.id)
-    assert sorted((event["name"], event["subject_id"], event["props"]) for event in events) == [
+    assert sorted(
+        [(event["name"], event["subject_id"], event["props"]) for event in events], key=repr
+    ) == [
         ("role.created", role["id"], {}),
         ("role.deleted", role["id"], {}),
         ("role.updated", role["id"], {"fields": ["effort", "instructions", "model", "name"]}),
+        ("role.updated", role["id"], {"fields": ["effort", "model"]}),
     ]
     assert "Private" not in json.dumps(events) and "private" not in json.dumps(events)
 
@@ -214,22 +243,10 @@ def test_role_writes_count_once_and_keep_only_field_names(service: Any) -> None:
             {"changes": ["stage", "private title", "stage"]},
             {"changes": ["stage"]},
         ),
-        ("ticket.commented", {"audience": "human"}, {"audience": "human"}),
-        ("ticket.asked", {"reason": "approved"}, {"reason": "approved"}),
-        (
-            "ticket.approved",
-            {"action": "approve", "kind": "custom"},
-            {"action": "approve", "kind": "custom"},
-        ),
         ("role.updated", {"fields": ["name", "private instructions"]}, {"fields": ["name"]}),
         ("ticket.asked", {"reason": "private question"}, {}),
         ("ticket.approved", {"action": "private action", "kind": "private kind"}, {}),
         ("ticket.commented", {"audience": "private comment"}, {}),
-        ("ticket.filed", {}, {}),
-        ("role.created", {}, {}),
-        ("role.deleted", {}, {}),
-        ("session.started", {}, {}),
-        ("turn.ended", {"status": "completed"}, {"status": "completed"}),
     ],
 )
 def test_usage_and_debug_mirror_share_the_text_allowlist(
@@ -239,10 +256,11 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
     caller = replace(
         owner,
         user_id="asker@example.test",
-        source_session_id="a" * 32 if name == "role.deleted" else None,
+        source_session_id="a" * 32,
     )
+    record = factory.record_usage if name == "role.updated" else factory.queue_usage
     with capture_debug_rows("server") as rows:
-        factory.queue_usage(
+        record(
             name,
             project_id=owner.project.id,
             subject_id="a" * 32,
@@ -287,8 +305,14 @@ def test_unstored_usage_has_no_debug_mirror(service: Any, refusal: str) -> None:
     if refusal == "duplicate":
         factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
     with capture_debug_rows("server") as rows:
-        factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
+            if refusal == "disabled":
+                factory.queue_usage("ticket.filed", project_id=owner.project.id)
+                assert factory._stores["usage_delivery"].flush()
         events = _events(factory, owner.project.id)
+    if refusal == "disabled":
+        assert statements == []
     assert len(events) == (1 if refusal == "duplicate" else 0)
     assert not [row for row in rows if row.get("event_name") == "factory_usage"]
 

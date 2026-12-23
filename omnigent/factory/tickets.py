@@ -1074,6 +1074,21 @@ def create_ticket(
         session_id=caller.source_session_id,
         subject_id=ticket.id,
     )
+    for event in recorded:
+        if event.kind == ASK_EVENT:
+            name, properties = "ticket.asked", {"reason": event.payload["reason"]}
+        elif event.kind == "comment":
+            name, properties = "ticket.commented", {"audience": event.payload["audience"]}
+        else:
+            continue
+        factory.queue_usage(
+            name,
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props=properties,
+        )
     return _with_ask(factory, current, ticket)
 
 

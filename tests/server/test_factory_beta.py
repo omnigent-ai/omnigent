@@ -783,6 +783,8 @@ async def test_ticket_activity_reaches_project_telemetry(make: Any) -> None:
     )
     assert commented.status_code == 200, commented.text
     assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
+    before = await client.get(root + "/telemetry?days=1")
+    assert before.status_code == 200, before.text
     usage.count_dropped("busy_lock")
     response = await client.get(root + "/telemetry?days=1")
     assert response.status_code == 200, response.text
@@ -800,7 +802,7 @@ async def test_ticket_activity_reaches_project_telemetry(make: Any) -> None:
             "ticket_changes": {"labels": 1, "stage": 1},
         }
     ]
-    assert result["dropped"]["count"] >= 1
+    assert result["dropped"]["count"] == before.json()["dropped"]["count"] + 1
     assert (
         result["dropped"].items()
         >= {"scope": "server", "since": "startup", "approximate": True}.items()

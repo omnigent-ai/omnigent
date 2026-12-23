@@ -872,6 +872,28 @@ def update_identity(
         agents.validate(current.name, agent_id, session_overrides, current)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
+
+    def record_update(before: ProjectIdentity, after: ProjectIdentity) -> None:
+        fields = [
+            field
+            for field in ("name", "instructions", "agent_id")
+            if getattr(before, field) != getattr(after, field)
+        ]
+        fields.extend(
+            field
+            for field in ("model", "effort", "scope")
+            if before.session_overrides.get(field) != after.session_overrides.get(field)
+        )
+        if fields:
+            factory.queue_usage(
+                "role.updated",
+                project_id=caller.project.id,
+                user_id=None if caller.source_session_id else caller.user_id,
+                session_id=caller.source_session_id,
+                subject_id=after.id,
+                props={"fields": fields},
+            )
+
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
@@ -882,30 +904,10 @@ def update_identity(
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
+        on_updated=record_update,
     )
     if identity is None:
         raise _identity_not_found()
-    fields = [
-        field
-        for field, supplied in (
-            ("name", name is not None),
-            ("instructions", instructions is not None),
-            ("agent_id", agent_id is not UNCHANGED_AGENT),
-            *(
-                (field, field in (session_overrides or {}))
-                for field in ("model", "effort", "scope")
-            ),
-        )
-        if supplied
-    ]
-    factory.queue_usage(
-        "role.updated",
-        project_id=caller.project.id,
-        user_id=None if caller.source_session_id else caller.user_id,
-        session_id=caller.source_session_id,
-        subject_id=identity.id,
-        props={"fields": fields},
-    )
     return _view(factory, caller, identity, agents=agents)
 
 
