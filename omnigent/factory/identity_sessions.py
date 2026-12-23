@@ -32,7 +32,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
 from omnigent.factory.agent_selection import resolve_fallback_agent
-from omnigent.factory.identities import identity_launch_settings, router_identity
+from omnigent.factory.identities import _RoleAgents, identity_launch_settings, router_identity
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ProjectIdentity,
@@ -56,6 +56,7 @@ from omnigent.factory.session_overlay import (
     uses_sandbox_placement,
     with_project_defaults,
 )
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -64,6 +65,7 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
+from omnigent.planes.session_harness import resolve_session_harness
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
@@ -585,6 +587,36 @@ async def replace_identity_session(
         async def release() -> None:
             lifecycle.release()
 
+        launch_settings = identity_launch_settings(current_project, current_target_identity)
+        model_override = launch_settings.get("model")
+        if model_override is not None:
+            role_agent = await asyncio.to_thread(
+                _RoleAgents(factory, current_project, request).resolve,
+                current_target_identity.agent_id,
+                launch_settings,
+            )
+            role_harness = await asyncio.to_thread(
+                resolve_session_harness,
+                replace(
+                    current_session,
+                    agent_id=role_agent.id if role_agent is not None else None,
+                    harness_override=launch_settings.get("harness"),
+                ),
+                agent_store=factory.agent_store,
+                agent_cache=factory.agent_cache,
+            )
+            source_harness = await asyncio.to_thread(
+                resolve_session_harness,
+                current_session,
+                agent_store=factory.agent_store,
+                agent_cache=factory.agent_cache,
+            )
+            # A continuation keeps its source harness after Team changes the role.
+            if role_harness is None or canonicalize_harness(role_harness) != canonicalize_harness(
+                source_harness
+            ):
+                model_override = None
+
         return await replace_session(
             request,
             current_session,
@@ -592,7 +624,7 @@ async def replace_identity_session(
             claim,
             revalidate,
             release,
-            identity_launch_settings(current_project, current_target_identity).get("model"),
+            model_override,
         )
 
     async def replace_current() -> tuple[str, bool]:

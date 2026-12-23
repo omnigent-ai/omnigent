@@ -1273,6 +1273,7 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         accounts: Any = None,
         unconfirmed_runner_status: str | None = None,
         model: str | None = None,
+        harness: str | None = None,
     ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
@@ -1280,11 +1281,17 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
         _with_tools(client, db_uri)
         app = client._transport.app
         project, role = await _project_with_identity(client, db_uri, factory_on=True)
-        if model is not None:
+        if model is not None or harness is not None:
             identity = app.state.factory.identities.get_identity(project, role)
             response = await client.patch(
                 f"/v1/projects/{project}/identities/{role}",
-                json={"session_overrides": {**identity.session_overrides, "model": model}},
+                json={
+                    "session_overrides": {
+                        **identity.session_overrides,
+                        **({"model": model} if model is not None else {}),
+                        **({"harness": harness} if harness is not None else {}),
+                    }
+                },
                 headers=HEADERS,
             )
             assert response.status_code == 200, response.text
@@ -1377,7 +1384,12 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
                 transport=httpx.MockTransport(handle), base_url="http://runner"
             ) as runner,
         ):
-            register_test_runner(app, _RUNNER_ID, harnesses=["claude-sdk"], owner=ALICE)
+            register_test_runner(
+                app,
+                _RUNNER_ID,
+                harnesses=["claude-sdk", *([harness] if harness else [])],
+                owner=ALICE,
+            )
             app.state.runner_router._clients[_RUNNER_ID] = runner
             try:
                 yield case
@@ -1490,10 +1502,13 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
 
 
-@pytest.mark.parametrize("model_source", ["role", "role-null", "project", "inherit"])
+@pytest.mark.parametrize(
+    "model_source", ["role", "role-null", "project", "inherit", "harness-change"]
+)
 async def test_restart_uses_current_model(restart_case, model_source: str) -> None:
     async with restart_case(
-        model="example-model-b" if model_source.startswith("role") else None
+        model="example-model-b" if model_source.startswith("role") else None,
+        harness="claude-native" if model_source == "harness-change" else None,
     ) as case:
         if model_source.startswith("role"):
             assert case.store.get_conversation(case.source).model_override == "example-model-b"
@@ -1502,7 +1517,20 @@ async def test_restart_uses_current_model(restart_case, model_source: str) -> No
             model_override="example-model-b" if model_source != "role-null" else None,
             _unset_model_override=model_source == "role-null",
         )
-        if model_source.startswith("role"):
+        if model_source == "harness-change":
+            identities = case.app.state.factory.identities
+            identity = identities.get_identity(case.project, case.role)
+            identities.update_identity(
+                case.project,
+                case.role,
+                actor_user_id=ALICE,
+                session_overrides={
+                    **identity.session_overrides,
+                    "harness": "codex",
+                    "model": "example-codex-model",
+                },
+            )
+        elif model_source.startswith("role"):
             identity = case.app.state.factory.identities.get_identity(case.project, case.role)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}/identities/{case.role}",
@@ -1542,8 +1570,16 @@ async def test_restart_uses_current_model(restart_case, model_source: str) -> No
         failed, result = await case.replace()
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
-        expected_model = "example-model-b" if model_source == "inherit" else "example-model-c"
+        expected_model = (
+            "example-model-b"
+            if model_source in {"inherit", "harness-change"}
+            else "example-model-c"
+        )
         assert successor.model_override == expected_model
+        if model_source == "harness-change":
+            source = case.store.get_conversation(case.source)
+            assert successor.agent_id == source.agent_id
+            assert successor.harness_override == source.harness_override == "claude-native"
 
 
 def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
