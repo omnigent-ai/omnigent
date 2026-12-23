@@ -94,8 +94,9 @@ async def test_rewind_continues_on_a_truncated_fork_of_the_same_placement(
         source_id = await create_placed_session(client, store)
         wrapper_labels = {WRAPPER_LABEL_KEY: "claude-code-native-ui"}
     else:
-        resolve_harness_as(monkeypatch, harness)
-        source_id = await create_placed_session(client, store)
+        source_id = await create_placed_session(
+            client, store, executor={"config": {"harness": harness}}
+        )
     title = "Parser work"
     if source == "fork_of_a_long_title":
         long_title = "Parser work " + "x" * (USER_SESSION_TITLE_MAX_CHARS - 12)

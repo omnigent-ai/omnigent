@@ -91,6 +91,7 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
+from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -311,6 +312,7 @@ from omnigent.server.routes._sessions.orchestration import (
     ensure_runner_connected,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.server.runner_session_init import complete_session_init
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
@@ -340,7 +342,7 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import session_init_payload_with_window
+from omnigent.server.session_instructions import SessionInstructionsRead, read_session_init_payload
 from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
@@ -431,6 +433,7 @@ RoleSessionReplace = Callable[
         Callable[[], Awaitable[bool]],
         Callable[[], Awaitable[Conversation]],
         Callable[[], Awaitable[None]],
+        Callable[[Conversation], Awaitable[tuple[str | None, Agent | None]]],
     ],
     Awaitable[tuple[str, bool]],
 ]
@@ -2654,22 +2657,21 @@ def register_core_routes(
                         "sub_agent_name": conv.sub_agent_name,
                     }
                     enveloped = False
+                    instructions_read = SessionInstructionsRead()
                     if conv.agent_id is not None:
                         try:
                             # ``initial_items`` are already persisted and forwarded by
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
-                            init_body = await with_execution_source(
-                                await session_init_payload_with_window(
-                                    build_runner_session_init_payload(
-                                        conv,
-                                        server_version=VERSION,
-                                        suppress_recovery_turn=True,
-                                    ),
+                            init_body, instructions_read = await read_session_init_payload(
+                                build_runner_session_init_payload(
                                     conv,
+                                    server_version=VERSION,
+                                    suppress_recovery_turn=True,
                                 ),
                                 conv,
                             )
+                            init_body = await with_execution_source(init_body, conv)
                             enveloped = True
                         except Exception:
                             # Must not fail the create, but the degradation loses the
@@ -2689,7 +2691,11 @@ def register_core_routes(
                         if initializer is not None and enveloped:
                             # Recorded for the runner's tunnel, so recovering the parent's tree
                             # joins this setup instead of resuming the session's first turn again.
-                            send = initializer.record(conv, _rc, send)
+                            send = initializer.record(conv, _rc, send, read=instructions_read)
+                        else:
+                            send = complete_session_init(
+                                resp.id, send, instructions_read, initializer
+                            )
                         # A tunnel-backed runner client ignores httpx timeouts, so the
                         # deadline is enforced here. A slow init goes on in the runner.
                         await asyncio.wait_for(send, 10.0)
@@ -3222,8 +3228,12 @@ def register_core_routes(
         from omnigent.server.routes._session_harness_readiness import (
             require_codex_plan_launch_support,
             validate_create_harness_readiness,
+            validate_sandbox_profile_harness,
         )
 
+        validate_sandbox_profile_harness(
+            harness=spec_harness(spec), sandbox_profile=sandbox_profile
+        )
         await validate_create_harness_readiness(
             harness=spec_harness(spec),
             host_id=parsed_metadata.host_id,
@@ -5697,23 +5707,26 @@ def register_core_routes(
                     # The versioned snapshot keeps harness_override on rebind.
                     # Recovery runs the pending kickoff, except a side chat's copied turn.
                     try:
-                        runner_init_resp = await _runner_client.post(
-                            "/v1/sessions",
-                            json=await with_execution_source(
-                                await session_init_payload_with_window(
-                                    build_runner_session_init_payload(
-                                        conv,
-                                        server_version=VERSION,
-                                        suppress_recovery_turn=(
-                                            suppress_recovery_turn
-                                            or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
-                                        ),
-                                    ),
-                                    conv,
-                                ),
+                        init_body, instructions_read = await read_session_init_payload(
+                            build_runner_session_init_payload(
                                 conv,
+                                server_version=VERSION,
+                                suppress_recovery_turn=(
+                                    suppress_recovery_turn
+                                    or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                ),
                             ),
-                            timeout=10.0,
+                            conv,
+                        )
+                        runner_init_resp = await complete_session_init(
+                            conv.id,
+                            _runner_client.post(
+                                "/v1/sessions",
+                                json=await with_execution_source(init_body, conv),
+                                timeout=10.0,
+                            ),
+                            instructions_read,
+                            getattr(request.app.state, "runner_session_initializer", None),
                         )
                     except (httpx.HTTPError, ConnectionError):
                         # ConnectionError covers a tunnel close mid-POST
@@ -6523,6 +6536,7 @@ def register_core_routes(
         copied_files: dict[str, str] | None = None,
         kept_title: str | None = None,
         acting_user_id: str | None = None,
+        source_agent: Agent | None = None,
     ) -> SessionResponse | None:
         """Fork *source_id* as :func:`fork_session` documents.
 
@@ -6632,7 +6646,11 @@ def register_core_routes(
         # The fork keeps the source's agent unless the body names another, so
         # check the agent the fork would actually bind.
         reject_proactive_agent_id(body.agent_id if body.agent_id is not None else source.agent_id)
-        source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
+        reuse_source_agent = (
+            validate_only and source_agent is not None and source_agent.id == source.agent_id
+        )
+        if source_agent is None or source_agent.id != source.agent_id:
+            source_agent = await asyncio.to_thread(agent_store.get, source.agent_id)
         target_agent_id = body.agent_id
         switching_agent = target_agent_id is not None and target_agent_id != source.agent_id
         if source_agent is None and not switching_agent:
@@ -6736,15 +6754,12 @@ def register_core_routes(
         # the agent declares otherwise.
         continuation_harness: str | None = None
         if continue_source:
-            wrapped = native_coding_agent_for_wrapper_label(
-                source.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-            )
-            continuation_harness = (
-                wrapped.harness
-                if wrapped is not None
-                else await asyncio.to_thread(
-                    _resolve_harness, source, agent_store=agent_store, agent_cache=agent_cache
-                )
+            continuation_harness = await asyncio.to_thread(
+                resolve_continuation_harness,
+                source,
+                agent=source_agent if reuse_source_agent else None,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
             )
         # A fork that keeps no history has no attachments to replay.
         if copy_history:
@@ -7124,7 +7139,10 @@ def register_core_routes(
         )
 
         source_project_id = source.project_id
-        if agent_scope_enabled(request):
+        scoped_fork = agent_scope_enabled(request) and not await asyncio.to_thread(
+            request.app.state.agent_session_scope.ordinary_fork, request, source
+        )
+        if scoped_fork:
             source_project_id = await asyncio.to_thread(
                 request.app.state.agent_session_scope.project_for_create,
                 request,
@@ -7155,11 +7173,7 @@ def register_core_routes(
                 project_store=project_store,
             )
         except OmnigentError as exc:
-            if (
-                agent_scope_enabled(request)
-                or source_project_id is None
-                or exc.code != ErrorCode.NOT_FOUND
-            ):
+            if scoped_fork or source_project_id is None or exc.code != ErrorCode.NOT_FOUND:
                 raise
         else:
             fork_project_id = fork_resolution.project_id
@@ -7524,7 +7538,8 @@ def register_core_routes(
         A session with no host and no runner (an import, or one a failed move
         left unbound) has nothing to move from, so the same request attaches a
         sandbox instead: no old host is read or detached, and a failed launch
-        leaves the session without a host.
+        leaves the session without a host. Only an attach may choose a sandbox
+        profile, and only for a session with none saved.
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session to move, e.g. ``"conv_abc123"``.
@@ -7533,7 +7548,8 @@ def register_core_routes(
             null and ``sandbox_status`` reporting the launch.
         :raises OmnigentError: 403/404 unless the caller owns the session;
             400 for a sub-agent or side chat, a session with no agent, one
-            already on a sandbox, or a sandbox this server has not configured;
+            already on a sandbox, a sandbox this server has not configured, or
+            a sandbox profile the session can't take;
             409 while a runner is bound, while a sandbox is already starting
             for a session with no host, if the binding changed during the
             move, or if ``body.host_id`` is taken.
@@ -7572,6 +7588,11 @@ def register_core_routes(
                 "sandbox, or it needs resuming on a machine.",
                 code=ErrorCode.CONFLICT,
             )
+        if not attach and body.sandbox_profile_id is not None:
+            raise OmnigentError(
+                "A sandbox profile can only be chosen for a session with no host.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         previous_host_id, previous_workspace = conv.host_id, conv.workspace
         host_store = getattr(request.app.state, "host_store", None)
         managed_launches = getattr(request.app.state, "managed_launches", None)
@@ -7607,6 +7628,7 @@ def register_core_routes(
                 conv.project_id,
                 moving=True,
             )
+        requested_profile = None
         if attach:
             # The launch resolves the provider's default profile for a session
             # with none; a saved profile is immutable, so the provider must match it.
@@ -7634,16 +7656,53 @@ def register_core_routes(
                     f"'{saved_profile['provider']}'; attach a sandbox from that provider.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            if (
+                saved_profile is not None
+                and body.sandbox_profile_id is not None
+                and body.sandbox_profile_id != saved_profile["id"]
+            ):
+                raise OmnigentError(
+                    f"This session already has the sandbox profile '{saved_profile['id']}', "
+                    "which can't be changed.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if (
+                saved_profile is not None
+                and body.sandbox_profile_id is not None
+                and body.sandbox_profile_revision is not None
+                and body.sandbox_profile_revision != saved_profile["revision"]
+            ):
+                # Same answer the catalog gives a stale revision for an unsaved choice.
+                raise HTTPException(
+                    status_code=409, detail="Sandbox profile changed. Choose a profile again."
+                )
+            choose_profile = saved_profile is None and body.sandbox_profile_id is not None
             if sandbox_config is not None and factory_active is not None:
                 from omnigent.server.auth import RESERVED_USER_LOCAL
 
-                body.sandbox_provider, _ = await asyncio.to_thread(
+                body.sandbox_provider, factory_profile = await asyncio.to_thread(
                     sandbox_config.factory_provider,
                     body.sandbox_provider,
                     user_id or RESERVED_USER_LOCAL,
                     conv.project_id,
                     factory_active=factory_active,
                     catalog=profile_catalog,
+                    profile_id=body.sandbox_profile_id if choose_profile else None,
+                    profile_revision=body.sandbox_profile_revision if choose_profile else None,
+                )
+                if choose_profile:
+                    requested_profile = factory_profile
+            if choose_profile and requested_profile is None:
+                if profile_catalog is None:
+                    raise OmnigentError(
+                        "Sandbox profiles are unavailable", code=ErrorCode.INVALID_INPUT
+                    )
+                requested_profile = await asyncio.to_thread(
+                    profile_catalog.resolve,
+                    body.sandbox_profile_id,
+                    expected_revision=body.sandbox_profile_revision,
+                    provider=body.sandbox_provider,
+                    user_id=user_id,
                 )
         elif (
             sandbox_config is not None
@@ -7740,16 +7799,36 @@ def register_core_routes(
             }
             for key in stale_labels:
                 await _settled_write(session_id, conversation_store.delete_label, session_id, key)
+            before_start = None if attach else detach_old_host
+            if requested_profile is not None:
+                chosen_profile = requested_profile
+
+                async def save_chosen_profile() -> None:
+                    # Saved like a create-time selection, so the launch and later
+                    # wakes use it. Saved last, because the rollback can't unsave an
+                    # immutable profile. A request cancelled here can still leave it
+                    # saved without a launch; the rollback frees the session, and a
+                    # retry launches on the saved profile.
+                    await _settled_write(
+                        session_id,
+                        request.app.state.sandbox_profiles.bind_session,
+                        session_id,
+                        chosen_profile,
+                    )
+
+                before_start = save_chosen_profile
             await _schedule_managed_launch(
                 request,
                 session_id=session_id,
                 agent_id=conv.agent_id,
                 user_id=user_id,
-                sandbox_provider=body.sandbox_provider,
+                sandbox_provider=requested_profile["provider"]
+                if requested_profile is not None
+                else body.sandbox_provider,
                 workspaces=[body.workspace] if body.workspace is not None else [],
                 requested_host_id=body.host_id,
                 held_runner_id=claim,
-                before_start=None if attach else detach_old_host,
+                before_start=before_start,
             )
         except BaseException as exc:
 
@@ -7841,6 +7920,8 @@ def register_core_routes(
         copied_files: dict[str, str] | None = None,
         acting_user_id: str | None = None,
         prepare_stops_source: bool = False,
+        model_override: str | None = None,
+        source_agent: Agent | None = None,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -7869,6 +7950,7 @@ def register_core_routes(
             the fork's copy.
         :param prepare_stops_source: Allow an active source only when *prepare*
             confirms its runner accepted a Stop before the fork is created.
+        :param model_override: Current role model; ``None`` inherits the source.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
@@ -7971,7 +8053,11 @@ def register_core_routes(
                 )
                 if not runner_online and not host_bound:
                     raise runner_offline
-                fork_request = SessionForkRequest()
+                fork_request = (
+                    SessionForkRequest(model_override=model_override)
+                    if model_override is not None
+                    else SessionForkRequest()
+                )
                 fork_options: dict[str, Any] = {
                     "kept_title": title,
                     "before_item_id": before_item_id,
@@ -7984,8 +8070,14 @@ def register_core_routes(
                 if prepare is not None:
                     # Refuse before the source's live client is freed, so a clear
                     # that can't continue leaves it untouched.
+                    # A restart's prepared agent replaces this first load only.
                     await _fork_session(
-                        request, source.id, fork_request, validate_only=True, **fork_options
+                        request,
+                        source.id,
+                        fork_request,
+                        validate_only=True,
+                        source_agent=source_agent,
+                        **fork_options,
                     )
                 profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
                 if host_bound and profile_catalog is not None:
@@ -8249,6 +8341,7 @@ def register_core_routes(
         claim: Callable[[], Awaitable[bool]],
         revalidate: Callable[[], Awaitable[Conversation]],
         release: Callable[[], Awaitable[None]],
+        resolve_launch: Callable[[Conversation], Awaitable[tuple[str | None, Agent | None]]],
     ) -> tuple[str, bool]:
         """Stop a role session, continue it in a fork, then archive the source."""
 
@@ -8268,6 +8361,7 @@ def register_core_routes(
                     raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
                 claimed = True
                 source = await revalidate()
+                model_override, source_agent = await resolve_launch(source)
 
                 async def stop_and_revalidate() -> None:
                     await revalidate()
@@ -8286,6 +8380,8 @@ def register_core_routes(
                     copy_history=True,
                     acting_user_id=user_id,
                     prepare_stops_source=True,
+                    model_override=model_override,
+                    source_agent=source_agent,
                 )
                 try:
                     archived = await archive_session_for_person(request, user_id, source.id)

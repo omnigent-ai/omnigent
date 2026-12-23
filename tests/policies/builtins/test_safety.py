@@ -1406,11 +1406,19 @@ def test_ask_on_scheduled_task_change_asks_for_update_naming_fields() -> None:
 @pytest.mark.parametrize(
     "tool", ["sys_scheduled_task_list", "sys_scheduled_task_delete", "web_search"]
 )
-def test_ask_on_scheduled_task_change_allows_other_tools(tool: str) -> None:
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "ask_on_scheduled_task_change",
+        "check_scheduled_task_change",
+        "ask_on_scheduled_task_change_except_reminders",
+    ],
+)
+def test_ask_on_scheduled_task_change_allows_other_tools(tool: str, policy: str) -> None:
     """Reads, deletes and unrelated tools pass through."""
-    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+    from omnigent.policies.builtins import safety
 
-    result = ask_on_scheduled_task_change(
+    result = getattr(safety, policy)(
         {"type": "tool_call", "target": tool, "data": {"name": tool, "arguments": {}}}
     )
     assert result["result"] == "ALLOW"

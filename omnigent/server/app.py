@@ -92,6 +92,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
@@ -499,6 +500,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/managed-host moves a session onto a new sandbox;
     # absent on older servers, which clients treat as unsupported.
     move_to_managed_sandbox: bool = False
+    # POST /v1/sessions/{id}/managed-host accepts ``sandbox_profile_id`` for a
+    # session with no host; older servers reject the field.
+    managed_host_sandbox_profile: bool = False
     # User agents (`omnigent agent add`, GET /v1/agents?scope=user); absent on
     # older servers, which clients treat as unsupported.
     agent_install: bool = False
@@ -3027,6 +3031,10 @@ def create_app(
         raise ValueError("plane must be session, project or all")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
+    conversation_store.saved_message_delivery_enabled = lambda: deployment_gate_enabled(
+        lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
+        "saved_message_delivery",
+    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3336,6 +3344,12 @@ def create_app(
         # Limit FastAPI sync work independently of asyncio's default executor.
         from anyio import to_thread as _to_thread
 
+        from omnigent.server.child_questions import (
+            start_child_question_registrations,
+            stop_child_question_registrations,
+        )
+
+        start_child_question_registrations()
         _to_thread.current_default_thread_limiter().total_tokens = 200
 
         # Warn about dropped framing sources and log the effective policy once at startup.
@@ -3775,6 +3789,7 @@ def create_app(
         finally:
             if remove_ticket_activity_forwarder is not None:
                 await asyncio.to_thread(remove_ticket_activity_forwarder)
+            await stop_child_question_registrations()
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
@@ -3797,6 +3812,7 @@ def create_app(
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             await stop_factory_retention()
+            await runner_session_initializer.shutdown()
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
@@ -3868,9 +3884,9 @@ def create_app(
         conversation_store,
         permission_store=permission_store,
         auth_provider=auth_provider,
+        project_store=project_store,
     )
-    # This runs on every route that names a session: while Factory is on, an agent can't
-    # reach sessions in another project.
+    # Apply Factory isolation to every route that names a session.
     app = FastAPI(
         title="Omnigent Server",
         lifespan=_lifespan,
@@ -4162,6 +4178,7 @@ def create_app(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
@@ -4745,12 +4762,13 @@ def create_app(
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
-        # A rate limit says when to retry, as the server's own 429s do. It relays a
-        # limit that work for this request hit, not a server budget, so it names no
-        # ``error.limit``.
+        # Relay a rate limit's hint without claiming a server budget. Parent answers
+        # use a short retry delay while their delivery attempt finishes.
         headers = (
             {"Retry-After": str(_rate_limited_retry_after_s(exc))}
             if exc.code == ErrorCode.RATE_LIMITED
+            else {"Retry-After": "2"}
+            if exc.code == ErrorCode.PARENT_ANSWER_IN_FLIGHT
             else None
         )
         return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
@@ -5608,6 +5626,7 @@ def create_app(
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
+                "managed_host_sandbox_profile": True,
                 "agent_install": agent_store.supports_user_agents,
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
@@ -5844,10 +5863,11 @@ def create_app(
             )
             if plane == "all"
             else None,
+            # The session plane serves the identity-session routes on a split deployment.
             register_role_session_stop=(
                 lambda handler: setattr(app.state, "role_session_stop", handler)
             )
-            if plane == "all"
+            if plane != "project"
             else None,
             register_session_interrupt=(
                 lambda handler: setattr(app.state, "session_interrupt", handler)
@@ -6149,12 +6169,37 @@ def create_app(
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
 
-        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+        def _home_router(
+            space_id: str,
+            project_id: str | None,
+            viewer_id: str,
+            session_id: str | None,
+            reads: HomeSpaceReads,
+        ) -> Any:
             # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
             factory_runtime = getattr(app.state, "factory", None)
-            if factory_runtime is None or not app.state.spaces_available():
+            if (
+                factory_runtime is None
+                or not app.state.spaces_available()
+                or not factory_runtime.enabled_for(viewer_id)
+            ):
                 return None
-            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+            conversation = None
+            if project_id is None:
+                if session_id is None:
+                    return None
+                conversation = reads.conversation(conversation_store, session_id)
+                if conversation is None or conversation.project_id is None:
+                    return None
+                project_id = conversation.project_id
+            return home_space_router_session(
+                factory_runtime,
+                project_id,
+                space_id,
+                viewer_id,
+                conversation=conversation,
+                reads=reads,
+            )
 
         app.include_router(
             spaces.create_spaces_router(
