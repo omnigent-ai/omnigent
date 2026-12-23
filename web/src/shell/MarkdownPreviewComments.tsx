@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { MessageSquarePlusIcon } from "lucide-react";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment } from "@/hooks/usePermissions";
 import { getEmbedRoot } from "@/lib/host";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -79,11 +79,11 @@ export function MarkdownPreviewComments({
   onSetActiveSelection,
   pendingBodyRef,
 }: MarkdownPreviewCommentsProps) {
-  const canEdit = useCanEdit(conversationId);
+  const canComment = useCanComment(conversationId);
   const [floating, setFloating] = useState<FloatingButton | null>(null);
 
-  const latest = useRef({ content, comments, activeSelection, onSetActiveSelection, canEdit });
-  latest.current = { content, comments, activeSelection, onSetActiveSelection, canEdit };
+  const latest = useRef({ content, comments, activeSelection, onSetActiveSelection, canComment });
+  latest.current = { content, comments, activeSelection, onSetActiveSelection, canComment };
 
   // Offer the button for a finished selection; a plain click activates the
   // comment under the caret or clears the active one.
@@ -94,10 +94,10 @@ export function MarkdownPreviewComments({
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
     const offerButton = () => {
-      const { content: source, canEdit: editable } = latest.current;
+      const { content: source, canComment: commentable } = latest.current;
       const selection = window.getSelection();
       // A collapsed or moved selection abandons the button.
-      if (!editable || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      if (!commentable || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
         setFloating(null);
         return;
       }
@@ -244,7 +244,7 @@ export function MarkdownPreviewComments({
     });
   }, [rootRef, content, activeCommentId]);
 
-  if (!floating || !canEdit) return null;
+  if (!floating || !canComment) return null;
   return createPortal(
     <button
       data-add-comment-btn
