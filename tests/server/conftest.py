@@ -39,7 +39,7 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import _elicitation_registry, presence
+from omnigent.server import _elicitation_registry, activity_reporting, presence
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -52,6 +52,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
+from tests.server._activity_capture import activity_reports  # noqa: F401
 
 # ── Controllable mock LLM ─────────────────────────────
 
@@ -461,6 +462,18 @@ def _reset_elicitation_state() -> Iterator[None]:
     # Presence is likewise module-global (keyed by conversation/user)
     # with pending leave-grace timers that would fire into later tests.
     presence.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _reset_server_activity_observer() -> Iterator[None]:
+    """Put the do-nothing server activity observer back after every test.
+
+    The observer is process-wide, and ``create_app(activity_observer=...)``
+    installs it, so one a test passed would otherwise see every later test's
+    reports in the same worker.
+    """
+    yield
+    activity_reporting.install_server_activity_observer(None)
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.

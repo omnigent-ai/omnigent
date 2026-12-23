@@ -48,7 +48,6 @@ from omnigent.runtime import inflight_text
 from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
 from omnigent.server.background_session_titles import BackgroundTitleRequest
 from omnigent.server.host_session_recovery import HostSessionRecoverer
-from omnigent.server.request_activity import SESSION_MODEL_SET
 from omnigent.server.routes._sessions.helpers import (
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
@@ -65,10 +64,6 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server._request_activity_capture import CapturedRecords
-from tests.server._request_activity_capture import (
-    request_activity_records as request_activity_records,
-)
 from tests.server.helpers import create_test_agent, register_test_runner
 
 pytestmark = pytest.mark.asyncio
@@ -10898,10 +10893,8 @@ async def test_patch_model_override_records_system_note_for_inprocess_session(
 async def test_patch_model_override_clear_records_reset_note(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    request_activity_records: CapturedRecords,
 ) -> None:
-    """Clearing the override (``default``) records a reset note, not a model name,
-    and a model-change record that names no new model."""
+    """Clearing the override (``default``) records a reset note, not a model name."""
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
 
@@ -10915,17 +10908,12 @@ async def test_patch_model_override_clear_records_reset_note(
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
 
-    request_activity_records.clear()
     patch = await client.patch(
         f"/v1/sessions/{session['id']}",
         json={"model_override": "default"},  # REPL/web clear sentinel
     )
     assert patch.status_code == 200, patch.text
     assert _model_change_notes(published) == ["[System: model reset to the agent default]"]
-    (model_set,) = request_activity_records.named(SESSION_MODEL_SET)
-    assert model_set["session.id"] == session["id"]
-    assert model_set["omnigent.model.change"] == "cleared"
-    assert "omnigent.model.id" not in model_set
 
 
 async def test_patch_model_override_skips_note_for_native_session(

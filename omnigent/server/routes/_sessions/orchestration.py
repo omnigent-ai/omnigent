@@ -224,7 +224,6 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
-from omnigent.server.request_activity import TURN_COMPLETED, request_activity_enabled
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -358,7 +357,6 @@ from omnigent.server.routes._sessions.helpers import (
     _delete_stored_session_bundle_after_failure,
     _devin_subagent_labels_from_body,
     _emit_server_routing_decision,
-    _emit_turn_completion,
     _error_item_from_sse,
     _extract_claude_native_runner_failure,
     _extract_persistent_item_from_sse,
@@ -2357,13 +2355,8 @@ def _resolve_session_provider_entry(
         return None
 
 
-def _resolve_session_pricing_context(
-    conv: Any, resolve_harness: Callable[[Any], str | None] | None = None
-) -> tuple[str | None, Any | None]:
-    """Prefer a session's saved inference binding, with legacy pricing as fallback.
-
-    ``resolve_harness`` stands in for :func:`_resolve_harness` in the fallback.
-    """
+def _resolve_session_pricing_context(conv: Any) -> tuple[str | None, Any | None]:
+    """Prefer a session's saved inference binding, with legacy pricing as fallback."""
     snapshot = getattr(conv, "inference_snapshot", None)
     if snapshot is not None:
         try:
@@ -2383,8 +2376,7 @@ def _resolve_session_pricing_context(
                     "saved inference provider lookup failed for session %s; using legacy pricing",
                     getattr(conv, "id", None),
                 )
-    harness = (resolve_harness or _resolve_harness)(conv) if conv else None
-    return harness, _resolve_session_provider_entry(conv)
+    return _resolve_harness(conv) if conv else None, _resolve_session_provider_entry(conv)
 
 
 def _sane_relay_token_count(value: object) -> int:
@@ -2422,26 +2414,6 @@ def _accumulate_session_usage(
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a terminal
-    response event's usage data; see :func:`_accumulate_session_usage_and_row`.
-
-    :returns: The session's cumulative priced cost in USD after this update, or
-        ``None`` when the session is unpriced or carries no usage to accumulate.
-    """
-    return _accumulate_session_usage_and_row(
-        resp_obj, session_id, conversation_store, conversation=conversation
-    )[0]
-
-
-def _accumulate_session_usage_and_row(
-    resp_obj: dict[str, Any],
-    session_id: str,
-    conversation_store: ConversationStore,
-    *,
-    conversation: Conversation | None = None,
-    resolve_harness: Callable[[Conversation], str | None] | None = None,
-) -> tuple[float | None, Conversation | None]:
-    """
-    Increment the session's cumulative token counters from a terminal
     response event's usage data (completed, failed, cancelled or incomplete).
 
     Called from the relay loop in a worker thread. Builds a usage delta from
@@ -2470,18 +2442,14 @@ def _accumulate_session_usage_and_row(
     :param conversation_store: Store for reading and writing
         the ``session_usage`` column.
     :param conversation: The session as the relay hop already read it, for pricing.
-    :param resolve_harness: Resolves the harness to price with, in place of
-        :func:`_resolve_harness`; the relay hop's keeps the answer for its record.
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or carries no
-        usage to accumulate; and the session's row as read for pricing
-        (``conversation`` when given, read before the increment), or
-        ``conversation`` when nothing was accumulated.
+        usage to accumulate.
     """
     usage_obj = resp_obj.get("usage")
     if not isinstance(usage_obj, dict):
-        return None, conversation
+        return None
     # Sanitize every runner-reported count: a forged negative / non-finite
     # value here would otherwise flow into both the additive token counters
     # and (via the catalog-pricing branch below) the additive cost delta.
@@ -2489,7 +2457,7 @@ def _accumulate_session_usage_and_row(
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
     if not any((input_tokens, output_tokens, total_tokens)):
-        return None, conversation
+        return None
 
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
     cache_creation_input_tokens = _sane_relay_token_count(
@@ -2545,11 +2513,7 @@ def _accumulate_session_usage_and_row(
             )
             from omnigent.onboarding.provider_config import load_config
 
-            harness, provider_entry = (
-                _resolve_session_pricing_context(conv)
-                if resolve_harness is None
-                else _resolve_session_pricing_context(conv, resolve_harness)
-            )
+            harness, provider_entry = _resolve_session_pricing_context(conv)
             provider_config = load_config() if provider_entry is None else None
             pricing = fetch_model_pricing_with_provider(
                 llm_model,
@@ -2617,7 +2581,7 @@ def _accumulate_session_usage_and_row(
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
-    return _priced_cost_for_display(new_current), conv
+    return _priced_cost_for_display(new_current)
 
 
 async def _persist_relay_reported_model(
@@ -9746,7 +9710,6 @@ async def _report_runner_turn_completed(
     response: object,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
-    pane_harness: Callable[[Conversation], str | None] | None = None,
 ) -> Conversation | None:
     """Report a finished turn of a harness the runner drives to session triggers.
 
@@ -9758,8 +9721,6 @@ async def _report_runner_turn_completed(
     :param response: The event's ``response`` object, whose ``id`` keys the occurrence.
     :param conversation_store: Store read for the session's harness.
     :param conversation: The session as this relay hop already read it, if it did.
-    :param pane_harness: The hop's :func:`_native_pane_harness`, shared with its
-        turn-completed record; defaults to resolving it here.
     :returns: The session as read here, for the rest of the hop to reuse.
     """
     if not session_triggers.enabled():
@@ -9767,9 +9728,7 @@ async def _report_runner_turn_completed(
     conv = conversation
     try:
         conv = conv or await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None or is_native_harness(
-            await asyncio.to_thread(pane_harness or _native_pane_harness, conv)
-        ):
+        if conv is None or is_native_harness(await asyncio.to_thread(_native_pane_harness, conv)):
             return conv
     except Exception:  # noqa: BLE001 — a read error must not kill the relay
         # An automation hearing of the turn is optional; the relay must keep streaming.
@@ -9815,39 +9774,6 @@ def _native_pane_harness(
         return harness
     native = _native_coding_agent_for_session(conv)
     return native.harness if native is not None else harness
-
-
-class _PaneHarnessOnce:
-    """One relay hop's :func:`_native_pane_harness`, resolved once per row.
-
-    A finished turn's session trigger and its activity record both ask whether
-    the pane runs a native harness. When they hold the same row, the second ask
-    reuses the answer instead of reading the bound agent again. So does an ask
-    after the turn's pricing resolved the row's harness through
-    :meth:`resolve_harness`.
-    """
-
-    def __init__(self) -> None:
-        self._row: Conversation | None = None
-        self._harness: str | None = None
-        self._priced: tuple[Conversation, str] | None = None
-
-    def resolve_harness(self, conv: Conversation) -> str | None:
-        """:func:`_resolve_harness` for pricing, keeping a resolved harness for ``conv``."""
-        harness = _resolve_harness(conv)
-        self._priced = (conv, harness) if harness is not None and harness != "auto" else None
-        return harness
-
-    def __call__(self, conv: Conversation) -> str | None:
-        """The harness ``conv``'s pane runs, e.g. ``"claude-native"``, or ``None``."""
-        if self._row is not conv:
-            priced = self._priced
-            # A resolved harness is the pane's; only the "auto" sentinel looks further.
-            self._harness = (
-                priced[1] if priced and priced[0] is conv else _native_pane_harness(conv)
-            )
-            self._row = conv
-        return self._harness
 
 
 def _pinned_spawn_family(parent: Conversation | None) -> str | None:
@@ -12540,18 +12466,6 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
-    # Request activity turn timing: armed by a turn's first response.in_progress while
-    # the turn-completed record is on, reset at its terminal (for a native turn, the
-    # prompt's acceptance). A turn armed before the record turns off keeps counting
-    # until then, and its record is dropped.
-    _activity_turn_started_s: float | None = None
-    _activity_first_token_s: float | None = None
-    # When an armed turn's terminal arrived, before the relay's bookkeeping for it.
-    _activity_ended_s = 0.0
-    _activity_tool_call_count = 0
-    # The turn's counted call ids: a call's transient item and its completed
-    # one both arrive as output_item.done with the same call_id.
-    _activity_tool_call_ids: set[str] = set()
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -12591,6 +12505,15 @@ async def _relay_runner_stream_once(
                 ),
             )
             frame_fragments: list[str] = []
+            from omnigent.server import activity_reporting
+
+            timer = (
+                activity_reporting.RelayTurnTimer()
+                if activity_reporting.server_activity_taken(
+                    activity_reporting.TurnEnded, observed_at="stream"
+                )
+                else None
+            )
             text_chunks = cast(AsyncGenerator[str, None], resp.aiter_text())
             async for chunk in text_chunks:
                 for frame in _runner_sse_frames(chunk, frame_fragments):
@@ -12608,11 +12531,6 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
-                    if (
-                        _activity_turn_started_s is not None
-                        and evt_type in _TERMINAL_RESPONSE_EVENT_TYPES
-                    ):
-                        _activity_ended_s = time.monotonic()
                     if evt_type == "session.status":
                         status_intake = _next_status_intake()
                         status_at_intake = _session_status_cache.get(session_id)
@@ -12906,6 +12824,9 @@ async def _relay_runner_stream_once(
                             _llm_response_denied_turns.pop(session_id, None)
                         continue
 
+                    if timer is not None:
+                        timer.saw_stream_event(evt_type)
+
                     # Terminal spin-up status from the runner's auto-create
                     # path. Re-publish via _publish_terminal_pending so the
                     # event carries conversation_id and the cache write
@@ -12924,33 +12845,10 @@ async def _relay_runner_stream_once(
                     _prior_response_id = conversation_events.response_id
                     conversation_events.observe(event)
 
-                    # Turn timing and tool-call count for the turn-completed record.
-                    if _activity_turn_started_s is not None:
-                        if (
-                            evt_type == "response.output_text.delta"
-                            and _activity_first_token_s is None
-                        ):
-                            _activity_first_token_s = time.monotonic()
-                        elif (
-                            evt_type == "response.output_item.done"
-                            and isinstance(event.get("item"), dict)
-                            and event["item"].get("type") == "function_call"
-                        ):
-                            _call_id = event["item"].get("call_id")
-                            if not isinstance(_call_id, str):
-                                _activity_tool_call_count += 1
-                            elif _call_id not in _activity_tool_call_ids:
-                                _activity_tool_call_ids.add(_call_id)
-                                _activity_tool_call_count += 1
-
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
-                        if _activity_turn_started_s is None and request_activity_enabled(
-                            TURN_COMPLETED
-                        ):
-                            _activity_turn_started_s = time.monotonic()
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
@@ -13183,12 +13081,6 @@ async def _relay_runner_stream_once(
                     # response so policy callables can read
                     # event["context"]["usage"]["total_cost_usd"].
                     terminal_snapshot: Conversation | None = None
-                    # The row the turn-completed record reuses: this hop's, else the usage read's.
-                    _activity_row: Conversation | None = None
-                    # The native check the turn's trigger and record share.
-                    _pane_harness = (
-                        _PaneHarnessOnce() if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES else None
-                    )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _terminal_response = event.get("response")
                         if isinstance(_terminal_response, dict):
@@ -13203,24 +13095,18 @@ async def _relay_runner_stream_once(
                             event.get("response"),
                             conversation_store,
                             conversation=terminal_snapshot,
-                            pane_harness=_pane_harness,
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made
                         # model calls) for policy callables and the subtree roll-up below, in a
-                        # worker so a slow database doesn't stall the server. The row it read
-                        # for pricing, if any, is kept for the turn-completed record only.
-                        _, _usage_row = await to_thread_joined(
-                            _accumulate_session_usage_and_row,
+                        # worker so a slow database doesn't stall the server.
+                        await to_thread_joined(
+                            _accumulate_session_usage,
                             event.get("response", {}),
                             session_id,
                             conversation_store,
                             conversation=terminal_snapshot,
-                            resolve_harness=(
-                                _pane_harness.resolve_harness if _pane_harness else None
-                            ),
                         )
-                        _activity_row = terminal_snapshot or _usage_row
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
                         from omnigent.runtime import get_runner_router
@@ -13378,6 +13264,15 @@ async def _relay_runner_stream_once(
                     ):
                         continue
 
+                    if timer is not None:
+                        await timer.saw_delivered_event(
+                            evt_type,
+                            event,
+                            session_id=session_id,
+                            turn_response_id=turn_response_id,
+                            conversation_store=conversation_store,
+                        )
+
                     # Reset the turn-scoped response_id on any
                     # terminal event so it doesn't leak to the
                     # next turn.
@@ -13388,38 +13283,6 @@ async def _relay_runner_stream_once(
                         ):
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
-                        _activity_duration_ms: int | None = None
-                        _activity_ttft_ms: int | None = None
-                        _activity_tool_count: int | None = None
-                        if _activity_turn_started_s is not None:
-                            _activity_duration_ms = int(
-                                (_activity_ended_s - _activity_turn_started_s) * 1000
-                            )
-                            if _activity_first_token_s is not None:
-                                _activity_ttft_ms = int(
-                                    (_activity_first_token_s - _activity_turn_started_s) * 1000
-                                )
-                            _activity_tool_count = _activity_tool_call_count
-                        await _emit_turn_completion(
-                            session_id,
-                            evt_type,
-                            event,
-                            conversation_store,
-                            duration_ms=_activity_duration_ms,
-                            time_to_first_token_ms=_activity_ttft_ms,
-                            tool_call_count=_activity_tool_count,
-                            response_id=(
-                                turn_response_id if isinstance(turn_response_id, str) else None
-                            ),
-                            # The row this hop already read, if it did.
-                            conversation=_activity_row,
-                            # The native check _report_runner_turn_completed made, if it did.
-                            pane_harness=_pane_harness,
-                        )
-                        _activity_turn_started_s = None
-                        _activity_first_token_s = None
-                        _activity_tool_call_count = 0
-                        _activity_tool_call_ids.clear()
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

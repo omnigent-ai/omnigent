@@ -65,6 +65,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     CAP_REQUEST_BODY_CHUNKS,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import activity_reporting
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -105,12 +106,6 @@ from omnigent.server.read_only_code_hosts import (
     refuses_change,
     selected_pull_request,
 )
-from omnigent.server.request_activity import (
-    FILE_UPLOADED,
-    SHELL_RUN,
-    emit_request_activity,
-    request_activity_enabled,
-)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -136,7 +131,6 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     FILE_CONTENT_CACHE_CONTROL,
-    _activity_http_status,
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
@@ -690,6 +684,77 @@ def _runner_takes_chunked_bodies(conversation: Conversation) -> bool:
         and conversation.runner_id
         and router.runner_has_capability(conversation.runner_id, CAP_REQUEST_BODY_CHUNKS)
     )
+
+
+def _report_file_upload(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    session_id: str,
+    *,
+    resource: dict[str, Any] | None,
+    size_bytes: int,
+    content_type: str,
+    initial_input: bool,
+    failure: Exception | None = None,
+) -> None:
+    """Report a finished upload. A failed build is logged and dropped, never raised.
+
+    The initial-input upload answers as part of its session's create, so it has no
+    status of its own when it succeeds.
+    """
+    try:
+        if failure is None:
+            http_status, failure_kind = (None if initial_input else 201), None
+        else:
+            http_status, failure_kind = activity_reporting._failure_status(failure)
+        activity = activity_reporting.FileUploaded(
+            session_id=session_id,
+            http_status=http_status,
+            actor_id=_get_user_id(request, auth_provider),
+            file_id=resource["id"] if resource is not None else None,
+            size_bytes=size_bytes,
+            content_type=content_type,
+            with_session_create=initial_input,
+            succeeded=failure is None,
+            failure_kind=failure_kind,
+        )
+    except Exception:
+        _logger.warning("server activity: upload to %s not reported", session_id, exc_info=True)
+        return
+    activity_reporting.report_server_activity(activity)
+
+
+def _report_shell_command_run(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    session_id: str,
+    environment_id: str,
+    body: object,
+    *,
+    failure: Exception | None = None,
+) -> None:
+    """Report a finished shell request. A failed build is logged and dropped, never raised."""
+    try:
+        command = body.get("command") if isinstance(body, dict) else None
+        if failure is None:
+            http_status, failure_kind = 200, None
+        else:
+            http_status, failure_kind = activity_reporting._failure_status(failure)
+        activity = activity_reporting.ShellCommandRun(
+            session_id=session_id,
+            http_status=http_status,
+            actor_id=_get_user_id(request, auth_provider),
+            environment_id=environment_id,
+            command_length=len(command) if isinstance(command, str) else 0,
+            succeeded=failure is None,
+            failure_kind=failure_kind,
+        )
+    except Exception:
+        _logger.warning(
+            "server activity: shell command on %s not reported", session_id, exc_info=True
+        )
+        return
+    activity_reporting.report_server_activity(activity)
 
 
 def register_resources_routes(
@@ -3146,20 +3211,32 @@ def register_resources_routes(
 
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
-            resource = await await_joined(_store_and_announce(file_store, artifact_store))
-        # Initial files ride the create request, whose CreateSession activity covers them.
-        if not initial_input and request_activity_enabled(FILE_UPLOADED):
-            emit_request_activity(
-                FILE_UPLOADED,
-                {
-                    "session.id": session_id,
-                    "http.response.status_code": 201,
-                    "omnigent.file.id": resource["id"],
-                    "omnigent.file.size_bytes": len(content),
-                    "omnigent.file.content_type": content_type,
-                },
-            )
-        return resource
+            try:
+                resource = await await_joined(_store_and_announce(file_store, artifact_store))
+            except Exception as exc:
+                if activity_reporting.server_activity_observed():
+                    _report_file_upload(
+                        request,
+                        auth_provider,
+                        session_id,
+                        resource=None,
+                        size_bytes=len(content),
+                        content_type=content_type,
+                        initial_input=initial_input,
+                        failure=exc,
+                    )
+                raise
+            if activity_reporting.server_activity_observed():
+                _report_file_upload(
+                    request,
+                    auth_provider,
+                    session_id,
+                    resource=resource,
+                    size_bytes=len(content),
+                    content_type=content_type,
+                    initial_input=initial_input,
+                )
+            return resource
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile
@@ -4597,14 +4674,8 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        # Command text is user or agent content and is not recorded: only its length
-        # in characters and the request outcome. The exit code is not parsed, so
-        # ``succeeded`` reflects the request, not the command's exit status.
-        command = body.get("command") if isinstance(body, dict) else None
-        _log_shell = request_activity_enabled(SHELL_RUN)
-        command_length = len(command) if _log_shell and isinstance(command, str) else 0
         try:
-            shell_result = await _proxy_fs_response(
+            result = await _proxy_fs_response(
                 session_id,
                 "POST",
                 path,
@@ -4615,30 +4686,14 @@ def register_resources_routes(
                 publish_invalidation=False,
             )
         except Exception as exc:
-            if _log_shell:
-                emit_request_activity(
-                    SHELL_RUN,
-                    {
-                        "session.id": session_id,
-                        "http.response.status_code": _activity_http_status(exc),
-                        "omnigent.environment.id": environment_id,
-                        "omnigent.shell.command_length": command_length,
-                        "omnigent.shell.succeeded": False,
-                    },
+            if activity_reporting.server_activity_observed():
+                _report_shell_command_run(
+                    request, auth_provider, session_id, environment_id, body, failure=exc
                 )
             raise
-        if _log_shell:
-            emit_request_activity(
-                SHELL_RUN,
-                {
-                    "session.id": session_id,
-                    "http.response.status_code": 200,
-                    "omnigent.environment.id": environment_id,
-                    "omnigent.shell.command_length": command_length,
-                    "omnigent.shell.succeeded": True,
-                },
-            )
-        return shell_result
+        if activity_reporting.server_activity_observed():
+            _report_shell_command_run(request, auth_provider, session_id, environment_id, body)
+        return result
 
     # ── Pull requests (stored on the server) ──────────────────────
     # The server owns which PRs belong to a session. The runner or host fetches

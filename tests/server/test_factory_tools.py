@@ -45,7 +45,6 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
-from omnigent.server.request_activity import SESSION_CREATED
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.spec.types import AgentSpec, MCPServerConfig
@@ -61,10 +60,6 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
-from tests.server._request_activity_capture import CapturedRecords, serve_records_in
-from tests.server._request_activity_capture import (
-    request_activity_records as request_activity_records,
-)
 from tests.server.helpers import FakeSandboxLauncher, create_test_agent, session_create_request
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.routes.test_factory_identity_sessions import (
@@ -1398,14 +1393,9 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
 
 @pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case,
-    db_uri: str,
-    asker_level: int,
-    request_activity_records: CapturedRecords,
-    monkeypatch: pytest.MonkeyPatch,
+    restart_case, db_uri: str, asker_level: int
 ) -> None:
-    """Editor and Manager asks keep the Lead's owner authority through real Stop/fork,
-    and the replacement is recorded as a created session."""
+    """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
     from omnigent.host.frames import HostStopRunnerFrame
     from tests.server.integration._session_continuation import _RUNNER_ID, message_texts
@@ -1432,7 +1422,6 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             await resume.wait()
 
         case.on_stop = stop
-        serve_records_in(case.app, monkeypatch)
         replacing = asyncio.create_task(case.replace())
         await poll_until_async(
             lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
@@ -1469,14 +1458,6 @@ async def test_restart_preserves_work_and_owner_before_archiving(
             old.git_branch,
         )
         assert successor.runner_id == _RUNNER_ID and successor.labels["restart-test"] == "kept"
-        (created,) = request_activity_records.named(SESSION_CREATED)
-        assert (
-            created["session.id"],
-            created["omnigent.session.is_fork"],
-            created["omnigent.host.type"],
-            created["omnigent.session.has_host"],
-            created["http.response.status_code"],
-        ) == (successor.id, True, "external", True, 200)
         assert message_texts(case.store, successor.id) == ["Continue this review."]
         assert message_texts(case.store, old.id)[0] == "Continue this review."
         assert successor.id in message_texts(case.store, old.id)[-1]

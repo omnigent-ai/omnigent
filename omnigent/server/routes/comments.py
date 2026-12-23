@@ -18,12 +18,8 @@ from omnigent.entities import Comment
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.server import activity_reporting
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
-from omnigent.server.request_activity import (
-    COMMENT_CREATED,
-    emit_request_activity,
-    request_activity_enabled,
-)
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
     get_user_id,
@@ -271,14 +267,14 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
-        if request_activity_enabled(COMMENT_CREATED):
-            emit_request_activity(
-                COMMENT_CREATED,
-                {
-                    "session.id": session_id,
-                    "http.response.status_code": 200,
-                    "omnigent.comment.id": comment.id,
-                },
+        if activity_reporting.server_activity_observed():
+            activity_reporting.report_server_activity(
+                activity_reporting.CommentCreated(
+                    session_id=session_id,
+                    http_status=None,
+                    actor_id=user_id,
+                    comment_id=comment.id,
+                )
             )
         session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)

@@ -111,6 +111,7 @@ from omnigent.runtime import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server import (
+    activity_reporting,
     github_pr_status,
     managed_host_keepalive,
     session_journal,
@@ -2741,6 +2742,7 @@ def create_app(
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
+    activity_observer: activity_reporting.ServerActivityObserver | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -3020,6 +3022,8 @@ def create_app(
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
         400 names the slice key to resend with, or says to resend without it
         when the request was already keyed to the host.
+    :param activity_observer: Receives a report of each user-visible operation the
+        server performs. ``None`` reports nothing.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -3213,6 +3217,7 @@ def create_app(
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
+    activity_reporting.install_server_activity_observer(activity_observer)
 
     def factory_background_open() -> bool:
         """Read live at each pass; the Factory loops of every plane do no work while it is off."""

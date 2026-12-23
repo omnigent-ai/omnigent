@@ -33,13 +33,8 @@ from omnigent.host.frames import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
-from omnigent.server.request_activity import SESSION_CREATED
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
-from tests.server._request_activity_capture import CapturedRecords
-from tests.server._request_activity_capture import (
-    request_activity_records as request_activity_records,
-)
 from tests.server.helpers import build_agent_bundle, create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -265,7 +260,6 @@ async def test_bundled_create_persists_server_created_worktree(
     register_worktree_host: RegisterHost,
     client: httpx.AsyncClient,
     db_uri: str,
-    request_activity_records: CapturedRecords,
 ) -> None:
     cap = register_worktree_host()
     response = await client.post(
@@ -295,14 +289,6 @@ async def test_bundled_create_persists_server_created_worktree(
     assert session is not None
     assert session.workspace == f"{_SOURCE_REPO}-worktrees/feature-bundled"
     assert session.git_branch == "feature/bundled"
-    (record,) = request_activity_records.named(SESSION_CREATED)
-    assert (
-        record["session.id"],
-        record["omnigent.session.agent_source"],
-        record["omnigent.host.type"],
-        record["omnigent.session.has_host"],
-        record["omnigent.session.has_git_workspace"],
-    ) == (session.id, "bundled", "external", True, True)
 
 
 async def test_create_without_base_branch_sends_none(

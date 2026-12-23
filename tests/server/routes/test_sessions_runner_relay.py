@@ -8,14 +8,16 @@ import json
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections import Counter
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from types import TracebackType
+from types import SimpleNamespace, TracebackType
 from typing import Any, cast
 from unittest.mock import Mock
 
 import httpx
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from omnigent.entities import Conversation
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
@@ -25,12 +27,22 @@ from omnigent.scheduled_context import (
     current_scheduled_run,
     scheduled_run_scope,
 )
+from omnigent.server import activity_reporting
+from omnigent.server.activity_reporting import (
+    ServerActivity,
+    SessionFacts,
+    TurnEnded,
+    TurnUsage,
+    UsageTotals,
+)
 from omnigent.server.scheduled.telemetry import fire_stage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server._activity_capture import RecordingObserver, SelectiveObserver, TakesCall
 from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
 from tests.server.test_factory_beta import make as beta_make
 
@@ -5206,3 +5218,775 @@ async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> Non
             assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
     finally:
         _relinquish_session_live_state(session.id)
+
+
+# The relay's turn end, as a server activity observer sees it.
+
+_Step = dict[str, Any] | float | Callable[[], None]
+
+
+class _FakeClock:
+    """The turn timer's monotonic clock. Only a script step moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def turn_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """A fake clock for the turn timer alone; the event loop keeps its real clock."""
+    clock = _FakeClock()
+    monkeypatch.setattr(activity_reporting, "time", SimpleNamespace(monotonic=clock.monotonic))
+    return clock
+
+
+class _TimedStreamResponse(_ScriptedStreamResponse):
+    """A scripted stream whose steps are events, clock moves in seconds, or callbacks.
+
+    The relay handles each event before it reads the next chunk, so a step runs
+    once every event before it has been handled.
+    """
+
+    def __init__(self, steps: list[_Step], clock: _FakeClock | None) -> None:
+        release = asyncio.Event()
+        release.set()
+        super().__init__(release, [])
+        self._steps = steps
+        self._clock = clock
+
+    async def aiter_text(self) -> AsyncIterator[str]:
+        yield 'data: {"type": "session.heartbeat"}\n\n'
+        for step in self._steps:
+            if isinstance(step, dict):
+                yield f"data: {json.dumps(step)}\n\n"
+            elif isinstance(step, float):
+                assert self._clock is not None, "a script that moves the clock needs turn_clock"
+                self._clock.now += step
+            else:
+                step()
+        yield "data: [DONE]\n\n"
+
+
+class _TimedRunnerClient:
+    """A runner client whose stream replays *steps*."""
+
+    def __init__(self, steps: list[_Step], clock: _FakeClock | None) -> None:
+        self._steps = steps
+        self._clock = clock
+
+    def stream(self, method: str, path: str, *, timeout: Any) -> _TimedStreamResponse:
+        del method, path, timeout
+        return _TimedStreamResponse(self._steps, self._clock)
+
+
+async def _relay_steps(
+    store: SqlAlchemyConversationStore,
+    session_id: str,
+    steps: list[_Step],
+    clock: _FakeClock | None = None,
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    await _relay_runner_stream_once(
+        session_id, cast(httpx.AsyncClient, _TimedRunnerClient(steps, clock)), store
+    )
+
+
+async def _relay_and_collect(
+    store: SqlAlchemyConversationStore, session_id: str, steps: list[_Step]
+) -> tuple[list[dict[str, Any]], list[tuple[str, str | None]]]:
+    """Relay *steps*; return the published events and the stored items' types and roles.
+
+    The session id becomes ``<session>`` and store-assigned ids become ``<id>``, so
+    two sessions' runs of one script compare equal.
+    """
+    from omnigent.runtime import session_stream
+
+    async with contextlib.aclosing(session_stream.subscribe(session_id, ready_event={})) as live:
+        await anext(live)
+        await _relay_steps(store, session_id, steps)
+        session_stream.close(session_id)
+        published = [event async for event in live]
+    stored = store.list_items(session_id).data
+    ids = {item.id for item in stored}
+    text = json.dumps(published).replace(session_id, "<session>")
+    for item_id in ids:
+        text = text.replace(item_id, "<id>")
+    return json.loads(text), [(item.type, getattr(item.data, "role", None)) for item in stored]
+
+
+def _in_progress(response_id: str | None = "resp_turn") -> dict[str, Any]:
+    response: dict[str, Any] = {"model": "test"}
+    if response_id is not None:
+        response["id"] = response_id
+    return {"type": "response.in_progress", "response": response}
+
+
+def _delta(text: str = "Looking.") -> dict[str, Any]:
+    return {"type": "response.output_text.delta", "delta": text}
+
+
+def _item_done(item_type: str, n: int) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": f"{item_type}_{n}",
+        "type": item_type,
+        "status": "completed",
+        "call_id": f"call_{n}",
+    }
+    if item_type == "function_call":
+        item |= {"name": "search", "arguments": "{}", "agent": "test"}
+    else:
+        item["output"] = "found"
+    return {"type": "response.output_item.done", "item": item}
+
+
+def _terminal(
+    outcome: str = "completed", response_id: str = "resp_turn", **response: Any
+) -> dict[str, Any]:
+    return {
+        "type": f"response.{outcome}",
+        "response": {"id": response_id, "status": outcome, **response},
+    }
+
+
+_UNDELIVERED_FAILURE: dict[str, Any] = {
+    "type": "response.failed",
+    "response": {"error": {"code": "not_signed_in", "undelivered": True}},
+}
+
+_TURN_USAGE = {
+    "input_tokens": 300,
+    "output_tokens": 40,
+    "cache_read_input_tokens": 7,
+    "cache_creation_input_tokens": 3,
+    "model": "claude-sonnet-5",
+}
+
+
+def _timings(observer: RecordingObserver) -> list[tuple[Any, ...]]:
+    return [
+        (
+            turn.response_id,
+            turn.terminal_event,
+            turn.duration_ms,
+            turn.time_to_first_token_ms,
+            turn.tool_call_count,
+        )
+        for turn in observer.of(TurnEnded)
+    ]
+
+
+class _RaisingTakes(RecordingObserver):
+    """Its ``takes`` raises *exc*, at stream start or only at a turn end."""
+
+    def __init__(self, exc: BaseException | None = None, *, at_turn_end: bool = False) -> None:
+        super().__init__()
+        self.exc = exc if exc is not None else RuntimeError("takes failed")
+        self.at_turn_end = at_turn_end
+
+    def takes(
+        self,
+        activity_type: type[ServerActivity],
+        *,
+        observed_at: str | None = None,
+        session_id: str | None = None,
+        response_id: str | None = None,
+    ) -> bool:
+        if self.at_turn_end and session_id is None:
+            return True
+        raise self.exc
+
+
+class _RaisingHandle(RecordingObserver):
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__()
+        self.exc = exc
+
+    def handle(self, activity: ServerActivity) -> None:
+        super().handle(activity)
+        raise self.exc
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "incomplete"])
+@pytest.mark.asyncio
+async def test_relay_turn_end_reports_usage_timing_and_tool_count(
+    db_uri: str, activity_reports: RecordingObserver, turn_clock: _FakeClock, outcome: str
+) -> None:
+    """Each delivered terminal is one ``TurnEnded``, timed from its turn's first in_progress.
+
+    The observer has no ``takes``, so it takes the relay's turn ends.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
+    session = store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+    store.update_conversation(session.id, model_override="claude-opus-5")
+    error = (
+        {"error": {"code": "rate_limited", "message": "Slow down."}} if outcome == "failed" else {}
+    )
+    await _relay_steps(
+        store,
+        session.id,
+        [
+            _in_progress(),
+            0.25,
+            _delta(),
+            0.5,
+            _delta(" Found it."),
+            _item_done("function_call", 1),
+            _item_done("function_call_output", 1),
+            _item_done("function_call", 2),
+            0.75,
+            _terminal(outcome, usage=_TURN_USAGE, **error),
+            {"type": "session.status", "status": "failed" if outcome == "failed" else "idle"},
+        ],
+        turn_clock,
+    )
+
+    facts = store.get_activity_facts(session.id, with_usage=True)
+    assert facts is not None
+    [turn] = activity_reports.of(TurnEnded)
+    assert turn == TurnEnded(
+        session_id=session.id,
+        http_status=None,
+        response_id="resp_turn",
+        terminal_event=f"response.{outcome}",
+        observed_at="stream",
+        session=SessionFacts.of_projection(facts),
+        session_read_error=None,
+        usage=TurnUsage(
+            model="claude-sonnet-5",
+            input_tokens=300,
+            output_tokens=40,
+            cache_read_input_tokens=7,
+            cache_creation_input_tokens=3,
+        ),
+        session_usage=UsageTotals.of(facts.session_usage),
+        error_code="rate_limited" if outcome == "failed" else None,
+        duration_ms=1500,
+        time_to_first_token_ms=250,
+        tool_call_count=2,
+    )
+    assert turn.session is not None
+    assert (turn.session.kind, turn.session.parent_id, turn.session.model_override) == (
+        "sub_agent",
+        parent.id,
+        "claude-opus-5",
+    )
+    # The totals are read after the relay added this turn's usage.
+    assert turn.session_usage is not None
+    assert (turn.session_usage.input_tokens, turn.session_usage.output_tokens) == (300, 40)
+    assert turn.session_usage.models == ("claude-sonnet-5",)
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        pytest.param(
+            [_in_progress(), 1.0, _in_progress(), 0.5, _delta(), 0.5, _terminal()],
+            [("resp_turn", "response.completed", 2000, 1500, 0)],
+            id="a second in_progress does not re-arm",
+        ),
+        pytest.param(
+            [_delta(), _item_done("function_call", 1), 1.0, _in_progress(), 2.0, _terminal()],
+            [("resp_turn", "response.completed", 2000, None, 0)],
+            id="a delta or function call before arming counts nothing",
+        ),
+        pytest.param(
+            [_delta(), _item_done("function_call", 1), 1.0, _terminal()],
+            [("resp_turn", "response.completed", None, None, None)],
+            id="a never-armed terminal has no timings",
+        ),
+        pytest.param(
+            [
+                _in_progress("resp_one"),
+                0.25,
+                _delta(),
+                _item_done("function_call", 1),
+                0.75,
+                _terminal(response_id="resp_one"),
+                5.0,
+                _delta(),
+                _item_done("function_call", 2),
+                1.0,
+                _in_progress("resp_two"),
+                2.0,
+                _terminal("cancelled", response_id="resp_two"),
+                1.0,
+                _terminal(response_id="resp_three"),
+            ],
+            [
+                ("resp_one", "response.completed", 1000, 250, 1),
+                ("resp_two", "response.cancelled", 2000, None, 0),
+                ("resp_three", "response.completed", None, None, None),
+            ],
+            id="each delivered terminal resets the timer",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_relay_turn_timer_rules(
+    db_uri: str,
+    activity_reports: RecordingObserver,
+    turn_clock: _FakeClock,
+    steps: list[_Step],
+    expected: list[tuple[Any, ...]],
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    await _relay_steps(store, session.id, steps, turn_clock)
+    assert _timings(activity_reports) == expected
+
+
+@pytest.mark.asyncio
+async def test_relay_failed_undelivered_terminal_reports_nothing_and_keeps_the_timer(
+    db_uri: str, activity_reports: RecordingObserver, turn_clock: _FakeClock
+) -> None:
+    """A failure the harness never received is skipped before the report.
+
+    So the turn stays armed, and the later terminal is timed from its first in_progress.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    await _relay_steps(
+        store,
+        session.id,
+        [
+            # No response id yet, so the relay treats the undelivered failure as nobody's turn.
+            _in_progress(None),
+            0.25,
+            _delta(),
+            0.75,
+            _UNDELIVERED_FAILURE,
+            _item_done("function_call", 1),
+            1.0,
+            _terminal(),
+        ],
+        turn_clock,
+    )
+    assert _timings(activity_reports) == [("resp_turn", "response.completed", 2000, 250, 1)]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param({}, id="no usage"),
+        pytest.param(
+            {"usage": {"input_tokens": 5, "output_tokens": 1, "model": "<synthetic>"}},
+            id="no concrete model",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_relay_turn_end_reads_the_session_without_a_reported_model(
+    db_uri: str, activity_reports: RecordingObserver, response: dict[str, Any]
+) -> None:
+    """The facts come from the narrow read even when the terminal names no model to persist."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    store.update_conversation(session.id, model_override="claude-opus-5")
+    await _relay_steps(store, session.id, [_in_progress(), _terminal(**response)])
+
+    conv = store.get_conversation(session.id)
+    assert conv is not None
+    assert conv.reported_model is None
+    facts = store.get_activity_facts(session.id, with_usage=True)
+    assert facts is not None
+    [turn] = activity_reports.of(TurnEnded)
+    assert turn.session == SessionFacts.of_projection(facts)
+    assert turn.session is not None
+    assert turn.session.model_override == "claude-opus-5"
+    assert turn.session_read_error is None
+    assert turn.usage == TurnUsage.of(response.get("usage"))
+    assert turn.session_usage == UsageTotals.of(facts.session_usage)
+
+
+@pytest.mark.parametrize(
+    ("failure", "read_error"),
+    [
+        pytest.param(OperationalError("SELECT", {}, Exception("db down")), "OperationalError"),
+        # A leak would read as a lost runner transport, which the relay handles.
+        pytest.param(ConnectionError("db down"), "ConnectionError"),
+        pytest.param(None, None, id="no session"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_relay_turn_end_reports_when_the_session_read_fails_or_finds_none(
+    db_uri: str,
+    activity_reports: RecordingObserver,
+    turn_clock: _FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception | None,
+    read_error: str | None,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+
+    def read(conversation_id: str, *, with_usage: bool = False) -> None:
+        assert (conversation_id, with_usage) == (session.id, True)
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(store, "get_activity_facts", read)
+    caplog.set_level(logging.DEBUG, logger=activity_reporting.__name__)
+    await _relay_steps(
+        store,
+        session.id,
+        [_in_progress(), 1.0, _terminal(usage=_TURN_USAGE), _in_progress("resp_next")],
+        turn_clock,
+    )
+
+    [turn] = activity_reports.of(TurnEnded)
+    assert (turn.session, turn.session_usage, turn.session_read_error) == (None, None, read_error)
+    assert turn.usage == TurnUsage.of(_TURN_USAGE)
+    assert turn.duration_ms == 1000
+    # The relay went on to the next turn.
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    assert _session_active_response_cache.get(session.id) == "resp_next"
+    assert "db down" not in caplog.text
+
+
+def _declines_stream_turn_ends(call: TakesCall) -> bool:
+    return not (call.activity_type is TurnEnded and call.observed_at == "stream")
+
+
+@pytest.mark.parametrize(
+    ("make_observer", "taken"),
+    [
+        pytest.param(lambda: SelectiveObserver(_declines_stream_turn_ends), False, id="declines"),
+        pytest.param(lambda: SelectiveObserver(lambda *_: True), True, id="takes"),
+        pytest.param(RecordingObserver, True, id="no takes"),
+        pytest.param(_RaisingTakes, False, id="takes raises"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_relay_asks_at_stream_start_and_at_each_delivered_terminal(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    make_observer: Callable[[], RecordingObserver],
+    taken: bool,
+) -> None:
+    """Declined at stream start, the relay makes no timer, no read and no further ask.
+
+    Its output is then as with no observer. Taken, the relay asks again with the turn's
+    key at each delivered terminal, and reads once for each one taken.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    steps: list[_Step] = [
+        _in_progress("resp_one"),
+        _delta(),
+        _item_done("function_call", 1),
+        _terminal(response_id="resp_one", usage=_TURN_USAGE),
+        _UNDELIVERED_FAILURE,
+        _in_progress("resp_two"),
+        _terminal("failed", response_id="resp_two", error={"code": "rate_limited"}),
+        {"type": "session.status", "status": "failed"},
+    ]
+    baseline = await _relay_and_collect(store, store.create_conversation().id, steps)
+
+    observer = make_observer()
+    activity_reporting.install_server_activity_observer(observer)
+    timers = Mock(wraps=activity_reporting.RelayTurnTimer)
+    monkeypatch.setattr(activity_reporting, "RelayTurnTimer", timers)
+    session_id = store.create_conversation().id
+    reads = Mock(wraps=store.get_activity_facts)
+    monkeypatch.setattr(store, "get_activity_facts", reads)
+    caplog.set_level(logging.WARNING, logger=activity_reporting.__name__)
+    observed = await _relay_and_collect(store, session_id, steps)
+
+    assert observed == baseline
+    if isinstance(observer, SelectiveObserver):
+        assert observer.takes_calls == [TakesCall(TurnEnded, "stream")] + (
+            [
+                TakesCall(TurnEnded, "stream", session_id, "resp_one"),
+                TakesCall(TurnEnded, "stream", session_id, "resp_two"),
+            ]
+            if taken
+            else []
+        )
+    assert timers.call_count == (1 if taken else 0)
+    assert reads.call_count == (2 if taken else 0)
+    assert [t.response_id for t in observer.of(TurnEnded)] == (
+        ["resp_one", "resp_two"] if taken else []
+    )
+    warnings = [r for r in caplog.records if r.name == activity_reporting.__name__]
+    assert len(warnings) == (1 if isinstance(observer, _RaisingTakes) else 0)
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_declined_at_the_terminal_reads_nothing_and_resets_the_timer(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, turn_clock: _FakeClock
+) -> None:
+    """A declined terminal costs no read and no report. A taken one costs one of each.
+
+    The declined turn still resets the timer, so the next turn is timed from its own
+    in_progress.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    observer = SelectiveObserver(lambda call: call.response_id != "resp_one")
+    activity_reporting.install_server_activity_observer(observer)
+    reads = Mock(wraps=store.get_activity_facts)
+    monkeypatch.setattr(store, "get_activity_facts", reads)
+    await _relay_steps(
+        store,
+        session_id,
+        [
+            _in_progress("resp_one"),
+            1.0,
+            _terminal(response_id="resp_one"),
+            0.5,
+            _in_progress("resp_two"),
+            2.0,
+            _terminal(response_id="resp_two"),
+        ],
+        turn_clock,
+    )
+    assert observer.takes_calls == [
+        TakesCall(TurnEnded, "stream"),
+        TakesCall(TurnEnded, "stream", session_id, "resp_one"),
+        TakesCall(TurnEnded, "stream", session_id, "resp_two"),
+    ]
+    assert [(c.args, c.kwargs) for c in reads.call_args_list] == [
+        ((session_id,), {"with_usage": True})
+    ]
+    assert _timings(observer) == [("resp_two", "response.completed", 2000, None, 0)]
+
+
+@pytest.mark.asyncio
+async def test_relay_asks_a_terminal_without_a_response_id_with_none(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    observer = SelectiveObserver(lambda _call: True)
+    activity_reporting.install_server_activity_observer(observer)
+    await _relay_steps(
+        store,
+        session_id,
+        [_in_progress(None), {"type": "response.completed", "response": {"status": "completed"}}],
+    )
+    assert observer.takes_calls == [
+        TakesCall(TurnEnded, "stream"),
+        TakesCall(TurnEnded, "stream", session_id, None),
+    ]
+    assert [t.response_id for t in observer.of(TurnEnded)] == [None]
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_whose_ask_raises_reads_nothing_and_relays_on(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    observer = _RaisingTakes(at_turn_end=True)
+    activity_reporting.install_server_activity_observer(observer)
+    reads = Mock(wraps=store.get_activity_facts)
+    monkeypatch.setattr(store, "get_activity_facts", reads)
+    caplog.set_level(logging.WARNING, logger=activity_reporting.__name__)
+    await _relay_steps(store, session_id, [_in_progress(), _terminal(), _in_progress("resp_next")])
+    assert reads.call_count == 0
+    assert observer.activities == []
+    assert [r.getMessage() for r in caplog.records if r.name == activity_reporting.__name__] == [
+        "server activity observer's takes failed for omnigent.turn.ended"
+    ]
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    assert _session_active_response_cache.get(session_id) == "resp_next"
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_whose_ask_is_cancelled_propagates_before_any_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    observer = _RaisingTakes(asyncio.CancelledError(), at_turn_end=True)
+    activity_reporting.install_server_activity_observer(observer)
+    reads = Mock(wraps=store.get_activity_facts)
+    monkeypatch.setattr(store, "get_activity_facts", reads)
+    with pytest.raises(asyncio.CancelledError):
+        await _relay_steps(
+            store, session_id, [_in_progress(), _terminal(), _in_progress("resp_next")]
+        )
+    assert reads.call_count == 0
+    assert observer.activities == []
+
+
+@pytest.mark.asyncio
+async def test_relay_with_the_default_observer_makes_no_timer_and_no_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    activity_reporting.install_server_activity_observer(None)
+    timers = Mock(wraps=activity_reporting.RelayTurnTimer)
+    monkeypatch.setattr(activity_reporting, "RelayTurnTimer", timers)
+    reads = Mock(wraps=store.get_activity_facts)
+    monkeypatch.setattr(store, "get_activity_facts", reads)
+    await _relay_steps(store, session_id, [_in_progress(), _terminal(usage=_TURN_USAGE)])
+    assert timers.call_count == 0
+    assert reads.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_that_cannot_be_built_asks_nothing(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The activity is built before the terminal's ask, so a True answer is never dropped."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    observer = SelectiveObserver(lambda _call: True)
+    activity_reporting.install_server_activity_observer(observer)
+    reads = Mock(wraps=store.get_activity_facts)
+    monkeypatch.setattr(store, "get_activity_facts", reads)
+
+    def unreadable_usage(_raw: object) -> TurnUsage | None:
+        raise ValueError("unreadable usage")
+
+    monkeypatch.setattr(activity_reporting.TurnUsage, "of", unreadable_usage)
+    caplog.set_level(logging.WARNING, logger=activity_reporting.__name__)
+    await _relay_steps(
+        store, session_id, [_in_progress(), _terminal(usage=_TURN_USAGE), _in_progress("next")]
+    )
+    assert observer.takes_calls == [TakesCall(TurnEnded, "stream")]
+    assert reads.call_count == 0
+    assert observer.activities == []
+    assert [r.getMessage() for r in caplog.records if r.name == activity_reporting.__name__] == [
+        "server activity: relay turn end not built"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_lets_a_cancelled_observer_propagate(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    observer = _RaisingHandle(asyncio.CancelledError())
+    activity_reporting.install_server_activity_observer(observer)
+    with pytest.raises(asyncio.CancelledError):
+        await _relay_steps(
+            store, session.id, [_in_progress(), _terminal(), _in_progress("resp_next")]
+        )
+    assert [t.response_id for t in observer.of(TurnEnded)] == ["resp_turn"]
+    from omnigent.server.routes._sessions.common import _session_active_response_cache
+
+    # Nothing after the cancelled report was relayed.
+    assert _session_active_response_cache.get(session.id) != "resp_next"
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_logs_an_observer_error_and_relays_on(
+    db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    observer = _RaisingHandle(RuntimeError("observer failed"))
+    activity_reporting.install_server_activity_observer(observer)
+    caplog.set_level(logging.WARNING, logger=activity_reporting.__name__)
+    await _relay_steps(
+        store,
+        session.id,
+        [
+            _in_progress("resp_one"),
+            _terminal(response_id="resp_one"),
+            _in_progress("resp_two"),
+            _terminal(response_id="resp_two"),
+        ],
+    )
+    assert [t.response_id for t in observer.of(TurnEnded)] == ["resp_one", "resp_two"]
+    assert len([r for r in caplog.records if r.name == activity_reporting.__name__]) == 2
+
+
+@pytest.mark.parametrize("replacement", ["removed", "replaced"])
+@pytest.mark.asyncio
+async def test_relay_turn_end_goes_to_the_observer_installed_at_the_terminal(
+    db_uri: str, turn_clock: _FakeClock, replacement: str
+) -> None:
+    """The stream's timer outlives an observer change; the terminal asks whoever is installed.
+
+    Removed mid-turn, the do-nothing default answers the terminal's ask, so there is no
+    read and no report.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    first, second = RecordingObserver(), RecordingObserver()
+    activity_reporting.install_server_activity_observer(first)
+    await _relay_steps(
+        store,
+        session.id,
+        [
+            _in_progress(),
+            0.5,
+            lambda: activity_reporting.install_server_activity_observer(
+                second if replacement == "replaced" else None
+            ),
+            0.5,
+            _terminal(),
+        ],
+        turn_clock,
+    )
+    assert first.activities == []
+    assert _timings(second) == (
+        [("resp_turn", "response.completed", 1000, None, 0)] if replacement == "replaced" else []
+    )
+
+
+_TURN_END_BUDGET_STEPS: list[_Step] = [
+    _in_progress(),
+    _delta(),
+    _terminal(usage=_TURN_USAGE),
+    {"type": "session.status", "status": "idle"},
+]
+
+
+# Measured on main (before the relay reported turn ends) for _TURN_END_BUDGET_STEPS,
+# with the same two pins as the test below.
+_MAIN_TURN_END_STATEMENTS = 41
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_end_statement_budget(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the do-nothing default, a turn end runs main's statements.
+
+    An observer that declines stream turn ends runs the same ones. One that takes
+    them adds the narrow projection alone, which reads neither session state nor labels.
+    """
+    # Pin the two things that otherwise move the count. An agent store left by an
+    # earlier test turns on the relay's output-policy read, and a new wall-clock
+    # second between create and append adds an updated_at write.
+    from omnigent.db.utils import now_epoch
+
+    frozen = now_epoch()
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", None)
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: frozen
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+
+    async def turn_end_statements(observer: SelectiveObserver | None) -> list[str]:
+        session_id = store.create_conversation().id
+        activity_reporting.install_server_activity_observer(observer)
+        with recorded_statements(db_uri) as statements:
+            await _relay_steps(store, session_id, _TURN_END_BUDGET_STEPS)
+        return statements
+
+    default = await turn_end_statements(None)
+    declined = await turn_end_statements(SelectiveObserver(_declines_stream_turn_ends))
+    taken = await turn_end_statements(SelectiveObserver(lambda *_: True))
+
+    assert len(default) == _MAIN_TURN_END_STATEMENTS, default
+    assert declined == default
+    assert not Counter(default) - Counter(taken)
+    added = list((Counter(taken) - Counter(default)).elements())
+    selects = [s for s in added if s.lstrip().upper().startswith("SELECT")]
+    assert len(selects) == 2, added
+    assert all(s.lstrip().upper().startswith(("SELECT", "PRAGMA")) for s in added), added
+    joined = "\n".join(selects).lower()
+    assert "session_state" not in joined
+    assert "labels" not in joined
+    assert "session_usage" in joined

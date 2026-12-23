@@ -127,7 +127,6 @@ class Feature(StrEnum):
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
-    REQUEST_ACTIVITY_RECORDS = "request_activity_records"
 
 
 class FeatureIntent(StrEnum):
@@ -959,17 +958,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
         default_enabled=False,
     ),
-    FeatureDefinition(
-        feature=Feature.REQUEST_ACTIVITY_RECORDS,
-        description=(
-            "Write one OpenTelemetry log record per user operation, such as a session created "
-            "or a turn completed. Needs OMNIGENT_TELEMETRY_ENABLED"
-        ),
-        owner="server",
-        review_by_release="0.34.0",
-        frontend_visible=False,
-        default_enabled=False,
-    ),
 )
 
 
@@ -1182,16 +1170,6 @@ def factory_ticket_activity_forward_enabled() -> bool:
     Read per hint before anything is queued, so off costs one in-memory read per local write.
     """
     return _serving_feature_enabled(Feature.FACTORY_TICKET_ACTIVITY_FORWARD)
-
-
-def request_activity_records_enabled() -> bool:
-    """
-    Whether the server writes request activity records, right now.
-
-    Read before each record's attributes are prepared and again when it is emitted, so
-    turning it off stops records already in flight. Off outside a server.
-    """
-    return _serving_feature_enabled(Feature.REQUEST_ACTIVITY_RECORDS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
