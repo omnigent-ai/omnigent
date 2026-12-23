@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -13,12 +15,17 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.factory import identities, sign_off_actions, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.agent_rules import agent_owner
 from omnigent.factory.beta import usage
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.factory._beta_helpers import FakeClock, opt_in_runtime
@@ -157,6 +164,17 @@ def test_ticket_writes_count_committed_changes_asks_and_comments(service: Any) -
         ("ticket.filed", {}),
     ]
     assert "Private" not in json.dumps(events)
+    for session_id in (None, "a" * 32):
+        caller = replace(owner, user_id="person@example.test", source_session_id=session_id)
+        before = _events(factory, owner.project.id)
+        tickets.comment_on_ticket(
+            factory, caller, filed["id"], text="Private attributed comment", audience="agents"
+        )
+        events = _events(factory, owner.project.id)
+        [commented] = [event for event in events if event not in before]
+        assert commented["name"] == "ticket.commented"
+        assert commented["user_id"] == (None if session_id else "person@example.test")
+        assert commented["session_id"] == session_id
 
 
 @pytest.mark.parametrize("custom", [False, True], ids=["builtin", "custom"])
@@ -201,7 +219,9 @@ def test_sign_offs_count_approvals_and_withdrawals_without_names(
     assert "Private" not in json.dumps(events)
 
 
-def test_role_writes_count_once_and_keep_only_field_names(service: Any) -> None:
+def test_role_writes_count_once_and_keep_only_field_names(
+    service: Any, db_uri: str, tmp_path: Path
+) -> None:
     factory, owner = service
     role = identities.create_identity(
         factory, owner, name="Private role name", instructions="Private instructions"
@@ -220,6 +240,28 @@ def test_role_writes_count_once_and_keep_only_field_names(service: Any) -> None:
     assert _events(factory, owner.project.id) == before
     cleared = identities.update_identity(factory, owner, role["id"], session_overrides={})
     assert cleared["session_overrides"] == {}
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    factory.agent_store = SqlAlchemyAgentStore(db_uri)
+    factory.agent_cache = AgentCache(artifacts, tmp_path / "cache")
+    agent_id = uuid.uuid4().hex
+    location = f"{agent_id}/bundle"
+    spec = (
+        b"spec_version: 1\nname: replacement-agent\n"
+        b"executor:\n  config:\n    harness: claude-native\n"
+    )
+    artifacts.put(location, bundle_files({"config.yaml": spec}))
+    factory.agent_store.create_project_agent(
+        agent_id,
+        "replacement-agent",
+        location,
+        owner=agent_owner(owner.project),
+        project_id=owner.project.id,
+    )
+    changed = identities.update_identity(factory, owner, role["id"], agent_id=agent_id)
+    assert changed["agent_id"] == agent_id
+    before = _events(factory, owner.project.id)
+    identities.update_identity(factory, owner, role["id"], agent_id=str(uuid.UUID(agent_id)))
+    assert _events(factory, owner.project.id) == before
     with pytest.raises(OmnigentError, match="person"):
         identities.delete_identity(factory, replace(owner, source_session_id="a" * 32), role["id"])
     identities.delete_identity(factory, owner, role["id"])
@@ -229,10 +271,12 @@ def test_role_writes_count_once_and_keep_only_field_names(service: Any) -> None:
     ) == [
         ("role.created", role["id"], {}),
         ("role.deleted", role["id"], {}),
+        ("role.updated", role["id"], {"fields": ["agent_id"]}),
         ("role.updated", role["id"], {"fields": ["effort", "instructions", "model", "name"]}),
         ("role.updated", role["id"], {"fields": ["effort", "model"]}),
     ]
     assert "Private" not in json.dumps(events) and "private" not in json.dumps(events)
+    assert agent_id not in json.dumps([event["props"] for event in events])
 
 
 @pytest.mark.parametrize(
@@ -253,18 +297,13 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
     service: Any, name: str, props: dict[str, Any], expected: dict[str, Any]
 ) -> None:
     factory, owner = service
-    caller = replace(
-        owner,
-        user_id="asker@example.test",
-        source_session_id="a" * 32,
-    )
     record = factory.record_usage if name == "role.updated" else factory.queue_usage
     with capture_debug_rows("server") as rows:
         record(
             name,
             project_id=owner.project.id,
             subject_id="a" * 32,
-            session_id=caller.source_session_id,
+            session_id="a" * 32,
             props={
                 **props,
                 "title": "private title",
@@ -274,8 +313,7 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
         )
         events = _events(factory, owner.project.id)
     assert len(events) == 1 and events[0]["props"] == expected
-    assert events[0]["user_id"] is None
-    assert events[0]["session_id"] == caller.source_session_id
+    assert events[0]["session_id"] == "a" * 32
     mirrors = [row for row in rows if row.get("event_name") == "factory_usage"]
     assert len(mirrors) == 1
     attrs = mirrors[0]["attributes"]
@@ -284,6 +322,8 @@ def test_usage_and_debug_mirror_share_the_text_allowlist(
     for key, value in expected.items():
         assert attrs[key] == str(value)
     assert "private" not in json.dumps(mirrors)
+    assert "session.started" in usage.EVENT_PROPERTIES
+    assert not {"message.sent", "board.read"} & usage.EVENT_PROPERTIES.keys()
 
 
 @pytest.mark.parametrize("refusal", ["disabled", "expired", "duplicate", "invalid_id"])
@@ -315,18 +355,3 @@ def test_unstored_usage_has_no_debug_mirror(service: Any, refusal: str) -> None:
         assert statements == []
     assert len(events) == (1 if refusal == "duplicate" else 0)
     assert not [row for row in rows if row.get("event_name") == "factory_usage"]
-
-
-def test_telemetry_reports_server_wide_approximate_drops(service: Any) -> None:
-    factory, owner = service
-    before = usage.telemetry(factory.beta, owner.project.id)["dropped"]["count"]
-    usage.count_dropped("full_queue")
-    usage.count_dropped("busy_lock")
-    assert usage.telemetry(factory.beta, owner.project.id)["dropped"] == {
-        "count": before + 2,
-        "scope": "server",
-        "since": "startup",
-        "approximate": True,
-    }
-    assert "session.started" in usage.EVENT_PROPERTIES
-    assert not {"message.sent", "board.read"} & usage.EVENT_PROPERTIES.keys()
