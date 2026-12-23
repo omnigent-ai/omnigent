@@ -20,6 +20,8 @@ Only project owners can edit **Approvals**.
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
+  The last ticket/session panel is remembered per viewer and project, restored on initial
+  arrival or an in-app link (not Back or Forward), and forgotten when closed.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -51,7 +53,11 @@ Only project owners can edit **Approvals**.
   100 with an explicit Load more agents control. Role-derived placements and agents
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
-  reject stale settings with Reload, and apply only at the next start. Unset agents
+  reject stale settings with Reload. Owner permission picker choices and observed
+  downgrades survive reconnects; observed escalations apply only to the live session.
+  A changed configured permission mode applies at the next initialization when it
+  belongs to the session's harness and narrows its stored mode. Use the session's
+  permission picker to widen its mode. Other settings apply at the next start. Unset agents
   inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
@@ -153,9 +159,28 @@ events), for the project's owner: the Space must be the owner's, published and n
 and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
 `home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
-Space; it never deletes it. An open board without a Home space re-reads the project's settings
-on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
-30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
+Space; it never deletes it. An open board without a Home space re-reads the project's settings on
+its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
+seconds without a reload. An owner's displayed board also keeps a settings connection to its
+project's updates route (`changes: ["settings"]`, on a watch that carries no tickets) while the
+board is visible, when the server advertises `factory_project_settings_changes`. The server admits
+that opt-in only for the project's live owner: Factory must be on for the viewer in memory before
+any project read. A socket is either a ticket socket or a settings socket. Settings are admitted
+only on a socket with no ticket watches; an admitted settings subscription ignores ticket
+interests until a settings-only watch with `changes: []` unsubscribes it. Ownership is always
+enforced. One process-level settings listener, registered at app setup, dispatches each committed
+settings write (settings, stage edits, identity retirement) on the event loop to that project's
+admitted sockets only, in bounded batches per callback. The connection sends `settings_changed` to
+them, and the board re-reads on it and again when the connection reopens. Cleanup disables the
+project, so its subscriptions end with 4020 instead of receiving a frame. Writes made on another
+server are not pushed. The 30 s clock picks them up only while no Home space is linked; otherwise
+they show on the board's next settings read, such as a reopen or reload. A refused or ended
+subscription closes with the application code 4020, and the web settings socket stays stopped on
+it until its watchers or project change. Factory turned off for the deployment or the owner ends a
+subscription at its heartbeat, or when a pending hint is dispatched, with the same code. A failed
+ownership check closes with 1011, and the reconnect re-reads settings when it reopens. The
+subscription itself runs no periodic settings poll. Other viewers never opt in. Ticket writes
+don't push a project-level frame yet. A shared project gets no Home space guidance from the Lead.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

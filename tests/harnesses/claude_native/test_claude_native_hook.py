@@ -706,6 +706,11 @@ def test_fork_session_start_hook_forks_before_printing_conversation_url(
     assert requests == [
         ("GET", "http://127.0.0.1:8787/v1/sessions/conv_old", None),
         ("POST", "http://127.0.0.1:8787/v1/sessions/conv_old/fork", {}),
+        (
+            "PATCH",
+            "http://127.0.0.1:8787/v1/sessions/conv_fork",
+            {"labels": {"omnigent.claude_native.bridge_id": "bridge_shared"}},
+        ),
         ("PATCH", "http://127.0.0.1:8787/v1/sessions/conv_fork", {"runner_id": "runner_one"}),
         (
             "POST",

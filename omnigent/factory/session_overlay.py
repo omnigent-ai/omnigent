@@ -175,13 +175,18 @@ def identity_session_launch_window(
 
 
 def identity_launch_label_updates(labels: Mapping[str, Any] | None) -> dict[str, str]:
-    """Only the auto-compaction label from a role launch's labels; every other label is dropped."""
+    """Only server-generated launch settings from a role's prepared labels."""
+    from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
+
     window = (
         auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
         if labels
         else None
     )
-    return {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
+    updates = {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
+    if labels and isinstance(record := labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY), str):
+        updates[ROLE_PERMISSION_CONFIG_LABEL_KEY] = record
+    return updates
 
 
 def identity_start_key(

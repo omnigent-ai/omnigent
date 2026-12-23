@@ -1431,9 +1431,9 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | 
     ):
         return launch_args
 
-    from omnigent.factory.role_launch import role_relaunch_args
+    from omnigent.factory.role_launch import role_session_permission_args
 
-    return role_relaunch_args(harness, labels, launch_args)
+    return role_session_permission_args(harness, labels, launch_args)
 
 
 async def _kiro_native_launch_config(

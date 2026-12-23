@@ -380,14 +380,6 @@ export interface TicketSession {
   involvement: string | null;
 }
 
-/** A linked session with its card name and role id, both null when the viewer can't read it. */
-export interface NamedTicketSession extends TicketSession {
-  name: string | null;
-  identity_id: string | null;
-  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
-  redacted?: boolean;
-}
-
 /**
  * One linked pull request's state as the viewer saw it: read when the ticket opens (reusing
  * one from the last minute), when its page's links change, and when a chat over it closes. The
@@ -520,9 +512,7 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
-  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
-  memoryEntry: (projectId: string, path: string | null) =>
-    ["factory", projectId, "memory-entry", path] as const,
+  memory: (projectId: string) => ["factory", projectId, "memory"] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
@@ -654,8 +644,6 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 
 const PAGE = 50;
 export const TICKET_EVENTS_PAGE_SIZE = PAGE;
-/** Linked sessions an agent tooltip names; the server's largest ticket page. */
-const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -769,11 +757,12 @@ export function listFactoryMemoryEntries(
   projectId: string,
   pageToken: string | null,
   signal?: AbortSignal,
+  pathPrefix = "/",
 ): Promise<FactoryMemoryPage> {
   return request(
     projectPath(
       projectId,
-      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
+      `/memory/entries${query({ path_prefix: pathPrefix, page_size: 50, page_token: pageToken })}`,
     ),
     { signal },
   );
@@ -785,6 +774,38 @@ export function getFactoryMemoryEntry(
   signal?: AbortSignal,
 ): Promise<FactoryMemoryEntry> {
   return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
+}
+
+export function searchFactoryMemoryEntries(
+  projectId: string,
+  text: string,
+  pageToken: string | null,
+  signal?: AbortSignal,
+): Promise<{ hits: FactoryMemoryPage["entries"]; next_page_token: string | null }> {
+  return request(projectPath(projectId, "/memory/search"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query: text, path_prefix: "/", limit: 50, page_token: pageToken }),
+    retryRateLimited: true,
+    signal,
+  });
+}
+
+export function saveFactoryMemoryEntry(projectId: string, path: string, text: string) {
+  return send<FactoryMemoryEntry>(
+    projectPath(projectId, "/memory/entry"),
+    "PUT",
+    { path, text },
+    false,
+    { retryRateLimited: false },
+  );
+}
+
+export function deleteFactoryMemoryEntry(projectId: string, path: string) {
+  return request<{ deleted: boolean }>(projectPath(projectId, `/memory/entry${query({ path })}`), {
+    method: "DELETE",
+    retryRateLimited: false,
+  });
 }
 
 export async function updateWorkRules(
@@ -1111,20 +1132,6 @@ export function listTicketSessions(
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
-}
-
-/** The first page of the ticket's linked sessions, named as its card names them. */
-export function listTicketSessionNames(
-  projectId: string,
-  ticketId: string,
-): Promise<Page<NamedTicketSession>> {
-  return request(
-    ticketPath(
-      projectId,
-      ticketId,
-      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
-    ),
-  );
 }
 
 export interface TicketSignOffs {
