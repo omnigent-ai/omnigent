@@ -23,6 +23,7 @@ import pytest
 
 from omnigent import _platform
 from omnigent.inner import _proc
+from tests.inner.conftest import ProcfsFaults
 
 
 def _spin_cmd() -> list[str]:
@@ -400,6 +401,56 @@ def test_killpg_refuses_the_broadcast_group(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(_proc, "_killpg_fn", lambda pgid, sig: sent.append((pgid, sig)))
     assert _proc._killpg(1, signal.SIGTERM) is False
     assert sent == []
+
+
+_LINUX_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="/proc children lists"
+)
+
+
+@_LINUX_ONLY
+def test_walk_descendants_finds_children_of_every_thread(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+) -> None:
+    root, descendants = process_tree
+    if _proc._proc_children_root() is None:
+        pytest.skip("kernel lacks /proc/<pid>/task/<tid>/children")
+
+    walked = {process.pid for process in _proc._walk_descendants(root.pid)}
+
+    psutil_tree = {child.pid for child in psutil.Process(root.pid).children(recursive=True)}
+    assert walked == {root.pid, *descendants} == {root.pid, *psutil_tree}
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("unreadable", ["kernel", "root", "descendant"])
+def test_walk_descendants_falls_back_to_psutil(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+    procfs_faults: ProcfsFaults,
+    unreadable: str,
+) -> None:
+    root, descendants = process_tree
+    procfs_faults.break_children_lists(unreadable, root.pid, descendants)
+
+    walked = {process.pid for process in _proc._walk_descendants(root.pid)}
+
+    assert walked == {root.pid, *descendants}
+
+
+@_LINUX_ONLY
+def test_walk_descendants_drops_a_child_older_than_its_root(
+    procfs_faults: ProcfsFaults,
+) -> None:
+    """A listed "child" that predates the root holds a reused PID, as psutil treats it."""
+    root = subprocess.Popen(_spin_cmd())
+    try:
+        children_file = f"/proc/{root.pid}/task/{root.pid}/children"
+        procfs_faults.contents[children_file] = f"{os.getpid()} ".encode()
+
+        assert [process.pid for process in _proc._walk_descendants(root.pid)] == [root.pid]
+    finally:
+        root.kill()
+        root.wait(timeout=5)
 
 
 def test_identity_census_skips_reused_pid(monkeypatch: pytest.MonkeyPatch) -> None:

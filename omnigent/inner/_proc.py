@@ -22,6 +22,7 @@ package.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import signal
@@ -251,8 +252,86 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
         return []
     procs = [root]
     with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
-        procs.extend(root.children(recursive=True))
+        descendants = _proc_children_descendants(root)
+        if descendants is None:
+            descendants = root.children(recursive=True)
+        procs.extend(descendants)
     return procs
+
+
+def _proc_children_descendants(root: psutil.Process) -> list[psutil.Process] | None:
+    """Walk ``root``'s subtree through Linux ``/proc/<pid>/task/<tid>/children``.
+
+    ``psutil.Process.children(recursive=True)`` reads every ``/proc/<pid>/stat``
+    on the machine, so its cost grows with the machine's process count. The
+    kernel's per-thread children lists visit only the subtree. Returns ``None``
+    when they can't be used (non-Linux, a kernel without
+    ``CONFIG_PROC_CHILDREN``, or a read error) so the caller falls back to
+    psutil. Like psutil, a descendant that exits mid-walk is skipped and a
+    "child" older than ``root`` (a reused PID) is dropped with its subtree.
+    """
+    procfs = _proc_children_root()
+    if procfs is None:
+        return None
+    child_pids = _proc_child_pids(procfs, root.pid)
+    if child_pids is None:
+        return None
+    root_create_time = root.create_time()
+    found: list[psutil.Process] = []
+    seen = {root.pid}
+    pending = child_pids
+    while pending:
+        child_pid = pending.pop()
+        if child_pid in seen:
+            continue
+        seen.add(child_pid)
+        try:
+            child = psutil.Process(child_pid)
+            if child.create_time() < root_create_time:
+                continue
+        except psutil.NoSuchProcess:
+            continue
+        grandchildren = _proc_child_pids(procfs, child_pid)
+        if grandchildren is None:
+            return None
+        found.append(child)
+        pending.extend(grandchildren)
+    return found
+
+
+@functools.cache
+def _proc_children_root() -> str | None:
+    """The procfs mount when it has per-thread children lists, else ``None``."""
+    if not IS_LINUX:
+        return None
+    procfs = getattr(psutil, "PROCFS_PATH", "/proc")
+    own_pid = os.getpid()
+    if not os.path.exists(f"{procfs}/{own_pid}/task/{own_pid}/children"):
+        return None
+    return procfs
+
+
+def _proc_child_pids(procfs: str, pid: int) -> list[int] | None:
+    """Direct children of every thread of ``pid``: ``[]`` once it has exited.
+
+    ``None`` means a children list could not be read for another reason.
+    """
+    try:
+        thread_ids = os.listdir(f"{procfs}/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    except OSError:
+        return None
+    child_pids: list[int] = []
+    for thread_id in thread_ids:
+        try:
+            with open(f"{procfs}/{pid}/task/{thread_id}/children", "rb") as children_file:
+                child_pids.extend(int(field) for field in children_file.read().split())
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The thread exited after it was listed.
+        except (OSError, ValueError):
+            return None
+    return child_pids
 
 
 def process_age_ms() -> int | None:

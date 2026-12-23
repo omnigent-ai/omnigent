@@ -14,6 +14,7 @@ import psutil
 import pytest
 
 from omnigent.inner import _liveness_exec
+from tests.inner.conftest import ProcfsFaults
 
 
 def test_refresh_census_does_not_adopt_reused_worker_pid(
@@ -116,6 +117,36 @@ def test_refresh_census_records_live_descendants_by_identity() -> None:
     finally:
         child.kill()
         child.wait(timeout=5)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+def test_refresh_census_records_children_of_every_thread(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+) -> None:
+    root, descendants = process_tree
+    census: dict[int, float] = {}
+
+    _liveness_exec._refresh_census(root, census)
+
+    assert set(census) == {root.pid, *descendants}
+    for pid, create_time in census.items():
+        assert create_time == _liveness_exec._start_stamp(psutil.Process(pid))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc children lists")
+@pytest.mark.parametrize("unreadable", ["kernel", "root", "descendant"])
+def test_refresh_census_falls_back_to_psutil(
+    process_tree: tuple[subprocess.Popen[bytes], set[int]],
+    procfs_faults: ProcfsFaults,
+    unreadable: str,
+) -> None:
+    root, descendants = process_tree
+    procfs_faults.break_children_lists(unreadable, root.pid, descendants)
+    census: dict[int, float] = {}
+
+    _liveness_exec._refresh_census(root, census)
+
+    assert set(census) == {root.pid, *descendants}
 
 
 @posix_only
