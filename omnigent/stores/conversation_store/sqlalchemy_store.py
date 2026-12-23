@@ -1342,13 +1342,12 @@ def _read_pending_input_statuses(
         queries.append(
             _pending_input_status_query(
                 conversation_id, encode_item_status("failed"), failed_limit
-            )
-            .order_by(None)
-            .order_by(SqlConversationItem.position.desc(), SqlConversationItem.id.desc())
+            ).order_by(SqlConversationItem.created_at)
         )
-    query = select(SqlConversationItem).from_statement(
-        union_all(*(select(part.subquery()) for part in queries))
-    )
+    combined = union_all(*(select(part.subquery()) for part in queries))
+    if failed_limit:
+        combined = combined.limit(_LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+    query = select(SqlConversationItem).from_statement(combined)
     rows = sorted(session.scalars(query), key=lambda row: (row.position, row.id))
     return rows if failed_limit else rows[:limit]
 
@@ -4983,26 +4982,51 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationItem.conversation_id == conversation_id,
         )
         with self._conv_session("pending_input_snapshot") as session:
-            waiting = _read_pending_input_statuses(
+            # Read waiting inputs and the first page of failures together.
+            page_size = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT - MAX_PENDING_INPUTS
+            rows = _read_pending_input_statuses(
                 session,
                 conversation_id,
                 _waiting_input_status_codes(startup_state),
                 MAX_PENDING_INPUTS,
-                failed_limit=failed_limit,
+                failed_limit=page_size,
             )
-            failures = [row for row in waiting if row.status == failed_status]
-            waiting = [row for row in waiting if row.status != failed_status][:MAX_PENDING_INPUTS]
+            waiting = [row for row in rows if row.status != failed_status][:MAX_PENDING_INPUTS]
+            failures = [row for row in rows if row.status == failed_status]
+            if len(failures) == page_size:
+                last = max(failures, key=lambda row: (row.position, row.id, row.created_at))
+                remaining = MAX_STORED_PENDING_INPUTS + 1 - page_size
+                after = keyset_after(
+                    session.get_bind().dialect.name,
+                    (
+                        SqlConversationItem.position,
+                        SqlConversationItem.id,
+                        SqlConversationItem.created_at,
+                    ),
+                    (last.position, last.id, last.created_at),
+                )
+                page = (
+                    _pending_input_status_query(conversation_id, failed_status, remaining)
+                    .where(after)
+                    .order_by(SqlConversationItem.created_at)
+                )
+                # Skip rows already loaded as waiting if they failed between reads.
+                failures.extend(
+                    row for row in session.scalars(page) if row.status == failed_status
+                )
+                if len(failures) > MAX_STORED_PENDING_INPUTS:
+                    raise OmnigentError("Too many startup inputs to read", code=ErrorCode.CONFLICT)
         rows = sorted(waiting + failures, key=lambda row: (row.position, row.id))
         decoded = self._decode_item_data_batch([row.data for row in rows])
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         neighbors: dict[str, tuple[list[str], list[str]]] = {}
-        if failures:
+        for batch in batched(failures, failed_limit):
             with self._conv_session("pending_input_neighbors") as session:
                 anchors = session.execute(
                     select(SqlConversationItem.id, SqlConversationItem.position).where(
                         *scope,
                         tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
-                            [(row.id, row.created_at) for row in failures]
+                            [(row.id, row.created_at) for row in batch]
                         ),
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                         SqlConversationItem.status == failed_status,

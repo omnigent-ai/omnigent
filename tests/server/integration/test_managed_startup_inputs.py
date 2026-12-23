@@ -257,27 +257,56 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
         assert env.conv_store.list_pending_inputs(session_id) == failures
         return
     if case == "snapshot":
-        # Failure history must not turn a session snapshot into a per-message query loop.
-        failures = env.conv_store.append(session_id, [saved("failed") for _ in range(3)])
         waiting = env.conv_store.append(session_id, [saved("in_progress")])
+        failures = []
         budgets = []
-        for extra in (0, 196):
-            if extra:
-                failures += seed_saved_inputs(
-                    env.conv_store, session_id, [saved("failed") for _ in range(extra)]
+        divider_ids = []
+        for count in (0, 1, 3, 5, 6, 7, 199, 200):
+            if count == 200:
+                first = waiting.pop()
+                assert env.conv_store.transition_pending_input(
+                    session_id, first.id, expected="in_progress", status="failed"
                 )
-            with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
-                response = await env.client.get(f"/v1/sessions/{session_id}")
-            assert response.status_code == 200, response.text
-            budgets.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
-            shown = response.json()["failed_inputs"]
-            assert [entry["pending_id"] for entry in shown] == [
-                pending_inputs.make_pending_id(session_id, item.id) for item in failures[-5:]
-            ]
-            assert [entry["pending_id"] for entry in response.json()["pending_inputs"]] == [
-                pending_inputs.make_pending_id(session_id, item.id) for item in waiting
-            ]
-        assert budgets[0] == budgets[1], budgets
+                failures.insert(0, first)
+            elif count:
+                failures.extend(
+                    seed_saved_inputs(
+                        env.conv_store,
+                        session_id,
+                        [saved("failed") for _ in range(count - len(failures))],
+                    )
+                )
+            if count == 5:
+                # A transcript item separates the first neighbor batch from the next.
+                divider = env.conv_store.append(
+                    session_id, [saved("completed").model_copy(update={"response_id": "history"})]
+                )[0]
+                divider_ids.append(divider.id)
+            assert pending_inputs.snapshot_for(session_id) == []
+            for enabled in (False, True) if count == 7 else (True,):
+                env.app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": "saved_message_delivery" if enabled else ""}
+                )
+                with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+                    response = await env.client.get(f"/v1/sessions/{session_id}")
+                assert response.status_code == 200, response.text
+                shown = response.json()["failed_inputs"]
+                assert len(shown) == count
+                assert [entry["pending_id"] for entry in shown] == [
+                    pending_inputs.make_pending_id(session_id, item.id) for item in failures
+                ]
+                if count == 7:
+                    for index, entry in enumerate(shown):
+                        assert entry["preceding_item_ids"] == (divider_ids if index >= 5 else [])
+                        assert entry["following_item_ids"] == (divider_ids if index < 5 else [])
+                assert [entry["pending_id"] for entry in response.json()["pending_inputs"]] == [
+                    pending_inputs.make_pending_id(session_id, item.id) for item in waiting
+                ]
+                if enabled:
+                    reads = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+                    snapshot_reads = 1 + int(count >= 100) + 2 * ((count + 4) // 5)
+                    budgets.append(reads - snapshot_reads)
+        assert len(set(budgets)) == 1, budgets
         return
 
     leftovers = env.conv_store.append(

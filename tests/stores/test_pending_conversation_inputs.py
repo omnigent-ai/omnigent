@@ -1315,8 +1315,11 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
             )
     statements = []
     anchor_statements = []
+    snapshot_binds = []
 
     def capture(connection, cursor, statement, parameters, context, executemany):
+        if path == "snapshot" and statement.lstrip().upper().startswith("SELECT"):
+            snapshot_binds.append(len(parameters))
         if path == "snapshot" and statement.startswith(
             "SELECT conversation_items.id, conversation_items.position"
         ):
@@ -1341,8 +1344,9 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
 
                 assert _count_waiting_inputs(session, conversation.id, "pending") == 3
         elif path == "snapshot":
-            items, _ = store.pending_input_snapshot(conversation.id, "pending")
-            assert {item.id for item in items} == {item.id for item in waiting + failures[-5:]}
+            items, neighbors = store.pending_input_snapshot(conversation.id, "pending")
+            assert len(neighbors) == len(failures)
+            assert [item.id for item in items] == [item.id for item in failures + waiting]
         elif path == "settle":
             with pytest.raises(OmnigentError, match="Too many startup inputs to settle"):
                 store.settle_pending_inputs(conversation.id)
@@ -1362,10 +1366,21 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         event.remove(store._conv_engine, "before_cursor_execute", capture)
     assert statements
     if path == "snapshot":
-        [anchor] = anchor_statements
-        assert "(conversation_items.id, conversation_items.created_at) IN" in anchor, anchor
-        assert len(statements) == 1, statements
-        assert statements[0][0].upper().count("LIMIT") == 4, statements
+        assert len(anchor_statements) == (len(failures) + 4) // 5
+        assert len(snapshot_binds) == 2 + 2 * len(anchor_statements)
+        assert max(snapshot_binds) <= 100, snapshot_binds
+        if dialect == "sqlite":
+            assert snapshot_binds[:4] == [26, 9, 14, 81]
+        for anchor in anchor_statements:
+            assert "(conversation_items.id, conversation_items.created_at) IN" in anchor, anchor
+        assert [sql.upper().count("LIMIT") for sql, _ in statements] == [5, 1]
+        seed_saved_inputs(
+            store,
+            conversation.id,
+            [_input().model_copy(update={"status": "failed"}) for _ in range(4)],
+        )
+        with pytest.raises(OmnigentError, match="Too many startup inputs to read"):
+            store.pending_input_snapshot(conversation.id, "pending")
     if path != "settle":
         assert any("conversation_items.status =" in sql for sql, _ in statements), statements
     assert all("conversation_items.status IN" not in sql for sql, _ in statements), statements
