@@ -24,6 +24,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.spaces import HOME_SPACE_BUILD_PATH
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -31,7 +32,8 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.stores.space_store import NotFound
+from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
 from tests._helpers.home_space import share_project
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
@@ -187,6 +189,15 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
         share_project(db_uri, project, user, level)
     factory = client._transport.app.state.factory
     assert factory.project_has_other_editors(factory.project(project))
+    role = next(
+        item
+        for item in factory.identities.list_identities(project, limit=10).items
+        if not item.is_lead
+    )
+    other = _agent_in(db_uri, project)
+    other_id, _ = _session_of(other)
+    factory.conversation_store.set_labels(other_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert factory.identities.set_active_session(project, role.id, other_id)
 
     async def space_tool(session: dict[str, str], tool: str, **arguments: Any) -> Any:
         async with httpx.AsyncClient(
@@ -207,6 +218,22 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
 
     space = await space_tool(lead, "sys_space_create", name="Project Home")
     assert space["shown_in_session"] == _session_of(lead)[0]
+    # Before linking, the exception covers only the Lead's build and first publication.
+    for session in (lead, other):
+        response = await client.get(f"/v1/spaces/{space['id']}", headers=session)
+        assert response.status_code == 403, response.text
+    response = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        headers=other,
+        json={"html": "<main>Another role</main>", "sdk_version": 1},
+    )
+    assert response.status_code == 403, response.text
+    response = await client.post("/v1/spaces", headers=other, json={"name": "Another build"})
+    assert response.status_code == 403, response.text
+    response = await client.post(
+        "/v1/spaces", headers=lead, json={"name": "Template", "as_template": True}
+    )
+    assert response.status_code == 403, response.text
     revision = await space_tool(
         lead,
         "sys_space_revision_create",
@@ -225,6 +252,12 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
         if_version=None,
     )
     assert publication["published_revision"] == revision["id"]
+    response = await client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        headers=lead,
+        json={"revision_id": revision["id"], "if_version": publication["version"]},
+    )
+    assert response.status_code == 403, response.text
     failed, linked = await _call(client, lead, "home_space_set", space_id=space["id"])
     assert not failed, linked
     assert _linked(client, project) == space["id"]
@@ -236,15 +269,40 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
     assert routed.status_code == 200, routed.text
     assert routed.json()["home_session_id"] == _session_of(lead)[0]
 
-    role = next(
-        item
-        for item in factory.identities.list_identities(project, limit=10).items
-        if not item.is_lead
+    private = await client.post("/v1/spaces", headers=HEADERS, json={"name": "Private notes"})
+    assert private.status_code == 201, private.text
+    private_base = f"/v1/spaces/{private.json()['id']}"
+    private_revision = await client.post(
+        f"{private_base}/revisions",
+        headers=HEADERS,
+        json={
+            "html": "<main>Private notes</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": {"cards": {"type": "object"}},
+            "guide": "# Private notes",
+        },
     )
-    other = _agent_in(db_uri, project)
-    other_id, _ = _session_of(other)
-    factory.conversation_store.set_labels(other_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
-    assert factory.identities.set_active_session(project, role.id, other_id)
+    assert private_revision.status_code == 201, private_revision.text
+    private_publication = await client.post(
+        f"{private_base}/publish",
+        headers=HEADERS,
+        json={"revision_id": private_revision.json()["id"], "if_version": None},
+    )
+    assert private_publication.status_code == 200, private_publication.text
+    response = await client.put(
+        f"{private_base}/sessions/{_session_of(lead)[0]}",
+        headers=HEADERS,
+        json={"linked": True},
+    )
+    assert response.status_code == 200, response.text
+    response = await client.put(
+        f"/v1/spaces/{space['id']}/sessions/{_session_of(lead)[0]}",
+        headers=lead,
+        json={"linked": True},
+    )
+    assert response.status_code == 200, response.text
+    assert [item["id"] for item in response.json()["items"]] == [space["id"]]
     for index, session in enumerate((lead, other)):
         record = await space_tool(
             session,
@@ -266,6 +324,74 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
             value={"title": f"Maintained {index}"},
         )
         assert updated["value"]["title"] == f"Maintained {index}"
+        for suffix in ("", "/content"):
+            response = await client.get(f"/v1/spaces/{space['id']}{suffix}", headers=session)
+            assert response.status_code == 200, response.text
+        for method, path, body in (
+            ("GET", "/v1/spaces", None),
+            ("GET", private_base, None),
+            ("GET", f"{private_base}/content", None),
+            (
+                "POST",
+                f"{private_base}/revisions",
+                {"html": "<main>Changed</main>", "sdk_version": 1},
+            ),
+            (
+                "POST",
+                f"{private_base}/rpc",
+                {
+                    "protocol": 1,
+                    "request_id": "private-records",
+                    "revision_id": private_revision.json()["id"],
+                    "method": "data.v1.list",
+                    "params": {"collection": "cards"},
+                },
+            ),
+            (
+                "POST",
+                f"{private_base}/rpc",
+                {
+                    "protocol": 1,
+                    "request_id": "private-write",
+                    "revision_id": private_revision.json()["id"],
+                    "method": "data.v1.create",
+                    "params": {
+                        "collection": "cards",
+                        "value": {"title": "Forbidden"},
+                        "operation_id": "private-write",
+                    },
+                },
+            ),
+            (
+                "POST",
+                f"{private_base}/publish",
+                {
+                    "revision_id": private_revision.json()["id"],
+                    "if_version": private_publication.json()["version"],
+                },
+            ),
+            ("DELETE", private_base, None),
+        ):
+            response = await client.request(method, path, headers=session, json=body)
+            assert response.status_code == 403, (method, path, response.text)
+        assert (await client.get(private_base, headers=HEADERS)).status_code == 200
+
+    # The server-written build record must not retain access after Home is replaced.
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=ALICE, changes={"home_space_id": private.json()["id"]}
+    )
+    for session in (lead, other):
+        response = await client.get(f"/v1/spaces/{space['id']}/content", headers=session)
+        assert response.status_code == 403, response.text
+        response = await client.post(
+            f"/v1/spaces/{space['id']}/publish",
+            headers=session,
+            json={"revision_id": revision["id"], "if_version": publication["version"]},
+        )
+        assert response.status_code == 403, response.text
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=ALICE, changes={"home_space_id": space["id"]}
+    )
 
     base = f"/v1/spaces/{space['id']}"
     for user in ("outsider@example.test", "editor@example.test", "manager@example.test"):
@@ -299,6 +425,34 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
     assert _linked(client, project) == space["id"]
 
 
+async def test_a_failed_home_provenance_write_discards_the_candidate(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, project, lead, _ = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
+    original_create = LocalSpaceFiles.create_json
+    written = []
+
+    def fail_after_marker_write(files: LocalSpaceFiles, path: str, value: dict) -> None:
+        original_create(files, path, value)
+        if path == HOME_SPACE_BUILD_PATH:
+            written.append(value)
+            raise NotFound("Injected Home provenance write failure")
+
+    monkeypatch.setattr(LocalSpaceFiles, "create_json", fail_after_marker_write)
+    response = await client.post("/v1/spaces", headers=lead, json={"name": "Project Home"})
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["message"] == "Injected Home provenance write failure"
+    assert written == [{"project_id": project, "source_session_id": _session_of(lead)[0]}]
+    owned = await client.get("/v1/spaces", headers=HEADERS)
+    assert owned.status_code == 200, owned.text
+    assert owned.json()["items"] == []
+    assert _linked(client, project) is None
+
+
 @pytest.mark.parametrize(
     "restriction", ["ordinary", "stale", "capped", "direct-editor", "side-chat"]
 )
@@ -328,7 +482,11 @@ async def test_shared_project_home_keeps_session_restrictions(
         factory.conversation_store.set_labels(
             source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex}
         )
-    response = await client.get(f"/v1/spaces/{_space(store)}", headers=lead)
+    home = _space(store)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=ALICE, changes={"home_space_id": home}
+    )
+    response = await client.get(f"/v1/spaces/{home}", headers=lead)
     assert response.status_code == 403, response.text
 
 

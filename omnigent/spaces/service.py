@@ -1334,11 +1334,19 @@ class SpaceService:
 
     # -- spaces ---------------------------------------------------------------
 
-    def create(self, name: Any, description: Any = None, as_template: Any = False) -> dict:
+    def create(
+        self,
+        name: Any,
+        description: Any = None,
+        as_template: Any = False,
+        *,
+        initialize: Callable[[Space], None] | None = None,
+    ) -> dict:
         """A new private space. With a *description*, it is the build the viewer means to
         start: kept with the space while nothing builds it, so it can be resumed. With
         *as_template*, it is a template from the start: its share mode is set here and
-        never changes (see :meth:`set_share_mode`)."""
+        never changes (see :meth:`set_share_mode`). An internal *initialize* callback can
+        write server-owned provenance; a failure discards the new space."""
         text = _draft_description(description)
         if not isinstance(as_template, bool):
             raise InvalidInput("as_template must be a boolean")
@@ -1347,6 +1355,8 @@ class SpaceService:
         )
         try:
             self._after_owned_write()
+            if initialize is not None:
+                initialize(space)
             # The name, mode and owner a template reads from code/ alone.
             if as_template:
                 self._make_template(space)

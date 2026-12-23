@@ -6,7 +6,7 @@ Every route answers 404 before reading its body unless the server enables the
 single-user mode is the local user. Agents reach these routes through the
 runner's ``sys_space_*`` tools as the session's owner; an agent's call, read or
 write, from a session shared with edit access is refused, as for memory. Current,
-uncapped Factory roles may work in their owner's project regardless of project shares.
+uncapped Factory roles may maintain their project's linked Home regardless of project shares.
 
 Errors use the space error shape the web app and the sandboxed frame read:
 ``{"error": {"code", "message", "request_id", "details"?}}`` with codes such as
@@ -104,6 +104,7 @@ from omnigent.stores.space_store import (
     CorruptData,
     InvalidInput,
     NotFound,
+    Space,
     SpaceStore,
     StoreError,
     is_space_id,
@@ -801,6 +802,8 @@ HOME_SESSION_LABEL_KEYS = (
 )
 # A session with more grants counts as shared, bounding each router grant check to one page.
 HOME_SESSION_GRANT_LIMIT = 1000
+# Written only by the server when a shared project's Lead creates its Home candidate.
+HOME_SPACE_BUILD_PATH = "factory/home-build.json"
 
 
 def _require_space_source(
@@ -808,17 +811,38 @@ def _require_space_source(
     user_id: str | None,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
-) -> None:
-    """Keep owner-private access, except project shares for the owner's current roles."""
+    space_store: SpaceStore,
+    *,
+    creating_home: bool = False,
+    building_home: bool = False,
+) -> dict[str, str] | None:
+    """Allow current roles only their linked Home, or the Lead's new Home build."""
     if (
         ORCHESTRATION_SOURCE_HEADER not in request.headers
         or user_id is None
         or user_id == RESERVED_USER_LOCAL
         or permissions is None
     ):
-        return
+        return None
     conversations_read = {}
     grants_read = {}
+    try:
+        require_private_bound_source(
+            request,
+            user_id,
+            conversations,
+            permissions,
+            owner_private=True,
+            conversation_cache=conversations_read,
+            grant_cache=grants_read,
+        )
+        return None
+    except OmnigentError as exc:
+        if exc.code != ErrorCode.FORBIDDEN:
+            raise
+        refusal = exc
+    # Ordinary private sessions need no Factory role reads. Only a refused source can
+    # qualify for the narrow shared-project exception below.
     source = require_private_bound_source(
         request,
         user_id,
@@ -828,6 +852,7 @@ def _require_space_source(
         grant_cache=grants_read,
     )
     checked_project_id = None
+    build = None
     factory = getattr(request.app.state, "factory", None)
     if (
         factory is not None
@@ -840,10 +865,40 @@ def _require_space_source(
         and not source.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
     ):
         from omnigent.factory.access import agent_caller
+        from omnigent.planes.home_spaces import home_space_configuration
         from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+        from omnigent.spaces.service import space_is_published
 
         project = factory.project(source.project_id, refresh_gate=False)
         if project is not None and project.user_id == user_id and factory.project_active(project):
+            app_id = request.path_params.get("app_id")
+            home_id, lead = home_space_configuration(
+                project, source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            )
+            allowed = app_id is not None and app_id == home_id
+            provenance = {"project_id": project.id, "source_session_id": source.id}
+            if creating_home and lead:
+                allowed = True
+                build = provenance
+            elif building_home and lead and not allowed:
+                # Only this Lead's server-marked, unpublished candidate can be built before
+                # linking. Publication closes that exception; linking then opens Home access.
+                if app_id is not None:
+                    space = space_store.get(app_id)
+                    if space is not None and space.owner_id == user_id:
+                        try:
+                            marker = space_store.space_files(app_id).read_json(
+                                HOME_SPACE_BUILD_PATH
+                            )
+                        except NotFound:
+                            marker = None
+                        allowed = marker == provenance and not space_is_published(
+                            space_store, space
+                        )
+            if request.path_params.get("session_id") not in (None, source.id):
+                allowed = False
+            if not allowed:
+                raise refusal
             cap = effective_level_cap(source.labels, forwarded=enabled(request.app, user_id))
             caller = agent_caller(
                 factory,
@@ -870,6 +925,8 @@ def _require_space_source(
         grant_cache=grants_read,
         checked_project_id=checked_project_id,
     )
+    request.state.home_space_restricted = checked_project_id is not None
+    return build
 
 
 def viewer_can_read_session(
@@ -1849,7 +1906,13 @@ def create_spaces_router(
             return {user_id: user_id for user_id in user_ids}
         return display_names_or_ids(permission_store, user_ids)
 
-    async def run(request: Request, operation: Callable[[SpaceService], Any]) -> Any:
+    async def run(
+        request: Request,
+        operation: Callable[[SpaceService], Any],
+        *,
+        creating_home: bool = False,
+        building_home: bool = False,
+    ) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         # The one space the request was admitted for: its cache and fence are that space's.
         app_id = request.path_params.get("app_id")
@@ -1864,11 +1927,14 @@ def create_spaces_router(
 
         def call() -> Any:
             viewer = _viewer(user_id)
-            _require_space_source(
+            request.state.home_space_build = _require_space_source(
                 request,
                 None if auth_provider is None else viewer.user_id,
                 conversation_store,
                 permission_store,
+                space_store,
+                creating_home=creating_home,
+                building_home=building_home,
             )
             _bind_agent_source_session(request)
 
@@ -1978,11 +2044,23 @@ def create_spaces_router(
         ``as_template`` true, the space is a template from the start, and stays one.
         """
         body = await _body(request)
+
+        def initialize(space: Space) -> None:
+            build = getattr(request.state, "home_space_build", None)
+            if build is not None:
+                files = space_store.space_files(space.id)
+                files.mkdirs("factory")
+                files.create_json(HOME_SPACE_BUILD_PATH, build)
+
         result = await run(
             request,
             lambda service: service.create(
-                body.get("name"), body.get("description"), body.get("as_template", False)
+                body.get("name"),
+                body.get("description"),
+                body.get("as_template", False),
+                initialize=initialize,
             ),
+            creating_home=body.get("as_template", False) is False,
         )
         draft = result.get("draft")
         note(space_id=result.get("id"), space_draft=draft is not None)
@@ -2098,9 +2176,18 @@ def create_spaces_router(
         session, unless the body has ``"handles_actions": false``.
         """
         body = await _body(request)
-        return _json(
-            await run(request, lambda service: service.link_session(app_id, session_id, body))
+        result = await run(
+            request,
+            lambda service: service.link_session(app_id, session_id, body),
+            building_home=True,
         )
+        if getattr(request.state, "home_space_restricted", False):
+            # Linking a Home candidate must not list other Spaces already beside this session.
+            result = {
+                **result,
+                "items": [item for item in result["items"] if item["id"] == app_id],
+            }
+        return _json(result)
 
     @router.get("/spaces/{app_id}")
     async def get_space(app_id: str, request: Request) -> Response:
@@ -2176,7 +2263,9 @@ def create_spaces_router(
     async def create_revision(app_id: str, request: Request) -> Response:
         """Upload an immutable revision; answers ``{"id"}`` with 201."""
         body = await _body(request)
-        result = await run(request, lambda service: service.create_revision(app_id, body))
+        result = await run(
+            request, lambda service: service.create_revision(app_id, body), building_home=True
+        )
         return _json(result, 201)
 
     @router.get("/spaces/{app_id}/revisions/{revision_id}")
@@ -2207,6 +2296,7 @@ def create_spaces_router(
         result = await run(
             request,
             lambda service: service.publish(app_id, body, outcome=outcome, from_agent=from_agent),
+            building_home=True,
         )
         if not outcome.created:
             # A replay publishes nothing new but reconnects them too, so retrying a publish
