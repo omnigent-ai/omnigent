@@ -1261,6 +1261,42 @@
         "title": "ChartSource",
         "type": "object"
       },
+      "ChildQuestionWake": {
+        "description": "The parent reservation and deadline a runner is trying to announce.",
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "elicitation_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Elicitation Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "generation": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Generation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "elicitation_id",
+          "generation",
+          "expires_at"
+        ],
+        "title": "ChildQuestionWake",
+        "type": "object"
+      },
       "ChildSessionList": {
         "description": "Paginated list of child sessions; `data` is a page of `ChildSessionSummary`.",
         "properties": {
@@ -11270,6 +11306,18 @@
             "description": "Optional per-event LLM model override used when this event starts a fresh agent turn. Distinct from the session's bound agent; it substitutes for the agent spec's `llm.model` for that turn.",
             "title": "Model Override"
           },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional identity limiting a runner wake to a live child question."
+          },
           "tools": {
             "anyOf": [
               {
@@ -15353,6 +15401,17 @@
             ],
             "default": null,
             "title": "Model Override"
+          },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "tools": {
             "anyOf": [

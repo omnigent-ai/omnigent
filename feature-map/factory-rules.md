@@ -43,11 +43,13 @@ Only project owners can edit **Approvals**.
   Agent & model, Team shows the assigned agent (or Project default) and its
   effective harness separately, plus the permission mode when available.
   The owner's Agent picker also edits the harness; only the owner can change
-  the permission mode. Picking another agent adjusts the harness and replaces
-  incompatible explicit modes with the most careful supported mode. The owner
+  the permission mode. Picking an agent with a different effective harness resets
+  Model, Effort and Permission mode to Project default, or to a supported mode
+  when that harness requires an explicit choice. Plan → Codex resets to Project
+  default. Picking another agent on the same harness preserves these values. The owner
   can inherit the default or remove an unsupported mode with
-  **Remove permission_mode**. Picking the project's agent default preserves a
-  compatible explicit role mode. Placement repair clears a stale harness
+  **Remove permission_mode**. Picking the project's agent default preserves an
+  explicit role mode when the effective harness stays the same. Placement repair clears a stale harness
   override or pins the replacement agent's native harness when a different
   concrete project harness would take over. It preserves compatible owner
   modes and rejects an incompatible mode without changing the saved role.
