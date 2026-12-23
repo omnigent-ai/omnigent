@@ -3786,6 +3786,28 @@ def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:
     return tracker is not None and tracker.unattended_backoff(session_id) is not None
 
 
+async def _timer_host_connected_elsewhere(deps: FireDeps, conv: Conversation) -> bool:
+    """Whether the session's host is connected to another replica, so no wake is needed here.
+
+    A managed host whose provider reports its sandbox stopped, or whose wake is in
+    flight, isn't: its row can still read live, and it is woken as usual.
+    """
+    from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
+
+    if conv.host_id is None or deps.runner_router is None:
+        return False
+    if not await asyncio.to_thread(deps.runner_router.host_is_on_another_replica, conv.host_id):
+        return False
+    host = (
+        await asyncio.to_thread(deps.host_store.get_host, conv.host_id)
+        if deps.host_store is not None
+        else None
+    )
+    if host is None or host.sandbox_provider is None:
+        return True
+    return await _managed_host_connected_elsewhere(conv, host, deps.app_state)
+
+
 def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
     """Build the seam that sends a task's prompt into an existing session.
 
@@ -3840,6 +3862,18 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                         f"sandbox host {host.host_id!r} is not owned by the scheduled task owner",
                         error_code="host_not_owned",
                     )
+            if (
+                task.kind == "timer"
+                and await asyncio.to_thread(_timer_host_retries_enabled, deps)
+                and await _timer_host_connected_elsewhere(deps, conv)
+            ):
+                # Refused before the wake: waking a host connected elsewhere would restart it,
+                # and every retry would restart it again.
+                raise WrongReplicaError(
+                    f"host {conv.host_id} is connected to another replica",
+                    host_id=conv.host_id,
+                    replay_safe=True,
+                )
             runner_client, conv = await ensure_runner_connected(
                 session_id=conv.id,
                 conv=conv,

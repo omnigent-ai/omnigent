@@ -946,7 +946,9 @@ whether new loops are enabled. Cancellation remains available when creation is o
   With the `timer_host_retries` release feature it is instead recorded `skipped` with
   that code and comes due again after the deferred-start backoff: a one-shot until
   30 minutes past its time, a repeating timer until just before its next tick. Past
-  that, or once the feature is off, it fails. A refusal that may have come
+  that, or once the feature is off, it fails. With the feature on, a host connected to another
+  replica is refused before any wake, so a retry never restarts it; a managed host
+  whose provider reports its sandbox stopped is still woken. A refusal that may have come
   after the runner took the prompt fails (`host_on_another_replica`) and is never
   resent, so a wake can't arrive twice.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It

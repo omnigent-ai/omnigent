@@ -1,13 +1,4 @@
-"""E2E: a timer firing refused because its host is on another replica is not lost.
-
-Two real servers share one database. A real host daemon reaches replica A through a
-switchable proxy, and an agent on that host sets a durable one-shot timer with
-``sys_timer_set``. Replica A polls its scheduler once an hour, so replica B, polling
-every few seconds, claims the firing. B does not hold the host's connection, so the
-wake is refused before anything reaches the runner.
-
-The firing is handed back unsent, with a run that says why. Once the host's
-connection moves to B, the next try delivers the wake, exactly once.
+"""E2E: two replicas hand back a refused durable timer and deliver it once after reconnection.
 
 Excluded from default ``pytest`` runs via ``--ignore=tests/e2e``. Invoke with::
 

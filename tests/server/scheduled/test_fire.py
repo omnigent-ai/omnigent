@@ -5091,6 +5091,113 @@ async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
+async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, retries: bool
+) -> None:
+    """A timer whose resumable managed host is connected elsewhere is refused before any wake.
+
+    Waking it here would restart a healthy host, and each retry would restart it again.
+    """
+    from omnigent.errors import WrongReplicaError
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import (
+        ManagedLaunchTracker,
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+    )
+    from omnigent.server.routes import sessions
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
+
+    host_id = "7c1e9a24b5d84f3e8a6b0c2d4e6f8a10"
+    hosts = HostStore(db_uri)
+    hosts.register_managed_host(
+        host_id=host_id,
+        name="managed-elsewhere",
+        user_id=RESERVED_USER_LOCAL,
+        token="tok-managed-elsewhere",
+        provider="islo",
+        sandbox_id="sb-managed-elsewhere",
+        token_expires_at=2**31 - 1,
+    )
+    # Its tunnel is on another replica: the shared row is live, this replica holds nothing.
+    hosts.upsert_on_connect(host_id=host_id, name="managed-elsewhere", user_id=RESERVED_USER_LOCAL)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(
+        agent_id=None, host_id=host_id, workspace="/root/workspace"
+    )
+    launcher = FakeSandboxLauncher(can_resume=True)
+    launcher.provider = "islo"  # type: ignore[misc]
+    launcher.is_running = lambda _sandbox_id: True  # type: ignore[method-assign]
+    sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://managed-test.example.com",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider="islo",
+        )
+    )
+    tracker = ManagedLaunchTracker()
+    wakes: list[str] = []
+
+    def _wake(**_: Any) -> None:
+        # Where the provider resume and host restart would start; settles at once.
+        wakes.append(host_id)
+        tracker.begin(conv.id)
+        tracker.finish(conv.id)
+
+    monkeypatch.setattr(sessions, "_kick_managed_wake", _wake)
+    host_registry = HostRegistry()
+    tunnels = TunnelRegistry()
+    app_state = SimpleNamespace(
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "timer_host_retries" if retries else ""}
+        ),
+        host_store=hosts,
+        host_registry=host_registry,
+        tunnel_registry=tunnels,
+        sandbox_config=sandbox_config,
+        managed_launches=tracker,
+    )
+    router = RunnerRouter(
+        registry=tunnels,
+        conversation_store=conversations,
+        host_registry=host_registry,
+        host_store=hosts,
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    task = _task(
+        kind="timer", prompt="[System: timer task_1 fired]", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    dispatch = fire_mod._make_reuse_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": task}),
+            conversation_store=conversations,
+            host_store=hosts,
+            host_registry=host_registry,
+            tunnel_registry=tunnels,
+            runner_router=router,
+            sandbox_config=sandbox_config,
+            managed_launches=tracker,
+            app_state=app_state,
+        )
+    )
+
+    # Two successive tries, as a retried firing makes.
+    for _ in range(2):
+        with pytest.raises(WrongReplicaError) as refused:
+            await dispatch(conv, task)
+        assert refused.value.host_id == host_id
+    send.assert_not_awaited()
+    # Off, the firing isn't retried, so its one try wakes the host as before.
+    assert wakes == ([] if retries else [host_id, host_id])
+
+
+@pytest.mark.asyncio
 @_NEVER_CONNECTED_CASES
 async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_alive(
     monkeypatch: pytest.MonkeyPatch,
