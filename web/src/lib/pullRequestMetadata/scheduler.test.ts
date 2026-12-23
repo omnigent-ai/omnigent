@@ -761,7 +761,7 @@ describe("review states", () => {
   const coldFills = (transport: FakeTransport) =>
     transport.calls.filter(({ call }) => !call.revalidate).length;
 
-  it.each([
+  const FAILED_RE_READS: [string, (call: ListStatsCall) => unknown][] = [
     [
       "answers deferred",
       (call: ListStatsCall) => ({
@@ -777,21 +777,47 @@ describe("review states", () => {
         throw new Error("the host went away");
       },
     ],
-  ])("are read again no sooner than 60 s after a re-read that %s", async (_name, coldFill) => {
-    const transport = new FakeTransport();
-    reviewedThen(transport, coldFill);
-    await shown(transport);
-    await settle();
-    await advance(DUE_STEP_MS);
-    expect(coldFills(transport)).toBe(1);
+  ];
 
-    await advance(60_000 - 2 * DUE_STEP_MS);
-    expect(coldFills(transport)).toBe(1);
+  it.each(FAILED_RE_READS)(
+    "are read again no sooner than 60 s after a re-read that %s",
+    async (_name, coldFill) => {
+      const transport = new FakeTransport();
+      reviewedThen(transport, coldFill);
+      await shown(transport);
+      await settle();
+      await advance(DUE_STEP_MS);
+      expect(coldFills(transport)).toBe(1);
 
-    await advance(2 * DUE_STEP_MS);
-    // Still owed: the reviewer change isn't forgotten because a re-read failed.
-    expect(coldFills(transport)).toBe(2);
-  });
+      await advance(60_000 - 2 * DUE_STEP_MS);
+      expect(coldFills(transport)).toBe(1);
+
+      await advance(2 * DUE_STEP_MS);
+      // Still owed: the reviewer change isn't forgotten because a re-read failed.
+      expect(coldFills(transport)).toBe(2);
+    },
+  );
+
+  it.each(FAILED_RE_READS)(
+    "are read again no sooner than 60 s after an hourly re-read that %s",
+    async (_name, coldFill) => {
+      const transport = new FakeTransport();
+      transport.answer = (call) =>
+        call.revalidate
+          ? revalidation(call, Date.now(), () => ({ unchanged: true }))
+          : coldFill(call);
+      await shown(transport, undefined, Date.now());
+      // The backstop's re-read goes on the hour.
+      await advance(60 * 60_000 + DUE_STEP_MS);
+      expect(coldFills(transport)).toBe(1);
+
+      await advance(60_000 - 2 * DUE_STEP_MS);
+      expect(coldFills(transport)).toBe(1);
+
+      await advance(2 * DUE_STEP_MS);
+      expect(coldFills(transport)).toBe(2);
+    },
+  );
 
   it("aren't read again when GitHub lists the same requested reviewers in another order", async () => {
     const transport = new FakeTransport();

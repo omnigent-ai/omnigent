@@ -714,10 +714,12 @@ export class PullRequestMetadataScheduler {
     if (entry.data.state !== "OPEN") return null;
     if (!need.fields.some((field) => field === "reviews" || field === "reviewers")) return null;
     if (!this.serves(state, COLD_FILL_CAPABILITY, now)) return null;
-    if (!state.reviewsDue && entry.setAt.reviews !== undefined)
-      return roundDue((state.reviewsReadAt ?? state.trackedAt) + BACKSTOP_MS);
+    const at =
+      !state.reviewsDue && entry.setAt.reviews !== undefined
+        ? roundDue((state.reviewsReadAt ?? state.trackedAt) + BACKSTOP_MS)
+        : now;
     // A re-read that failed, was deferred or found nothing waits as any cold fill does.
-    return Math.max(now, state.reviewsRetryAt ?? now);
+    return Math.max(at, state.reviewsRetryAt ?? at);
   }
 
   /** Whether the session's host lists `capability`, here or in the tab that forwarded the key. */

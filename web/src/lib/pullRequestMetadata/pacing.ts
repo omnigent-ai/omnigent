@@ -1,5 +1,5 @@
-// How often an entry is confirmed on its own while someone looks at it; the user's cues read
-// the rest. The browser's clock schedules reads; only the host's `read_at` orders answers.
+// How often an entry is confirmed on its own while it's shown. The browser's clock schedules
+// reads; only the host's `read_at` orders answers.
 
 import type { CatalogEntry } from "./types";
 
@@ -12,7 +12,7 @@ export const DAY_MS = 24 * HOUR_MS;
 export const DUE_STEP_MS = 5 * SECOND_MS;
 /** CI asked about less recently than this is read again with the next confirmation. */
 export const CI_CONFIRM_MS = 30 * MINUTE_MS;
-/** A tab nobody has used for this long confirms only pending CI, at its slowest. */
+/** A tab nobody has used for this long checks pending CI every 15 minutes and the rest hourly. */
 export const IDLE_AFTER_MS = 3 * MINUTE_MS;
 /** Pending CI is checked this long after its last read, doubling while it stays pending. */
 export const PENDING_CI_FIRST_MS = 3 * MINUTE_MS;
@@ -32,8 +32,8 @@ export interface Activity {
 }
 
 /**
- * How long after an entry's last answer to confirm it on its own, or null for only when the
- * user asks (hovering, opening or refreshing it): open pull requests every 15 minutes, drafts
+ * How long after an entry's last answer to confirm it on its own, or null for never on its
+ * own (closed, merged and missing ones): open pull requests every 15 minutes, drafts
  * every 30, pending CI from 3 minutes doubling to 15. An idle tab watches pending CI every
  * 15 minutes and the rest hourly.
  *
