@@ -509,6 +509,35 @@ def test_shell_gh_pr_create_gates_repo_and_base() -> None:
     assert bad_base_result is not None and bad_base_result["result"] == "DENY"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/usr/bin/git push --force origin main",
+        "/usr/bin/git push https://github.com/octo/secret main",
+        "git.exe push https://github.com/octo/secret main",
+        r"'C:\Program Files\Git\cmd\git.exe' push https://github.com/octo/secret main",
+        "GIT push https://github.com/octo/secret main",
+        "/usr/bin/gh repo delete octo/hello --yes",
+        "/usr/local/bin/gh pr create --repo octo/secret --base main",
+    ],
+)
+def test_shell_path_qualified_git_and_gh_are_gated_like_the_bare_name(command: str) -> None:
+    """A path-qualified or ``.exe`` git/gh head is gated like the bare command.
+
+    Matching the head literally let ``/usr/bin/git push --force`` abstain while
+    ``git push --force`` was denied.
+    """
+    policy = github_policy(write_repos=[])
+    result = policy(_sh(command))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_shell_path_qualified_git_push_to_an_allowed_repo_is_allowed() -> None:
+    """A path-qualified git push to a write_repos repo is allowed like the bare name."""
+    policy = github_policy(write_repos=[_REPO])
+    assert _action(policy(_sh("/usr/bin/git push https://github.com/octo/hello main"))) == "ALLOW"
+
+
 def test_shell_gh_pr_view_is_read() -> None:
     """gh pr view is a read, gated by read_repos."""
     policy = github_policy(read_all=False, read_repos=[_REPO])
@@ -1539,3 +1568,1123 @@ def test_gh_api_delete_is_destructive() -> None:
     command = "gh api -X DELETE repos/example/allowed/issues/1"
     assert _target_action(command) == "DENY"
     assert _target_action(command, allow_destructive=True) == "ALLOW"
+
+
+_PROXY_REPO_ARGS = {"org": "example", "repo": "allowed"}
+_PROXY_TOOL = "mcp__github__github_write_api_call"
+_PROXY_CONTENTS = "repos/example/allowed/contents/a.txt"
+_PROXY_REFS = "repos/example/allowed/git/refs"
+_PROXY_MERGES = "repos/example/allowed/merges"
+_PROXY_MCP_CREATE_FILE = "mcp__github__create_or_update_file"
+_PROXY_MCP_PUSH_FILES = "mcp__github__push_files"
+
+
+def _verdict(  # type: ignore[explicit-any]
+    arguments: dict[str, Any],
+    *,
+    branches: tuple[str, ...] | list[str] | None = ("main",),
+    tool: str = _PROXY_TOOL,
+) -> str:
+    policy = github_policy(
+        write_repos=["example/allowed"],
+        write_branches=list(branches) if branches is not None else None,
+    )
+    return _action(policy(tc(tool, arguments)))
+
+
+def test_proxy_contents_write_uses_body_branch() -> None:
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "params": {"body": {"branch": "main"}}}) == "ALLOW"
+    )
+    assert _verdict({"endpoint": _PROXY_CONTENTS, "params": {"branch": "main"}}) == "ALLOW"
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "params": {"body": {"branch": "other"}}}) == "DENY"
+    )
+
+
+def test_proxy_contents_write_without_branch_is_default_branch_and_denied() -> None:
+    assert _verdict({"endpoint": _PROXY_CONTENTS, "params": {"body": {"message": "m"}}}) == "DENY"
+    assert _verdict({"endpoint": _PROXY_CONTENTS}) == "DENY"
+    assert (
+        _verdict({"endpoint": "contents.create_or_update", "params": _PROXY_REPO_ARGS}) == "DENY"
+    )
+
+
+def test_proxy_git_refs_path_branch() -> None:
+    assert _verdict({"endpoint": f"{_PROXY_REFS}/heads/main"}) == "ALLOW"
+    assert _verdict({"endpoint": f"{_PROXY_REFS}/heads/other"}) == "DENY"
+    assert _verdict({"endpoint": f"{_PROXY_REFS}/heads/feature%2Fx"}) == "DENY"
+    assert (
+        _verdict({"endpoint": _PROXY_REFS, "params": {"body": {"ref": "refs/heads/main"}}})
+        == "ALLOW"
+    )
+    assert (
+        _verdict({"endpoint": _PROXY_REFS, "params": {"body": {"ref": "refs/heads/other"}}})
+        == "DENY"
+    )
+    assert _verdict({"endpoint": _PROXY_REFS}) == "DENY"
+
+
+def test_proxy_merges_use_base() -> None:
+    assert (
+        _verdict({"endpoint": _PROXY_MERGES, "params": {"body": {"base": "main", "head": "x"}}})
+        == "ALLOW"
+    )
+    assert (
+        _verdict({"endpoint": _PROXY_MERGES, "params": {"body": {"base": "other", "head": "x"}}})
+        == "DENY"
+    )
+    assert _verdict({"endpoint": _PROXY_MERGES, "params": {"body": {"head": "x"}}}) == "DENY"
+
+
+def test_proxy_named_branch_and_update_branch_paths() -> None:
+    assert _verdict({"endpoint": "repos/example/allowed/branches/other/rename"}) == "DENY"
+    assert _verdict({"endpoint": "repos/example/allowed/branches/main/protection"}) == "ALLOW"
+    assert _verdict({"endpoint": "repos/example/allowed/branches/other/protection"}) == "DENY"
+    assert _verdict({"endpoint": "repos/example/allowed/pulls/3/update-branch"}) == "DENY"
+    update_branch = {
+        "endpoint": "pull_requests.update_branch",
+        "params": {**_PROXY_REPO_ARGS, "branch": "main"},
+    }
+    assert _verdict(update_branch) == "DENY"
+
+
+def test_proxy_unrelated_branch_keys_do_not_satisfy_the_allowlist() -> None:
+    assert (
+        _verdict(
+            {"endpoint": _PROXY_CONTENTS, "params": {"body": {"ref": "main", "base": "main"}}}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {"endpoint": _PROXY_CONTENTS, "params": {"body": {"branch": "main", "ref": "other"}}}
+        )
+        == "ALLOW"
+    )
+    assert (
+        _verdict({"endpoint": _PROXY_MERGES, "params": {"body": {"branch": "main", "head": "x"}}})
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": _PROXY_CONTENTS,
+                "branch": "main",
+                "params": {"body": {"branch": "other"}},
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "contents.create_or_update",
+                "params": {**_PROXY_REPO_ARGS, "ref": "main"},
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "contents.create_or_update",
+                "params": {**_PROXY_REPO_ARGS, "branch": "main"},
+            }
+        )
+        == "ALLOW"
+    )
+
+
+def test_proxy_deletes_are_destructive() -> None:
+    assert _verdict({"endpoint": f"{_PROXY_REFS}/heads/main", "method": "DELETE"}) == "DENY"
+
+
+def test_proxy_path_repo_is_checked() -> None:
+    assert (
+        _verdict(
+            {"endpoint": "repos/example/other/git/refs/heads/main", "params": _PROXY_REPO_ARGS}
+        )
+        == "DENY"
+    )
+
+
+def test_proxy_ambiguous_endpoints_are_denied() -> None:
+    params = {**_PROXY_REPO_ARGS, "body": {"branch": "main"}}
+    for endpoint in (
+        "repos/example/allowed/../other/contents/a.txt",
+        "repos/example/allowed/%2e%2e/other/contents/a.txt",
+        "repos/example/allowed/%252e%252e/other/contents/a.txt",
+        "repos/example/allowed//contents/a.txt",
+        "repos/example/allowed\\..\\other/contents/a.txt",
+    ):
+        assert _verdict({"endpoint": endpoint, "params": params}) == "DENY", endpoint
+        assert _verdict({"endpoint": endpoint, "params": params}, branches=None) == "DENY", (
+            endpoint
+        )
+
+
+def test_proxy_api_root_prefixes_use_the_path_repo() -> None:
+    body = {"body": {"branch": "main"}, **_PROXY_REPO_ARGS}
+    for prefix in ("v3/", "/v3/", "api/v3/", "https://api.github.com/"):
+        assert (
+            _verdict({"endpoint": f"{prefix}repos/example/other/contents/a.txt", "params": body})
+            == "DENY"
+        )
+        assert _verdict({"endpoint": f"{prefix}{_PROXY_CONTENTS}", "params": body}) == "ALLOW"
+
+
+def test_proxy_unknown_branch_fails_closed() -> None:
+    assert _verdict({"endpoint": _PROXY_MERGES}) == "DENY"
+    assert _verdict({"endpoint": "git.update_ref", "params": _PROXY_REPO_ARGS}) == "DENY"
+
+
+def test_proxy_normal_writes_still_allowed() -> None:
+    for endpoint in ("pull_requests.add_comment", "pull_requests.create"):
+        assert (
+            _verdict({"endpoint": endpoint, "params": {**_PROXY_REPO_ARGS, "pull_number": 1}})
+            == "ALLOW"
+        )
+    assert _verdict({"endpoint": "repos/example/allowed/issues/1/comments"}) == "ALLOW"
+
+
+def test_proxy_no_branch_restriction_allows_branch_writes() -> None:
+    assert _verdict({"endpoint": _PROXY_CONTENTS}, branches=None) == "ALLOW"
+
+
+def test_proxy_merge_upstream_reads_branch_field() -> None:
+    ep = "repos/example/allowed/merge-upstream"
+    assert _verdict({"endpoint": ep, "params": {"body": {"branch": "main"}}}) == "ALLOW"
+    assert (
+        _verdict({"endpoint": ep, "params": {"body": {"branch": "other", "base": "main"}}})
+        == "DENY"
+    )
+    assert _verdict({"endpoint": ep, "params": {"body": {"base": "main"}}}) == "DENY"
+
+
+def test_proxy_tag_refs_are_not_branch_writes() -> None:
+    assert (
+        _tag_verdict(
+            {"endpoint": _PROXY_REFS, "params": {"body": {"ref": "refs/tags/v1", "sha": "a"}}},
+            deny_tag_push=False,
+        )
+        == "ALLOW"
+    )
+    assert _tag_verdict({"endpoint": f"{_PROXY_REFS}/tags/v1"}, deny_tag_push=False) == "ALLOW"
+    assert (
+        _verdict({"endpoint": _PROXY_REFS, "params": {"body": {"ref": "refs/heads/other"}}})
+        == "DENY"
+    )
+
+
+def test_proxy_branch_rename_checks_the_new_name() -> None:
+    ep = "repos/example/allowed/branches/main/rename"
+    assert _verdict({"endpoint": ep, "params": {"body": {"new_name": "main"}}}) == "ALLOW"
+    assert _verdict({"endpoint": ep, "params": {"body": {"new_name": "other"}}}) == "DENY"
+    assert _verdict({"endpoint": ep}) == "DENY"
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/branches/other/rename",
+                "params": {"body": {"new_name": "main"}},
+            }
+        )
+        == "DENY"
+    )
+
+
+def test_proxy_path_branch_names_are_not_unwrapped() -> None:
+    assert _verdict({"endpoint": f"{_PROXY_REFS}/heads/heads/main"}) == "DENY"
+    assert _verdict({"endpoint": "repos/example/allowed/branches/heads/main/rename"}) == "DENY"
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "params": {"body": {"branch": "heads/main"}}})
+        == "DENY"
+    )
+
+
+def test_proxy_missing_endpoint_fails_closed() -> None:
+    assert (
+        _verdict({"operation": "contents.create_or_update", "params": _PROXY_REPO_ARGS}) == "DENY"
+    )
+    assert _verdict({"params": {**_PROXY_REPO_ARGS, "endpoint": _PROXY_CONTENTS}}) == "DENY"
+    assert _verdict({"endpoint": "  ", "params": _PROXY_REPO_ARGS}) == "DENY"
+    assert _verdict({"params": _PROXY_REPO_ARGS}, branches=None) == "ALLOW"
+
+
+def test_proxy_repo_addressing_forms_are_checked() -> None:
+    body = {"body": {"branch": "main"}, **_PROXY_REPO_ARGS}
+    assert (
+        _verdict({"endpoint": "api.github.com/repos/example/other/contents/a.txt", "params": body})
+        == "DENY"
+    )
+    assert _verdict({"endpoint": f"api.github.com/{_PROXY_CONTENTS}", "params": body}) == "ALLOW"
+    assert _verdict({"endpoint": "repositories/123/contents/a.txt", "params": body}) == "DENY"
+
+
+def test_proxy_unrecognized_shapes_are_denied_under_write_branches() -> None:
+    for endpoint in (
+        "graphql",
+        "repos/example/allowed/import",
+        "repos/example/allowed",
+        "git.unknown_op",
+        "x.y",
+    ):
+        assert (
+            _verdict(
+                {"endpoint": endpoint, "params": {**_PROXY_REPO_ARGS, "body": {"branch": "main"}}}
+            )
+            == "DENY"
+        ), endpoint
+        assert (
+            _verdict({"endpoint": endpoint, "params": _PROXY_REPO_ARGS}, branches=None) == "ALLOW"
+        ), endpoint
+
+
+def test_proxy_conflicting_endpoint_keys_are_denied() -> None:
+    comment = "repos/example/allowed/issues/1/comments"
+    assert _verdict({"endpoint": comment, "path": _PROXY_CONTENTS}) == "DENY"
+    assert _verdict({"endpoint": comment, "path": comment}) == "ALLOW"
+    assert _verdict({"endpoint": comment, "url": 5}) == "DENY"
+
+
+def test_proxy_other_host_forms_are_denied() -> None:
+    body = {"body": {"branch": "main"}, **_PROXY_REPO_ARGS}
+    for host in (
+        "uploads.github.com",
+        "www.github.com",
+        "api.github.com:443",
+        "other.example",
+        "https://uploads.github.com",
+        "https://api.github.com:443",
+        "http://example.com",
+    ):
+        endpoint = f"{host}/repos/example/other/contents/a.txt"
+        assert _verdict({"endpoint": endpoint, "params": body}) == "DENY", endpoint
+        assert _verdict({"endpoint": endpoint, "params": body}, branches=None) == "DENY", endpoint
+
+
+def test_proxy_path_repo_must_match_the_argument_repo() -> None:
+    other = {"org": "example", "repo": "other"}
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "params": {**other, "body": {"branch": "main"}}})
+        == "DENY"
+    )
+
+
+def test_proxy_only_the_forwarded_body_names_the_branch() -> None:
+    assert (
+        _verdict(
+            {"endpoint": _PROXY_CONTENTS, "params": {"branch": "main", "body": {"message": "m"}}}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {"endpoint": _PROXY_CONTENTS, "params": {"branch": "main", "body": {"branch": "main"}}}
+        )
+        == "ALLOW"
+    )
+    assert _verdict({"endpoint": _PROXY_CONTENTS, "params": {"branch": "main"}}) == "ALLOW"
+    assert (
+        _verdict(
+            {
+                "endpoint": _PROXY_CONTENTS,
+                "params": {"body": {"message": "m"}, "input": {"branch": "main"}},
+            }
+        )
+        == "DENY"
+    )
+
+
+def test_proxy_destructive_check_uses_method_and_operation_verb() -> None:
+    assert (
+        _verdict(
+            {"endpoint": "repos/example/allowed/contents/delete.txt", "params": {"branch": "main"}}
+        )
+        == "ALLOW"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/issues/1/comments",
+                "params": {**_PROXY_REPO_ARGS, "title": "x"},
+            }
+        )
+        == "ALLOW"
+    )
+    nested = {"endpoint": f"{_PROXY_REFS}/heads/main", "params": {"method": "DELETE"}}
+    assert _verdict(nested) == "DENY"
+    nested_body = {
+        "endpoint": f"{_PROXY_REFS}/heads/main",
+        "params": {"body": {"http_method": "delete"}},
+    }
+    assert _verdict(nested_body) == "DENY"
+    assert (
+        _verdict({"endpoint": "contents.delete", "params": {**_PROXY_REPO_ARGS, "branch": "main"}})
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {"endpoint": "contents.delete", "params": {**_PROXY_REPO_ARGS, "branch": "main"}},
+            branches=None,
+        )
+        == "DENY"
+    )
+
+
+def test_proxy_destructive_method_is_read_from_every_request_reading() -> None:
+    deleted = {"endpoint": f"{_PROXY_REFS}/heads/main", "params": {"body": '{"method": "DELETE"}'}}
+    assert _verdict(deleted) == "DENY"
+    assert _verdict(deleted, branches=None) == "DENY"
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "params": {"body": '{"http_method": "delete"}'}})
+        == "DENY"
+    )
+    posted = {
+        "endpoint": "repos/example/allowed/issues/1/comments",
+        "params": {"body": '{"body": "ok"}'},
+    }
+    assert _verdict(posted) == "ALLOW"
+    assert _verdict(posted, branches=None) == "ALLOW"
+    opaque = {
+        "endpoint": "repos/example/allowed/issues/1/comments",
+        "params": '{"method": "DELETE"}',
+    }
+    assert _verdict(opaque, branches=None) == "DENY"
+
+
+def test_proxy_dotted_rename_checks_new_name() -> None:
+    base = {**_PROXY_REPO_ARGS, "branch": "main"}
+    assert (
+        _verdict({"endpoint": "branches.rename", "params": {**base, "new_name": "main"}})
+        == "ALLOW"
+    )
+    assert (
+        _verdict({"endpoint": "branches.rename", "params": {**base, "new_name": "other"}})
+        == "DENY"
+    )
+    assert _verdict({"endpoint": "branches.rename", "params": base}) == "DENY"
+
+
+def test_proxy_conflicting_containers_are_denied() -> None:
+    ep = {"endpoint": "contents.create_or_update"}
+    assert (
+        _verdict(
+            {**ep, "params": {**_PROXY_REPO_ARGS, "branch": "other", "body": {"branch": "main"}}}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {**ep, "params": {**_PROXY_REPO_ARGS, "branch": "main", "body": {"branch": "other"}}}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {**ep, "params": {**_PROXY_REPO_ARGS, "branch": "main", "body": {"branch": "main"}}}
+        )
+        == "ALLOW"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": _PROXY_CONTENTS,
+                "params": {"branch": "main", "body": {"branch": "release"}},
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "branch": "other", "params": {"branch": "main"}})
+        == "DENY"
+    )
+
+
+def test_proxy_flat_top_level_selectors_are_not_forwarded() -> None:
+    assert _verdict({"endpoint": _PROXY_CONTENTS, "branch": "main"}) == "DENY"
+    assert (
+        _verdict(
+            {"endpoint": _PROXY_CONTENTS, "branch": "main", "params": {"body": {"message": "m"}}}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {"endpoint": "contents.create_or_update", "branch": "main", "params": _PROXY_REPO_ARGS}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict({"endpoint": _PROXY_MERGES, "base": "main", "params": {"body": {"head": "x"}}})
+        == "DENY"
+    )
+    assert (
+        _verdict({"endpoint": _PROXY_CONTENTS, "branch": "main", "params": {"branch": "main"}})
+        == "ALLOW"
+    )
+
+
+def test_proxy_pull_request_base_is_checked() -> None:
+    for endpoint in ("pull_requests.create", "pull_requests.update", "pulls.create"):
+        for key in ("base", "base_ref_name"):
+            params = {**_PROXY_REPO_ARGS, key: "other"}
+            assert _verdict({"endpoint": endpoint, "params": params}) == "DENY", (endpoint, key)
+            assert (
+                _verdict({"endpoint": endpoint, "params": {**_PROXY_REPO_ARGS, key: "main"}})
+                == "ALLOW"
+            ), (endpoint, key)
+    assert (
+        _verdict({"endpoint": "repos/example/allowed/pulls/3", "params": {"base": "other"}})
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {"endpoint": "repos/example/allowed/pulls", "params": {"body": {"base": "other"}}}
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict({"endpoint": "repos/example/allowed/pulls", "params": {"body": {"base": "main"}}})
+        == "ALLOW"
+    )
+
+
+def test_proxy_repo_prefixed_dotted_delete_is_destructive() -> None:
+    ep = "repos/example/allowed/contents.delete"
+    assert _verdict({"endpoint": ep, "params": {"branch": "main"}}) == "DENY"
+    assert _verdict({"endpoint": ep, "params": {"branch": "main"}}, branches=None) == "DENY"
+
+
+def _tag_verdict(arguments: dict[str, Any], *, deny_tag_push: bool) -> str:  # type: ignore[explicit-any]
+    policy = github_policy(
+        write_repos=["example/allowed"], write_branches=["main"], deny_tag_push=deny_tag_push
+    )
+    return _action(policy(tc(_PROXY_TOOL, arguments)))
+
+
+def test_proxy_tag_writes_honor_deny_tag_push() -> None:
+    tag_body = {"endpoint": _PROXY_REFS, "params": {"body": {"ref": "refs/tags/v1", "sha": "a"}}}
+    tag_path = {"endpoint": f"{_PROXY_REFS}/tags/v1"}
+    dotted = {"endpoint": "git.create_ref", "params": {**_PROXY_REPO_ARGS, "ref": "refs/tags/v1"}}
+    for call in (tag_body, tag_path, dotted):
+        assert _tag_verdict(call, deny_tag_push=True) == "DENY"
+        assert _tag_verdict(call, deny_tag_push=False) == "ALLOW"
+
+
+def test_proxy_short_and_dotted_tag_refs_honor_deny_tag_push() -> None:
+    for op in ("git.create_ref", "git.update_ref", "git.delete_ref"):
+        for ref in ("tags/v1", "refs/tags/v1"):
+            call = {"endpoint": op, "params": {**_PROXY_REPO_ARGS, "ref": ref}}
+            assert _tag_verdict(call, deny_tag_push=True) == "DENY", (op, ref)
+    call = {"endpoint": _PROXY_REFS, "params": {"body": {"ref": "tags/v1", "sha": "a"}}}
+    assert _tag_verdict(call, deny_tag_push=True) == "DENY"
+
+
+def test_proxy_hostname_argument_must_be_a_github_host() -> None:
+    base = {"endpoint": _PROXY_CONTENTS, "params": {"branch": "main"}}
+    assert _verdict({**base, "hostname": "github.com"}) == "ALLOW"
+    for host in ("other.example", "github.com.other.example", "uploads.github.com", "", 5):
+        assert _verdict({**base, "hostname": host}) == "DENY", host
+        assert _verdict({**base, "hostname": host}, branches=None) == "DENY", host
+
+
+def test_proxy_review_comment_reply_is_a_known_non_branch_write() -> None:
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls/3/comments/9/replies",
+                "params": {"body": "ok"},
+            }
+        )
+        == "ALLOW"
+    )
+
+
+def test_proxy_dotted_issue_writes_are_known_non_branch_shapes() -> None:
+    for endpoint in ("issues.create", "issues.update", "issues.add_comment"):
+        assert (
+            _verdict({"endpoint": endpoint, "params": {**_PROXY_REPO_ARGS, "title": "t"}})
+            == "ALLOW"
+        ), endpoint
+        other = {"org": "example", "repo": "other"}
+        assert _verdict({"endpoint": endpoint, "params": {**other, "title": "t"}}) == "DENY", (
+            endpoint
+        )
+        assert (
+            _verdict(
+                {
+                    "endpoint": endpoint,
+                    "params": {**_PROXY_REPO_ARGS, "title": "t", "branch": "other"},
+                }
+            )
+            == "DENY"
+        ), endpoint
+    assert (
+        _verdict(
+            {"endpoint": "issues.add_milestone", "params": {**_PROXY_REPO_ARGS, "title": "t"}}
+        )
+        == "DENY"
+    )
+
+
+def test_proxy_submitting_an_existing_review_is_a_known_non_branch_shape() -> None:
+    events = "repos/example/allowed/pulls/3/reviews/456/events"
+    assert _verdict({"endpoint": events, "params": {"body": {"event": "APPROVE"}}}) == "ALLOW"
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/other/pulls/3/reviews/456/events",
+                "params": {"body": {"event": "APPROVE"}},
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict({"endpoint": events, "params": {**_PROXY_REPO_ARGS, "branch": "other"}}) == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls/3/reviews/456/events/extra",
+                "params": _PROXY_REPO_ARGS,
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls/3/reviews/x/events",
+                "params": _PROXY_REPO_ARGS,
+            }
+        )
+        == "DENY"
+    )
+
+
+def test_proxy_path_repo_is_compared_only_with_repo_fields() -> None:
+    other_url = {"body": {"branch": "main"}, "note": "https://github.com/example/other"}
+    policy_args = {"endpoint": _PROXY_CONTENTS, "params": {**_PROXY_REPO_ARGS, **other_url}}
+    assert _verdict(policy_args) == "DENY"
+    allowed = github_policy(
+        write_repos=["example/allowed", "example/other"], write_branches=["main"]
+    )
+    event: PolicyEvent = {
+        "type": "tool_call",
+        "target": _PROXY_TOOL,
+        "data": {"name": _PROXY_TOOL, "arguments": policy_args},
+        "context": {"actor": {}, "usage": {}},
+        "session_state": {},
+    }
+    assert allowed(event) is None
+
+
+def test_proxy_non_object_body_never_falls_back_to_params() -> None:
+    for body in ("branch=main", ["main"], 5):
+        assert (
+            _verdict({"endpoint": _PROXY_CONTENTS, "params": {"branch": "main", "body": body}})
+            == "DENY"
+        )
+        assert (
+            _verdict(
+                {
+                    "endpoint": "contents.create_or_update",
+                    "params": {**_PROXY_REPO_ARGS, "branch": "main", "body": body},
+                }
+            )
+            == "DENY"
+        )
+    inline = {
+        "endpoint": "pull_requests.add_inline_comment",
+        "params": {**_PROXY_REPO_ARGS, "body": "needs error handling"},
+    }
+    assert _verdict(inline) == "ALLOW"
+
+
+def test_proxy_url_endpoints_use_the_same_host_set_as_the_hostname_argument() -> None:
+    params = {"branch": "main"}
+    for host in ("api.github.com",):
+        assert (
+            _verdict({"endpoint": f"https://{host}/{_PROXY_CONTENTS}", "params": params})
+            == "ALLOW"
+        ), host
+    for host in ("unknown.example.com", "github.com:443", "other.example"):
+        assert (
+            _verdict({"endpoint": f"https://{host}/{_PROXY_CONTENTS}", "params": params}) == "DENY"
+        ), host
+
+
+def test_proxy_protection_path_resolves_slashed_branch_names() -> None:
+    base = "repos/example/allowed/branches"
+    assert _verdict({"endpoint": f"{base}/main/protection"}) == "ALLOW"
+    assert _verdict({"endpoint": f"{base}/main/protection/protection"}) == "DENY"
+    assert _verdict({"endpoint": f"{base}/main/protection/required_status_checks"}) == "ALLOW"
+    allowed = ["main/protection"]
+    assert (
+        _verdict({"endpoint": f"{base}/main/protection/protection"}, branches=allowed) == "ALLOW"
+    )
+    assert (
+        _verdict({"endpoint": f"{base}/main%2Fprotection/protection"}, branches=allowed) == "ALLOW"
+    )
+
+
+def test_proxy_pull_request_merges_by_number_fail_closed() -> None:
+    for call in (
+        {"endpoint": "repos/example/allowed/pulls/3/merge"},
+        {"endpoint": "pull_requests.merge", "params": {**_PROXY_REPO_ARGS, "pull_number": 1}},
+        {"endpoint": "pulls.merge", "params": {**_PROXY_REPO_ARGS, "pull_number": 1}},
+    ):
+        assert _verdict(call) == "DENY"
+        assert _verdict(call, branches=None) == "ALLOW"
+
+
+def test_proxy_malformed_url_endpoint_is_denied_not_raised() -> None:
+    for endpoint in ("https://[::1/repos/example/allowed/contents/a.txt", "http://[bad/x"):
+        assert _verdict({"endpoint": endpoint, "params": {"branch": "main"}}) == "DENY", endpoint
+        assert (
+            _verdict({"endpoint": endpoint, "params": {"branch": "main"}}, branches=None) == "DENY"
+        ), endpoint
+
+
+def test_proxy_unrecognized_authorities_are_denied_in_both_modes() -> None:
+    params = {**_PROXY_REPO_ARGS, "title": "t"}
+    for host in ("ghe.example.com", "other.example.com"):
+        call = {
+            "endpoint": f"https://{host}/repos/example/allowed/issues/1/comments",
+            "params": params,
+        }
+        assert _verdict(call, branches=None) == "DENY", host
+        assert _verdict(call) == "DENY", host
+    other_host = {
+        "endpoint": "pull_requests.create",
+        "params": params,
+        "hostname": "ghe.example.com",
+    }
+    assert _verdict(other_host, branches=None) == "DENY"
+    assert _verdict(other_host) == "DENY"
+    good = {"endpoint": "pull_requests.create", "params": params, "hostname": "github.com"}
+    assert _verdict(good, branches=None) == "ALLOW"
+    other = {"endpoint": "repos/example/other/issues/1/comments", "params": params}
+    assert _verdict(other, branches=None) == "DENY"
+
+
+def _force_verdict(arguments: dict[str, Any], *, deny_force_push: bool) -> str:  # type: ignore[explicit-any]
+    policy = github_policy(
+        write_repos=["example/allowed"], write_branches=["main"], deny_force_push=deny_force_push
+    )
+    return _action(policy(tc(_PROXY_TOOL, arguments)))
+
+
+def test_proxy_force_ref_updates_honor_deny_force_push() -> None:
+    rest = {
+        "endpoint": f"{_PROXY_REFS}/heads/main",
+        "params": {"body": {"sha": "a", "force": True}},
+    }
+    dotted = {
+        "endpoint": "git.update_ref",
+        "params": {**_PROXY_REPO_ARGS, "ref": "heads/main", "sha": "a", "force": "true"},
+    }
+    plain = {"endpoint": f"{_PROXY_REFS}/heads/main", "params": {"body": {"sha": "a"}}}
+    for call in (rest, dotted):
+        assert _force_verdict(call, deny_force_push=True) == "DENY"
+        assert _force_verdict(call, deny_force_push=False) == "ALLOW"
+    assert _force_verdict(plain, deny_force_push=True) == "ALLOW"
+
+
+def test_proxy_any_present_non_false_force_value_is_a_force_update() -> None:
+    base = {
+        "endpoint": "git.update_ref",
+        "params": {**_PROXY_REPO_ARGS, "ref": "heads/main", "sha": "a"},
+    }
+    for force in (True, 1, 2, 0.5, "true", "TRUE", " true ", "1", "yes", "on", "t"):
+        call = {**base, "params": {**base["params"], "force": force}}
+        assert _force_verdict(call, deny_force_push=True) == "DENY", force
+    for force in (False, None, 0, 0.0, "", " ", "false", "FALSE", "0", "no", "off", "f"):
+        call = {**base, "params": {**base["params"], "force": force}}
+        assert _force_verdict(call, deny_force_push=True) == "ALLOW", force
+    assert (
+        _force_verdict({**base, "params": {**base["params"], "force": []}}, deny_force_push=True)
+        == "DENY"
+    )
+    serialized = {
+        "endpoint": f"{_PROXY_REFS}/heads/main",
+        "params": {"body": '{"sha": "a", "force": 1}'},
+    }
+    assert _force_verdict(serialized, deny_force_push=True) == "DENY"
+
+
+def test_proxy_release_writes_honor_deny_tag_push() -> None:
+    tag_writes = (
+        {"endpoint": "repos/example/allowed/releases", "params": {"body": {"name": "v1"}}},
+        {"endpoint": "repos/example/allowed/releases/5", "params": {"body": {"tag_name": "v2"}}},
+        {"endpoint": "releases.create", "params": {**_PROXY_REPO_ARGS, "tag_name": "v1"}},
+        {"endpoint": "repos.create_release", "params": {**_PROXY_REPO_ARGS, "tag_name": "v1"}},
+        {
+            "endpoint": "releases.update",
+            "params": {**_PROXY_REPO_ARGS, "release_id": 5, "tag_name": "v2"},
+        },
+        {
+            "endpoint": "repos.update_release",
+            "params": {**_PROXY_REPO_ARGS, "release_id": 5, "tag_name": "v2"},
+        },
+    )
+    for call in tag_writes:
+        assert _no_branches_verdict(call, deny_tag_push=True) == "DENY", call
+        assert _no_branches_verdict(call, deny_tag_push=False) == "ALLOW", call
+    ordinary = (
+        {"endpoint": "repos/example/allowed/releases/5", "params": {"body": {"body": "notes"}}},
+        {
+            "endpoint": "releases.update",
+            "params": {**_PROXY_REPO_ARGS, "release_id": 5, "body": "notes"},
+        },
+        {"endpoint": "repos/example/allowed/git/tags", "params": {"body": {"tag": "v1"}}},
+        {"endpoint": "git.create_tag", "params": {**_PROXY_REPO_ARGS, "tag": "v1"}},
+    )
+    for call in ordinary:
+        assert _no_branches_verdict(call, deny_tag_push=True) == "ALLOW", call
+    assert _tag_verdict(tag_writes[0], deny_tag_push=False) == "DENY"
+    assert _tag_verdict(ordinary[0], deny_tag_push=True) == "DENY"
+
+
+def test_proxy_mcp_release_updates_honor_deny_tag_push_like_the_api_path() -> None:
+    def mcp(tool: str, arguments: dict[str, Any], deny_tag_push: bool) -> str:  # type: ignore[explicit-any]
+        policy = github_policy(write_repos=["example/allowed"], deny_tag_push=deny_tag_push)
+        event: PolicyEvent = {
+            "type": "tool_call",
+            "target": tool,
+            "data": {"name": tool, "arguments": arguments},
+            "context": {"actor": {}, "usage": {}},
+            "session_state": {},
+        }
+        response = policy(event)
+        return "ALLOW" if response is None else response["result"]
+
+    assert (
+        mcp("mcp__github__create_release", {**_PROXY_REPO_ARGS, "tag_name": "v1"}, True) == "DENY"
+    )
+    assert (
+        mcp(
+            "mcp__github__update_release",
+            {**_PROXY_REPO_ARGS, "release_id": 5, "tag_name": "v2"},
+            True,
+        )
+        == "DENY"
+    )
+    assert (
+        mcp(
+            "mcp__github__update_release",
+            {**_PROXY_REPO_ARGS, "release_id": 5, "body": "notes"},
+            True,
+        )
+        == "ALLOW"
+    )
+    assert (
+        mcp(
+            "mcp__github__update_release",
+            {**_PROXY_REPO_ARGS, "release_id": 5, "tag_name": "v2"},
+            False,
+        )
+        == "ALLOW"
+    )
+
+
+def test_proxy_mcp_create_release_honors_deny_tag_push() -> None:
+    def mcp(deny_tag_push: bool) -> str:
+        policy = github_policy(write_repos=["example/allowed"], deny_tag_push=deny_tag_push)
+        event: PolicyEvent = {
+            "type": "tool_call",
+            "target": "mcp__github__create_release",
+            "data": {
+                "name": "mcp__github__create_release",
+                "arguments": {**_PROXY_REPO_ARGS, "tag_name": "v1"},
+            },
+            "context": {"actor": {}, "usage": {}},
+            "session_state": {},
+        }
+        response = policy(event)
+        return "ALLOW" if response is None else response["result"]
+
+    assert mcp(True) == "DENY"
+    assert mcp(False) == "ALLOW"
+
+
+def test_proxy_pr_create_update_with_description_body_and_flat_params() -> None:
+    for endpoint in (
+        "pull_requests.create",
+        "pull_requests.update",
+        "pulls.create",
+        "pulls.update",
+    ):
+        call = {
+            "endpoint": endpoint,
+            "params": {**_PROXY_REPO_ARGS, "title": "t", "body": "a description", "base": "main"},
+        }
+        assert _verdict(call) == "ALLOW", endpoint
+        assert _verdict({**call, "params": {**call["params"], "base": "other"}}) == "DENY", (
+            endpoint
+        )
+    for endpoint in ("repos/example/allowed/pulls", "repos/example/allowed/pulls/3"):
+        call = {
+            "endpoint": endpoint,
+            "params": {"title": "t", "body": "a description", "base": "main"},
+        }
+        assert _verdict(call) == "ALLOW", endpoint
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls",
+                "params": {"body": {"base": "main", "title": "t"}},
+            }
+        )
+        == "ALLOW"
+    )
+    inline = {
+        "endpoint": "pull_requests.add_inline_comment",
+        "params": {**_PROXY_REPO_ARGS, "body": "needs error handling"},
+    }
+    assert _verdict(inline) == "ALLOW"
+
+
+def test_proxy_pr_create_update_with_uninspectable_params_fails_closed() -> None:
+    call = {
+        "endpoint": "pull_requests.create",
+        "params": '{"base": "other"}',
+        "org": "example",
+        "repo": "allowed",
+    }
+    assert _verdict(call) == "DENY"
+    assert (
+        _verdict({"endpoint": "repos/example/allowed/pulls", "params": ["base", "other"]})
+        == "DENY"
+    )
+    assert _verdict(call, branches=None) == "DENY"
+
+
+def test_proxy_pr_create_update_with_object_body_checks_base() -> None:
+    allowed = {
+        "endpoint": "pull_requests.create",
+        "params": {**_PROXY_REPO_ARGS, "body": {"base": "main", "title": "t"}},
+    }
+    assert _verdict(allowed) == "ALLOW"
+    assert (
+        _verdict(
+            {
+                "endpoint": "pulls.create",
+                "params": {**_PROXY_REPO_ARGS, "body": {"base": "other", "title": "t"}},
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls",
+                "params": {"body": {"base": "main", "title": "t"}},
+            }
+        )
+        == "ALLOW"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls",
+                "params": {"body": {"base": "other", "title": "t"}},
+            }
+        )
+        == "DENY"
+    )
+    assert (
+        _verdict(
+            {
+                "endpoint": "repos/example/allowed/pulls/3",
+                "params": {"body": {"base": "main", "title": "t"}},
+            }
+        )
+        == "ALLOW"
+    )
+
+
+def _no_branches_verdict(arguments: dict[str, Any], **policy_kwargs: Any) -> str:  # type: ignore[explicit-any]
+    policy = github_policy(write_repos=["example/allowed"], **policy_kwargs)
+    return _action(policy(tc(_PROXY_TOOL, arguments)))
+
+
+def test_proxy_force_ref_updates_on_unrecognized_authorities_honor_deny_force_push() -> None:
+    for endpoint in (
+        "https://api.github.com:443/repos/example/allowed/git/refs/heads/main",
+        "https://ghe.example.com/repos/example/allowed/git/refs/heads/main",
+    ):
+        forced = {
+            "endpoint": endpoint,
+            "params": {"body": {"sha": "a", "force": True}, **_PROXY_REPO_ARGS},
+        }
+        assert _no_branches_verdict(forced, deny_force_push=True) == "DENY", endpoint
+        assert _no_branches_verdict(forced, deny_force_push=False) == "DENY", endpoint
+    plain = {
+        "endpoint": "https://ghe.example.com/repos/example/allowed/issues/1/comments",
+        "params": {"body": "ok", **_PROXY_REPO_ARGS},
+    }
+    assert _no_branches_verdict(plain, deny_force_push=True) == "DENY"
+
+
+def test_proxy_tag_writes_on_unrecognized_authorities_honor_deny_tag_push() -> None:
+    tag_ref = {
+        "endpoint": "https://ghe.example.com/repos/example/allowed/git/refs/tags/v1",
+        "params": _PROXY_REPO_ARGS,
+    }
+    release = {
+        "endpoint": "https://api.github.com:443/repos/example/allowed/releases",
+        "params": {"body": {"tag_name": "v1"}, **_PROXY_REPO_ARGS},
+    }
+    for call in (tag_ref, release):
+        assert _no_branches_verdict(call, deny_tag_push=True) == "DENY", call
+        assert _no_branches_verdict(call, deny_tag_push=False) == "DENY", call
+
+
+def test_proxy_ref_update_with_serialized_or_opaque_body() -> None:
+    rest = {
+        "endpoint": "repos/example/allowed/git/refs/heads/main",
+        "params": {"body": '{"sha": "a", "force": true}'},
+    }
+    dotted = {
+        "endpoint": "git.update_ref",
+        "params": {**_PROXY_REPO_ARGS, "ref": "heads/main", "body": '{"sha": "a"}'},
+    }
+    opaque = {
+        "endpoint": "git.update_ref",
+        "params": {**_PROXY_REPO_ARGS, "ref": "heads/main", "body": "sha=a"},
+    }
+    assert _force_verdict(rest, deny_force_push=True) == "DENY"
+    assert _no_branches_verdict(rest, deny_force_push=True) == "DENY"
+    assert _force_verdict(rest, deny_force_push=False) == "ALLOW"
+    assert _no_branches_verdict(dotted, deny_force_push=True) == "ALLOW"
+    assert _force_verdict(dotted, deny_force_push=True) == "DENY"
+    assert _force_verdict(dotted, deny_force_push=False) == "DENY"
+    assert _force_verdict(opaque, deny_force_push=True) == "DENY"
+    assert _no_branches_verdict(opaque, deny_force_push=True) == "DENY"
+    assert _force_verdict(opaque, deny_force_push=False) == "DENY"
+
+
+def test_proxy_release_update_with_tag_name_in_a_serialized_body_is_denied() -> None:
+    for call in (
+        {"endpoint": "repos/example/allowed/releases/5", "params": {"body": {"tag_name": "v2"}}},
+        {"endpoint": "repos/example/allowed/releases/5", "params": {"body": '{"tag_name": "v2"}'}},
+        {
+            "endpoint": "releases.update",
+            "params": {**_PROXY_REPO_ARGS, "release_id": 5, "body": '{"tag_name": "v2"}'},
+        },
+    ):
+        assert _no_branches_verdict(call, deny_tag_push=True) == "DENY", call
+        assert _no_branches_verdict(call, deny_tag_push=False) == "ALLOW", call
+    notes = {"endpoint": "repos/example/allowed/releases/5", "params": {"body": "release notes"}}
+    assert _no_branches_verdict(notes, deny_tag_push=True) == "ALLOW"
+
+
+def test_proxy_pr_create_with_base_in_a_serialized_body_is_checked() -> None:
+    dotted = {
+        "endpoint": "pull_requests.create",
+        "params": {**_PROXY_REPO_ARGS, "title": "t", "body": '{"base": "other"}'},
+    }
+    rest = {
+        "endpoint": "repos/example/allowed/pulls",
+        "params": {"body": '{"base": "other", "title": "t"}'},
+    }
+    assert _verdict(dotted) == "DENY"
+    assert _verdict(rest) == "DENY"
+    assert (
+        _verdict({**dotted, "params": {**dotted["params"], "body": '{"base": "main"}'}}) == "ALLOW"
+    )
+    assert _verdict({**dotted, "params": {**dotted["params"], "body": "a description"}}) == "ALLOW"
+
+
+def test_proxy_unrelated_ref_never_downgrades_a_tag_write() -> None:
+    rest = {
+        "endpoint": "repos/example/allowed/git/refs",
+        "params": {"ref": "refs/heads/main", "body": {"ref": "refs/tags/v1"}},
+    }
+    assert _no_branches_verdict(rest, deny_tag_push=True) == "DENY"
+    assert _tag_verdict(rest, deny_tag_push=True) == "DENY"
+    for op in ("git.create_ref", "git.update_ref", "git.delete_ref"):
+        call = {
+            "endpoint": op,
+            "params": {
+                **_PROXY_REPO_ARGS,
+                "ref": "refs/heads/main",
+                "body": '{"ref": "refs/tags/v1"}',
+            },
+        }
+        assert _no_branches_verdict(call, deny_tag_push=True) == "DENY", op
+
+
+def test_proxy_repo_id_paths_classify_force_and_tag_shapes() -> None:
+    forced = {
+        "endpoint": "repositories/123/git/refs/heads/main",
+        "params": {"body": {"sha": "a", "force": True}, **_PROXY_REPO_ARGS},
+    }
+    assert _no_branches_verdict(forced, deny_force_push=True) == "DENY"
+    assert _no_branches_verdict(forced, deny_force_push=False) == "DENY"
+    tag = {"endpoint": "repositories/123/git/refs/tags/v1", "params": _PROXY_REPO_ARGS}
+    assert _no_branches_verdict(tag, deny_tag_push=True) == "DENY"
+    assert _no_branches_verdict(tag, deny_tag_push=False) == "DENY"
+    release = {
+        "endpoint": "repositories/123/releases",
+        "params": {"body": {"tag_name": "v1"}, **_PROXY_REPO_ARGS},
+    }
+    assert _no_branches_verdict(release, deny_tag_push=True) == "DENY"
+    plain = {
+        "endpoint": "repositories/123/issues/1/comments",
+        "params": {"body": "ok", **_PROXY_REPO_ARGS},
+    }
+    assert _no_branches_verdict(plain, deny_tag_push=True) == "DENY"
+
+
+def test_proxy_per_operation_file_write_reads_only_its_branch_field() -> None:
+    per_op = {**_PROXY_REPO_ARGS, "path": "a.txt", "content": "x", "message": "m"}
+    assert _verdict({**per_op, "branch": "main"}, tool=_PROXY_MCP_CREATE_FILE) == "ALLOW"
+    assert _verdict({**per_op, "branch": "other"}, tool=_PROXY_MCP_CREATE_FILE) == "DENY"
+    assert _verdict({**per_op}, tool=_PROXY_MCP_CREATE_FILE) == "DENY"
+    for key in ("ref", "base", "base_ref_name", "branch_name", "target_branch"):
+        assert _verdict({**per_op, key: "main"}, tool=_PROXY_MCP_CREATE_FILE) == "DENY", key
+    assert (
+        _verdict({**per_op, "ref": "main", "branch": "other"}, tool=_PROXY_MCP_CREATE_FILE)
+        == "DENY"
+    )
+
+
+def test_proxy_per_operation_push_reads_only_its_branch_field() -> None:
+    push = {**_PROXY_REPO_ARGS, "files": [], "message": "m"}
+    assert _verdict({**push, "branch": "main"}, tool=_PROXY_MCP_PUSH_FILES) == "ALLOW"
+    assert _verdict({**push, "ref": "main"}, tool=_PROXY_MCP_PUSH_FILES) == "DENY"
+    assert (
+        _verdict({**push, "branch": "other", "ref": "main"}, tool=_PROXY_MCP_PUSH_FILES) == "DENY"
+    )
+
+
+def test_proxy_dotted_file_operations_never_read_unrelated_keys() -> None:
+    for endpoint in ("contents.create_or_update", "repos.create_or_update_file"):
+        for key in ("ref", "base", "base_ref_name", "branch_name", "target_branch"):
+            params = {**_PROXY_REPO_ARGS, key: "main"}
+            assert _verdict({"endpoint": endpoint, "params": params}) == "DENY", (endpoint, key)
+    unknown = {
+        "endpoint": "repos.create_or_update_file_contents",
+        "params": {**_PROXY_REPO_ARGS, "branch": "main"},
+    }
+    assert _verdict(unknown) == "DENY"
+    serialized = {
+        "endpoint": "contents.create_or_update",
+        "params": {**_PROXY_REPO_ARGS, "body": '{"ref": "main"}'},
+    }
+    assert _verdict(serialized) == "DENY"
+
+
+def test_proxy_outer_wrapper_branch_never_satisfies_a_write_without_a_forwarded_branch() -> None:
+    for endpoint in (_PROXY_CONTENTS, "contents.create_or_update", "repos.create_or_update_file"):
+        outer = {
+            "endpoint": endpoint,
+            "branch": "main",
+            "params": {**_PROXY_REPO_ARGS, "message": "m"},
+        }
+        assert _verdict(outer) == "DENY", endpoint
+        nested = {"endpoint": endpoint, "branch": "main", "params": {"body": {"message": "m"}}}
+        assert _verdict(nested) == "DENY", endpoint

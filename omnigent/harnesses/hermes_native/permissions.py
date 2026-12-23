@@ -106,20 +106,54 @@ def _strip_border(line: str) -> str:
     return line.strip().strip("│").strip()
 
 
+# Characters a rendered panel row starts with: the box's left edge or a corner.
+_FRAME_STARTS = frozenset("│┃║╭┌╔╰└╚├")
+
+
+def _is_framed(line: str) -> bool:
+    """Whether *line* is a row of a box-drawn panel."""
+    stripped = line.lstrip()
+    return bool(stripped) and stripped[0] in _FRAME_STARTS
+
+
+def _framed_panel_lines(lines: list[str]) -> list[str] | None:
+    """Return the last framed block on screen that carries the panel title.
+
+    The live panel is drawn as a box, so its title and choices sit in one run
+    of framed rows. Text quoted in the composer or transcript is not framed.
+    """
+    panel: list[str] | None = None
+    index = 0
+    while index < len(lines):
+        if _is_framed(lines[index]) and _TITLE_RE.search(lines[index]):
+            end = index + 1
+            while end < len(lines) and _is_framed(lines[end]):
+                end += 1
+            panel = lines[index:end]
+            index = end
+        else:
+            index += 1
+    return panel
+
+
 def parse_hermes_approval_prompt(pane: str) -> HermesApprovalPrompt | None:
     """Parse a Hermes ``⚠️  Dangerous Command`` approval panel from pane text.
 
     Requires the panel title AND both an "Allow once" and a "Deny" numbered
     choice (so a title lingering without the live choice list is not re-detected),
-    and reads the digit key for each from the panel itself — robust to whether the
-    permanent-allowlist option is offered (Deny is ``4`` with it, ``3`` without).
+    all within one box-drawn block, so the same text typed into the composer or
+    shown in the transcript is not taken for the panel. Reads the digit key for
+    each choice from the panel itself — robust to whether the permanent-allowlist
+    option is offered (Deny is ``4`` with it, ``3`` without).
 
     :param pane: Visible pane text from ``capture-pane -p``.
     :returns: The parsed prompt, or ``None`` when no live panel is visible.
     """
     if not pane or not _TITLE_RE.search(pane):
         return None
-    lines = pane.splitlines()
+    lines = _framed_panel_lines(pane.splitlines())
+    if lines is None:
+        return None
     label_to_key: dict[str, str] = {}
     first_choice_idx: int | None = None
     for i, line in enumerate(lines):

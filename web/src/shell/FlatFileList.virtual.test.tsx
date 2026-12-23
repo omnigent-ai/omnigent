@@ -249,3 +249,54 @@ describe("FlatFileList windowing", () => {
     expect(mountedRows("api/").length + mountedRows("web/").length).toBeLessThan(MAX_MOUNTED_ROWS);
   });
 });
+
+describe("FlatFileList row renders", () => {
+  // FilesPanel passes a fresh hidden-files callback on every render.
+  function Panel({
+    files,
+    onSelect,
+  }: {
+    files: WorkspaceChangedFile[];
+    onSelect: (path: string) => void;
+  }) {
+    const scroller = useRef<HTMLElement>(null);
+    return (
+      <section ref={scroller} className="overflow-y-auto">
+        <FlatFileList
+          {...listProps(files)}
+          onFileSelect={onSelect}
+          onShowHidden={() => {}}
+          scrollParentRef={scroller}
+        />
+      </section>
+    );
+  }
+
+  it("shows a changed file's new diffstat after a re-render", () => {
+    const onFileSelect = vi.fn();
+    const files = manyFiles(5);
+    const view = render(<Panel files={files} onSelect={onFileSelect} />);
+    expect(mountedRows()).toHaveLength(5);
+
+    view.rerender(<Panel files={files} onSelect={onFileSelect} />);
+    view.rerender(
+      <Panel
+        files={files.map((file, index) => (index === 2 ? { ...file, lines_added: 7 } : file))}
+        onSelect={onFileSelect}
+      />,
+    );
+    expect(screen.getByText("+7")).toBeInTheDocument();
+  });
+
+  it("sends a click to the replacement callback when only onFileSelect changes", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const files = manyFiles(3);
+    const view = render(<Panel files={files} onSelect={first} />);
+    view.rerender(<Panel files={files} onSelect={second} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "src/file-0001.ts" }));
+    expect(second).toHaveBeenCalledExactlyOnceWith("src/file-0001.ts");
+    expect(first).not.toHaveBeenCalled();
+  });
+});

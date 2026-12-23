@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { validateHeaderName, validateHeaderValue } from "node:http";
+import { Agent as HttpAgent, validateHeaderName, validateHeaderValue } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -172,6 +173,10 @@ function configureProxy(target: string, useAuth: boolean): NonNullable<ProxyOpti
 function createProxyConfig(target: string, useAuth: boolean): Record<string, ProxyOptions> {
   const origin = new URL(target).origin;
   const configure = configureProxy(target, useAuth);
+  // Vite's proxy, given no agent, closes each upstream connection after one request, so every
+  // request to a remote server would pay a new TCP and TLS handshake. Keep them open, as a
+  // browser talking to the server does.
+  const agent = new (origin.startsWith("https:") ? HttpsAgent : HttpAgent)({ keepAlive: true });
   const byOrigin = JSON.parse(process.env.OMNIGENT_PROXY_HEADERS || "{}");
   if (!byOrigin || typeof byOrigin !== "object" || Array.isArray(byOrigin)) {
     throw new Error("OMNIGENT_PROXY_HEADERS must be a JSON object keyed by server origin");
@@ -196,24 +201,28 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       changeOrigin: true,
       ws: true,
       configure,
+      agent,
     },
     "/api": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     "/auth": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     "/health": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     // The server's version manifest (/.well-known/omnigent.json), which the
     // desktop shell reads to learn what it's talking to. Without this the dev
@@ -225,6 +234,7 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
   };
 }
@@ -351,7 +361,10 @@ export default defineConfig(({ command, mode }) => ({
   test: {
     globals: true,
     environment: "jsdom",
-    setupFiles: ["./src/test-setup.ts"],
+    // Unit tests run on React 19 through the react-19 / react-dom-19 aliases; the app keeps 18.
+    execArgv: ["--import", path.resolve(__dirname, "./test/react19-hooks.mjs")],
+    alias: [{ find: /^react(-dom)?(?=\/|$)/, replacement: "react$1-19" }],
+    setupFiles: ["./src/test/react19Setup.ts", "./src/test-setup.ts"],
     // Scope discovery to src/ — the web suite lives there. Without this,
     // vitest's default glob descends into the nested electron package and
     // tries to run its node:test files (which aren't vitest suites).
@@ -366,6 +379,7 @@ export default defineConfig(({ command, mode }) => ({
         "src/**/*.test.{ts,tsx}",
         "src/**/*.d.ts",
         "src/test-setup.ts",
+        "src/test/react19Setup.ts",
         // Storybook-only modules are covered by the pinned visual snapshot suite.
         "src/**/*.stories.{ts,tsx}",
         "src/storybook/**",

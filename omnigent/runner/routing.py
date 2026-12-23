@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
@@ -78,6 +78,7 @@ def routing_host_id(
     conversation_store: ConversationStore,
     *,
     max_ancestor_reads: int = 16,
+    label_keys: tuple[str, ...] | None = None,
 ) -> str | None:
     """
     Return the host whose replica serves *conv*'s runner tunnel.
@@ -93,7 +94,9 @@ def routing_host_id(
     :returns: The routing host id, or ``None`` when no host is bound anywhere
         in the chain or the read budget is exhausted.
     """
-    owner = routing_host_session(conv, conversation_store, max_ancestor_reads=max_ancestor_reads)
+    owner = routing_host_session(
+        conv, conversation_store, max_ancestor_reads=max_ancestor_reads, label_keys=label_keys
+    )
     return owner.host_id if owner is not None else None
 
 
@@ -101,8 +104,12 @@ def _read_conversation(
     conversation_store: ConversationStore,
     conversation_id: str,
     label_keys: tuple[str, ...] | None,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Read a conversation, passing a label projection only when one is requested."""
+    if ancestry is not None and conversation_id in ancestry:
+        return ancestry[conversation_id]
     if label_keys is None:
         return conversation_store.get_conversation(conversation_id)
     return conversation_store.get_conversation(conversation_id, label_keys=label_keys)
@@ -114,11 +121,13 @@ def routing_host_session(
     *,
     max_ancestor_reads: int = 16,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Return the session owning the routing host and its workspace together.
 
     :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
         Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
+    :param ancestry: Already loaded rows with at least :data:`ROUTING_LABEL_KEYS`.
     """
     if conv.host_id is not None:
         return conv
@@ -148,7 +157,9 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
+        ancestor = _read_conversation(
+            conversation_store, ancestor_id, label_keys, ancestry=ancestry
+        )
         if ancestor is None:
             break
         if (
@@ -165,7 +176,7 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = _read_conversation(conversation_store, root_id, label_keys)
+        root = _read_conversation(conversation_store, root_id, label_keys, ancestry=ancestry)
         if root is not None:
             return root if root.host_id is not None else None
     return None
@@ -265,15 +276,32 @@ class RunnerRouter:
             pinned runner is offline, or no online runner is available.
         """
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=True
+            conversation_id, conversation=conversation, purpose="resources"
+        )
+
+    def client_for_session_snapshot(
+        self, conversation_id: str, *, conversation: Conversation
+    ) -> RoutedRunner:
+        """Probe the local runner without looking up a retry address on a miss."""
+        return self._client_for_session(
+            conversation_id, conversation=conversation, purpose="snapshot"
         )
 
     def client_for_session_control(
-        self, conversation_id: str, *, conversation: Conversation | None = None
+        self,
+        conversation_id: str,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> RoutedRunner:
         """Route control and observation without admitting execution."""
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=False
+            conversation_id,
+            conversation=conversation,
+            purpose="control",
+            label_keys=label_keys,
+            ancestry=ancestry,
         )
 
     def _client_for_session(
@@ -281,7 +309,9 @@ class RunnerRouter:
         conversation_id: str,
         *,
         conversation: Conversation | None,
-        check_runtime: bool,
+        purpose: Literal["resources", "snapshot", "control"],
+        label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> RoutedRunner:
         conv = conversation
         if conv is not None and conv.id != conversation_id:
@@ -289,18 +319,24 @@ class RunnerRouter:
                 f"conversation id mismatch: expected {conversation_id!r}, got {conv.id!r}"
             )
         if conv is None:
-            conv = self._conversation_store.get_conversation(conversation_id)
+            conv = _read_conversation(self._conversation_store, conversation_id, label_keys)
         if conv is None:
             raise OmnigentError("conversation not found", code=ErrorCode.NOT_FOUND)
         if conv.runner_id:
             session = self._registry.get(conv.runner_id)
             if session is None:
+                if purpose == "snapshot":
+                    # Either miss uses the persisted snapshot. Resolving a retry
+                    # address can read the entire parent chain and the host.
+                    raise LookupError("no local runner for snapshot")
                 raise self._runner_absent_error(
                     conv,
                     conv.runner_id,
                     f"runner {conv.runner_id!r} is offline for conversation {conversation_id!r}",
+                    label_keys=label_keys,
+                    ancestry=ancestry,
                 )
-            if check_runtime:
+            if purpose != "control":
                 self.require_runtime_support(conv)
             return RoutedRunner(
                 runner_id=conv.runner_id,
@@ -313,7 +349,9 @@ class RunnerRouter:
             code=ErrorCode.CONFLICT,
         )
 
-    def client_for_existing_conversation(self, conversation_id: str) -> RoutedRunner | None:
+    def client_for_existing_conversation(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> RoutedRunner | None:
         """
         Return the pinned runner client for an already-started conversation.
 
@@ -325,11 +363,16 @@ class RunnerRouter:
 
         :param conversation_id: Conversation id, e.g.
             ``"conv_0123456789abcdef"``.
+        :param conversation: An already-authorized conversation, when available.
         :returns: A routed runner when the conversation is pinned;
             ``None`` when it is not pinned or not found.
         :raises OmnigentError: If the pinned runner is offline.
         """
-        conv = self._conversation_store.get_conversation(conversation_id)
+        if conversation is not None and conversation.id != conversation_id:
+            raise ValueError(
+                f"conversation id mismatch: expected {conversation_id!r}, got {conversation.id!r}"
+            )
+        conv = conversation or self._conversation_store.get_conversation(conversation_id)
         if conv is None or not conv.runner_id:
             return None
         session = self._registry.get(conv.runner_id)
@@ -449,7 +492,13 @@ class RunnerRouter:
         return RoutedRunner(runner_id=runner_id, client=self._client_for_runner(runner_id))
 
     def _runner_absent_error(
-        self, conv: Conversation, runner_id: str, offline_message: str
+        self,
+        conv: Conversation,
+        runner_id: str,
+        offline_message: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> OmnigentError:
         """
         Return the error for a bound runner whose tunnel is not on this replica.
@@ -461,7 +510,10 @@ class RunnerRouter:
         :returns: A :class:`WrongReplicaError` naming the routing host, or a
             ``RUNNER_UNAVAILABLE`` error with *offline_message*.
         """
-        host_id = routing_host_id(conv, self._conversation_store)
+        owner = routing_host_session(
+            conv, self._conversation_store, label_keys=label_keys, ancestry=ancestry
+        )
+        host_id = owner.host_id if owner is not None else None
         code = self._runner_absent_code(host_id)
         if host_id and code == ErrorCode.WRONG_REPLICA:
             return WrongReplicaError(
