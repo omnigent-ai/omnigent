@@ -49,7 +49,8 @@ function repoCloneUrl(repo: GithubRepo): string {
  * Plain substring matching keeps ``-dc`` from fuzzily matching ``infra-ci-…``.
  */
 export function filterRepos(repos: GithubRepo[], search: string): GithubRepo[] {
-  const terms = search.toLowerCase().split(/\s+/).filter(Boolean);
+  // Ignore a typed ``owner/`` prefix, as the server search does.
+  const terms = (search.split("/").pop() ?? "").toLowerCase().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return repos;
   const matches = repos.filter((repo) => {
     const fullName = repo.full_name.toLowerCase();

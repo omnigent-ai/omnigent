@@ -142,6 +142,7 @@ describe("SandboxRepositoryPicker", () => {
       "org/infra-dc",
     ]);
     expect(filterRepos(repos, "INFRA db").map((r) => r.full_name)).toEqual(["org/infra-ci-db"]);
+    expect(filterRepos(repos, "Org/infra-d").map((r) => r.full_name)).toEqual(["org/infra-dc"]);
   });
 
   it("allows a custom branch when GitHub cannot list branches and can restore the default", async () => {
