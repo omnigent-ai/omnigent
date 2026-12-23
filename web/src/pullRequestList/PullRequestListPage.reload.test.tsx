@@ -87,10 +87,17 @@ function newClient() {
 async function settle(ms = 400): Promise<void> {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
-    for (let index = 0; index < 30; index += 1)
-      await new Promise((resolve) => {
-        setImmediate(resolve);
-      });
+    // IndexedDB answers on macrotasks: let a few dozen run in turn.
+    await Array.from({ length: 30 }).reduce<Promise<void>>(
+      (previous) =>
+        previous.then(
+          () =>
+            new Promise((resolve) => {
+              setImmediate(resolve);
+            }),
+        ),
+      Promise.resolve(),
+    );
   });
 }
 
