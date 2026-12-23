@@ -75,6 +75,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     AgyDeliveryStoppedAfterSubmitError,
     AgyDeliveryStoppedError,
     AgyDeliveryStoppedWithDraftError,
+    AgyExistingDraftError,
     AgyMessageNotSentError,
     agy_no_turn_command,
     agy_terminal_alive,
@@ -410,6 +411,7 @@ class AntigravityNativeExecutor(Executor):
         failure: str | None = None
         # Set only when a Stop ended delivery before anything reached agy's input box.
         stopped_before_paste = False
+        stopped_with_draft = False
         try:
             typed_at = datetime.now(UTC)
             turn_interrupt.typed_at = typed_at
@@ -433,6 +435,7 @@ class AntigravityNativeExecutor(Executor):
                 if failure is None and not turn_interrupt.outcome.done():
                     turn_interrupt.outcome.set_result(InterruptOutcome.ALREADY_FINISHED)
         except AgyDeliveryStoppedWithDraftError as exc:
+            stopped_with_draft = True
             failure = str(exc)
             if not turn_interrupt.outcome.done():
                 turn_interrupt.outcome.set_result(InterruptOutcome.FAILED)
@@ -462,6 +465,12 @@ class AntigravityNativeExecutor(Executor):
             yield ExecutorError(
                 message=f"Antigravity native turn did not finish: {failure}",
                 preserve_session=True,
+                code="antigravity_native_draft_left" if stopped_with_draft else None,
+                title=(
+                    "Stopped before sending — open Terminal to clear or send"
+                    if stopped_with_draft
+                    else None
+                ),
                 # Nothing reached agy, so the server settles the message now.
                 undelivered=stopped_before_paste,
             )
@@ -773,8 +782,15 @@ class AntigravityNativeExecutor(Executor):
                 # The TUI pane is gone / never advertised / the submit never
                 # started a turn. Surface it so the UI can prompt a restart
                 # rather than reporting a fake success the mirror never fills.
+                existing_draft = isinstance(exc, AgyExistingDraftError)
                 return ExecutorError(
                     message=f"Could not deliver the turn to the agy TUI: {exc}",
+                    code="antigravity_native_draft_left" if existing_draft else None,
+                    title=(
+                        "Earlier draft — open Terminal to clear or send"
+                        if existing_draft
+                        else None
+                    ),
                     undelivered=isinstance(exc, AgyMessageNotSentError),
                 )
             _logger.info(

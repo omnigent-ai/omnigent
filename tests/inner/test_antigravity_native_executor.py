@@ -30,6 +30,7 @@ import pytest
 import omnigent.inner.antigravity_native_executor as executor_mod
 from omnigent.harnesses.antigravity_native import reader as reader_mod
 from omnigent.harnesses.antigravity_native.bridge import (
+    AgyExistingDraftError,
     AgyMessageNotSentError,
     AntigravityNativeBridgeState,
     record_completed_agy_turn,
@@ -317,6 +318,23 @@ def test_run_turn_delivers_via_tui_and_completes(
     assert len(events) == 1
     assert isinstance(events[0], TurnComplete)
     assert events[0].response is None
+
+
+def test_existing_draft_failure_shows_terminal_recovery(
+    tmp_path: Path, injected: dict[str, object]
+) -> None:
+    """A refused follow-up remains undelivered and explains how to recover."""
+    _seed_state(tmp_path)
+    injected["raise"] = AgyExistingDraftError(
+        "agy's input box still holds an earlier draft; open the Terminal and clear it "
+        "(or press Enter there to send it) before sending another message."
+    )
+    (event,) = asyncio.run(_run(_executor(tmp_path), "next message"))
+    assert isinstance(event, ExecutorError)
+    assert event.undelivered is True
+    assert event.code == "antigravity_native_draft_left"
+    assert event.title == "Earlier draft — open Terminal to clear or send"
+    assert "open the Terminal and clear it (or press Enter there to send it)" in event.message
 
 
 def test_run_turn_flattens_content_blocks(tmp_path: Path, injected: dict[str, object]) -> None:
@@ -1816,6 +1834,8 @@ def test_interrupt_after_paste_leaves_draft_without_submitting(
         )
         assert events[0].undelivered is False
         assert events[0].preserve_session is True
+        assert events[0].code == "antigravity_native_draft_left"
+        assert events[0].title == "Stopped before sending — open Terminal to clear or send"
 
 
 def test_interrupt_after_paste_with_a_menu_leaves_the_draft(

@@ -2949,7 +2949,7 @@ def test_leftover_draft_starting_with_a_number_is_quoted_as_an_earlier_draft(
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = f"{_RULE}\n> 1. run the tests\n  2. fix lint\n{_RULE}\n? for shortcuts"
 
-    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft") as raised:
+    with pytest.raises(_mod.AgyExistingDraftError, match="still holds an earlier draft") as raised:
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert "open the Terminal and clear it (or press Enter there to send it)" in str(raised.value)

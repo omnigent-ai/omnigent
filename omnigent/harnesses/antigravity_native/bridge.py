@@ -2282,6 +2282,10 @@ class AgyMessageNotSentError(RuntimeError):
     """Delivery stopped before any submit key reached agy, so agy cannot have recorded it."""
 
 
+class AgyExistingDraftError(AgyMessageNotSentError):
+    """Delivery was refused because agy's input box still holds an earlier draft."""
+
+
 class _AgyMessageMaybeSentError(RuntimeError):
     """Delivery failed in a way that agy may still have taken the message, e.g. as a turn."""
 
@@ -3649,7 +3653,7 @@ def _pane_with_empty_input_box(
         if not draft_rows:
             return pane
         if time.monotonic() >= deadline:
-            raise AgyMessageNotSentError(
+            raise AgyExistingDraftError(
                 "agy's input box still holds an earlier draft; open the Terminal and clear it "
                 "(or press Enter there to send it) before sending another message. "
                 f"It shows: {_quote_draft_opening(draft_rows)}"
