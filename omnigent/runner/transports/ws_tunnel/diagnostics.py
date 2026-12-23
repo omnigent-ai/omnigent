@@ -13,7 +13,10 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, TypeVar, cast
+
+if TYPE_CHECKING:
+    from omnigent.runner.transports.ws_tunnel.frames import PendingBodyChunk
 
 _logger = logging.getLogger(__name__)
 
@@ -23,8 +26,10 @@ _REPORT_INTERVAL_S = 60.0
 _MAX_TRACKED_SENDS = 64
 _MAX_TRACKED_PINGS = 8
 # A healthy peer's last frame can predate a local stall by up to one ping
-# interval (30 s), so a stall this close to the silence explains all of it.
-_LOCAL_STALL_SLACK_S = 35.0
+# interval, so a stall within that interval plus this margin of the silence
+# explains all of it. The interval comes from the connection's settings.
+_LOCAL_STALL_MARGIN_S = 5.0
+_DEFAULT_APP_PING_INTERVAL_S = 30.0
 
 
 class TunnelKeepaliveSettings(TypedDict, total=False):
@@ -79,6 +84,10 @@ class TunnelDiagnosticAttrs(TunnelKeepaliveSettings, total=False):
     last_app_pong_sent_age_s: float | None
 
 
+# A WebSocket message: JSON text, or binary (a request-body chunk).
+_Payload = TypeVar("_Payload", str, bytes)
+
+
 @dataclass(slots=True)
 class OutboundFrame:
     """An unchanged wire payload timestamped with its diagnostics' monotonic clock.
@@ -87,7 +96,8 @@ class OutboundFrame:
     abandoned upload's bytes leave memory at once and the sender skips the frame.
     """
 
-    data: str
+    # JSON text frame, or a request-body chunk the sender builds just before writing it.
+    data: str | PendingBodyChunk
     queued_at: float
     app_ping_ts: int | None = None
 
@@ -124,7 +134,8 @@ def silence_source(silent_s: float, attrs: TunnelDiagnosticAttrs) -> str:
     :returns: ``"local_event_loop"`` or ``"peer"``.
     """
     lag = attrs.get("loop_lag_s")
-    if lag is not None and lag >= silent_s - _LOCAL_STALL_SLACK_S:
+    slack_s = attrs.get("app_ping_interval_s", _DEFAULT_APP_PING_INTERVAL_S)
+    if lag is not None and lag >= silent_s - (slack_s + _LOCAL_STALL_MARGIN_S):
         return "local_event_loop"
     return "peer"
 
@@ -270,8 +281,8 @@ class TunnelDiagnostics:
 
     async def send(
         self,
-        send_text: Callable[[str], Awaitable[None]],
-        data: str,
+        send_text: Callable[[_Payload], Awaitable[None]],
+        data: _Payload,
         *,
         app_ping_ts: int | None = None,
     ) -> None:

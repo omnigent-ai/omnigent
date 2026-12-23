@@ -32,6 +32,7 @@ import {
   createWorkspaceTabsStore,
   type WorkspaceTabsStore,
 } from "../workspaceTabs/workspaceTabsStore";
+import type { StripDragOut } from "./stripDrag";
 import { TAB_STRIP_MOTION } from "./tabStripMotion";
 
 /** How long each phase stays marked: its animation, and the slack for its late start. */
@@ -82,9 +83,12 @@ function Host({
   pinsStayPut,
   closeEntry,
   onActions,
+  dragOut,
 }: {
   store: WorkspaceTabsStore;
   pinsStayPut?: boolean;
+  /** Where a tab dragged out of the strip may go, such as a pane beside the chat. */
+  dragOut?: StripDragOut;
   closeEntry?: (tabId: string) => Promise<{ ok: boolean }> | null;
   /** Receives the tab actions each render, for the commands ⌘K and the menus share. */
   onActions?: (actions: WorkspaceSidebarTabActions) => void;
@@ -119,6 +123,7 @@ function Host({
             componentId: "test.sidebar",
             scope: "test-page",
             pinsStayPut,
+            dragOut,
             onReorder: (activeKey, overKey) => {
               const entries = tabs.map((tab) => ({ key: tab.id, tabIds: [tab.id] }));
               const order = reorderStripEntries(entries, activeKey, overKey);
@@ -532,6 +537,113 @@ describe("dragging a strip tab", () => {
       await openFourPinningTwo(store);
       await dragOnto(1, 2);
       expect(store.tabs().map((tab) => tab.id)).toEqual(["t2", "t1", "t3", "t4"]);
+      rects.mockRestore();
+    });
+  });
+
+  describe("dragged out of the strip, toward a pane", () => {
+    function dragOutTarget() {
+      return {
+        over: vi.fn<StripDragOut["over"]>(),
+        drop: vi.fn<StripDragOut["drop"]>(() => false),
+      };
+    }
+
+    /** Lifts tab 1 and follows it out of the strip to `point`, as over the chat beside it. */
+    async function dragOutOfStrip(point: { clientX: number; clientY: number }) {
+      const start = centerOf(1);
+      fireEvent.mouseDown(stripTab(1), { button: 0, ...start });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: start.clientX + 10, clientY: 12 });
+      });
+      expect(entryOf(1)).toHaveAttribute("data-tab-dragging");
+      fireEvent.pointerMove(window, { pointerType: "mouse", buttons: 1, ...point });
+    }
+
+    it("ends the drag when the pointer moves with no button held, its release never seen", async () => {
+      const rects = stubTabRects();
+      const store = makeStore();
+      const target = dragOutTarget();
+      render(<Host store={store} dragOut={target} />);
+      await openThree(store);
+      const reorder = vi.spyOn(store, "reorder");
+      await dragOutOfStrip({ clientX: 600, clientY: 300 });
+      expect(target.over).toHaveBeenLastCalledWith("t1", { x: 600, y: 300 });
+
+      // The button came up where the page didn't see it, as in another app.
+      await act(async () => {
+        fireEvent.pointerMove(window, {
+          pointerType: "mouse",
+          buttons: 0,
+          clientX: 620,
+          clientY: 320,
+        });
+      });
+      expect(target.over).toHaveBeenLastCalledWith("t1", null);
+      expect(entryOf(1)).not.toHaveAttribute("data-tab-dragging");
+      // The pointer is no longer followed, and nothing dropped or moved.
+      target.over.mockClear();
+      fireEvent.pointerMove(window, {
+        pointerType: "mouse",
+        buttons: 0,
+        clientX: 640,
+        clientY: 340,
+      });
+      expect(target.over).not.toHaveBeenCalled();
+      expect(target.drop).not.toHaveBeenCalled();
+      expect(reorder).not.toHaveBeenCalled();
+      expect(stripOrder()).toEqual(["#1", "#2", "#3"]);
+      rects.mockRestore();
+    });
+
+    it("ends the drag when the window goes inactive mid-drag", async () => {
+      const rects = stubTabRects();
+      const store = makeStore();
+      const target = dragOutTarget();
+      render(<Host store={store} dragOut={target} />);
+      await openThree(store);
+      await dragOutOfStrip({ clientX: 600, clientY: 300 });
+      const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      try {
+        await act(async () => {
+          fireEvent.blur(window);
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+      } finally {
+        focused.mockRestore();
+      }
+      expect(target.over).toHaveBeenLastCalledWith("t1", null);
+      expect(entryOf(1)).not.toHaveAttribute("data-tab-dragging");
+      expect(target.drop).not.toHaveBeenCalled();
+      rects.mockRestore();
+    });
+
+    it("keeps the drag while the window still has focus, as when a frame takes the keyboard", async () => {
+      const rects = stubTabRects();
+      const store = makeStore();
+      const target = dragOutTarget();
+      render(<Host store={store} dragOut={target} />);
+      await openThree(store);
+      await dragOutOfStrip({ clientX: 600, clientY: 300 });
+      const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      try {
+        await act(async () => {
+          fireEvent.blur(window);
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+      } finally {
+        focused.mockRestore();
+      }
+      expect(entryOf(1)).toHaveAttribute("data-tab-dragging");
+      expect(target.over).not.toHaveBeenLastCalledWith("t1", null);
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 600, clientY: 300 });
+      });
+      expect(target.drop).toHaveBeenCalledWith("t1", { x: 600, y: 300 });
       rects.mockRestore();
     });
   });
