@@ -2314,6 +2314,7 @@ function ProjectFolder({
   includeSharedRuns,
   icon,
   windowConversations,
+  activityConversations = windowConversations,
   archived,
   activeConversationId,
   expanded,
@@ -2342,7 +2343,7 @@ function ProjectFolder({
   shared,
 }: {
   /** Shared folders use the roster summaries and keep their existing link and menu. */
-  shared?: { ownerId: string | null; header: (running: boolean) => ReactNode };
+  shared?: { ownerId: string | null; header: (marker: SessionState | null) => ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2373,6 +2374,8 @@ function ProjectFolder({
       the folder's own pages — e.g. a just-moved row carries its optimistic
       membership here before the folder query returns it). */
   windowConversations: Conversation[];
+  /** Project rows before role visibility filtering, used only for activity. */
+  activityConversations?: Conversation[];
   archived: boolean;
   /** The active conversation's resolved top-level root id (see
       ConversationSection) — forwarded to the folder's section for row highlight. */
@@ -2450,9 +2453,13 @@ function ProjectFolder({
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
   const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const activityRows = useMemo(
+    () => dedupeConversationsById([...activityConversations, ...mergedRows]),
+    [activityConversations, mergedRows],
+  );
   const factoryRunning = useSidebarProjectRunning(
     projectId,
-    mergedRows,
+    activityRows,
     shared ? expanded : undefined,
   );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
@@ -2565,6 +2572,8 @@ function ProjectFolder({
     states.filter(isHidden),
     startingConversationId,
   );
+  const headerMarker: SessionState | null =
+    factoryRunning && (expanded || marker?.kind !== "awaiting") ? { kind: "running" } : marker;
   // "Show more" carries the badge of the rows it hides, as a collapsed header does.
   const hiddenMarker =
     expanded && visibleCount < conversations.length
@@ -2719,7 +2728,7 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            shared?.header(factoryRunning) ??
+            shared?.header(expanded && !factoryRunning ? null : headerMarker) ??
             (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
@@ -2754,11 +2763,7 @@ function ProjectFolder({
             )
           }
           active={headerActive}
-          marker={
-            factoryRunning && (expanded || marker?.kind !== "awaiting")
-              ? { kind: "running" }
-              : marker
-          }
+          marker={headerMarker}
           markerAlwaysVisible={factoryRunning}
           muted={menuActions.mute?.muted}
           conversations={folderRows}
@@ -2865,7 +2870,7 @@ function SharedProjectFolder({
   );
   const shared = useMemo(() => {
     const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
-    const projectLink = (running: boolean) => (
+    const projectLink = (marker: SessionState | null) => (
       <Link
         key={project.id}
         to={projectHomePath(project.name, project.id)}
@@ -2876,9 +2881,15 @@ function SharedProjectFolder({
           SIDEBAR_ROW,
           SIDEBAR_HOVER_HIGHLIGHT,
           "relative flex items-center pl-8 text-foreground",
-          temporary
-            ? "w-full pr-36 mobile-app:pr-2"
-            : cn("w-full pr-10 md:pr-2 mobile-app:pr-2", running && "pr-8 md:pr-8 mobile-app:pr-8"),
+          temporary ? "w-full pr-36 mobile-app:pr-2" : "w-full pr-10 md:pr-2 mobile-app:pr-2",
+          marker &&
+            (marker.kind === "awaiting"
+              ? temporary
+                ? "pr-64 mobile-app:pr-29"
+                : "pr-29 md:pr-29 mobile-app:pr-29"
+              : temporary
+                ? "pr-44 mobile-app:pr-8"
+                : "pr-8 md:pr-8 mobile-app:pr-8"),
           homeActive && SIDEBAR_ACTIVE_HIGHLIGHT,
         )}
         onClick={(event) => {
@@ -2895,15 +2906,16 @@ function SharedProjectFolder({
             {personName(project.owner_id)}
           </span>
         )}
-        {running ? (
+        {marker ? (
           <span
             className={cn(
               SESSION_STATE_SLOT_CLASS,
-              SESSION_STATE_DOT_SLOT_CLASS,
-              "top-1/2 right-1 mobile-app:opacity-100 md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0",
+              isDotMarker(marker) && SESSION_STATE_DOT_SLOT_CLASS,
+              temporary ? "right-36 mobile-app:right-1" : "right-1",
+              "top-1/2 mobile-app:opacity-100 md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0",
             )}
           >
-            <SessionStateBadge state={{ kind: "running" }} inSidebar />
+            <SessionStateBadge state={marker} inSidebar />
           </span>
         ) : !temporary ? (
           <UsersIcon
@@ -2913,12 +2925,12 @@ function SharedProjectFolder({
         ) : null}
       </Link>
     );
-    const header = (running: boolean) => (
+    const header = (marker: SessionState | null) => (
       <div
         key={project.id}
         className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
       >
-        {projectLink(running)}
+        {projectLink(marker)}
         <button
           type="button"
           aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}
@@ -5028,6 +5040,14 @@ function ConversationList({
                               projectId={group.id}
                               icon={group.icon}
                               windowConversations={group.conversations}
+                              activityConversations={mergedRows.filter((row) =>
+                                sessionInSidebarFolder(
+                                  row,
+                                  { id: group.id, name: group.name },
+                                  viewerId,
+                                  includeSharedRuns,
+                                ),
+                              )}
                               archived={activeTab === "archived"}
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}

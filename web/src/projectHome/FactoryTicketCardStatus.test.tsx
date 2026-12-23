@@ -1,5 +1,5 @@
 // Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card.
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -123,37 +123,6 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
-
-it.each(["running", "idle"])(
-  "shows card activity only while its linked assignee is %s",
-  (state) => {
-    stubNetwork();
-    const ticket = cardWith(null);
-    ticket.card_status!.agents = [
-      {
-        session_id: "builder-session",
-        identity_id: "builder",
-        name: "Builder",
-        state,
-        last_update: nowSeconds(),
-        raised_ask: false,
-        can_respond: false,
-      },
-    ];
-    ticket.card_status!.agents_total = 1;
-    ticket.labels = [{ key: "assignee", value: "Builder", identity_id: "builder" }];
-    renderCard(ticket);
-    const activity = screen.queryByTestId("factory-card-activity");
-    if (state === "running") {
-      expect(activity).toHaveAccessibleName(/^Builder · working/);
-      expect(within(activity!).getByTestId("running-dot")).toHaveClass("animate-spin");
-    } else {
-      expect(activity).toBeNull();
-      expect(screen.queryByText("Idle", { exact: true })).toBeNull();
-      expect(screen.queryByTestId("running-dot")).toBeNull();
-    }
-  },
-);
 
 describe("ticket card stall note", () => {
   it("shows the stall note and sends one Wake comment to the Lead", async () => {

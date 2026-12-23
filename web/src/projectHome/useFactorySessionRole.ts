@@ -158,6 +158,8 @@ const sidebarObserver = {
   retryOnMount: false,
 };
 
+const SIDEBAR_WATCHED_SUMMARY_LIMIT = 100;
+
 function useSidebarRosterSessionUpdates(
   rosters: { projectId: string; roles: ProjectIdentity[] }[],
 ) {
@@ -173,7 +175,7 @@ function useSidebarRosterSessionUpdates(
       ...new Set(
         rosters.flatMap(({ roles }) =>
           roles
-            .slice(0, 100)
+            .slice(0, SIDEBAR_WATCHED_SUMMARY_LIMIT)
             .flatMap((role) =>
               !role.retired && role.active_session ? [role.active_session.id] : [],
             ),
@@ -302,7 +304,9 @@ export function useSidebarProjectRunning(
       const row = loaded.get(sessionId);
       const session: Conversation | null =
         row ??
-        (summariesWatched && index < 100 && role.active_session?.id === sessionId
+        (summariesWatched &&
+        index < SIDEBAR_WATCHED_SUMMARY_LIMIT &&
+        role.active_session?.id === sessionId
           ? identitySessionRow(role.active_session, projectId, null)
           : null);
       if (session && session.project_id === projectId && !session.archived)
