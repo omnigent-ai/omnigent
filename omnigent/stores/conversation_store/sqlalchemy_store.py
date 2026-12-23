@@ -4421,6 +4421,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         query, which the index can't filter, and a grantee with no user row is an
         external identity.
 
+        Reading every level first takes one statement: each level's first grant,
+        one index seek per level. That settles the usual lookup, where no level
+        has a grant or the highest-ranked level with one starts with a live
+        grantee, which is the grant the pages would read first and stop at.
+        Otherwise the pages run as described, reading those grants again.
+
         :raises SessionOwnerScanExhausted: If ``_SESSION_OWNER_SCAN_BUDGET``
             grants were read without settling the owner, instead of answering
             from a lower level.
@@ -4429,8 +4435,47 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         workspace_id = current_workspace_id()
         levels = [LEVEL_OWNER] if owner_only else sorted(LEVEL_RANKS, key=level_rank, reverse=True)
-        budget = _SESSION_OWNER_SCAN_BUDGET
+
+        def grants_at(level: int) -> Select[Any]:
+            """One level's grants with their grantees' user rows, in user id order."""
+            return (
+                select(
+                    SqlSessionPermission.level,
+                    SqlSessionPermission.user_id,
+                    SqlUser.deleted_at,
+                    SqlUser.account_generation,
+                )
+                .outerjoin(
+                    SqlUser,
+                    and_(
+                        SqlUser.workspace_id == SqlSessionPermission.workspace_id,
+                        SqlUser.id == SqlSessionPermission.user_id,
+                    ),
+                )
+                .where(SqlSessionPermission.workspace_id == workspace_id)
+                .where(SqlSessionPermission.conversation_id == conversation_id)
+                .where(SqlSessionPermission.level == level)
+                .order_by(SqlSessionPermission.user_id)
+            )
+
         with self._session("select_session_owner") as session:
+            if len(levels) > 1:
+                # Each LIMIT sits in a subquery: SQLite rejects one on a bare
+                # compound member, and MySQL would need it parenthesized.
+                firsts = {
+                    row.level: row
+                    for row in session.execute(
+                        union_all(
+                            *(select(grants_at(level).limit(1).subquery()) for level in levels)
+                        )
+                    ).all()
+                }
+                first = next((firsts[level] for level in levels if level in firsts), None)
+                if first is None:
+                    return None
+                if first.user_id != RESERVED_USER_PUBLIC and first.deleted_at is None:
+                    return AccountAuthority(first.user_id, first.account_generation, workspace_id)
+            budget = _SESSION_OWNER_SCAN_BUDGET
             for level in levels:
                 after: str | None = None
                 while True:
@@ -4439,25 +4484,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             "Session owner lookup read its grant budget without settling the owner"
                         )
                     page_size = min(_SESSION_OWNER_PAGE_SIZE, budget)
-                    page = (
-                        select(
-                            SqlSessionPermission.user_id,
-                            SqlUser.deleted_at,
-                            SqlUser.account_generation,
-                        )
-                        .outerjoin(
-                            SqlUser,
-                            and_(
-                                SqlUser.workspace_id == SqlSessionPermission.workspace_id,
-                                SqlUser.id == SqlSessionPermission.user_id,
-                            ),
-                        )
-                        .where(SqlSessionPermission.workspace_id == workspace_id)
-                        .where(SqlSessionPermission.conversation_id == conversation_id)
-                        .where(SqlSessionPermission.level == level)
-                        .order_by(SqlSessionPermission.user_id)
-                        .limit(page_size)
-                    )
+                    page = grants_at(level).limit(page_size)
                     if after is not None:
                         page = page.where(SqlSessionPermission.user_id > after)
                     rows = session.execute(page).all()

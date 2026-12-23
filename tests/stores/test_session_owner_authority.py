@@ -2,9 +2,10 @@
 
 The reference ranks every live, non-public grant by level rank, the lowest user id
 breaking a tie. The lookup must agree for every mix of levels and account states,
-read each level in pages from ``ix_session_permissions_conversation_level`` without
-sorting, and fail rather than answer from a lower level once it has spent its grant
-budget skipping deleted and public grantees.
+read every level's first grant and then each level's pages from
+``ix_session_permissions_conversation_level`` without sorting, and fail rather than
+answer from a lower level once it has spent its grant budget skipping deleted and
+public grantees.
 """
 
 from __future__ import annotations
@@ -407,14 +408,17 @@ def test_each_owner_read_seeks_the_level_index(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
 
-    # The owner page, then the manager level's first page and its keyset page.
-    assert len(reads) == 3, reads
+    # The first read takes every level's first grant and finds a deleted manager,
+    # so the pages follow: the owner page, then the manager level's first page
+    # and its keyset page.
+    assert len(reads) == 4, reads
     cursor = "session_permissions.user_id >"
-    assert [cursor in statement for statement, _ in reads] == [False, False, True], reads
+    assert [cursor in statement for statement, _ in reads] == [False, False, False, True], reads
     with engine.connect() as connection:
         plans = [_explain(connection, statement, parameters) for statement, parameters in reads]
-    for plan in plans:
-        assert plan.count(_INDEX) == 1, plan
+    # One seek per level in the first read, then one per page.
+    for plan, seeks in zip(plans, [len(LEVEL_RANKS), 1, 1, 1], strict=True):
+        assert plan.count(_INDEX) == seeks, plan
         # Each seek's equality prefix leaves user_id in index order: nothing sorts.
         assert "TEMP B-TREE" not in plan, plan
         assert "sort" not in plan.lower() and "top-k" not in plan.lower(), plan

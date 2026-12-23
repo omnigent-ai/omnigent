@@ -1305,7 +1305,7 @@ def test_daily_cost_tracks_display_cost_not_policy_cost(app: FastAPI, stores) ->
 
 
 def test_daily_cost_attributed_via_root_for_sub_agent_without_owner_grant(
-    app: FastAPI, stores
+    app: FastAPI, stores, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sub-agent spend is attributed to the root session's owner.
 
@@ -1337,12 +1337,32 @@ def test_daily_cost_attributed_via_root_for_sub_agent_without_owner_grant(
     # Sanity: child has no owner grant (the gap being fixed).
     assert conversation_store.get_session_owner(child.id) is None
 
+    # Every priced report reads the owner, so each lookup must stay one grant read:
+    # the child's finds no grant at any level, and the root's finds its owner.
+    lookup = conversation_store.get_session_owner_authority
+    lookups: list[tuple[str, int]] = []
+
+    def counted_lookup(conversation_id: str, **kwargs: Any) -> Any:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            owner = lookup(conversation_id, **kwargs)
+        grant_reads = [
+            statement
+            for statement in statements
+            if statement.lstrip().upper().startswith("SELECT")
+            and "session_permissions" in statement
+        ]
+        lookups.append((conversation_id, len(grant_reads)))
+        return owner
+
+    monkeypatch.setattr(conversation_store, "get_session_owner_authority", counted_lookup)
+
     # Post cumulative cost on the child — no auth header (internal runner path).
     resp = TestClient(app).post(
         f"/v1/sessions/{child.id}/events",
         json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.75}},
     )
     assert resp.status_code == 202, resp.text
+    assert lookups == [(child.id, 1), (parent_id, 1)]
 
     # Sub-agent spend must appear in Alice's daily rollup via the root fallback.
     assert conversation_store.get_daily_cost(ALICE, today) == pytest.approx(0.75)
