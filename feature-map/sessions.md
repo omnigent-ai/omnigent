@@ -1055,9 +1055,21 @@ browser.
   outline and a "The Lead asked a question" tray, which clears on send or when a newer
   reply ends without one (`web/src/lib/factoryReply.test.ts`). An empty composer, but
   not a grid cell's, is pre-filled with the suggested answer, muted until edited; it is
-  taken back if the question closes unedited. The open question's card has **Use this**,
-  which sends the suggestion and leaves any draft alone, and comes back if the send fails
+  taken back if the question closes unedited. While a composer that can answer shows the
+  tray, the question's card in the reply is a "Question" stub. If the composer doesn't hold
+  the suggestion, the tray shows it with **Use this**, which sends it and leaves any draft
+  alone, and comes back if the send fails; a `/` or `!` command gets no **Use this**. A
+  read-only viewer, a sub-agent's chat or an answered question keeps the card in its reply
   (`web/src/components/chat/SideChatPane.test.tsx`, `web/src/pages/ChatPage.composer.test.tsx`).
+  For the owner and Managers of a beta project, the newest reply's waiting mandate
+  proposal, then its last team, pin at the end of the main chat and side chat, above the
+  composer. Every copy of a pinned card in the chat's replies, older ones included, keeps
+  a stub with only the card's name; an edit open on an older copy moves into the pin. A
+  proposal has one open edit: **Edit** on another copy moves it there, text and all. The
+  proposal stays pinned until it's accepted, dismissed or replaced; the team card's X
+  unpins it, remembered per chat in the browser, and brings every copy back. Once the
+  owner sends a newer message, the cards go back in place, and an open edit returns to the
+  reply it was pinned from (`web/src/components/blocks/FactoryCardPins.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
