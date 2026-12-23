@@ -1,5 +1,6 @@
-"""The Lead's home_space_set tool: who may link a Space to the Home tab, and which Space."""
+"""Guard the Lead's Home linking permissions and keep unrelated Spaces private."""
 
+import hashlib
 import json
 import logging
 import re
@@ -26,6 +27,8 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
 from omnigent.server.schemas import SessionEventInput
 from omnigent.spaces.access import account_space_registration
+from omnigent.spaces.documents import ImmutableDocumentStore
+from omnigent.spaces.service import MAX_SESSION_SPACES, SHELF_ROOT
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -325,6 +328,7 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
     )
     assert response.status_code == 200, response.text
     assert [item["id"] for item in response.json()["items"]] == [space["id"]]
+    assert response.json()["next_cursor"] is None
     for index, session in enumerate((lead, other)):
         record = await space_tool(
             session,
@@ -457,7 +461,8 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
 
 @pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE])
 @pytest.mark.parametrize(
-    "choice", ["private", "current", "candidate", "other-project", "other-session"]
+    "choice",
+    ["private", "private-unlinked", "current", "candidate", "other-project", "other-session"],
 )
 async def test_shared_home_link_accepts_only_current_home_or_the_leads_candidate(
     client_for: Any,  # noqa: F811
@@ -468,10 +473,11 @@ async def test_shared_home_link_accepts_only_current_home_or_the_leads_candidate
 ) -> None:
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
     lead = await _with_turn(db_uri, lead)
-    current = _space(store, "Current Home")
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=ALICE, changes={"home_space_id": current}
-    )
+    current = None if choice == "private-unlinked" else _space(store, "Current Home")
+    if current is not None:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=ALICE, changes={"home_space_id": current}
+        )
     share_project(db_uri, project, "teammate@example.test", level)
     target = current if choice == "current" else _space(store, "Another published Space")
     if choice in ("candidate", "other-project", "other-session"):
@@ -492,6 +498,44 @@ async def test_shared_home_link_accepts_only_current_home_or_the_leads_candidate
         assert failed, result
         assert result == "The Home space of a project others can edit is the owner's to choose"
         assert _linked(client, project) == current
+
+
+async def test_home_session_unlink_hides_other_spaces_and_their_cursor(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    home = _space(store, "Current Home")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=ALICE, changes={"home_space_id": home}
+    )
+    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
+    session_id, _ = _session_of(lead)
+    # A persisted shelf can outlive the page limit; unlinking must keep it private.
+    private = [
+        store.create(ALICE, f"Private {index}").id for index in range(MAX_SESSION_SPACES + 1)
+    ]
+    shelf = ImmutableDocumentStore(store.user_files(ALICE), SHELF_ROOT)
+    shelf.create(
+        "sessions",
+        hashlib.sha256(session_id.encode()).hexdigest()[:32],
+        {"session_id": session_id, "spaces": [home, *private], "hidden": []},
+        "seed-session-spaces",
+        ALICE,
+    )
+    visible_to_owner = await client.get(f"/v1/spaces/sessions/{session_id}", headers=HEADERS)
+    assert visible_to_owner.status_code == 200, visible_to_owner.text
+    assert visible_to_owner.json()["next_cursor"] is not None
+    response = await client.put(
+        f"/v1/spaces/{home}/sessions/{session_id}", headers=lead, json={"linked": False}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"session_id": session_id, "items": [], "next_cursor": None}
+    visible_to_owner = await client.get(f"/v1/spaces/sessions/{session_id}", headers=HEADERS)
+    assert visible_to_owner.status_code == 200, visible_to_owner.text
+    assert visible_to_owner.json()["next_cursor"] is not None
+    assert home not in {item["id"] for item in visible_to_owner.json()["items"]}
 
 
 async def test_a_failed_home_provenance_write_discards_the_candidate(

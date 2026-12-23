@@ -2313,6 +2313,7 @@ def create_spaces_router(
             result = {
                 **result,
                 "items": [item for item in result["items"] if item["id"] == app_id],
+                "next_cursor": None,
             }
         return _json(result)
 
