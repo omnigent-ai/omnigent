@@ -3632,6 +3632,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_ENV_FILE": claude_tool_env_file(),
         "API_TIMEOUT_MS": "120000",
         **(
