@@ -31,6 +31,15 @@ def side_chat_forks(page: Page, seeded_session: tuple[str, str]) -> Iterator[lis
     child_ids: list[str] = []
     pattern = f"**/v1/sessions/{session_id}/fork"
 
+    # The shared server leaves the flag off so the visual baselines stay unchanged.
+    def advertise_anchors(route: Route) -> None:
+        response = route.fetch()
+        body = response.json()
+        body.setdefault("features", {})["side_chat_anchors"] = True
+        route.fulfill(response=response, json=body)
+
+    page.route("**/v1/info", advertise_anchors)
+
     def track_fork(route: Route) -> None:
         assert route.request.post_data_json["side_chat"] is True
         response = route.fetch()
@@ -45,6 +54,7 @@ def side_chat_forks(page: Page, seeded_session: tuple[str, str]) -> Iterator[lis
         # A recording run closes the page when the test body ends.
         if not page.is_closed():
             page.unroute(pattern, track_fork)
+            page.unroute("**/v1/info", advertise_anchors)
         for child_id in child_ids:
             httpx.delete(f"{base_url}/v1/sessions/{child_id}", timeout=10.0).raise_for_status()
 
@@ -180,6 +190,43 @@ def test_rail_new_tab_menu_opens_a_focused_side_chat(
     expect(page.get_by_test_id("side-chat-input")).to_be_focused()
 
 
+@pytest.mark.parametrize("with_question", [False, True], ids=["bare", "with-question"])
+def test_slash_side_opens_a_focused_side_chat(
+    page: Page,
+    seeded_session: tuple[str, str],
+    side_chat_forks: list[str],
+    mock_llm_server_url: str,
+    with_question: bool,
+) -> None:
+    """``/side`` sent with Enter moves focus to the new side chat's composer."""
+    base_url, session_id = seeded_session
+    question = f"slash-focus-{session_id}: answer in the side chat"
+    configure_mock_llm(mock_llm_server_url, [{"text": "Side chat answer."}], match=question)
+    page.goto(f"{base_url}/c/{session_id}")
+    main_composer = page.get_by_placeholder("Send a message…")
+    expect(main_composer).to_be_visible()
+    open_right_rail(page)
+
+    main_composer.click()
+    if with_question:
+        page.keyboard.type(f"/side {question}")
+    else:
+        page.keyboard.type("/side")
+        expect(page.get_by_test_id("slash-menu-item-side")).to_be_visible()
+        page.keyboard.press("Enter")
+        expect(main_composer).to_have_value("/side ")
+    page.keyboard.press("Enter")
+
+    rail = page.get_by_role("complementary", name="Workspace")
+    expect(rail.get_by_role("tab", name="Side chat 1", exact=True)).to_be_visible(timeout=30_000)
+    side_input = page.get_by_test_id("side-chat-input")
+    expect(side_input).to_be_enabled(timeout=30_000)
+    expect(side_input).to_be_focused()
+    page.keyboard.type("follow up")
+    expect(side_input).to_have_value("follow up")
+    expect(main_composer).to_have_value("")
+
+
 def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
     page: Page,
     seeded_session: tuple[str, str],
@@ -208,6 +255,46 @@ def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
     expect(page.get_by_test_id("side-chat-input")).to_have_value("follow up")
     expect(page.get_by_test_id("side-chat-input")).to_be_focused()
     expect(main_composer).to_have_value("")
+
+
+def test_side_chat_agent_sends_a_summary_to_the_main_chat(
+    page: Page,
+    seeded_session: tuple[str, str],
+    side_chat_forks: list[str],
+    mock_llm_server_url: str,
+) -> None:
+    """ "Send to main chat" asks the side chat's agent, which messages the main session."""
+    base_url, session_id = seeded_session
+    question = f"summary-side-{session_id}: answer in the side chat"
+    reply = "Option B keeps the migration reversible."
+    summary = f"summary-main-{session_id}: the side chat settled on option B"
+    done = "Sent the summary to the main chat."
+    call = {"session_id": session_id, "message": summary}
+    tool_call = {"call_id": "send", "name": "sys_session_message", "arguments": json.dumps(call)}
+    # The fork carries the first question, so one queue scripts all of the side chat's turns.
+    configure_mock_llm(
+        mock_llm_server_url,
+        [{"text": reply}, {"tool_calls": [tool_call]}, {"text": done}],
+        match=question,
+    )
+    configure_mock_llm(
+        mock_llm_server_url, [{"text": "Noted, continuing with option B."}], match=summary
+    )
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible()
+    _start_side_chat(page, "panel", question)
+    pane = page.locator("[data-side-chat-pane]")
+    expect(pane.locator(_ASSISTANT).get_by_text(reply)).to_be_visible(timeout=30_000)
+    expect(pane.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
+
+    pane.get_by_test_id("side-chat-send-to-main").click()
+
+    # The request is an ordinary side-chat message, and the side chat's agent acts on it.
+    expect(pane.get_by_text(f"(session {session_id}) with sys_session_message.")).to_be_visible()
+    expect(pane.locator(_ASSISTANT).get_by_text(done)).to_be_visible(timeout=60_000)
+    main_items = json.dumps(_items(base_url, session_id))
+    assert summary in main_items
+    assert question not in main_items
 
 
 @pytest.mark.parametrize("entrypoint", ["slash", "panel"])
@@ -284,6 +371,12 @@ def test_side_chat_sends_with_stale_branch_metadata(
     child.raise_for_status()
     assert child.json()["runner_id"] == runner_id
     expect(pane.get_by_text(parent_reply, exact=True)).to_have_count(0)
+    # Only "Side chat from here" anchors a side chat; these entry points copy the whole
+    # history and leave no link under the parent's reply.
+    listed = httpx.get(f"{base_url}/v1/sessions/{session_id}/side_chats", timeout=10.0)
+    listed.raise_for_status()
+    assert [row["source_response_id"] for row in listed.json()["data"]] == [None]
+    expect(page.locator('main [data-testid="side-chat-link"]')).to_have_count(0)
 
     expect(pane.get_by_role("button", name="Side chat model and effort")).to_have_count(0)
 

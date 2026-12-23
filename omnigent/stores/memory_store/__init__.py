@@ -25,7 +25,7 @@ import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from omnigent.errors import ErrorCode, OmnigentError
 
@@ -76,6 +76,7 @@ class MemoryEntry:
         ``None``.
     :param created_at: Unix epoch seconds when the entry was first written.
     :param updated_at: Unix epoch seconds of the last write.
+    :param entry_id: Stable opaque ID for stores supporting actor-scoped deletion by ID.
     """
 
     actor: MemoryActor
@@ -84,6 +85,7 @@ class MemoryEntry:
     description: str | None
     created_at: int
     updated_at: int
+    entry_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -327,6 +329,26 @@ class MemoryStore(ABC):
         :returns: ``True`` when an entry was deleted.
         """
 
+    def delete_many_by_id(
+        self, actor: MemoryActor, entry_ids: builtins.list[str]
+    ) -> builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]]:
+        """Delete only the actor's selected IDs in request order. Never resolve by path."""
+        del actor, entry_ids
+        raise OmnigentError("Memory deletion by ID is not supported", code=ErrorCode.INVALID_INPUT)
+
+    def delete_many(
+        self, actor: MemoryActor, paths: builtins.list[str]
+    ) -> builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]]:
+        """Delete entries independently, preserving an outcome for every path."""
+        results: builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]] = []
+        for path in paths:
+            try:
+                status = "deleted" if self.delete(actor, path) else "missing"
+            except Exception:  # noqa: BLE001 -- a backend failure affects only this entry.
+                status = "failed"
+            results.append((path, status))
+        return results
+
 
 def create_memory_store(
     backend: str | None,
@@ -350,8 +372,8 @@ def create_memory_store(
             api_url: https://api.hindsight.vectorize.io   # optional
             api_key: env:HINDSIGHT_API_KEY
 
-    :param backend: ``"sqlalchemy"``, ``"hindsight"`` or ``None`` for the config
-        file's choice.
+    :param backend: ``"sqlalchemy"``, ``"hindsight"``, ``"databricks"`` or ``None``
+        for the config file's choice.
     :param db_uri: The server database, used by the SQLAlchemy backend.
     :param memory_config: The config file's ``memory`` block, or ``None``.
     :param schema_policy: Schema initialization policy for the SQLAlchemy store.
@@ -368,9 +390,12 @@ def create_memory_store(
         from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 
         return SqlAlchemyMemoryStore(db_uri, **schema_options(schema_policy))
+    if chosen == "databricks":
+        return _create_databricks_memory_store(config.get("databricks"))
     if chosen != "hindsight":
         raise ValueError(
-            f"Unknown memory backend {chosen!r}; expected 'sqlalchemy' or 'hindsight'."
+            f"Unknown memory backend {chosen!r}; expected 'sqlalchemy', 'hindsight', "
+            "or 'databricks'."
         )
     hindsight_raw = config.get("hindsight")
     if hindsight_raw is not None and not isinstance(hindsight_raw, Mapping):
@@ -395,3 +420,85 @@ def create_memory_store(
 
     client = create_hindsight_client(api_url, resolve_secret(key_ref))
     return HindsightMemoryStore(client)
+
+
+class _StartupRefusal(ValueError):
+    """A startup message we wrote ourselves, safe to show verbatim.
+
+    The SDK raises plain ``ValueError`` from authentication and construction with the
+    token endpoint's diagnostic or raw response body, so only this subclass may bypass
+    the generic connection error.
+    """
+
+
+def _create_databricks_memory_store(databricks_config: object) -> MemoryStore:
+    """Validate the configured store and its server credential before serving requests.
+
+    Credentials stay in Databricks SDK configuration (environment variables or a
+    profile) so the config block only selects the store and optional SDK auth
+    selectors; it never carries a secret.
+    """
+    if databricks_config is not None and not isinstance(databricks_config, Mapping):
+        raise ValueError(
+            "Invalid 'memory.databricks' section in the server config: expected a mapping."
+        )
+    config = databricks_config if isinstance(databricks_config, Mapping) else {}
+    allowed = {"store_id", "namespace", "workspace_host", "profile", "auth_type"}
+    if set(config) - allowed:
+        raise ValueError(
+            "Unrecognized field in memory.databricks. Configure credentials through "
+            "Databricks SDK environment variables or profiles."
+        )
+    for key in ("store_id", "namespace"):
+        value = config.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"memory.databricks.{key} is required.")
+    # Checked here so the SDK-facing block below owns every remaining ValueError.
+    if "/" in config["store_id"] or config["store_id"] in (".", ".."):
+        raise ValueError("memory.databricks.store_id must be a bare store identifier.")
+    if len(config["namespace"]) > 128:
+        raise ValueError("memory.databricks.namespace must be at most 128 characters.")
+    for key in ("workspace_host", "profile", "auth_type"):
+        value = config.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"memory.databricks.{key} must be a nonblank string.")
+
+    from omnigent.stores.memory_store.databricks_client import DatabricksManagedMemoryClient
+    from omnigent.stores.memory_store.databricks_store import DatabricksManagedMemoryStore
+
+    try:
+        from databricks.sdk.errors import NotImplemented as ApiNotImplemented
+
+        client = DatabricksManagedMemoryClient(
+            config["store_id"],
+            workspace_host=config.get("workspace_host"),
+            profile=config.get("profile"),
+            auth_type=config.get("auth_type"),
+        )
+        store = DatabricksManagedMemoryStore(client, namespace=config["namespace"])
+        client.get_store()
+        try:
+            permission = client.get_effective_permission()
+        except ApiNotImplemented as exc:
+            # The service answers NOT_IMPLEMENTED while store-permission APIs are off.
+            raise _StartupRefusal(
+                "The workspace hasn't enabled the Managed Memory store permission APIs, so the "
+                "server can't verify WRITE access to the configured store."
+            ) from exc
+        if permission.get("permission") != "WRITE":
+            raise _StartupRefusal(
+                "The Managed Memory server identity needs WRITE permission "
+                "on the configured store."
+            )
+    except _StartupRefusal:
+        raise
+    except ImportError as exc:
+        raise ValueError(
+            "The databricks memory backend requires pip install 'omnigent[databricks]'."
+        ) from exc
+    except Exception as exc:
+        raise ValueError(
+            "Cannot connect to the configured Managed Memory store. Check the workspace host, "
+            "Databricks SDK server authentication, store identifier, and WRITE permission."
+        ) from exc
+    return store

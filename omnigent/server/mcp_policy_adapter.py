@@ -240,6 +240,8 @@ class McpPolicyAdapter:
         context: McpPolicyContext,
         rpc_id: int | str | None,
         params: dict[str, Any],
+        *,
+        required_policies: tuple[str, ...] = (),
     ) -> Response:
         tool_error = context.tool_error
         if (
@@ -284,6 +286,9 @@ class McpPolicyAdapter:
                 "link_update",
                 "file_comments",
                 "session_interrupt",
+                "reviewer_set",
+                "home_space_set",
+                "stages_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",
@@ -301,7 +306,10 @@ class McpPolicyAdapter:
             and _session_response_opener_cache.get(context.conversation.id) == (turn_id, item_id)
         ):
             item = await asyncio.to_thread(
-                self.conversation_store.get_item, context.conversation.id, item_id
+                self.conversation_store.get_item,
+                context.conversation.id,
+                item_id,
+                reject_ambiguous=True,
             )
             if (
                 item is not None
@@ -334,14 +342,27 @@ class McpPolicyAdapter:
                     == (turn_id, item_id)
                 ):
                     actor = {**(actor or {}), "run_as": item.created_by}
+                    if params["name"] in {
+                        "home_space_set",
+                        "ticket_create",
+                        "ticket_update",
+                        "ticket_comment",
+                        "project_ticket_file",
+                    }:
+                        # Preserve verified opener attribution across a changed turn label.
+                        from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY
 
-        async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
+                        actor[OPENER_PROOF_ACTOR_KEY] = item.created_by
+
+        async def execute(
+            arguments: dict[str, Any], execution_actor: dict[str, str] | None
+        ) -> dict[str, Any]:
             if context.service is None:
                 result = await request.app.state.factory.call_tool(
                     context.conversation,
                     params["name"],
                     arguments,
-                    actor,
+                    execution_actor,
                     request=request,
                 )
                 if context.forwarded_cap and result.get("isError"):
@@ -371,4 +392,7 @@ class McpPolicyAdapter:
             credential_user=context.credential_user,
             request=request,
             execute_tool=execute,
+            ancestry=context.ancestry,
+            authorized_caller=context.authorized_caller,
+            required_policies=required_policies,
         )

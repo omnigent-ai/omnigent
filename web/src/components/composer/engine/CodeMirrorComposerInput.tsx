@@ -533,7 +533,9 @@ function theme(heightMode: ComposerInputHeightMode): Extension {
     ".cm-content": { padding: "0", caretColor: "currentColor", minHeight: "1lh" },
     ".cm-content:focus-visible": { outline: "none" },
     ".cm-line": { padding: "0" },
-    ".cm-placeholder": { color: "var(--muted-foreground)" },
+    // Beside an inline-block or an image the caret is as tall as the line, not as its text.
+    ".cm-placeholder": { color: "var(--muted-foreground)", display: "inline" },
+    ".cm-widgetBuffer:has(+ .cm-placeholder)": { display: "none" },
     // The default panel is a light grey box; this one reads as part of the composer.
     ".cm-panels": { backgroundColor: "transparent", color: "inherit" },
   });

@@ -939,6 +939,29 @@ def test_branch_lookup_reads_linked_worktree_head(
     ) == {"repositories": [{"url": str(remote), "branch": "linked", "pushed": False}]}
 
 
+def test_a_malformed_git_pointer_leaves_other_checkouts_readable(
+    branch_lookup_repositories: tuple[Path, Path, Path],
+) -> None:
+    """A ``gitdir:`` pointer holding a NUL byte is unknown for that checkout only."""
+    checkout, remote, _ = branch_lookup_repositories
+    malformed = checkout.parent / "malformed"
+    malformed.mkdir()
+    (malformed / ".git").write_bytes(b"gitdir: ../repo/.git\x00/worktrees/x\n")
+
+    assert read_repository_branches(
+        checkout.parent,
+        [
+            {"url": str(remote), "path": malformed.name},
+            {"url": str(remote), "path": checkout.name},
+        ],
+    ) == {
+        "repositories": [
+            {"url": str(remote), "branch": None, "pushed": None},
+            {"url": str(remote), "branch": "feature", "pushed": False},
+        ]
+    }
+
+
 def _reftable_supported() -> bool:
     probe = subprocess.run(
         ["git", "init", "--help"], capture_output=True, text=True, check=False, env=_git_env()
