@@ -176,6 +176,11 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
   `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-pin-every-session`: with the tabs sidebar, the right-click menu of a
+  Files, Changes, Pull requests, Agents or Tasks tab offers **Pin for every session**,
+  or **Unpin for every session** when that page is pinned. It changes Settings >
+  Appearance > Workspace > Sidebar tabs, as its toggle there does
+  (`web/src/shell/workspaceTabs/WorkspaceTabsPanel.test.tsx`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
   Project settings, Rename project and Delete project. The project in view is the
@@ -229,8 +234,8 @@ the header menu), and each place is a separate entry point.
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
   Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
-  files the ticket. To focus the comment box, choose **Reply** on a question
-  without suggested replies or **Or reply in your own words** below the suggestions.
+  files the ticket. To focus the comment box, choose **Reply** on a question for
+  you; choices the agent offered show as buttons above it.
   Unsent comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
@@ -248,7 +253,7 @@ the header menu), and each place is a separate entry point.
   detail, activity and mention flows).
   When beta is available, the **Total spend** control in the project title row on
   desktop and the board controls row on phones shows the last seven UTC days of
-  spend; its popover heading is marked **Beta**. Its daily breakdown identifies
+  spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -316,7 +321,7 @@ the header menu), and each place is a separate entry point.
   **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
   Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Connections to link or unlink a channel immediately.
+  channels** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
@@ -923,6 +928,8 @@ in `tests/server/routes/test_spaces_owner_cache.py` and
 `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
 browser.
 
+- Factory Lead or role chat header → **View board** opens the project's board.
+  It is icon-only on phones; ordinary chats do not show it.
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Shared sidebar links include
@@ -961,7 +968,7 @@ browser.
   key shows a replacement note. Escape cancels the form first, then closes the
   picker. The 20-label limit and server permissions for protected labels still
   apply. They pick the role from **Assignee**. The person an open question waits on answers it
-  with one of its choice buttons. Related tickets open in the panel, and file paths
+  with **Reply**, or with a choice button when the agent offered choices. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
   Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
@@ -1770,6 +1777,10 @@ linked-session navigation, the focused non-browser contract is
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
+
+- `pnpm --dir web exec vitest run src/shell/ChatHeader.test.tsx`
+  covers desktop/phone links, href and board navigation. Manually, open a
+  Factory project's Lead chat and follow **View board**.
 
 - **`factory-project-automations` (component contract):**
   `pnpm --dir web exec vitest run src/projectHome/FactoryProjectAutomations.test.tsx src/projectHome/FactoryTicketBoard.test.tsx`

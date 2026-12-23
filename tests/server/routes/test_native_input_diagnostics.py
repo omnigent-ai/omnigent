@@ -638,9 +638,13 @@ def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
         return [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")]
 
     heartbeat = {"type": "response.heartbeat"}
+    identity = pending_inputs.delivery_attributes_for("conv", queued)
+    _record_native_input_lifecycle("conv", {**heartbeat, **identity, "input_held": True})
+    assert pending_inputs.seconds_since_delivery_held("conv", queued) == 0
     for _ in range(44):  # 660 s of heartbeats, past the TTL
         clock[0] += 15
         _record_native_input_lifecycle("conv", heartbeat)
+    assert pending_inputs.seconds_since_delivery_held("conv", queued) == 660
     assert live_ids() == [queued]
     clock[0] += pending_inputs._TTL_S
     assert live_ids() == [queued]

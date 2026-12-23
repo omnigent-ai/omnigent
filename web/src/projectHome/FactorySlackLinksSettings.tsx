@@ -265,7 +265,7 @@ function EnabledSlackLinksSettings({
     <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
       <div>
         <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
-          Slack channels <Badge variant="outline">Beta</Badge>
+          Slack channels
         </h3>
         {canLink && (
           <p className="text-muted-foreground text-sm">Link a Slack channel to this project.</p>

@@ -10011,3 +10011,65 @@ def test_gated_shell_switch_set_on_the_host_reaches_the_runner(
     )
     monkeypatch.setattr(os, "environ", runner_env)
     assert _executor_with_policy(object())._gated_shell_via_os_tool() is True
+
+
+@pytest.mark.asyncio
+async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -> None:
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    original = [{"type": "input_text", "text": "Read the waiting ticket"}]
+    model_context = []
+    model_input = []
+    fake_sdk = _make_recovery_fake_sdk()
+
+    class ContextClient(fake_sdk.ClaudeSDKClient):
+        async def query(self, prompt, session_id="default"):
+            if isinstance(prompt, str):
+                model_input.append({"type": "text", "text": prompt})
+            else:
+                async for message in prompt:
+                    model_input.extend(message["message"]["content"])
+            for matcher in self.options.hooks["UserPromptSubmit"]:
+                for callback in matcher.hooks:
+                    output = await callback({"prompt": prompt}, None, {})
+                    model_context.append(
+                        output.get("hookSpecificOutput", {}).get("additionalContext", "")
+                    )
+
+    monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", ContextClient)
+    cli = tmp_path / "claude"
+    cli.write_text("#!/bin/sh\nexit 0\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(cli))
+    executor = ClaudeSDKExecutor(
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                **framework_text_notice_block(RECOVERY_GUIDANCE),
+                                "context_id": "context_example",
+                            },
+                            *original,
+                        ],
+                    }
+                ],
+                [],
+                "",
+            )
+        ]
+        complete = next(event for event in events if isinstance(event, TurnComplete))
+        assert complete.framework_context_injected is True
+        assert complete.framework_context_ids == ["context_example"]
+        assert RECOVERY_GUIDANCE in "\n".join(model_context)
+        assert model_input == [{"type": "text", "text": "Read the waiting ticket"}]
+    finally:
+        await executor.close()

@@ -622,6 +622,7 @@ worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.schedul
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.adopt_session.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.clear_project_id.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.complete_schedule.write | scheduled_tasks
+worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.defer_timer_firing.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.hand_back_timer_firing.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.initialize_next_run_at.write | scheduled_tasks
