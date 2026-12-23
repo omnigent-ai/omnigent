@@ -63,9 +63,34 @@ def link_home_space(
         raise _refused("Spaces aren't available here")
     if home_space_id_or_none(space_id) is None:
         raise OmnigentError("space_id must be a space id", code=ErrorCode.INVALID_INPUT)
+    # Before the lock on purpose: grant scans and Space storage can be slow. Only the
+    # current-Home assumption needs checking again against the locked project row.
+    try:
+        shared = factory.project_has_other_editors(project)
+    except Exception as exc:
+        raise _refused(
+            "The project's sharing couldn't be checked, so its Home space is left"
+        ) from exc
+    current_home, _ = home_space_configuration(project, None)
+    relies_on_current_home = shared and space_id == current_home
+    if (
+        shared
+        and not relies_on_current_home
+        and not home_space_build_matches(
+            space_store, space_id, project.id, caller.source_session_id
+        )
+    ):
+        raise _refused("The Home space of a project others can edit is the owner's to choose")
     space_missing = OmnigentError(
         "No published Space of the owner's with that id", code=ErrorCode.NOT_FOUND
     )
+    space = space_store.get(space_id)
+    if space is None or not owned_by(space, owner, registration):
+        raise space_missing
+    if space_share_mode(space_store, space) == "template" or not space_is_published(
+        space_store, space
+    ):
+        raise space_missing
     previous: str | None = None
 
     def authorize(locked: Project, session: Session) -> None:
@@ -76,27 +101,12 @@ def link_home_space(
         if locked.user_id != owner:
             raise not_found()
         previous, _ = home_space_configuration(locked, None)
-        try:
-            shared = factory.project_has_other_editors(locked)
-        except Exception as exc:
-            raise _refused(
-                "The project's sharing couldn't be checked, so its Home space is left"
-            ) from exc
-        if (
-            shared
-            and space_id != previous
-            and not home_space_build_matches(
-                space_store, space_id, locked.id, caller.source_session_id
+        if relies_on_current_home and previous != current_home:
+            raise OmnigentError(
+                "The Home space changed.",
+                code=ErrorCode.CONFLICT,
+                details={"home_space_id": previous},
             )
-        ):
-            raise _refused("The Home space of a project others can edit is the owner's to choose")
-        space = space_store.get(space_id)
-        if space is None or not owned_by(space, owner, registration):
-            raise space_missing
-        if space_share_mode(space_store, space) == "template" or not space_is_published(
-            space_store, space
-        ):
-            raise space_missing
 
     updated = factory.settings.update(
         project.id,

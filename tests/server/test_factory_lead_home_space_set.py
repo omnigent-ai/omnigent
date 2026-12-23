@@ -218,10 +218,16 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
 
     space = await space_tool(lead, "sys_space_create", name="Project Home")
     assert space["shown_in_session"] == _session_of(lead)[0]
+    described = await space_tool(lead, "sys_space_describe", space_id=space["id"])
+    assert described["space"]["id"] == space["id"]
+    assert described["published_revision"] is None
+    response = await client.get(f"/v1/spaces/{space['id']}/describe", headers=other)
+    assert response.status_code == 403, response.text
     # Before linking, the exception covers only the Lead's build and first publication.
     for session in (lead, other):
-        response = await client.get(f"/v1/spaces/{space['id']}", headers=session)
-        assert response.status_code == 403, response.text
+        for suffix in ("", "/content"):
+            response = await client.get(f"/v1/spaces/{space['id']}{suffix}", headers=session)
+            assert response.status_code == 403, response.text
     response = await client.post(
         f"/v1/spaces/{space['id']}/revisions",
         headers=other,
@@ -244,6 +250,18 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
         collections={"cards": {"type": "object"}},
         guide="# Project Home",
     )
+    draft = await space_tool(
+        lead,
+        "sys_space_revision_get",
+        space_id=space["id"],
+        revision_id=revision["id"],
+    )
+    assert draft["revision_id"] == revision["id"]
+    assert draft["html"] == "<main>Project Home</main>"
+    response = await client.get(
+        f"/v1/spaces/{space['id']}/revisions/{revision['id']}", headers=other
+    )
+    assert response.status_code == 403, response.text
     publication = await space_tool(
         lead,
         "sys_space_publish",
@@ -331,6 +349,8 @@ async def test_project_roles_build_and_maintain_home_with_editor_and_manager_sha
             ("GET", "/v1/spaces", None),
             ("GET", private_base, None),
             ("GET", f"{private_base}/content", None),
+            ("GET", f"{private_base}/describe", None),
+            ("GET", f"{private_base}/revisions/{private_revision.json()['id']}", None),
             (
                 "POST",
                 f"{private_base}/revisions",

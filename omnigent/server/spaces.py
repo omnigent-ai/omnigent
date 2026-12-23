@@ -2034,6 +2034,7 @@ def create_spaces_router(
         A ``description`` is the build the viewer means to start: the space is an unbuilt
         draft, listed as one until a session builds it (see ``draft`` on the space). With
         ``as_template`` true, the space is a template from the start, and stays one.
+        Every non-template create by a shared project's Lead is marked as a Home candidate.
         """
         body = await _body(request)
 
@@ -2266,13 +2267,19 @@ def create_spaces_router(
     async def get_revision(app_id: str, revision_id: str, request: Request) -> Response:
         """A revision's HTML and configuration; ``published`` names the published one."""
         wanted = None if revision_id == PUBLISHED_REVISION else revision_id
-        return _json(await run(request, lambda service: service.get_revision(app_id, wanted)))
+        return _json(
+            await run(
+                request, lambda service: service.get_revision(app_id, wanted), building_home=True
+            )
+        )
 
     @router.get("/spaces/{app_id}/describe")
     async def describe(app_id: str, request: Request) -> Response:
         """What an agent reads before working with the records: the published revision's
         guide, collection schemas, constraints and actions, without its HTML."""
-        return _json(await run(request, lambda service: service.describe(app_id)))
+        return _json(
+            await run(request, lambda service: service.describe(app_id), building_home=True)
+        )
 
     @router.post(
         "/spaces/{app_id}/publish",

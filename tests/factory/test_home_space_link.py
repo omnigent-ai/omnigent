@@ -19,6 +19,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.space_store import Space
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests._helpers.space_seed import publish_space, published_space, template_space
 
@@ -166,6 +167,33 @@ def test_a_change_the_owner_commits_before_the_write_is_what_gets_replaced(
     )
     assert result["previous_home_space_id"] == owner_pick
     assert _linked(runtime, project_id) == chosen
+
+
+def test_a_shared_home_changed_after_validation_is_not_relinked(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    spaces: LocalSpaceStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = _project(db_uri, OWNER)
+    current, owner_pick = (published_space(spaces, name, owner=OWNER) for name in ("a", "b"))
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": current})
+    project = runtime.project(project_id)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, "bob@example.test", LEVEL_EDIT, actor=OWNER)
+    original_get = spaces.get
+
+    def get_after_owner_change(space_id: str) -> Space | None:
+        space = original_get(space_id)
+        settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": owner_pick})
+        return space
+
+    monkeypatch.setattr(spaces, "get", get_after_owner_change)
+    with pytest.raises(OmnigentError, match="The Home space changed") as refused:
+        _link(runtime, project_id, OWNER, spaces, current, None)
+    assert refused.value.code == ErrorCode.CONFLICT
+    assert _linked(runtime, project_id) == owner_pick
 
 
 def test_a_project_others_can_edit_is_refused(
