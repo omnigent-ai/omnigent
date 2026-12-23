@@ -231,23 +231,33 @@ export const useNavigationType: typeof useRRNavigationType = () => useRouting().
 
 const InitialNavigationContext = createContext(false);
 
+export interface InitialNavigationScope {
+  initialKey?: string;
+  left: boolean;
+}
+
 /** Keep initial page arrival distinct from Back to the router's first history entry. */
 export function InitialNavigationProvider({
   children,
   scope,
 }: {
   children: ReactNode;
-  scope?: { hasMounted: boolean };
+  scope?: InitialNavigationScope;
 }) {
   const location = useLocation();
-  const [initialKey, setInitialKey] = useState<string | null>(() =>
-    scope?.hasMounted ? null : location.key,
+  const navigationType = useNavigationType();
+  const [arrival] = useState<InitialNavigationScope>(
+    () => scope ?? { initialKey: location.key, left: false },
   );
+  const initial =
+    !arrival.left &&
+    (arrival.initialKey === undefined ||
+      arrival.initialKey === location.key ||
+      navigationType === "REPLACE");
   useLayoutEffect(() => {
-    if (scope) scope.hasMounted = true;
-  }, [scope]);
-  const initial = initialKey === location.key;
-  if (initialKey !== null && !initial) setInitialKey(null);
+    arrival.left = !initial;
+    if (initial) arrival.initialKey = location.key;
+  }, [arrival, initial, location.key]);
   return (
     <InitialNavigationContext.Provider value={initial}>
       {children}

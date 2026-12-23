@@ -8,6 +8,7 @@ import { ChunkLoadErrorBoundary } from "@/components/ChunkLoadErrorBoundary";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import {
   InitialNavigationProvider,
+  type InitialNavigationScope,
   Outlet,
   useLocation,
   useNavigate,
@@ -480,7 +481,12 @@ function AppRoutes({ basename }: AppProps) {
 }
 
 // The managed host may unmount the app while its router keeps the page alive.
-const pageNavigationScope = { hasMounted: false };
+const pageNavigationScope: InitialNavigationScope = { left: false };
+
+export function resetPageNavigationForTesting() {
+  pageNavigationScope.initialKey = undefined;
+  pageNavigationScope.left = false;
+}
 
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();

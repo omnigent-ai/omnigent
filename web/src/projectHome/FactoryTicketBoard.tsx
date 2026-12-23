@@ -369,28 +369,17 @@ function FactoryProjectHome({
   const splitRef = useRef<HTMLDivElement>(null);
   const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
-  const sessionPreference = useMemo(
-    () =>
+  const { sessionPreference, ticketPreference } = useMemo(() => {
+    const preference = (panel: "session" | "ticket") =>
       viewerId === null
         ? null
         : createStoredPreference(
-            `omnigent.factoryBoard.sessionPanel.${viewerId}.${projectId}`,
+            `omnigent.factoryBoard.${panel}Panel.${viewerId}.${projectId}`,
             (stored) => stored,
             "",
-          ),
-    [viewerId, projectId],
-  );
-  const ticketPreference = useMemo(
-    () =>
-      viewerId === null
-        ? null
-        : createStoredPreference(
-            `omnigent.factoryBoard.ticketPanel.${viewerId}.${projectId}`,
-            (stored) => stored,
-            "",
-          ),
-    [viewerId, projectId],
-  );
+          );
+    return { sessionPreference: preference("session"), ticketPreference: preference("ticket") };
+  }, [viewerId, projectId]);
   const ticketPanelSearch = new URLSearchParams();
   if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
     ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
@@ -467,10 +456,6 @@ function FactoryProjectHome({
       pendingPanelClear.current = { ticket: false, session: false };
       panelRestore.current.handled = true;
     }
-    if (searchParams.has("tab")) {
-      panelRestore.current.handled = false;
-      return;
-    }
     if (sessionPanelId !== null) {
       panelRestore.current.handled = true;
       panelRestore.current.restoredTicket = null;
@@ -489,6 +474,10 @@ function FactoryProjectHome({
           ticketPreference.write(ticketPanelChoice);
       }
       if (sessionPreference.read()) sessionPreference.write("");
+      return;
+    }
+    if (searchParams.has("tab")) {
+      panelRestore.current.handled = false;
       return;
     }
     if (

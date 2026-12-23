@@ -28,7 +28,7 @@ describe("scoped event navigation", () => {
   afterEach(cleanup);
 
   it.each([false, true])("distinguishes initial arrival from Back (remount=%s)", (remount) => {
-    const scope = { hasMounted: false };
+    const scope = { left: false };
     function Arrival() {
       const location = useLocation();
       const initial = useIsInitialNavigation();
@@ -66,6 +66,56 @@ describe("scoped event navigation", () => {
     expect(screen.getByTestId("arrival")).toHaveTextContent(/^\/$/);
     expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
   });
+
+  it.each([false, true])(
+    "keeps the initial entry across remounts and REPLACE (replace=%s)",
+    (replace) => {
+      const scope = { left: false };
+      function Arrival() {
+        const initial = useIsInitialNavigation();
+        const navigate = useNavigate();
+        return (
+          <>
+            <output data-testid="arrival" data-initial={initial} />
+            <button type="button" onClick={() => navigate("/canonical", { replace: true })}>
+              Canonicalize
+            </button>
+            <RoutingLink to="/other">Leave</RoutingLink>
+          </>
+        );
+      }
+      function Host() {
+        const [mount, setMount] = useState(0);
+        return (
+          <>
+            <button type="button" onClick={() => setMount((value) => value + 1)}>
+              Remount
+            </button>
+            <InitialNavigationProvider key={mount} scope={scope}>
+              <Arrival />
+            </InitialNavigationProvider>
+          </>
+        );
+      }
+      render(
+        <MemoryRouter>
+          <Host />
+        </MemoryRouter>,
+      );
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      if (replace) {
+        fireEvent.click(screen.getByRole("button", { name: "Canonicalize" }));
+        expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Remount" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "true");
+      fireEvent.click(screen.getByRole("link", { name: "Leave" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+      fireEvent.click(screen.getByRole("button", { name: "Canonicalize" }));
+      fireEvent.click(screen.getByRole("button", { name: "Remount" }));
+      expect(screen.getByTestId("arrival")).toHaveAttribute("data-initial", "false");
+    },
+  );
 
   it.each(["", "/mount"])("keeps consumers idle and navigation current under '%s'", (basename) => {
     const renders = vi.fn();

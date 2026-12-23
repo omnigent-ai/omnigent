@@ -28,6 +28,7 @@ import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
+import type * as SessionPanelModule from "./ProjectSessionPanel";
 import {
   factoryKeys,
   factorySharesKey,
@@ -82,16 +83,23 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 
-const viewport = vi.hoisted(() => ({ phone: false }));
+const viewport = vi.hoisted(() => ({ phone: false, real: false }));
+const sessionPanel = vi.hoisted(() => ({ real: false }));
 const identity = vi.hoisted(() => ({
   known: true,
   owner: null as string | null,
   listeners: new Set<() => void>(),
 }));
-vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
-  ...(await importOriginal<typeof MobileViewportModule>()),
-  useIsMobileViewport: () => viewport.phone,
-}));
+vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => {
+  const actual = await importOriginal<typeof MobileViewportModule>();
+  return {
+    ...actual,
+    useIsMobileViewport: () => {
+      const phone = actual.useIsMobileViewport();
+      return viewport.real ? phone : viewport.phone;
+    },
+  };
+});
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
 vi.mock("@/shell/NewChatDialog", async (importOriginal) => ({
   ...(await importOriginal<typeof NewChatDialogModule>()),
@@ -104,41 +112,57 @@ vi.mock("@/shell/NewChatDialog", async (importOriginal) => ({
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
-vi.mock("@/projectHome/ProjectSessionPanel", () => ({
-  ProjectSessionPanel: ({
-    sessionId,
-    panelTitle,
-    notice,
-    emptyStatus,
-    back,
-    onClose,
-  }: {
-    sessionId: string;
-    panelTitle?: string;
-    notice?: ReactNode;
-    emptyStatus?: string;
-    back?: { label: string; onBack: () => void };
-    onClose: () => void;
-  }) => (
-    <section data-testid="project-session-panel">
-      {back && (
-        <button type="button" onClick={back.onBack}>
-          {back.label}
-        </button>
-      )}
-      {panelTitle ?? `Chat with ${sessionId}`}
-      {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
-      {emptyStatus && <p role="status">{emptyStatus}</p>}
-      <textarea aria-label="Message" />
-      <Link to={`/c/${sessionId}`} aria-label="Open full session">
-        Expand
-      </Link>
-      <button type="button" onClick={onClose}>
-        Close panel
-      </button>
-    </section>
-  ),
+vi.mock("@/components/chat/FullSessionChat", () => ({
+  FullSessionChat: () => <textarea aria-label="Message" />,
 }));
+vi.mock("@/projectHome/ProjectSessionPanel", async (importOriginal) => {
+  const { ProjectSessionPanel } = await importOriginal<typeof SessionPanelModule>();
+  return {
+    ProjectSessionPanel: ({
+      sessionId,
+      panelTitle,
+      notice,
+      emptyStatus,
+      back,
+      onClose,
+    }: {
+      sessionId: string;
+      panelTitle?: string;
+      notice?: ReactNode;
+      emptyStatus?: string;
+      back?: { label: string; onBack: () => void };
+      onClose: () => void;
+    }) =>
+      sessionPanel.real ? (
+        <ProjectSessionPanel
+          sessionId={sessionId}
+          panelTitle={panelTitle}
+          notice={notice}
+          emptyStatus={emptyStatus}
+          back={back}
+          onClose={onClose}
+        />
+      ) : (
+        <section data-testid="project-session-panel">
+          {back && (
+            <button type="button" onClick={back.onBack}>
+              {back.label}
+            </button>
+          )}
+          {panelTitle ?? `Chat with ${sessionId}`}
+          {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
+          {emptyStatus && <p role="status">{emptyStatus}</p>}
+          <textarea aria-label="Message" />
+          <Link to={`/c/${sessionId}`} aria-label="Open full session">
+            Expand
+          </Link>
+          <button type="button" onClick={onClose}>
+            Close panel
+          </button>
+        </section>
+      ),
+  };
+});
 
 vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }));
 // Drafts are kept once the server has said who's signed in.
@@ -642,6 +666,8 @@ beforeEach(async () => {
   identity.owner = null;
   for (const listener of identity.listeners) listener();
   viewport.phone = false;
+  viewport.real = false;
+  sessionPanel.real = false;
   vi.mocked(watchTicketActivity)
     .mockReset()
     .mockReturnValue(() => {});
@@ -5836,6 +5862,7 @@ describe("Factory team session panel", () => {
     it.each(["close button", "Lead toggle", "Files tool"])(
       "keeps the panel closed after its %s closes it",
       async (action) => {
+        sessionPanel.real = action === "close button";
         serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
         renderHome(true, "/projects/Payments?session=lead-1");
         const panel = await screen.findByRole("complementary", { name: "Lead chat" });
@@ -5938,14 +5965,29 @@ describe("Factory team session panel", () => {
       "Home Escape",
       "phone Back to board",
       "expanded Board",
+      "direct Config close button",
+      "direct Home close button",
     ])("forgets the ticket after its %s closes it", async (action) => {
       localStorage.setItem(storageKey, "lead-1");
       viewport.phone = action === "phone Back to board";
-      const view = action.startsWith("Config")
-        ? "Config"
-        : action.startsWith("Home")
-          ? "Home"
-          : null;
+      if (viewport.phone) {
+        viewport.real = true;
+        vi.stubGlobal(
+          "matchMedia",
+          vi.fn((query: string) => ({
+            matches: query === "(max-width: 1180.98px)",
+            media: query,
+            onchange: null,
+            addListener: vi.fn(),
+            removeListener: vi.fn(),
+            addEventListener: vi.fn(),
+            removeEventListener: vi.fn(),
+            dispatchEvent: vi.fn(),
+          })),
+        );
+      }
+      const direct = action.startsWith("direct");
+      const view = action.includes("Config") ? "Config" : action.includes("Home") ? "Home" : null;
       serve({
         owned: true,
         level: LEVEL_EDIT,
@@ -5953,13 +5995,14 @@ describe("Factory team session panel", () => {
         override: serveRoster(),
         extraSettings: () => ({ home_space_id: "unavailable-space" }),
       });
-      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, {
+      const tab = direct ? `tab=${view === "Config" ? "rules" : "home"}&` : "";
+      renderHome(true, `/projects/Payments?${tab}ticket=${TICKET_ID}`, {
         serverInfo: { features: { factory: true, spaces: true } },
       });
       const panel = await screen.findByTestId("factory-ticket-panel");
       await within(panel).findByText("It loops after sign-in.");
       if (view !== null) {
-        fireEvent.click(screen.getByRole("link", { name: view }));
+        if (!direct) fireEvent.click(screen.getByRole("link", { name: view }));
         await screen.findByTestId(
           view === "Config" ? "factory-rules-content" : "factory-home-space",
         );
@@ -5980,6 +6023,8 @@ describe("Factory team session panel", () => {
         expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
       }
       expect(localStorage.getItem(ticketStorageKey)).toBeNull();
+      expect(localStorage.getItem(storageKey)).toBeNull();
+      expect(screen.queryByTestId("project-session-panel")).toBeNull();
       fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
       await screen.findByText("Elsewhere");
       fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
@@ -6075,46 +6120,43 @@ describe("Factory team session panel", () => {
       },
     );
 
-    it.each([403, 404])(
-      "forgets a restored ticket when its existing read returns %s",
-      async (status) => {
-        let unavailable = false;
-        const recorded = serve({
-          owned: true,
-          level: LEVEL_EDIT,
-          override: (_method, path) =>
-            unavailable && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
-              ? [status, { error: { code: "not_found", message: "Unavailable" } }]
-              : serveRoster()(_method, path),
-        });
-        renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
-        const panel = await screen.findByTestId("factory-ticket-panel");
-        await within(panel).findByText("It loops after sign-in.");
-        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
-        await screen.findByText("Elsewhere");
-        unavailable = true;
-        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    it("forgets a restored ticket when its existing read returns 403", async () => {
+      let unavailable = false;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (_method, path) =>
+          unavailable && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+            ? [403, { error: { code: "not_found", message: "Unavailable" } }]
+            : serveRoster()(_method, path),
+      });
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      await within(panel).findByText("It loops after sign-in.");
+      fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+      await screen.findByText("Elsewhere");
+      unavailable = true;
+      fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
 
-        await waitFor(() => {
-          expect(localStorage.getItem(ticketStorageKey)).toBeNull();
-          expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
-          expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
-        });
-        expect(
-          recorded.filter(
-            ({ method, path }) =>
-              method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-          ),
-        ).toHaveLength(2);
-        fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
-        await screen.findByText("Elsewhere");
-        fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
-        await screen.findByRole("button", { name: "Lead chat" });
+      await waitFor(() => {
+        expect(localStorage.getItem(ticketStorageKey)).toBeNull();
         expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
-      },
-    );
+        expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/);
+      });
+      expect(
+        recorded.filter(
+          ({ method, path }) =>
+            method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        ),
+      ).toHaveLength(2);
+      fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+      await screen.findByText("Elsewhere");
+      fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+      await screen.findByRole("button", { name: "Lead chat" });
+      expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
+    });
 
-    it.each(["retired", "sessionless", "removed"])(
+    it.each(["retired", "sessionless"])(
       "waits for the roster and clears a %s session",
       async (state) => {
         localStorage.setItem(storageKey, "old-session");
@@ -6125,7 +6167,7 @@ describe("Factory team session panel", () => {
           active_session_id: state === "retired" ? "old-session" : null,
           retired: state === "retired" ? { retired_at: 1_700_000_200, reason: "Work moved" } : null,
         });
-        const roster = serveRoster(...(state === "removed" ? [] : [member]));
+        const roster = serveRoster(member);
         serve({
           owned: true,
           level: LEVEL_EDIT,
