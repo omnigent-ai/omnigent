@@ -376,7 +376,9 @@ export function usePullRequestListEntries(
   // Where the session's host serves the pull request metadata catalog, rows read it instead:
   // each row's own full read runs only for the rows the user works with (the exceptions).
   // A sub-agent's row reads through the session that links it, so it reads as before.
-  const metadata = usePullRequestMetadataSession(conversationId);
+  // After a reload the rows show what the catalog kept while the host's capabilities load.
+  const metadata = usePullRequestMetadataSession(conversationId, { paintWhileLoading: true });
+  const metadataAsks = metadata?.asks === true;
   const catalogTargets = useMemo(
     () =>
       metadata
@@ -390,11 +392,15 @@ export function usePullRequestListEntries(
     [metadata, associations, linkingSessionOf, conversationId],
   );
   const visibleRows = useMemo(() => new Set(readWindow?.visible ?? []), [readWindow?.visible]);
-  const catalogEntries = usePullRequestMetadataEntries(metadata, catalogTargets, (target) => ({
-    fields: LIST_ROW_FIELDS,
-    // A list without a window shows every row; a windowed one, the rows in its viewport.
-    visibility: !readWindow || visibleRows.has(target.url) ? "visible" : "near",
-  }));
+  const catalogEntries = usePullRequestMetadataEntries(metadata, catalogTargets, (target) =>
+    metadataAsks
+      ? {
+          fields: LIST_ROW_FIELDS,
+          // A list without a window shows every row; a windowed one, the rows in its viewport.
+          visibility: !readWindow || visibleRows.has(target.url) ? "visible" : "near",
+        }
+      : null,
+  );
   const catalogUrls = useMemo(
     () => new Set(catalogTargets.map((target) => target.url)),
     [catalogTargets],
@@ -407,11 +413,22 @@ export function usePullRequestListEntries(
         .map((association) => association.url)
         .filter((url) =>
           catalogUrls.has(url)
-            ? (exceptions?.includes(url) ?? false)
+            ? (exceptions?.includes(url) ?? false) ||
+              // Until the host serves the catalog, a row it kept nothing for reads as before.
+              (!metadataAsks && !catalogEntries.has(url) && (!readWindow || readTargets.has(url)))
             : !readWindow || readTargets.has(url),
         ),
     );
-  }, [metadata, readWindow, readTargets, associations, catalogUrls, exceptions]);
+  }, [
+    metadata,
+    metadataAsks,
+    readWindow,
+    readTargets,
+    associations,
+    catalogUrls,
+    catalogEntries,
+    exceptions,
+  ]);
   const infos = usePullRequestInfos(
     conversationId,
     associations.map((association) => association.url),

@@ -5,7 +5,10 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
-import { usePullRequestCapabilityServed } from "@/pullRequestPage/pullRequestPageRoute";
+import {
+  usePullRequestCapabilityServed,
+  usePullRequestPageRoute,
+} from "@/pullRequestPage/pullRequestPageRoute";
 
 import type { PullRequestMetadataClient } from "./client";
 import {
@@ -40,15 +43,24 @@ export function usePullRequestMetadataCatalog(): PullRequestMetadataCatalog | nu
   }, [enabled, userId]);
 }
 
+export interface PullRequestMetadataSessionCatalog extends PullRequestMetadataCatalog {
+  /** Whether the session's host serves the catalog, so its surfaces may ask for reads. */
+  asks: boolean;
+}
+
 /**
  * The catalog for `sessionId`'s pull requests: only where its host lists a metadata mode and
  * hasn't turned the catalog off for the session, else null and its surfaces read as before.
+ * With `paintWhileLoading`, it's also given while the host's capabilities load, to show what
+ * the catalog kept, with `asks` false until they're served.
  */
 export function usePullRequestMetadataSession(
   sessionId: string | null | undefined,
-): PullRequestMetadataCatalog | null {
+  options: { paintWhileLoading?: boolean } = {},
+): PullRequestMetadataSessionCatalog | null {
   const catalog = usePullRequestMetadataCatalog();
   const session = sessionId ?? "";
+  const route = usePullRequestPageRoute(session);
   const coldFill = usePullRequestCapabilityServed(session, COLD_FILL_CAPABILITY);
   const revalidate = usePullRequestCapabilityServed(session, REVALIDATE_CAPABILITY);
   const scheduler = catalog?.scheduler ?? null;
@@ -57,8 +69,13 @@ export function usePullRequestMetadataSession(
     () => (scheduler && session ? scheduler.hostDisabled(session) : false),
     () => false,
   );
-  if (!catalog || !session || disabled || !(coldFill || revalidate)) return null;
-  return catalog;
+  const asks = coldFill || revalidate;
+  const painting = options.paintWhileLoading === true && route === "loading";
+  const shown = !!catalog && !!session && !disabled && (asks || painting);
+  return useMemo(
+    () => (shown && catalog ? { ...catalog, asks } : null),
+    [shown, catalog, asks],
+  );
 }
 
 /**
