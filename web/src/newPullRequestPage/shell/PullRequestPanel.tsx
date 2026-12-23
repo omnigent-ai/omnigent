@@ -244,7 +244,7 @@ import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWor
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
 import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
-import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { changesTabCount, pullRequestLineTotals } from "@/pullRequestPage/pullRequestSections";
 import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
@@ -1184,12 +1184,15 @@ function PullRequestCommentCard({
   comment,
   context,
   pullRequestUrl,
+  host,
   authorHue,
   byPullRequestAuthor,
 }: {
   comment: PullRequestComment;
   context: ReviewThreadContext;
   pullRequestUrl: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
   /** The comment's author opened the pull request. */
   byPullRequestAuthor: boolean;
@@ -1207,7 +1210,7 @@ function PullRequestCommentCard({
       onFocus={actions.claim}
     >
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-semibold text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -1387,7 +1390,8 @@ function PullRequestCommentsTab({
   );
   const author = pullRequestAuthor?.toLowerCase();
   // Only an http(s) link leaves the app; anything else shows no link.
-  const pullRequestHref = parseHttpUrl(pullRequestUrl)?.href;
+  const pullRequestLink = parseHttpUrl(pullRequestUrl);
+  const pullRequestHref = pullRequestLink?.href;
   const entries = [
     ...comments.map((c, i) => ({
       created_at: c.created_at,
@@ -1397,6 +1401,7 @@ function PullRequestCommentsTab({
           comment={c}
           context={commentContext}
           pullRequestUrl={pullRequestUrl}
+          host={pullRequestLink?.host}
           authorHue={authorHues.get(c.author?.toLowerCase() ?? "")}
           byPullRequestAuthor={!!author && c.author?.toLowerCase() === author}
         />
@@ -3884,7 +3889,13 @@ export function PullRequestPanelDetails({
                 ))}
               </ul>
             )}
-            {(recovery.kind === "repo-check-failed" || recovery.kind === "unknown") &&
+            {(recovery.kind === "read-failed" ||
+              recovery.kind === "repo-check-failed" ||
+              recovery.kind === "unknown" ||
+              ((recovery.kind === "sign-in-not-working" ||
+                recovery.kind === "read-no-answer" ||
+                recovery.kind === "rate-limited") &&
+                recovery.canPickAccount)) &&
               normalized && (
                 <GithubAccountSelector conversationId={conversationId} info={normalized} />
               )}
@@ -3913,15 +3924,20 @@ export function PullRequestPanelDetails({
       // TODO: offer a "Create PR" action here once the panel can open PRs.
       // No account selector here: the repo resolved, so the account is correct —
       // this is a genuine "no PR yet", not a misconfiguration to fix.
+      // The branch is the workspace checkout's HEAD, which agents working in
+      // other worktrees never move, so it's context rather than the title.
       return (
         <PullRequestEmptyState
           icon={GitPullRequestIcon}
-          title={
-            <>
-              No open PR for <span className="font-mono">{panelState.branch ?? "this branch"}</span>
-            </>
-          }
+          title="No PR linked to this session"
           hint="Pull requests created in this session appear here. You can also link an existing PR."
+          note={
+            panelState.branch && (
+              <span className="text-xs">
+                Workspace checkout: <span className="font-mono">{panelState.branch}</span>
+              </span>
+            )
+          }
         >
           {emptyStateAction}
         </PullRequestEmptyState>
@@ -4275,7 +4291,7 @@ export function PullRequestPanelDetails({
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,
-    lineTotals: completeFiles && changedLineTotals(completeFiles),
+    lineTotals: pullRequestLineTotals(pr, () => completeFiles && changedLineTotals(completeFiles)),
     mergeStatus: pullRequestStatusDisplay(pr, mergeReadiness),
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
@@ -4295,7 +4311,7 @@ export function PullRequestPanelDetails({
       shown: shownTab,
       select: setActiveTab,
       commits: { shown: showCommitsTab, count: commits.data?.total_count },
-      changes: changedFilesTabCount(changes.data),
+      changes: changesTabCount(pr, changes.data),
     },
     sections: {
       reviewers: reviewersSection,

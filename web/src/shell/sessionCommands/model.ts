@@ -28,6 +28,8 @@ export interface SessionCommandFacts {
   pinned: boolean;
   /** A family member shown under its leader, which pins and files with the family. */
   indentedSibling: boolean;
+  /** The operated row is a canonical role and Factory is currently available. */
+  factoryRole: boolean;
   /** No pin slot is left, so pinning another session needs an unpin first. */
   atPinCapacity: boolean;
   /** A pin write is saving; pin writes don't overlap. */
@@ -251,10 +253,10 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
       return when(facts.canCreateAutomation, AVAILABLE);
     // Filing is the owner's own tool, and a nested family member files with its family.
     case "move-to-project":
-      return when(owner && !facts.indentedSibling, AVAILABLE);
+      return when(owner && !facts.indentedSibling && !facts.factoryRole, AVAILABLE);
     // As the row menu's Move session offers it: the owner's top-level, unarchived sessions.
     case "move-to-nest":
-      return when(owner && facts.nestable, AVAILABLE);
+      return when(owner && facts.nestable && !facts.factoryRole, AVAILABLE);
     case "stop":
       return when(facts.stoppable, ownerOnly(facts, OWNER_ONLY_REASONS.stop));
     case "archive":

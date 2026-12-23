@@ -5,6 +5,7 @@ import {
   removeReplyQuote,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ReplyDraft,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
@@ -47,14 +48,9 @@ export function useReplyDraft(initialSingleDocument = false) {
         }
         return replaceQuoteTail(current, update(unweaveReplyDraft(current).text));
       }
-      return id === null
-        ? { ...current, text: update(current.text) }
-        : {
-            ...current,
-            quotes: current.quotes.map((quote) =>
-              quote.id === id ? { ...quote, before: update(quote.before) } : quote,
-            ),
-          };
+      const text =
+        id === null ? current.text : current.quotes.find((quote) => quote.id === id)?.before;
+      return text === undefined ? current : withReplyText(current, id, update(text));
     });
   }, []);
   const setValue = useCallback(

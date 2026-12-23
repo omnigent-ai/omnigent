@@ -142,6 +142,58 @@ async def test_delete_session_removes_native_bridge_dir(
     assert not cached.exists()
 
 
+async def test_delete_session_forgets_qwen_stops_only_after_its_forwarder_is_gone(
+    client: httpx.AsyncClient,
+) -> None:
+    """A deleted qwen session drops its pending Stops, but not while its forwarder still runs."""
+    import asyncio
+
+    from omnigent.harnesses.qwen_native import bridge as qwen_bridge
+    from omnigent.runner.native import orchestration as native_orchestration
+
+    session_id = f"conv_{uuid.uuid4().hex}"
+    bridge_dir = qwen_bridge_dir(session_id)
+    qwen_bridge.mark_turn_interrupted(bridge_dir)
+    seen_at_cancel: list[bool] = []
+
+    async def forwarder() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            seen_at_cancel.append(str(bridge_dir) in qwen_bridge._INTERRUPTED_TURNS)
+            raise
+
+    native_orchestration._AUTO_FORWARDER_TASKS[session_id] = asyncio.create_task(forwarder())
+    await asyncio.sleep(0)
+
+    resp = await client.delete(f"/v1/sessions/{session_id}")
+
+    assert resp.status_code == 200
+    assert seen_at_cancel == [True]
+    assert str(bridge_dir) not in qwen_bridge._INTERRUPTED_TURNS
+
+
+async def test_session_teardown_preserves_host_identity_on_same_boot_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    directory = tmp_path / "runners" / "session-starts"
+    notices = HostRestartNotices(directory, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-sdk", has_prior_turns=False)
+    marker = next(directory.glob("*.json"))
+    original = marker.read_bytes()
+    app = create_runner_app(server_client=NullServerClient())
+    async with _runner_client(app) as client:
+        response = await client.delete("/v1/sessions/example-session")
+    assert response.status_code == 200
+    assert marker.read_bytes() == original
+    resumed = HostRestartNotices(directory, host_id="host-now", boot_id="boot-now")
+    await resumed.initialized("example-session", harness="claude-sdk", has_prior_turns=True)
+    assert resumed.instructions("example-session") == ()
+
+
 @pytest.mark.parametrize("family", sorted(BRIDGE_DIR_RESOLVERS))
 @pytest.mark.parametrize("bridge_present", [True, False])
 async def test_cleanup_resources_removes_native_bridge_dir(
@@ -531,6 +583,16 @@ async def test_session_cleanup_ownership_grid(
         # Antigravity's native conversation ID is not its owning session ID.
         payload = {"session_id": "own", "conversation_id": "native-conversation"}
     (directory / record).write_text(json.dumps(payload))
+    # Successor attachments must survive the same ownership veto as their bridge.
+    cached = materialize_attachment(
+        {
+            "type": "input_file",
+            "filename": "shared.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        },
+        directory,
+    )
+    assert cached is not None
     # Explicit cleanup can remove its own legacy-marked folder even with a live PID.
     (directory / "owner.pid").write_text(str(os.getpid()))
     if record_owner == "handoff":
@@ -549,6 +611,11 @@ async def test_session_cleanup_ownership_grid(
     )
     async with httpx.AsyncClient(transport=transport, base_url="http://server.test") as client:
         await _delete_native_bridge_dirs(server_client=client, session_id="own")
-    assert directory.exists() is not removed
-    if record_owner == "handoff":
-        assert json.loads((directory / record).read_text())["active_session_id"] == "successor"
+        assert directory.exists() is not removed
+        assert cached.exists() is not removed
+        if record_owner == "handoff":
+            assert json.loads((directory / record).read_text())["active_session_id"] == "successor"
+            # The successor must also be able to remove the shared cache after clear.
+            await _delete_native_bridge_dirs(server_client=client, session_id="successor")
+            assert not directory.exists()
+            assert not attachment_cache_dir(directory).exists()

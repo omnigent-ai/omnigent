@@ -8,6 +8,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link } from "@/lib/routing";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import { describeSchedule, formatNextRunAt, formatRunTimestamp } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { cn } from "@/lib/utils";
 import { automationsUsingWorkflow } from "@/lib/workflow";
 
@@ -55,7 +56,8 @@ function WorkflowAutomationRow({ automation, now }: { automation: ScheduledTask;
   const failed = automation.lastRunStatus === "failed";
   // As on the Automations page, a trigger runs when new items match, not on a schedule.
   const triggerMode = automation.sessionMode === "continue" && isTriggerPrompt(automation.prompt);
-  const nextRun = triggerMode ? null : formatNextRunAt(automation.nextRunAt, now);
+  const nextRun =
+    triggerMode || automation.triggerConfig ? null : formatNextRunAt(automation.nextRunAt, now);
   const lastRun = formatRunTimestamp(automation.lastRunAt, now);
   return (
     <li
@@ -86,9 +88,11 @@ function WorkflowAutomationRow({ automation, now }: { automation: ScheduledTask;
             className="mt-0.5 text-xs text-muted-foreground"
             data-testid="workflow-automation-schedule"
           >
-            {triggerMode
-              ? "Runs when new items match"
-              : describeSchedule(automation.rrule, automation.timezone)}
+            {automation.triggerConfig
+              ? describeOmnigentEventTrigger(automation.triggerConfig)
+              : triggerMode
+                ? "Runs when new items match"
+                : describeSchedule(automation.rrule, automation.timezone)}
             {nextRun && ` · Next run ${nextRun}`}
             {lastRun && (
               <>

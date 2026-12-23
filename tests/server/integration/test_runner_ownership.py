@@ -505,3 +505,44 @@ async def test_no_auth_runner_listing_shows_all(
     # Both runners visible without auth.
     assert "runner_dev_a" in runner_ids, "runner_dev_a should be visible in no-auth mode."
     assert "runner_dev_b" in runner_ids, "runner_dev_b should be visible in no-auth mode."
+
+
+@pytest.mark.parametrize("caller", [ALICE, BOB])
+@pytest.mark.parametrize("create_kind", ["json", "bundle"])
+async def test_offline_parent_runner_inheritance_requires_its_launch_owner(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    caller: str,
+    create_kind: str,
+) -> None:
+    from tests.server.helpers import build_agent_bundle
+
+    owner_session = await _create_session_as(auth_client, "", ALICE)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, owner_session["id"], LEVEL_EDIT)
+    runner_id = "0123456789abcdef0123456789abcdef"
+    assert conversations.set_runner_id(owner_session["id"], runner_id)
+
+    if create_kind == "json":
+        agent = await create_test_agent(auth_client, user=caller)
+        response = await auth_client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "parent_session_id": owner_session["id"]},
+            headers={"X-Forwarded-Email": caller},
+        )
+        assert response.status_code == 201, response.text
+        child_id = response.json()["id"]
+    else:
+        response = await auth_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"parent_session_id": owner_session["id"]})},
+            files={"bundle": ("agent.tar.gz", build_agent_bundle("child"), "application/gzip")},
+            headers={"X-Forwarded-Email": caller},
+        )
+        assert response.status_code == 201, response.text
+        child_id = response.json()["session_id"]
+    child = conversations.get_conversation(child_id)
+    assert child is not None
+    assert child.runner_id == (runner_id if caller == ALICE else None)

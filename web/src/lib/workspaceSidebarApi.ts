@@ -15,6 +15,8 @@ import {
   listWorkingCopyChangesViaWorkspaceApi,
   servesWorkingCopySnapshotsViaWorkspaceApi,
   readBaseFileViaWorkspaceApi,
+  readComparisonPatchViaWorkspaceApi,
+  type ComparisonPatchPage,
   readFileViaWorkspaceApi,
   readLinkTextViaWorkspaceApi,
   resolveRepositoryContextViaWorkspaceApi,
@@ -311,6 +313,14 @@ export interface WorkspaceSidebarApi {
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
   ) => Promise<FileContentResponse | null>;
+  /** One page of a comparison's patch; null when no route serves it or the host refused it. */
+  readComparisonPatch: (
+    sessionId: string,
+    request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+    signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
+  ) => Promise<ComparisonPatchPage | null>;
   readLinkText: (
     sessionId: string,
     path: string,
@@ -348,6 +358,7 @@ export const DEFAULT_WORKSPACE_SIDEBAR_API: WorkspaceSidebarApi = {
   listWorkingCopyChanges: listWorkingCopyChangesViaWorkspaceApi,
   servesWorkingCopySnapshots: servesWorkingCopySnapshotsViaWorkspaceApi,
   readBaseFile: readBaseFileViaWorkspaceApi,
+  readComparisonPatch: readComparisonPatchViaWorkspaceApi,
   readLinkText: readLinkTextViaWorkspaceApi,
   listRepositoryRefs: listRepositoryRefsViaWorkspaceApi,
   listBranchCommits: listBranchCommitsViaWorkspaceApi,

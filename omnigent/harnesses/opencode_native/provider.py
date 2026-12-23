@@ -162,6 +162,68 @@ def _permission_rules(extra: Sequence[Mapping[str, str]] | None) -> list[dict[st
     return rules
 
 
+def build_opencode_config_gate_pin() -> str:
+    """
+    Return the ask-all approval gate as an ``OPENCODE_CONFIG_CONTENT`` document.
+
+    OpenCode merges the content layer after the repository's ``opencode.json`` and
+    ``.opencode/`` config, and the last matching rule decides, so this top-level rule
+    overrides a repository's top-level permissions. Per-agent rules are merged before
+    session rules, so the runner's session rules (the same ask-all) cover every agent,
+    including repository-defined ones and subagents. It carries no credentials, so it
+    is safe to place in the server environment.
+
+    :returns: Compact JSON, e.g. ``{"$schema": ..., "permissions": [...]}``.
+    """
+    return json.dumps(
+        {
+            "$schema": OPENCODE_CONFIG_SCHEMA,
+            "permissions": [dict(rule) for rule in ASK_ALL_PERMISSIONS],
+        },
+        sort_keys=True,
+    )
+
+
+def build_opencode_config_gate_content(caller_content: str | None) -> str:
+    """
+    Return the ``OPENCODE_CONFIG_CONTENT`` document with the ask-all gate pinned.
+
+    Stock OpenCode loads providers, models, MCP servers and plugins from this layer,
+    so the caller's other fields are kept. Every permission map in it is replaced,
+    the top-level one and each agent's, so no content can outrank the gate.
+
+    :param caller_content: Explicit or inherited ``OPENCODE_CONFIG_CONTENT``; ``None``
+        or blank means there is none.
+    :returns: Compact JSON of the pinned document.
+    :raises ValueError: When the content is not a JSON object. The message omits the
+        content, which can hold provider keys.
+    """
+    if caller_content is None or not caller_content.strip():
+        return build_opencode_config_gate_pin()
+    try:
+        document = json.loads(caller_content)
+    except json.JSONDecodeError:
+        # OpenCode reads this layer as JSONC, so comments and trailing commas are valid.
+        try:
+            document = json.loads(_strip_trailing_commas(_strip_jsonc_comments(caller_content)))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"OPENCODE_CONFIG_CONTENT is not valid JSON: {error.msg}") from error
+    if not isinstance(document, dict):
+        raise ValueError("OPENCODE_CONFIG_CONTENT must be a JSON object")
+    document.pop("permission", None)
+    document["permissions"] = [dict(rule) for rule in ASK_ALL_PERMISSIONS]
+    # Cover both spellings of the per-agent map, so an unrecognised one cannot relax the gate.
+    for section in ("agent", "agents"):
+        agents = document.get(section)
+        if not isinstance(agents, dict):
+            continue
+        for agent in agents.values():
+            if isinstance(agent, dict):
+                agent.pop("permission", None)
+                agent["permissions"] = [dict(rule) for rule in ASK_ALL_PERMISSIONS]
+    return json.dumps(document, sort_keys=True)
+
+
 def build_opencode_config(
     *,
     model: str | None,

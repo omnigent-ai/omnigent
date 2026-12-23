@@ -160,10 +160,9 @@ MCP independent creation.
   `tests/server/integration/test_session_orchestration.py::test_launches_from_a_run_tree_are_shared_with_the_automation_grantees`
   and `tests/server/scheduled/test_run_sharing.py`.
 - `projects`: `sys_project_list` pages the owner's projects oldest first and
-  their own sessions with each one's project, marking the calling session; a
-  legacy label folder shows only as a session's project. It also forwards the
-  sidebar's search (titles and transcripts), its pinned filter and its
-  include-archived toggle, and marks pinned and archived rows.
+  their own sessions with each one's project, marking the calling session. It
+  also forwards the sidebar's search (titles and transcripts), its pinned
+  filter and its include-archived toggle, and marks pinned and archived rows.
   `sys_session_update` files one of those sessions into a project by name,
   creating a missing project only once the session can move, or unfiles it
   with `""`, through the sidebar's move request; it also renames, pins or
@@ -181,11 +180,9 @@ MCP independent creation.
   that server's memory, so a server restart during it leaves the runner up
   until its idle timeout. An archive cannot also file the session into a project that
   does not exist yet, so a refused archive never leaves a new empty project. `sys_project_update` renames a project or sets or clears
-  its emoji icon, keeping its other stored defaults; like the sidebar's
-  rename it re-files sessions that still belong through the legacy label,
-  promotes a label-only folder to a project row, and reports any session it
-  could not move. Agents cannot delete projects: the sessions list hides side
-  chats, so only the server could tell that a project is empty, and it has no
+  its emoji icon, keeping its other stored defaults. Only projects with a
+  project row can be updated; membership follows `project_id`. Agents cannot
+  delete projects: the sessions list hides side chats, so only the server could tell that a project is empty, and it has no
   check for that yet. Sub-agents follow their parent and a
   family follows its representative for filing; each refusal names the
   session to update instead. `archived: true` is the one change that applies
@@ -242,6 +239,10 @@ MCP independent creation.
   the native MCP relay supplies the tools.
 - In a session with creation tools enabled, ask for a worker with
   `sys_session_create` and `placement="same_host"` or `placement="managed"`.
+  From a session an automation set policies on (`automation_policies`), the
+  worker's **Policies** list shows the automation's policies before its first
+  turn; if they cannot be set, or the feature is off, the tool reports that the
+  session was not started.
   Pass `sandbox_provider`, `sandbox_profile_id`, and `sandbox_profile_revision`
   to choose an authorized profile/revision from the
   [provider catalog](../docs/extending/provider_profiles.md).
