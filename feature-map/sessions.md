@@ -928,6 +928,8 @@ in `tests/server/routes/test_spaces_owner_cache.py` and
 `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
 browser.
 
+- Factory Lead or role chat header → **View board** opens the project's board.
+  It is icon-only on phones; ordinary chats do not show it.
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
   name must identify exactly one shared project. Shared sidebar links include
@@ -1775,6 +1777,10 @@ linked-session navigation, the focused non-browser contract is
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
+
+- `pnpm --dir web exec vitest run src/shell/ChatHeader.test.tsx`
+  covers desktop/phone links, href and board navigation. Manually, open a
+  Factory project's Lead chat and follow **View board**.
 
 - **`factory-project-automations` (component contract):**
   `pnpm --dir web exec vitest run src/projectHome/FactoryProjectAutomations.test.tsx src/projectHome/FactoryTicketBoard.test.tsx`
