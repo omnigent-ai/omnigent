@@ -2921,8 +2921,10 @@ class SpaceService:
             if found is None:
                 return None
             router = found.conversation
+            # The resolver verified this project's live router role. Project shares don't
+            # disqualify that role; its direct session grants still need checking.
             if self.sessions is not None and not self.sessions.home_eligible(
-                router, project_input_checked=found.project_input_checked
+                router, project_input_checked=True
             ):
                 return None
             session_id = router.id

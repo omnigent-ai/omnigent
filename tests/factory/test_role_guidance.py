@@ -458,12 +458,11 @@ LINKED_TEXT = home_space_section("project-overview")
 LEAD = SimpleNamespace(id=LEAD_IDENTITY_UUID, is_lead=True)
 
 
-def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> None:
+def test_the_lead_gets_the_offer_only_with_spaces_on() -> None:
     base = for_session(LEAD, router_id=None)
     assert HOME_SPACE_HEADING not in base
-    assert for_session(LEAD, router_id=None, spaces_on=False, project_shared=False) == base
-    assert for_session(LEAD, router_id=None, spaces_on=True, project_shared=True) == base
-    offered = for_session(LEAD, router_id=None, spaces_on=True, project_shared=False)
+    assert for_session(LEAD, router_id=None, spaces_on=False) == base
+    offered = for_session(LEAD, router_id=None, spaces_on=True)
     assert offered == f"{LEAD_SKILL}\n\n{OFFERED_TEXT}\n\n{DEFAULT_HELPERS}"
     # What the Lead must do, checked apart from the helper that writes it.
     for rule in (
@@ -483,7 +482,6 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
         router_id=None,
         settings={"home_space_id": "project-overview"},
         spaces_on=True,
-        project_shared=False,
     )
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
     assert "`project-overview`" in linked and "Keep it current" in linked
@@ -500,18 +498,17 @@ def test_an_invalid_stored_home_space_id_counts_as_unset(invalid: object) -> Non
         router_id=None,
         settings={"home_space_id": invalid},
         spaces_on=True,
-        project_shared=False,
     )
     assert OFFERED_TEXT in text and "Keep it current" not in text
 
 
 @pytest.mark.parametrize("identity", [None, SimpleNamespace(id="reviewer-id", is_lead=False)])
 def test_only_the_lead_gets_home_space_guidance(identity: SimpleNamespace | None) -> None:
-    text = for_session(identity, router_id=None, spaces_on=True, project_shared=False)
+    text = for_session(identity, router_id=None, spaces_on=True)
     assert HOME_SPACE_HEADING not in text
 
 
 def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
-    text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
+    text = for_session(router, router_id="router-id", spaces_on=True)
     assert HOME_SPACE_HEADING not in text

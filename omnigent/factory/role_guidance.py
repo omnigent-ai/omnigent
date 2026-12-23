@@ -637,20 +637,18 @@ def for_session(
     router_id: str | None,
     settings: Mapping[str, Any] | None = None,
     spaces_on: bool = False,
-    project_shared: bool = True,
 ) -> str:
     """The guidance for a session working as *identity*, or as no role.
 
     Only a role session gets the helper limit. A session with no role, such as a helper
     session or a person's own chat, gets the project's review guidance too.
-    The Lead gets the Home space section only when Spaces are on and the project has no
-    other editors, since the Space is built only for a project its owner works alone in.
+    The Lead gets the Home space section whenever Spaces are on, including shared projects.
     """
     if identity is None:
         return _kind_policy_applied(TICKET_WORK_INSTRUCTIONS, settings)
     if identity.is_lead:
         text = _kind_policy_applied(LEAD_SKILL, settings)
-        if spaces_on and not project_shared:
+        if spaces_on:
             home_space_id = home_space_id_or_none((settings or {}).get(HOME_SPACE_SETTING))
             text = f"{text}\n\n{home_space_section(home_space_id)}"
     elif identity.id == router_id:

@@ -19,6 +19,8 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.space_tools import execute_space_tool
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
 from omnigent.server.schemas import SessionEventInput
@@ -30,6 +32,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.space_store.local import LocalSpaceStore
+from tests._helpers.home_space import share_project
 from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
@@ -169,6 +172,166 @@ def _linked(client: Any, project: str) -> object:
     return factory_settings(stored.config).get("home_space_id")
 
 
+async def test_project_roles_build_and_maintain_home_with_editor_and_manager_shares(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    client, project, lead, _ = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    lead = await _with_turn(db_uri, lead)
+    for user, level in (
+        ("editor@example.test", LEVEL_EDIT),
+        ("manager@example.test", LEVEL_MANAGE),
+    ):
+        SqlAlchemyPermissionStore(db_uri).ensure_user(user)
+        share_project(db_uri, project, user, level)
+    factory = client._transport.app.state.factory
+    assert factory.project_has_other_editors(factory.project(project))
+
+    async def space_tool(session: dict[str, str], tool: str, **arguments: Any) -> Any:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client._transport.app),
+            base_url="http://test",
+            headers=session,
+        ) as agent:
+            result = json.loads(
+                await execute_space_tool(
+                    tool,
+                    json.dumps(arguments),
+                    server_client=agent,
+                    conversation_id=_session_of(session)[0],
+                )
+            )
+        assert "error" not in result, result
+        return result
+
+    space = await space_tool(lead, "sys_space_create", name="Project Home")
+    assert space["shown_in_session"] == _session_of(lead)[0]
+    revision = await space_tool(
+        lead,
+        "sys_space_revision_create",
+        space_id=space["id"],
+        html="<main>Project Home</main>",
+        sdk_version=1,
+        capabilities=["data.read", "data.write"],
+        collections={"cards": {"type": "object"}},
+        guide="# Project Home",
+    )
+    publication = await space_tool(
+        lead,
+        "sys_space_publish",
+        space_id=space["id"],
+        revision_id=revision["id"],
+        if_version=None,
+    )
+    assert publication["published_revision"] == revision["id"]
+    failed, linked = await _call(client, lead, "home_space_set", space_id=space["id"])
+    assert not failed, linked
+    assert _linked(client, project) == space["id"]
+    routed = await client.get(
+        f"/v1/spaces/{space['id']}/session",
+        params={"project_id": project},
+        headers=HEADERS,
+    )
+    assert routed.status_code == 200, routed.text
+    assert routed.json()["home_session_id"] == _session_of(lead)[0]
+
+    role = next(
+        item
+        for item in factory.identities.list_identities(project, limit=10).items
+        if not item.is_lead
+    )
+    other = _agent_in(db_uri, project)
+    other_id, _ = _session_of(other)
+    factory.conversation_store.set_labels(other_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert factory.identities.set_active_session(project, role.id, other_id)
+    for index, session in enumerate((lead, other)):
+        record = await space_tool(
+            session,
+            "sys_space_records",
+            space_id=space["id"],
+            op="create",
+            collection="cards",
+            value={"title": f"Update {index}"},
+        )
+        assert record["value"]["title"] == f"Update {index}"
+        updated = await space_tool(
+            session,
+            "sys_space_records",
+            space_id=space["id"],
+            op="replace",
+            collection="cards",
+            id=record["id"],
+            if_version=record["version"],
+            value={"title": f"Maintained {index}"},
+        )
+        assert updated["value"]["title"] == f"Maintained {index}"
+
+    base = f"/v1/spaces/{space['id']}"
+    for user in ("outsider@example.test", "editor@example.test", "manager@example.test"):
+        SqlAlchemyPermissionStore(db_uri).ensure_user(user)
+        # Project sharing grants no access to the owner's Spaces or role credentials.
+        response = await client.get(base, headers={"X-Forwarded-Email": user})
+        assert response.status_code == 404, response.text
+        response = await client.post(
+            f"{base}/publish",
+            headers={**lead, "X-Forwarded-Email": user},
+            json={"revision_id": revision["id"], "if_version": publication["version"]},
+        )
+        assert response.status_code == 403, response.text
+        response = await client.post(
+            "/v1/factory/mcp",
+            headers={
+                **lead,
+                "X-Forwarded-Email": user,
+                "X-Omnigent-Session-Id": _session_of(lead)[0],
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "home_space_set", "arguments": {"space_id": space["id"]}},
+            },
+        )
+        assert response.status_code in (403, 404) or (
+            response.status_code == 200 and response.json()["result"].get("isError")
+        ), response.text
+    assert _linked(client, project) == space["id"]
+
+
+@pytest.mark.parametrize(
+    "restriction", ["ordinary", "stale", "capped", "direct-editor", "side-chat"]
+)
+async def test_shared_project_home_keeps_session_restrictions(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    restriction: str,
+) -> None:
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
+    factory = client._transport.app.state.factory
+    source, _ = _session_of(lead)
+    if restriction == "ordinary":
+        factory.conversation_store.delete_label(source, PROJECT_IDENTITY_LABEL_KEY)
+    elif restriction == "stale":
+        assert factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, None)
+    elif restriction == "capped":
+        from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+        factory.conversation_store.set_labels(source, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+    elif restriction == "direct-editor":
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        permissions.ensure_user("editor@example.test")
+        permissions.grant("editor@example.test", source, LEVEL_EDIT)
+    else:
+        factory.conversation_store.set_labels(
+            source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex}
+        )
+    response = await client.get(f"/v1/spaces/{_space(store)}", headers=lead)
+    assert response.status_code == 403, response.text
+
+
 async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_call_is_audited(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -207,9 +370,8 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert reads(r"FROM conversation_labels") == 6
         # The gateway gate, the caller and the locked write: authorizing reads no more.
         assert reads(r"\bFROM projects\b") == 3
-        # One bounded read of the project's grants; session grants are read four times in
-        # all, the gateway's access checks and the capped privacy check among them.
-        assert reads(r"\bFROM project_shares\b") == 1, statements
+        # Linking needs no project-share scan. Session grants still enforce privacy.
+        assert reads(r"\bFROM project_shares\b") == 0, statements
         assert reads(r"\bFROM session_permissions\b") == 4, statements
         # One read of the owner's account serves registration and validity.
         assert reads(r"users\.created_at.*users\.deleted_at") == 1

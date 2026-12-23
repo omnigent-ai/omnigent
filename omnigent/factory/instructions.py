@@ -296,17 +296,7 @@ class FactoryInstructionsProvider:
                     "action, or remove any structured gate.\n\n"
                     f"<project_start_guidance>\n{_inert(guidance)}\n</project_start_guidance>"
                 )
-        # Lead-only and read live: the sharing check reads grant pages, so it runs for the Lead.
-        spaces_on = project_shared = False
-        if identity is not None and identity.is_lead and self._spaces_on():
-            spaces_on = True
-            try:
-                project_shared = self._runtime.project_has_other_editors(project)
-            except Exception:
-                # Only the optional Home space section depends on this read: leave it out and
-                # keep the rest of the Lead's guidance.
-                _logger.warning("Factory Home space check failed; leaving it out", exc_info=True)
-                project_shared = True
+        spaces_on = bool(identity is not None and identity.is_lead and self._spaces_on())
         # Sessions with Factory tools also receive guidance when they have no role.
         from omnigent.factory.identities import router_identity
 
@@ -321,7 +311,6 @@ class FactoryInstructionsProvider:
                 router_id=router_id,
                 settings=settings,
                 spaces_on=spaces_on,
-                project_shared=project_shared,
             )
         )
         return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks)), window, False

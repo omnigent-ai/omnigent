@@ -452,7 +452,7 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     assert "Never delete it" in linked
 
 
-def test_a_shared_project_gets_no_home_space_text_from_the_lead(
+def test_a_shared_project_keeps_home_space_text_from_the_lead(
     db_uri: str, runtime: FactoryRuntime
 ) -> None:
     owner_id = "owner@example.test"
@@ -467,11 +467,11 @@ def test_a_shared_project_gets_no_home_space_text_from_the_lead(
         project, "teammate@example.test", LEVEL_EDIT, actor=owner_id
     )
     shared = provider.current_instructions(lead) or ""
-    assert HOME_SPACE_HEADING not in shared and 'overview", so you can tell it' not in shared
+    assert HOME_SPACE_HEADING in shared and 'overview", so you can tell it' in shared
     assert LEAD_SKILL in shared
 
 
-def test_a_failed_sharing_read_leaves_out_only_the_home_space_section(
+def test_home_space_guidance_does_not_depend_on_the_sharing_store(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project_id = _project(db_uri, owner_id="owner@example.test")
@@ -483,12 +483,12 @@ def test_a_failed_sharing_read_leaves_out_only_the_home_space_section(
     monkeypatch.setattr(runtime._access_provider, "grants", unavailable)
     text = _home_space_provider(runtime, spaces_on=True).current_instructions(lead) or ""
 
-    # The mandate and the Lead's guidance still arrive; only the Home space offer is gone.
+    # Sharing can't prevent the Lead from receiving its Home space instructions.
     assert LEAD_SKILL in text and "Ship weekly." in text
-    assert HOME_SPACE_HEADING not in text
+    assert HOME_SPACE_HEADING in text
 
 
-def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
+def test_home_space_guidance_never_scans_project_shares(
     db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     owner_id = "owner@example.test"
@@ -512,7 +512,7 @@ def test_the_sharing_check_runs_only_for_the_lead_with_spaces_on(
     provider = _home_space_provider(runtime, spaces_on=True)
     for session in sessions.values():
         provider.current_instructions(session)
-    assert calls == [project_id]
+    assert calls == []
 
     calls.clear()
     _home_space_provider(runtime, spaces_on=False).current_instructions(sessions["lead"])

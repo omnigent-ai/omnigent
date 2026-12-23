@@ -24,8 +24,8 @@ from omnigent.factory.ticket_store import parse_id
 class HomeRouter:
     """A project's live router session, and the project's input check this lookup made.
 
-    ``project_input_checked`` is True: the project's other editors were checked, and none
-    can add input, so the session's own sharing check need not read the project again.
+    ``project_input_checked`` is True when no project shares allow other editors. Only
+    then can an unrelated space-session registration reuse that project privacy check.
     """
 
     conversation: Conversation
@@ -50,8 +50,7 @@ def home_space_router_session(
     settings = factory_settings(project.config)
     if home_space_id_or_none(settings.get(HOME_SPACE_SETTING)) != space_id:
         return None
-    if factory.project_has_other_editors(project):
-        return None
+    shared = factory.project_has_other_editors(project)
     # A missing Lead makes the router lookup return None, so no separate Lead check is needed.
     router = factory.live_router_session(project)
-    return HomeRouter(router) if router is not None else None
+    return HomeRouter(router, project_input_checked=not shared) if router is not None else None

@@ -5,7 +5,8 @@ Every route answers 404 before reading its body unless the server enables the
 :class:`~omnigent.spaces.service.SpaceService` for the caller, who in
 single-user mode is the local user. Agents reach these routes through the
 runner's ``sys_space_*`` tools as the session's owner; an agent's call, read or
-write, from a session shared with edit access is refused, as for memory.
+write, from a session shared with edit access is refused, as for memory. Current,
+uncapped Factory roles may work in their owner's project regardless of project shares.
 
 Errors use the space error shape the web app and the sandboxed frame read:
 ``{"error": {"code", "message", "request_id", "details"?}}`` with codes such as
@@ -64,8 +65,8 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 from omnigent.server.routes.space_permissions import register_space_permissions_routes
 from omnigent.server.session_orchestration import (
-    require_named_source_private,
     require_owned_session,
+    require_private_bound_source,
 )
 from omnigent.spaces.access import (
     SpaceAccess,
@@ -92,6 +93,8 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.space_store import (
@@ -798,6 +801,75 @@ HOME_SESSION_LABEL_KEYS = (
 )
 # A session with more grants counts as shared, bounding each router grant check to one page.
 HOME_SESSION_GRANT_LIMIT = 1000
+
+
+def _require_space_source(
+    request: Request,
+    user_id: str | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+) -> None:
+    """Keep owner-private access, except project shares for the owner's current roles."""
+    if (
+        ORCHESTRATION_SOURCE_HEADER not in request.headers
+        or user_id is None
+        or user_id == RESERVED_USER_LOCAL
+        or permissions is None
+    ):
+        return
+    conversations_read = {}
+    grants_read = {}
+    source = require_private_bound_source(
+        request,
+        user_id,
+        conversations,
+        permissions,
+        conversation_cache=conversations_read,
+        grant_cache=grants_read,
+    )
+    checked_project_id = None
+    factory = getattr(request.app.state, "factory", None)
+    if (
+        factory is not None
+        and factory.may_be_enabled()
+        and source.project_id is not None
+        and source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        and source.parent_conversation_id is None
+        and not source.side_chat_parent_id
+        and source.labels.get(SIDE_CHAT_LABEL_KEY) != "1"
+        and not source.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+    ):
+        from omnigent.factory.access import agent_caller
+        from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+        project = factory.project(source.project_id, refresh_gate=False)
+        if project is not None and project.user_id == user_id and factory.project_active(project):
+            cap = effective_level_cap(source.labels, forwarded=enabled(request.app, user_id))
+            caller = agent_caller(
+                factory,
+                project,
+                source.id,
+                user_id,
+                cap,
+                require_current_role=True,
+                conversation=source,
+                credential_owner=user_id,
+            )
+            if caller.is_owner:
+                checked_project_id = project.id
+    # Only this source's project-share check is exempted. Direct session editors and
+    # every parent or side-chat source still pass the original privacy checks.
+    require_owned_session(
+        source.id,
+        user_id,
+        conversations,
+        permissions,
+        private=True,
+        owner_private=True,
+        conversation_cache=conversations_read,
+        grant_cache=grants_read,
+        checked_project_id=checked_project_id,
+    )
 
 
 def viewer_can_read_session(
@@ -1792,15 +1864,11 @@ def create_spaces_router(
 
         def call() -> Any:
             viewer = _viewer(user_id)
-            # An agent's call, read or write, must come from the caller's own private
-            # session: a collaborator on a shared session must not read the owner's
-            # spaces through the owner's agent, as with memory.
-            require_named_source_private(
+            _require_space_source(
                 request,
                 None if auth_provider is None else viewer.user_id,
                 conversation_store,
                 permission_store,
-                owner_private=True,
             )
             _bind_agent_source_session(request)
 
