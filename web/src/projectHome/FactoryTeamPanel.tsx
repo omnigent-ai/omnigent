@@ -28,7 +28,7 @@ import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sess
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryHarnessLabel, factorySessionHarness } from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
+import { TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
@@ -237,14 +237,16 @@ function teamSessionStatus(row: Conversation | null | undefined): string {
 export function FactoryTeamPanel({
   projectId,
   reviewerSetupNeeded,
+  reviewStageName,
   focusOnOpen,
   onClose,
   onEditTeam,
   onOpenSession,
 }: {
   projectId: string;
-  /** Owner-only notice when required technical review has no configured reviewer. */
+  /** Owner-only notice when the project has a review stage and no reviewer. */
   reviewerSetupNeeded: boolean;
+  reviewStageName?: string | null;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
@@ -307,14 +309,17 @@ export function FactoryTeamPanel({
             className="flex items-start gap-2 rounded-md border p-3 text-sm"
           >
             <AttentionDot className="mt-1.5" />
-            <div className="flex min-w-0 flex-col items-start gap-2">
-              <p>
-                <span className="font-medium">{reviewerEmptyStateText(true)}</span>
-              </p>
-              <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
-                Choose reviewer
-              </Button>
-            </div>
+            <p>
+              No reviewer —{" "}
+              <Button
+                variant="link"
+                className="h-auto p-0 text-sm"
+                onClick={() => onEditTeam(TEAM_ROUTING)}
+              >
+                Set up a reviewer
+              </Button>{" "}
+              for tickets in {reviewStageName ? `the ${reviewStageName} stage` : "the review stage"}
+            </p>
           </section>
         )}
         {identities.data !== undefined && (
