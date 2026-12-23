@@ -129,6 +129,7 @@ export function ProjectAgentFields({
   const agentHarness = (agent: AvailableAgent | null) =>
     nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
   const selectAgent = (agent: AvailableAgent | null) => {
+    if (agent && agent.id === agentId) return;
     const nextHarness = agentHarness(agent);
     const currentHarness = permissionHarness || agentHarness(selectedAgent) || "";
     if (canonicalNativeHarness(nextHarness ?? "") !== canonicalNativeHarness(currentHarness)) {

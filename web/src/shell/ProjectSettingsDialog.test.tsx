@@ -1130,12 +1130,13 @@ describe("ProjectSettingsDialog", () => {
       });
       renderDialog();
       await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
-      if (harness === undefined) {
-        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-        fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_custom"));
-        expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Opus");
-        expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
-      }
+      // Another agent on the same harness, or the selected agent again, keeps the defaults.
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      fireEvent.click(
+        screen.getByTestId(`new-chat-landing-agent-${harness ? "ag_claude" : "ag_custom"}`),
+      );
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Opus");
+      expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
       fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
       fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
       // Without a saved harness there's no mode to offer, so none is saved without one.

@@ -1342,6 +1342,40 @@ describe("a role's session settings", () => {
     },
   );
 
+  it.each([
+    {
+      agent: "ag_cursor",
+      harness: "cursor-native",
+      projectMode: "plan",
+      label: "Cursor",
+      mode: "ask",
+    },
+    {
+      agent: "ag_devin",
+      harness: "devin-native",
+      projectMode: "smart",
+      label: "Devin",
+      mode: "accept-edits",
+    },
+  ])(
+    "gives a role its own $label agent a mode over the same project harness",
+    async ({ agent, harness, projectMode, label, mode }) => {
+      serve({
+        owned: true,
+        projectConfig: { agent_id: agent, harness, permission_mode: projectMode },
+      });
+      const dialog = renderSettings(null, { model: "saved-model", effort: "high" });
+      await pickOption(dialog, "Agent", label);
+      // An own agent stops the project's mode from reaching the role, and these harnesses need one.
+      expect(dialog.changed).toHaveBeenLastCalledWith({
+        model: "saved-model",
+        effort: "high",
+        permission_mode: mode,
+      });
+      expect(within(dialog).queryByText(/Choose a permission mode/)).toBeNull();
+    },
+  );
+
   it("keeps session settings read-only while discovery is incomplete", async () => {
     serve({
       owned: true,

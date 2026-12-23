@@ -620,14 +620,11 @@ function OwnerSettings({
     if (nextHarness !== canonicalNativeHarness(harness)) {
       changed = withOverride(changed, "model", undefined);
       changed = withOverride(changed, "effort", undefined);
-      changed = withOverride(
-        changed,
-        "permission_mode",
-        needsExplicitMode(nextHarness, next, projectModeWith(changed))
-          ? offered[0]?.value
-          : undefined,
-      );
+      changed = withOverride(changed, "permission_mode", undefined);
     }
+    // A Cursor or Devin role with no mode to inherit, even on the same harness, needs its own.
+    if (!changed.permission_mode && needsExplicitMode(nextHarness, next, projectModeWith(changed)))
+      changed = withOverride(changed, "permission_mode", offered[0]?.value);
     onChange(changed);
   }
   return (
