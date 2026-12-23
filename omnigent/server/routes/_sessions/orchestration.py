@@ -16751,7 +16751,7 @@ def _create_session_from_bundle(
             ) from exc
         if terminal_launch_args is None:
             terminal_launch_args = _inherited_parent_permission_launch_args(
-                parent, _spec_harness(spec), spec
+                parent, _spec_harness(spec), spec, parent_agent=parent_agent
             )
         if _spec_harness(spec) == "genie":
             from omnigent.native.permission_modes import genie_agent_created_launch_args

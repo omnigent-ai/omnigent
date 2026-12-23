@@ -9071,7 +9071,9 @@ async def _proxy_get_session_resources_to_runner(
         ) from exc
 
 
-def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | None:
+def _native_coding_agent_for_session(
+    conv: Conversation, *, agent: Agent | None = None
+) -> NativeCodingAgent | None:
     """
     Resolve native terminal metadata for a session, by wrapper label OR harness.
 
@@ -9094,6 +9096,7 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
       harnesses resolve to ``None``.
 
     :param conv: Conversation row for the target session.
+    :param agent: The session's already-loaded agent, when available.
     :returns: The :class:`NativeCodingAgent` for the session's harness, or
         ``None`` when it is not a native terminal harness.
     """
@@ -9101,7 +9104,7 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
     native_agent = native_coding_agent_for_wrapper_label(wrapper)
     if native_agent is not None:
         return native_agent
-    return native_coding_agent_for_harness(_resolve_harness(conv))
+    return native_coding_agent_for_harness(_resolve_harness(conv, agent=agent))
 
 
 def _native_terminal_name_for_harness(harness: str) -> str:
@@ -12460,7 +12463,9 @@ def _session_model_and_context_window(
     return model, window
 
 
-def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
+def _session_live_permission_mode(
+    conv: Conversation, *, agent: Agent | None = None
+) -> tuple[str, str] | None:
     """
     The harness and permission mode a Claude Code, Codex or Genie session reports.
 
@@ -12468,6 +12473,7 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     only when launch settings agree. Genie names its mode in its launch flags.
 
     :param conv: The session row, e.g. a sub-agent's parent.
+    :param agent: The session's already-loaded agent, when available.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
         when the session has no supported, known mode.
     """
@@ -12485,7 +12491,7 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
     if not claude_mode and not codex_mode and genie_mode is None:
         return None
-    native_agent = _native_coding_agent_for_session(conv)
+    native_agent = _native_coding_agent_for_session(conv, agent=agent)
     if native_agent is None:
         # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
         return ("genie", genie_mode) if genie_mode is not None else None
@@ -12497,7 +12503,11 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
 
 
 def _inherited_parent_permission_launch_args(
-    parent: Conversation | None, harness: str | None, spec: AgentSpec | None
+    parent: Conversation | None,
+    harness: str | None,
+    spec: AgentSpec | None,
+    *,
+    parent_agent: Agent | None = None,
 ) -> list[str] | None:
     """
     Launch args that start a sub-agent in the closest match to its parent's mode.
@@ -12508,6 +12518,7 @@ def _inherited_parent_permission_launch_args(
     :param parent: The child's parent session, or ``None``.
     :param harness: The child's canonical harness, e.g. ``"codex-native"``.
     :param spec: The child's own agent spec, when it loaded.
+    :param parent_agent: The parent's already-loaded agent, when available.
     :returns: The CLI args, or ``None`` to keep the harness default.
     """
     if parent is None or harness is None:
@@ -12515,7 +12526,7 @@ def _inherited_parent_permission_launch_args(
     if spec is not None and _spec_harness(spec) == harness:
         if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
             return None
-    live = _session_live_permission_mode(parent)
+    live = _session_live_permission_mode(parent, agent=parent_agent)
     if live is None:
         return None
     mode = inherited_permission_mode(live[0], live[1], harness)

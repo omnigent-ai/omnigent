@@ -5540,6 +5540,7 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
         ("auto", "ask-for-approval"),
         ("approve-for-me", "approve-for-me"),
         ("named-approve-for-me", "approve-for-me"),
+        ("custom-codex-to-claude", "auto"),
         ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
         ("owner-off", None),
@@ -5586,7 +5587,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario == "auto":
         parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
-    elif scenario in ("approve-for-me", "named-approve-for-me"):
+    elif scenario in ("approve-for-me", "named-approve-for-me", "custom-codex-to-claude"):
         agent_id = (
             NATIVE_PARENT_AGENT_ID
             if scenario == "named-approve-for-me"
@@ -5605,7 +5606,11 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         SqlAlchemyPermissionStore(db_uri).grant(BOB, parent, LEVEL_EDIT)
     if scenario == "role-plan":
         store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
-    harness = "claude-native" if scenario == "claude-bundle" else "codex-native"
+    harness = (
+        "claude-native"
+        if scenario in ("claude-bundle", "custom-codex-to-claude")
+        else "codex-native"
+    )
     if scenario == "claude-bundle":
         # A stale presentation label cannot veto the verified Claude harness.
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
@@ -5613,6 +5618,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     elif collaborator:
         store.update_conversation(parent, harness_override="codex-native")
+    if scenario == "custom-codex-to-claude":
+        parent_session = store.get_conversation(parent)
+        assert parent_session is not None and WRAPPER_LABEL_KEY not in parent_session.labels
     bundle = build_agent_bundle("worker", executor={"config": {"harness": harness}})
     metadata = {"parent_session_id": parent}
     with recorded_statements(db_uri) as statements:
@@ -5629,6 +5637,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario in ("claude-bundle", "approve-for-me"):
         assert _application_statement_count(statements) == 24
+    if scenario in ("claude-bundle", "approve-for-me", "custom-codex-to-claude"):
         assert (
             sum(
                 "FROM omnigent_conversation_metadata LEFT OUTER JOIN agents" in sql
