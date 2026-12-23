@@ -1149,11 +1149,13 @@ describe("ProjectSettingsDialog", () => {
       expect(screen.getByTestId("project-settings-model")).toHaveTextContent("No default");
       expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("No default");
       expect(screen.queryByRole("button", { name: /Clear saved/ })).toBeNull();
+      // A new project harness is saved only with an explicit mode that needs it.
+      if (harness) await pickSelectOption("project-settings-permission-mode", "Ask for approval");
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
         expect(projectPatch).toHaveBeenCalledWith("p_1", {
           agent_id: "ag_codex",
-          ...(harness ? { harness: "codex-native" } : {}),
+          ...(harness ? { harness: "codex-native", permission_mode: "ask-for-approval" } : {}),
         }),
       );
     },
@@ -1228,11 +1230,12 @@ describe("ProjectSettingsDialog", () => {
       expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
       fireEvent.click(screen.getByTestId("project-settings-save"));
       const last = picks[picks.length - 1];
+      // Without a mode left, a changed harness is dropped, so own-agent roles keep theirs.
       await waitFor(() =>
-        expect(projectPatch).toHaveBeenCalledWith("p_1", {
-          agent_id: last,
-          harness: last === "ag_codex" ? "codex-native" : "claude-native",
-        }),
+        expect(projectPatch).toHaveBeenCalledWith(
+          "p_1",
+          last === "ag_codex" ? { agent_id: last } : { agent_id: last, harness: "claude-native" },
+        ),
       );
     },
   );
@@ -1490,10 +1493,7 @@ describe("ProjectSettingsDialog", () => {
   // A last start on another harness fills the agent, model and effort, not the saved harness.
   it.each<[string, Record<string, string>]>([
     ["ag_claude", { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" }],
-    [
-      "ag_codex_custom",
-      { agent_id: "ag_codex_custom", harness: "codex-native", model: "gpt-5.5", effort: "low" },
-    ],
+    ["ag_codex_custom", { agent_id: "ag_codex_custom", model: "gpt-5.5", effort: "low" }],
   ])(
     "resets last-start defaults by the harness they belong to when picking %s",
     async (pick, saved) => {

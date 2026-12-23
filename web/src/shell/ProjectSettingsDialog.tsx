@@ -356,7 +356,9 @@ export function ProjectSettingsDialog({
     }
 
     if (permissionHarness !== (seeded.harness ?? null)) {
-      if (permissionHarness) config.harness = permissionHarness;
+      // Roles with their own agent inherit the project harness too, so save a new one
+      // only for an explicit mode that needs it; otherwise roles follow their agents.
+      if (permissionHarness && permissionMode !== NONE) config.harness = permissionHarness;
       else delete config.harness;
     }
     if (modeEdited) {
