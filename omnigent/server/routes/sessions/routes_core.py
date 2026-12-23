@@ -3228,8 +3228,12 @@ def register_core_routes(
         from omnigent.server.routes._session_harness_readiness import (
             require_codex_plan_launch_support,
             validate_create_harness_readiness,
+            validate_sandbox_profile_harness,
         )
 
+        validate_sandbox_profile_harness(
+            harness=spec_harness(spec), sandbox_profile=sandbox_profile
+        )
         await validate_create_harness_readiness(
             harness=spec_harness(spec),
             host_id=parsed_metadata.host_id,
