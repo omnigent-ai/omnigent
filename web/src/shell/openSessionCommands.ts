@@ -81,8 +81,6 @@ export interface OpenSessionCommand {
 const BROWSER_SHORTCUTS: Partial<Record<OpenSessionCommandId, ShortcutId>> = {
   pin: "session.pin",
   unpin: "session.pin",
-  archive: "session.archive",
-  unarchive: "session.archive",
   fork: "session.fork",
 };
 const PIN_SAVING_REASON = "A pin change is still saving.";

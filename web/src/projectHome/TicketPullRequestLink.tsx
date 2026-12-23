@@ -24,11 +24,13 @@ export function TicketPullRequestLink({
   url,
   parsed,
   status,
+  statusReadComplete = false,
   compact = false,
 }: {
   url: string;
   parsed: URL;
   status?: TicketPullRequestRead;
+  statusReadComplete?: boolean;
   compact?: boolean;
 }) {
   const parts = ticketPullRequestParts(parsed);
@@ -63,9 +65,12 @@ export function TicketPullRequestLink({
                     ? "Status unavailable: provider error."
                     : "Status unavailable. Try again."}
           </span>
-        ) : status ? (
+        ) : status || statusReadComplete ? (
           <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <TicketPullRequestPills status={status} />
+            <TicketPullRequestPills
+              status={status}
+              unavailableHost={status ? undefined : parsed.host}
+            />
           </span>
         ) : (
           // No state is claimed until the provider shows it.
