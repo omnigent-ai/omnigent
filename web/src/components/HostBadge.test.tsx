@@ -91,7 +91,9 @@ const useSessionMock = vi.fn();
 const useHostsMock = vi.fn();
 const useSessionHostOnlineMock = vi.fn();
 
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id: string | null | undefined) => useSessionMock(id),
 }));
 vi.mock("@/hooks/useHosts", () => ({

@@ -128,12 +128,11 @@ def _pick_conversation_for_resume(
         :returns: Selected conversation id, ``None`` on cancel /
             empty list.
         """
-        # Deferred import: ``omnigent_client`` carries the full SDK
-        # surface and is only needed for the picker, not for every
-        # ``omnigent`` invocation.
-        from omnigent_client import OmnigentClient
+        # Deferred import: the SDK client is only needed for the picker, not for
+        # every ``omnigent`` invocation. It waits out a rate-limited list.
+        from omnigent.cli_auth import open_sdk_client
 
-        async with OmnigentClient(base_url=base_url, headers=headers) as client:
+        async with open_sdk_client(base_url, headers=headers) as client:
             return await pick_conversation_cross_agent_from_sdk(
                 client, owner_user_id=owner_user_id
             )

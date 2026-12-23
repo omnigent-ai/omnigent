@@ -159,7 +159,10 @@ def _epoch_name(number: int) -> str:
     return f"e{number:06d}"
 
 
-_GENERATION = re.compile(r"^g([0-9]{1,12})$")
+# Generations below the committed one that a rebuild deletes by number, so its work is
+# fixed. They step by one and a stopped retirement leaves only its own behind, so four
+# also catches up after three stopped ones.
+_RETIRED_GENERATIONS_PER_REBUILD = 4
 _GUARD_COLLECTION = "epochs"
 _STALE = "stale"
 OVER_CAPACITY_MESSAGE = (
@@ -233,12 +236,6 @@ def _canonical(value: Any) -> bytes:
 
 def _digest(value: Any, length: int = 64) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()[:length]
-
-
-def _generation_number(name: str) -> int | None:
-    """The number in a reference index generation's directory name, ``g<number>``."""
-    match = _GENERATION.fullmatch(name)
-    return int(match.group(1)) if match else None
 
 
 def validate_guide(value: Any) -> str | None:
@@ -1248,28 +1245,20 @@ class ConstraintGuard:
                 self._retire_index_generations(generation)
 
     def _retire_index_generations(self, current: int) -> None:
-        """Remove the index generations older than *current*, the one the rebuild committed.
+        """Delete at most four prior index generations by number, on every store.
 
-        Generations only grow: a rebuild writes ``ref_generation + 1`` of the state it
-        started from, so every rebuild begun after this one committed, or still running,
-        writes a higher generation, whatever rules it is for. Removing only lower ones
-        therefore never removes entries a later rebuild wrote, however late this runs. The
-        index's top level holds only generations, and each rebuild removes the ones below
-        it, so listing it reads a handful of names. Each removal is one ``delete_tree``,
-        which the store does in bounded work; a store that cannot delete keeps them, and
-        lookups never read them again.
+        The local store keeps the same retention on purpose: a listing of the
+        index root would cost the volume store a whole-directory read, and a
+        fixed window keeps every rebuild's cleanup the same size. Generations
+        below the window and pre-generation folders stay, unread by lookups,
+        until the space is deleted.
         """
         if not self.files.supports_delete:
             return
         root = self._index_root()
-        with contextlib.suppress(NotFound):
-            names, _more = self.files.list_page(root, after=None, limit=MAX_CONSTRAINTS * 4)
-            for name in names:
-                number = _generation_number(name)
-                # Anything else is an index from before generations came first.
-                if number is None or number < current:
-                    with contextlib.suppress(NotFound):
-                        self.files.delete_tree(f"{root}/{name}")
+        for number in range(max(0, current - _RETIRED_GENERATIONS_PER_REBUILD), current):
+            with contextlib.suppress(NotFound):
+                self.files.delete_tree(f"{root}/g{number}")
 
     def _rebuild_record(self, progress: dict, collection: str, record: Document) -> None:
         counting = not progress.get("over")

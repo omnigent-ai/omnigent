@@ -11,6 +11,11 @@ export interface PersonMentionForm {
   label: string;
 }
 
+/** A current roster name; null keeps retired or ambiguous names as text. */
+export interface RoleMentionForm extends PersonMentionForm {
+  roleId: string | null;
+}
+
 /** Inline markdown for a sent mention, rendered as a pill by ``MentionPill``. */
 export function mentionPillMarkdown(mention: SentMention): string {
   if (mention.kind === "session") {

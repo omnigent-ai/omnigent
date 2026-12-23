@@ -17,11 +17,12 @@ import { cloneElement, createContext, useContext, useMemo, useState } from "reac
 import { createPortal } from "react-dom";
 import {
   BotIcon,
-  CopyIcon,
   FileTextIcon,
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
+  PinIcon,
+  PinOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
@@ -35,6 +36,7 @@ import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
   remarkPullRequestRefs,
+  type PullRequestRefOptions,
   type PullRequestRef,
 } from "@/components/ai-elements/pullRequestRefs";
 import {
@@ -48,30 +50,49 @@ import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
 import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
-import { copyText } from "@/lib/clipboard";
+import {
+  projectFileLinkWithoutSliceKey,
+  projectViewerLinkWithoutSliceKey,
+  withProjectSliceKey,
+} from "@/lib/projectUrl";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
+import {
+  isPinned,
+  normalizePinnableUrl,
+  pinResultMessage,
+  pinSessionLink,
+  shortUrlLabel,
+  unpinSessionLink,
+  usePinnedSessionLinks,
+} from "@/lib/pinnedSessionLinks";
 import { cn } from "@/lib/utils";
-import { parseMentionPillTitle, type PersonMentionForm } from "@/lib/mentionPills";
+import {
+  parseMentionPillTitle,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
 import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
   useFileViewerConversationId,
   useFolderOpener,
   useIsChangedPath,
+  useWorkspaceSandboxResumable,
+  useChatLinkWorkspacePaths,
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
-import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  looksLikeWorkspaceFilePath,
+  resolveChatFilePath,
+  useWorkspaceFileExists,
+  useWorkspaceServeable,
+} from "@/hooks/useWorkspaceChangedFiles";
 import {
   type PullRequestInfo,
   pullRequestInfoQueryKey,
@@ -96,10 +117,13 @@ import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope"
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
-import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
-import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
-import { useFileActionHostMounted } from "@/shell/fileCommands/fileActionStore";
+import {
+  FilePathContextMenu,
+  useOutputFilePathMenu,
+  WorkspaceFileLinkContextMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
+import { isOutputFilePath } from "@/shell/fileCommands/outputFilePath";
+import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 
 // Streamdown hands each component override the source hast node alongside the
 // element's own props. Overrides here spread their props onto a DOM element, so
@@ -130,8 +154,8 @@ interface WorkspaceFileOpener {
   copyPath: string;
   /** True when `open` shows a folder in the Files tree rather than a file. */
   isFolder: boolean;
-  /** What its file actions act on: the resolved path; null when the cited path doesn't resolve. */
-  targetPath: string | null;
+  /** False while `open` rests only on a resumable sandbox, before a listing confirms the file. */
+  verified: boolean;
 }
 
 /**
@@ -144,7 +168,11 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const openFolder = useFolderOpener();
   const isChangedPath = useIsChangedPath();
   const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
+  const sandboxResumable = useWorkspaceSandboxResumable();
+  const { root, home } = useChatLinkWorkspacePaths();
+  // Resolve against the pending root, but only the environment's root can mark a citation dead.
+  const environmentRoot = useWorkspacePaths().root;
+  const serveable = useWorkspaceServeable(conversationId);
 
   // Agents cite a file with the position they mean, `docs/notes.md:12` or
   // `:12:7`. The position is not part of the filename, so no such path is ever
@@ -162,18 +190,25 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const resolution = cited ? resolveChatFilePath(cited, root, home) : null;
   const linkPath = resolution?.path ?? null;
   const copyPath = linkPath === null ? cited : (absoluteWorkspacePath(linkPath, root) ?? linkPath);
-  // Only paths accepted by the resolver get shared file actions.
-  const targetPath = linkPath;
 
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
   const isChanged = !!linkPath && !linkPath.startsWith("/") && isChangedPath(linkPath);
-  // Explicit links also verify basenames; inline code keeps its path heuristic.
   const { exists, isDirectory, settled } = useWorkspaceFileExists(
     conversationId,
     openFile && linkPath && !isChanged ? linkPath : null,
     explicitLink || (resolution?.trusted ?? false) || isVideoFile(cited),
   );
+  // Keep recognized paths actionable while verification is pending or the
+  // resumable sandbox cannot serve them; request a wake only on activation.
+  const canOpenWithoutVerifiedListing =
+    !!linkPath &&
+    sandboxResumable &&
+    (!settled || serveable !== true) &&
+    (explicitLink ||
+      resolution?.trusted === true ||
+      looksLikeWorkspaceFilePath(cited) ||
+      isVideoFile(cited));
 
   // Only explicit links open folders; the Files tree navigates by host-absolute path.
   if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
@@ -183,15 +218,16 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath,
       copyPath,
       isFolder: true,
-      targetPath,
+      verified: true,
     };
   }
 
-  if (!openFile || !linkPath || !(isChanged || exists)) {
+  if (!openFile || !linkPath || !(isChanged || exists || canOpenWithoutVerifiedListing)) {
     // An absolute / "~"-relative citation is unjudgeable until the workspace
     // root is known — resolution returning null then means "not yet", not
     // "never"; it self-resolves once the environment metadata loads.
-    const rootPending = root === null && (cited.startsWith("/") || cited.startsWith("~"));
+    const rootPending =
+      environmentRoot === null && (cited.startsWith("/") || cited.startsWith("~"));
     return {
       open: null,
       // Without a FileViewer nothing could ever open, so "unopenable" would
@@ -203,23 +239,29 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
       resolvedPath: linkPath ?? "",
       copyPath,
       isFolder: false,
-      targetPath,
+      verified: false,
     };
   }
   return {
-    open: () =>
-      citedLine === null
-        ? openFile(linkPath)
-        : openFile(linkPath, {
-            line: citedLine,
-            ...(citation.column ? { column: citation.column } : {}),
-            ...(citation.endLine ? { endLine: citation.endLine } : {}),
-          }),
+    open: () => {
+      if (sandboxResumable && serveable !== true && conversationId) {
+        requestSandboxWake(conversationId);
+      }
+      if (citedLine === null) {
+        openFile(linkPath);
+      } else {
+        openFile(linkPath, {
+          line: citedLine,
+          ...(citation.column ? { column: citation.column } : {}),
+          ...(citation.endLine ? { endLine: citation.endLine } : {}),
+        });
+      }
+    },
     unopenable: false,
     resolvedPath: linkPath,
     copyPath,
     isFolder: false,
-    targetPath,
+    verified: isChanged || exists,
   };
 }
 
@@ -246,6 +288,9 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
  * it may call hooks: the existence query re-renders this span when it settles,
  * independent of whether `MessageResponse` re-renders its parent.
  */
+// Inline code that is a link's text leaves the right-click to the link's own menu.
+const InsideMarkdownLinkContext = createContext(false);
+
 function WorkspacePathInlineCode({
   children: codeChildren,
   className,
@@ -256,45 +301,42 @@ function WorkspacePathInlineCode({
   // A backtick span is prose by default (`git status`, `useState`), so a
   // non-openable one just stays styled inline code — only an explicit
   // markdown link (WorkspaceFileLink) earns dead-path feedback.
-  const { open: openWorkspaceFile } = useWorkspaceFileOpener(text);
+  const { open: openWorkspaceFile, copyPath, verified } = useWorkspaceFileOpener(text);
+  const insideLink = useContext(InsideMarkdownLinkContext);
 
-  if (openWorkspaceFile) {
-    const shortLabel = shortFileCitationLabel(text);
+  const shortLabel = openWorkspaceFile ? shortFileCitationLabel(text) : null;
+  const code = openWorkspaceFile ? (
     // Rendered as an inline <code> (not a <button>): a button is laid out as
     // an atomic inline-block, so a long path can't break across lines and
     // drops below the list marker as a whole unit. An inline <code> flows and
     // wraps like the surrounding text; role/tabIndex/keydown restore the
     // button semantics.
-    return (
-      <code
-        role="button"
-        tabIndex={0}
-        data-streamdown="inline-code"
-        // Keep the base inline-code class/props (merge, don't replace) so the
-        // link only adds the underline affordance on top of Streamdown's
-        // styling and any caller-provided attributes survive.
-        className={cn(
-          "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
-          className,
-        )}
-        aria-label={shortLabel ? text : undefined}
-        title={shortLabel ? text : undefined}
-        onClick={openWorkspaceFile}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openWorkspaceFile();
-          }
-        }}
-        {...codeProps}
-      >
-        {shortLabel ?? codeChildren}
-      </code>
-    );
-  }
-  // Match Streamdown's default inline-code styling so non-path inline code
-  // looks unchanged.
-  return (
+    <code
+      role="button"
+      tabIndex={0}
+      data-streamdown="inline-code"
+      // Keep the base inline-code class/props (merge, don't replace) so the
+      // link only adds the underline affordance on top of Streamdown's
+      // styling and any caller-provided attributes survive.
+      className={cn(
+        "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
+        className,
+      )}
+      aria-label={shortLabel ? text : undefined}
+      title={shortLabel ? text : undefined}
+      data-unverified={verified ? undefined : ""}
+      onClick={openWorkspaceFile}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openWorkspaceFile();
+        }
+      }}
+      {...codeProps}
+    >
+      {shortLabel ?? codeChildren}
+    </code>
+  ) : (
     <code
       className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-ui", className)}
       data-streamdown="inline-code"
@@ -303,6 +345,9 @@ function WorkspacePathInlineCode({
       {codeChildren}
     </code>
   );
+  // The output classifier also covers root-level names a lookup skips, such as `README.md:3`.
+  const pathShaped = !insideLink && (openWorkspaceFile || isOutputFilePath(text));
+  return pathShaped ? <FilePathContextMenu copyPath={copyPath}>{code}</FilePathContextMenu> : code;
 }
 
 // Streamdown's own anchor styling and marker attribute. Overriding the `a`
@@ -373,6 +418,55 @@ function ServerSessionLink({
   );
 }
 
+function ChatLinkPin({
+  href,
+  conversationId,
+  label,
+  children,
+}: {
+  href: string | undefined;
+  conversationId: string | undefined;
+  label: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const pins = usePinnedSessionLinks(conversationId);
+  const url = href ? normalizePinnableUrl(href) : null;
+  if (!url || !conversationId) return children;
+  const link = {
+    kind: "url" as const,
+    target: url.href,
+    label: typeof label === "string" && label.trim() ? label.trim() : shortUrlLabel(url),
+  };
+  const pinned = isPinned(pins, link);
+  const action = `${pinned ? "Unpin" : "Pin"} ${link.label}`;
+  return (
+    <span className="group/pinnable-link inline">
+      {children}
+      <button
+        type="button"
+        aria-label={action}
+        aria-pressed={pinned}
+        title={action}
+        data-testid="chat-link-pin"
+        className="ml-1 inline-flex align-middle text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-hover/pinnable-link:opacity-100"
+        onClick={() => {
+          const result = pinned
+            ? unpinSessionLink(conversationId, link)
+            : pinSessionLink(conversationId, link);
+          const message = pinResultMessage(result);
+          if (message) toast.error(message);
+        }}
+      >
+        {pinned ? (
+          <PinOffIcon className="size-3.5" aria-hidden />
+        ) : (
+          <PinIcon className="size-3.5" aria-hidden />
+        )}
+      </button>
+    </span>
+  );
+}
+
 /**
  * Anchor renderer for markdown links. A link to a workspace file, its href
  * parked on a fragment by `markWorkspaceFileLinks` and the real path moved to
@@ -387,7 +481,7 @@ function ServerSessionLink({
  * (long-press on touch): with no href, neither the browser nor the desktop shell
  * offers to copy it.
  */
-function WorkspaceFileLink({
+export function WorkspaceFileLink({
   href,
   children,
   className,
@@ -396,18 +490,24 @@ function WorkspaceFileLink({
   ...props
 }: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
-  const path = typeof marked === "string" ? marked : "";
+  // Bare project URLs also arrive marked as workspace paths.
+  const target = typeof marked === "string" ? marked : href;
+  const projectHref = target
+    ? (projectViewerLinkWithoutSliceKey(target) ??
+      projectFileLinkWithoutSliceKey(target, "navigation"))
+    : null;
+  const path = typeof marked === "string" && projectHref === null ? marked : "";
   const {
     open: openWorkspaceFile,
     unopenable,
     resolvedPath,
     copyPath,
     isFolder,
-    targetPath,
+    verified,
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
-  const { root, home } = useWorkspacePaths();
+  const { root, home } = useChatLinkWorkspacePaths();
 
   if (!path) {
     const pullRequestRef = parsePullRequestRefHref(href);
@@ -435,10 +535,13 @@ function WorkspaceFileLink({
     // `/c/<id>`) under the deployment base path; no-op for external URLs, `#`
     // fragments, and at the origin root. The router basename does not reach raw
     // markdown anchors, so they are prefixed here.
-    const rebased = typeof href === "string" ? withBasePath(href) : href;
+    const destination = projectHref ?? href;
+    const rebased = typeof destination === "string" ? withBasePath(destination) : destination;
+    const download = props.download != null && props.download !== false;
     // Streamdown renders external links with target="_blank"; those need the
     // popup fallback so a click still works where new tabs can't open.
-    const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
+    const blankHref =
+      !download && props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
     const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
     const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
@@ -456,7 +559,7 @@ function WorkspaceFileLink({
     );
     const link = (
       <a
-        href={rebased}
+        href={download && rebased ? withProjectSliceKey(rebased) : rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
         title={linkTitle}
         data-streamdown="link"
@@ -468,26 +571,30 @@ function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <WithChatPullRequestMenu
-          href={rebased}
-          reference={{
-            linkProps: { ...props, onClick },
-            plain: {
-              className: cn(STREAMDOWN_LINK_CLASS, className),
-              title: linkTitle,
-              attributes: STREAMDOWN_LINK_DATA,
-              children: label,
-            },
-            written: children === href ? undefined : children,
-          }}
-        >
-          {link}
-        </WithChatPullRequestMenu>
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          <WithChatPullRequestMenu
+            href={rebased}
+            reference={{
+              linkProps: { ...props, onClick },
+              plain: {
+                className: cn(STREAMDOWN_LINK_CLASS, className),
+                title: linkTitle,
+                attributes: STREAMDOWN_LINK_DATA,
+                children: label,
+              },
+              written: children === href ? undefined : children,
+            }}
+          >
+            {link}
+          </WithChatPullRequestMenu>
+        </ChatLinkPin>
       );
     }
     return (
       <>
-        {link}
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          {link}
+        </ChatLinkPin>
         <MessageVideo
           src={video}
           title={typeof children === "string" ? children : "Video recording"}
@@ -515,9 +622,9 @@ function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FileLinkContextMenu
+        <WorkspaceFileLinkContextMenu
           copyPath={copyPath}
-          targetPath={targetPath}
+          path={resolvedPath || null}
           directory={isFolder}
           onOpen={null}
         >
@@ -539,22 +646,22 @@ function WorkspaceFileLink({
           >
             {children}
           </span>
-        </FileLinkContextMenu>
+        </WorkspaceFileLinkContextMenu>
       );
     }
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FileLinkContextMenu
+      <WorkspaceFileLinkContextMenu
         copyPath={copyPath}
-        targetPath={targetPath}
+        path={resolvedPath || null}
         directory={isFolder}
         onOpen={null}
       >
         <span className={className} title={title ?? path}>
           {children}
         </span>
-      </FileLinkContextMenu>
+      </WorkspaceFileLinkContextMenu>
     );
   }
 
@@ -569,9 +676,9 @@ function WorkspaceFileLink({
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
   const link = (
-    <FileLinkContextMenu
+    <WorkspaceFileLinkContextMenu
       copyPath={copyPath}
-      targetPath={targetPath}
+      path={resolvedPath || null}
       directory={isFolder}
       onOpen={openWorkspaceFile}
     >
@@ -582,6 +689,7 @@ function WorkspaceFileLink({
         aria-label={shortLabel && linkText ? linkText : props["aria-label"]}
         title={title ?? path}
         data-streamdown="link"
+        data-unverified={verified ? undefined : ""}
         // Dotted underline distinguishes "opens in the FileViewer" from a link
         // that leaves the app; the rest matches Streamdown so a file link in a
         // table cell wraps like any other.
@@ -596,7 +704,7 @@ function WorkspaceFileLink({
       >
         {shortLabel ?? children}
       </a>
-    </FileLinkContextMenu>
+    </WorkspaceFileLinkContextMenu>
   );
   if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
   return (
@@ -802,7 +910,11 @@ function ChatPullRequestReferenceLink({
   /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
   active: boolean;
 }) {
-  const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
+  // The card reads what the session's host looks up, or the catalog where it serves one.
+  const catalog = usePullRequestMetadataSession(hostSession || null);
+  const looksUp =
+    usePullRequestMethodServed(hostSession, "lookupPullRequest") ||
+    (catalog !== null && pullRequest.provider === "github");
   const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
   const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (
@@ -835,35 +947,6 @@ function shortPullRequestLabel(pullRequest: CodeHostPullRequest): string {
 }
 
 /**
- * A file link's right-click menu: the shared file actions for a resolved path where a host runs
- * them, as with the tabs sidebar; otherwise it copies the path as cited.
- */
-function FileLinkContextMenu({
-  copyPath,
-  targetPath,
-  directory,
-  onOpen,
-  children,
-}: {
-  copyPath: string;
-  targetPath: string | null;
-  directory: boolean;
-  /** Opens the file at the cited position; `null` while the link can't open it. */
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const hostMounted = useFileActionHostMounted();
-  if (!hostMounted || targetPath === null) {
-    return <CopyPathMenu path={copyPath}>{children}</CopyPathMenu>;
-  }
-  return (
-    <FileCommandsMenu path={targetPath} directory={directory} onOpen={onOpen}>
-      {children}
-    </FileCommandsMenu>
-  );
-}
-
-/**
  * The GitHub hosts the session's PRs are on, from its PR info already cached: an Enterprise PR's
  * link reads as GitHub's only where the session has one there. Reads nothing new.
  */
@@ -875,65 +958,6 @@ function useSessionGithubHosts(sessionId: string | undefined): readonly string[]
   const prs = data?.prs;
   const joined = useMemo(() => sessionGithubHosts(prs ?? []).join("\n"), [prs]);
   return useMemo(() => (joined ? joined.split("\n") : []), [joined]);
-}
-
-/** Right-click menu that copies the path a file link names. */
-function CopyPathMenu({ path, children }: { path: string; children: React.ReactElement }) {
-  const copyPath = () =>
-    void copyText(path).then(
-      () => toast.success("Copied path"),
-      () => toast.error("Couldn't copy the path"),
-    );
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <ContextMenuItem onSelect={copyPath}>
-          <CopyIcon />
-          Copy path
-        </ContextMenuItem>
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-/** The shared file actions for the file a link names. */
-function FileCommandsMenu({
-  path,
-  directory,
-  onOpen,
-  children,
-}: {
-  path: string;
-  directory: boolean;
-  onOpen: (() => void) | null;
-  children: React.ReactElement;
-}) {
-  const target = useFileCommandTarget(path, { directory });
-  if (!target) return children;
-  return (
-    <ContextMenu>
-      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent>
-        <FileLinkMenuItems target={target} onOpen={onOpen} />
-      </ContextMenuContent>
-    </ContextMenu>
-  );
-}
-
-/** Mounted only while the menu is open, so links at rest don't derive their actions. */
-function FileLinkMenuItems({
-  target,
-  onOpen,
-}: {
-  target: FileCommandTarget;
-  onOpen: (() => void) | null;
-}) {
-  // Opening from the menu keeps the link's cited line.
-  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
-  return commands.map((command) => (
-    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
-  ));
 }
 
 function citesSamePlace(
@@ -964,10 +988,13 @@ function ZoomableMarkdownImage({
   [WORKSPACE_IMAGE_ATTR]: workspacePath,
   ...props
 }: WithHastNode<React.ComponentProps<"img">> & { [WORKSPACE_IMAGE_ATTR]?: string }) {
-  if (workspacePath) {
+  const source = workspacePath ?? src;
+  const keyedSrc = typeof source === "string" ? withProjectSliceKey(source) : undefined;
+  if (workspacePath && keyedSrc === workspacePath) {
     return <WorkspaceMarkdownImage path={workspacePath} alt={alt ?? ""} />;
   }
-  const resolvedSrc = typeof src === "string" ? src : undefined;
+  const resolvedSrc =
+    keyedSrc?.startsWith("/v1/") && keyedSrc !== source ? withBasePath(keyedSrc) : keyedSrc;
   return <ZoomableImage {...props} src={resolvedSrc} alt={alt ?? ""} />;
 }
 
@@ -979,6 +1006,9 @@ const MENTION_PILL_CLASS =
 const PERSON_MENTION_ATTRIBUTE = "data-omnigent-person-mention";
 const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
 const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
+const NO_ROLE_MENTIONS: readonly RoleMentionForm[] = [];
+const ROLE_MENTION_ATTRIBUTE = "data-omnigent-role-mention";
+type TicketMentionForm = PersonMentionForm & { roleId?: string | null };
 
 /** A tagged file in a sent message; opens it like a workspace file link. */
 function FileMentionPill({
@@ -1015,9 +1045,26 @@ function FileMentionPill({
 }
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
-function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  return (
+    <InsideMarkdownLinkContext.Provider value={true}>
+      <MarkdownLinkContent {...props} />
+    </InsideMarkdownLinkContext.Provider>
+  );
+}
+
+function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const personName = trustedPersonMentionName(props);
-  if (personName !== null) return <PersonMentionPill name={personName} />;
+  if (personName !== null) {
+    const node = props.node as { properties?: Record<string, unknown> } | undefined;
+    const roleId = node?.properties?.[ROLE_MENTION_ATTRIBUTE];
+    return (
+      <PersonMentionPill
+        name={personName}
+        roleId={typeof roleId === "string" ? roleId : undefined}
+      />
+    );
+  }
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "file") {
@@ -1044,11 +1091,14 @@ function trustedPersonMentionName(
   return typeof property === "string" && property ? property : null;
 }
 
-/** A resolved person tagged in a ticket comment. */
-function PersonMentionPill({ name }: { name: string }) {
+/** A person or role tagged in a ticket comment. */
+function PersonMentionPill({ name, roleId }: { name: string; roleId?: string }) {
   return (
-    <span data-testid="person-mention-pill" className={cn(MENTION_PILL_CLASS, "cursor-default")}>
-      <FactoryAvatar name={name} className="size-3.5" />@{name}
+    <span
+      data-testid={roleId ? "role-mention-pill" : "person-mention-pill"}
+      className={cn(MENTION_PILL_CLASS, "cursor-default align-middle leading-5")}
+    >
+      <FactoryAvatar name={name} colorKey={roleId} className="size-3.5" />@{name}
     </span>
   );
 }
@@ -1294,12 +1344,12 @@ function personMentionTitle(marker: string, label: string): string {
   return `${marker}${label}`;
 }
 
-/** Turn trusted person forms into links tagged for the non-clickable person renderer. */
-function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: string) {
+/** Match trusted mentions with the same boundaries and ambiguity rules as their chips. */
+export function ticketMentionMatcher(forms: readonly TicketMentionForm[]) {
   const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
-  const labels = orderedForms.map(({ form, label }) => ({
-    label,
-    pattern: new RegExp(`^${escapeRegExp(form)}$`, "iu"),
+  const labels = orderedForms.map((mention) => ({
+    mention,
+    pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
   }));
   const pattern = new RegExp(
     `(?<![\\p{L}\\p{N}_@])@(${orderedForms
@@ -1307,22 +1357,39 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: strin
       .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
     "giu",
   );
-  const mentionNodes = (value: string): MarkdownTextNode[] => {
-    const result: MarkdownTextNode[] = [];
-    let offset = 0;
+  return (value: string) => {
+    const result: { start: number; end: number; mention: TicketMentionForm }[] = [];
     for (const match of value.matchAll(pattern)) {
       const index = match.index;
       const form = match[1];
-      const label = form && labels.find((candidate) => candidate.pattern.test(form))?.label;
-      if (index === undefined || !label) continue;
+      const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
+      const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
+      if (index === undefined || roles.length > 1) continue;
+      const mention = (roles[0] ?? candidates[0])?.mention;
+      if (!mention) continue;
+      if (mention.roleId === null) continue;
+      result.push({ start: index, end: index + match[0].length, mention });
+    }
+    return result;
+  };
+}
+
+/** Turn trusted roster and person forms into links for non-clickable mention chips. */
+function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const matches = ticketMentionMatcher(forms);
+  const mentionNodes = (value: string): MarkdownTextNode[] => {
+    const result: MarkdownTextNode[] = [];
+    let offset = 0;
+    for (const { start: index, end, mention } of matches(value)) {
+      const { label } = mention;
       if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
       result.push({
         type: "link",
         url: "#mention",
-        title: personMentionTitle(marker, label),
+        title: personMentionTitle(marker, String(forms.indexOf(mention))),
         children: [{ type: "text", value: `@${label}` }],
       });
-      offset = index + match[0].length;
+      offset = end;
     }
     if (offset < value.length) result.push({ type: "text", value: value.slice(offset) });
     return result;
@@ -1346,12 +1413,15 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: strin
 }
 
 /** Hand trusted mention links to the person renderer after sanitizing strips custom attributes. */
-function rehypePersonMentions(labels: readonly string[], marker: string) {
-  const titles = new Map(labels.map((label) => [personMentionTitle(marker, label), label]));
+function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const titles = new Map(
+    forms.map((mention, index) => [personMentionTitle(marker, String(index)), mention]),
+  );
   const visit = (node: MarkdownNode) => {
     if (node.tagName === "a") {
       const title = node.properties?.title;
-      const label = typeof title === "string" ? titles.get(title) : undefined;
+      const mention = typeof title === "string" ? titles.get(title) : undefined;
+      const label = mention?.label;
       const child = node.children?.[0] as MarkdownTextNode | undefined;
       if (
         label &&
@@ -1360,7 +1430,10 @@ function rehypePersonMentions(labels: readonly string[], marker: string) {
         child?.type === "text" &&
         child.value === `@${label}`
       ) {
-        node.properties = { [PERSON_MENTION_ATTRIBUTE]: label };
+        node.properties = {
+          [PERSON_MENTION_ATTRIBUTE]: label,
+          ...(mention?.roleId ? { [ROLE_MENTION_ATTRIBUTE]: mention.roleId } : {}),
+        };
         return;
       }
     }
@@ -1425,16 +1498,23 @@ export function FilePathAwareMessageResponse({
   isStreaming = false,
   linkPullRequestRefs = false,
   personMentions = NO_PERSON_MENTIONS,
+  roleMentions = NO_ROLE_MENTIONS,
   components: componentOverrides,
   rehypePluginsAfterSanitizing,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
-  linkPullRequestRefs?: boolean;
+  linkPullRequestRefs?: boolean | PullRequestRefOptions;
   personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
+  const outputPathMenu = useOutputFilePathMenu();
+  const mentionForms = useMemo(
+    () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
+    [roleMentions, personMentions],
+  );
   const components = useMemo(() => {
     const defaults =
       leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
@@ -1450,18 +1530,30 @@ export function FilePathAwareMessageResponse({
       breaks ||
       literalHtml ||
       linkPullRequestRefs ||
-      personMentions.length > 0 ||
+      mentionForms.length > 0 ||
       leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
             // would drop its `kbd` tag, and its new nodes have no source position.
-            ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
-            ...(personMentions.length > 0
+            ...(linkPullRequestRefs
               ? [
-                  [remarkPersonMentions, personMentions, personMentionMarker] as [
+                  [
+                    remarkPullRequestRefs,
+                    {
+                      ...(typeof linkPullRequestRefs === "object" ? linkPullRequestRefs : {}),
+                      ...(mentionForms.length > 0
+                        ? { protectedRanges: ticketMentionMatcher(mentionForms) }
+                        : {}),
+                    },
+                  ] as [typeof remarkPullRequestRefs, PullRequestRefOptions],
+                ]
+              : []),
+            ...(mentionForms.length > 0
+              ? [
+                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
                     typeof remarkPersonMentions,
-                    readonly PersonMentionForm[],
+                    readonly TicketMentionForm[],
                     string,
                   ],
                 ]
@@ -1473,22 +1565,22 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, personMentions, personMentionMarker, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
   );
   const finalRehypePlugins = useMemo(
     () => [
-      ...(personMentions.length > 0
+      ...(mentionForms.length > 0
         ? [
-            [
-              rehypePersonMentions,
-              personMentions.map(({ label }) => label),
-              personMentionMarker,
-            ] as [typeof rehypePersonMentions, string[], string],
+            [rehypePersonMentions, mentionForms, personMentionMarker] as [
+              typeof rehypePersonMentions,
+              readonly TicketMentionForm[],
+              string,
+            ],
           ]
         : []),
       ...(rehypePluginsAfterSanitizing ?? []),
     ],
-    [personMentions, personMentionMarker, rehypePluginsAfterSanitizing],
+    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1521,20 +1613,23 @@ export function FilePathAwareMessageResponse({
 
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
-      <MessageResponse
-        // Streamdown's memo ignores plugin changes, so a command published after
-        // the first render needs a fresh tree.
-        key={`${leadingCommand ?? ""}:${personMentions.map(({ form, label }) => `${form}:${label}`).join("|")}`}
-        {...props}
-        components={components}
-        remarkPlugins={remarkPlugins}
-        rehypePluginsAfterSanitizing={finalRehypePlugins}
-        markFileLinks
-        // The shown text can trail the latest by one interval after the stream ends.
-        isStreaming={isStreaming || throttledText !== normalizedText}
-      >
-        {isString ? throttledText : children}
-      </MessageResponse>
+      <div className="contents" onContextMenu={outputPathMenu.onContextMenu}>
+        <MessageResponse
+          // Streamdown's memo ignores plugin changes, so a command published after
+          // the first render needs a fresh tree.
+          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          {...props}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          rehypePluginsAfterSanitizing={finalRehypePlugins}
+          markFileLinks
+          // The shown text can trail the latest by one interval after the stream ends.
+          isStreaming={isStreaming || throttledText !== normalizedText}
+        >
+          {isString ? throttledText : children}
+        </MessageResponse>
+        {outputPathMenu.menu}
+      </div>
       {/* Several videos scroll sideways instead of stacking. */}
       <div
         ref={setVideoRow}
@@ -1561,12 +1656,16 @@ export function ProseMarkdown({
   components,
   allowWorkspaceImages,
   personMentions,
+  roleMentions,
+  linkPullRequestRefs,
 }: {
   children: string;
   className?: string;
   components?: React.ComponentProps<typeof MessageResponse>["components"];
   allowWorkspaceImages?: boolean;
   personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
+  linkPullRequestRefs?: boolean | PullRequestRefOptions;
 }) {
   return (
     <FilePathAwareMessageResponse
@@ -1576,6 +1675,8 @@ export function ProseMarkdown({
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
       personMentions={personMentions}
+      roleMentions={roleMentions}
+      linkPullRequestRefs={linkPullRequestRefs}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

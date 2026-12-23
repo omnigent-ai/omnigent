@@ -107,7 +107,9 @@ async def test_app_server_start_respects_logging_opt_in_and_operator_passthrough
     spawn_env: dict[str, str] = {}
 
     async def spawn(*args: object, **kwargs: object) -> None:
-        assert args[1] == "app-server"
+        # Omnigent's -c overrides, the hooks pin last, come right before the subcommand.
+        subcommand = args.index("app-server")
+        assert args[subcommand - 2 : subcommand] == ("-c", "features.hooks=true")
         assert kwargs["stderr"] == asyncio.subprocess.PIPE
         spawn_env.update(cast("dict[str, str]", kwargs["env"]))
         raise SpawnObserved

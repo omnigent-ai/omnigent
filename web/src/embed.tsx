@@ -1,3 +1,4 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
 import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
@@ -18,10 +19,10 @@ import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 //   - follows the host color scheme by default, with per-device overrides,
 //   - owns its OWN QueryClient (react-query is bundled, not shared).
 //
-// Only React/ReactDOM, react/jsx-runtime, and react-router(-dom) are left as
-// BARE externals in the intermediate build (`vite.embed.config.ts`); the host
-// monolith's rspack resolves them to its own copies (React 18, react-router
-// 6.4.1), so the island shares the host's single React + react-router instance.
+// Only react, react-dom, react-dom/client, react/jsx-runtime, and
+// react-router(-dom) are BARE externals in the intermediate build. The host's
+// rspack resolves them to its own copies, so the island shares its React and
+// react-router instances.
 // Everything else (react-query, monaco, shiki, xterm, …) is bundled by Vite;
 // rspack then ingests the single intermediate module and emits the final chunks.
 
@@ -47,6 +48,7 @@ import {
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { keepsDesktopLayout } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { isMacElectronShell, isNativeShell } from "./lib/nativeBridge";
 import {
   applyStoredUiFontSize,
@@ -199,6 +201,7 @@ function OmnigentProviders({
     setEmbedScopeRoot(el);
     if (el) {
       applyMobileAppTargetAttribute();
+      markMissingHighlightInheritance(el);
       applyStoredUiFontSize();
       applyUiFontFamily(readUiFontFamily());
       applyThemePalette(readThemePalette());
@@ -232,6 +235,7 @@ function OmnigentProviders({
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
         <ServerRestartBanner />
+        <RateLimitBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>

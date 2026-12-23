@@ -13,6 +13,7 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.os_env import OSEnvironment
+from omnigent.server.feature_flags import host_tools_isolated_for_spec
 from omnigent.spec import AgentSpec
 from omnigent.spec.types import SharePolicy, ToolRuntime
 from omnigent.tools._srt import is_srt_available
@@ -54,8 +55,11 @@ from omnigent.tools.builtins import (
     SysSessionUpdateTool,
     SysTimerCancelTool,
     SysTimerSetTool,
+    SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
+    SysWatchCancelTool,
+    SysWatchSetTool,
     UpdateCommentTool,
     any_skill_has_resources,
     get_builtin_tool,
@@ -241,6 +245,7 @@ class ToolManager:
             SysScheduledTaskUpdateTool(),
             SysScheduledTaskDeleteTool(),
             SysReminderSetTool(),
+            SysTriggerSubscriptionUpdateTool(),
         ):
             self._tools[tool.name()] = tool
 
@@ -356,10 +361,13 @@ class ToolManager:
         """
         if not self._spec.timers:
             return
-        for tool in (SysTimerSetTool(), SysTimerCancelTool()):
+        tools: list[Tool] = [SysTimerSetTool(), SysTimerCancelTool()]
+        if self._spec.async_enabled:
+            tools.extend((SysWatchSetTool(), SysWatchCancelTool()))
+        for tool in tools:
             if tool.name() in self._tools:
                 raise ValueError(
-                    f"sys_timer_* tool {tool.name()!r} collides with an already-registered tool"
+                    f"timer/watch tool {tool.name()!r} collides with an already-registered tool"
                 )
             self._tools[tool.name()] = tool
 
@@ -671,13 +679,24 @@ class ToolManager:
         ``/v1/sessions/{id}/resources/files`` routes, and uploads only read
         files inside the session workspace.
         """
-        if not self._spec.tool_groups.files:
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        factory = any(
+            server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+            for server in self._spec.mcp_servers
+        )
+        if not self._spec.tool_groups.files and not factory:
             return
         from omnigent.tools.builtins.download_file import DownloadFileTool
         from omnigent.tools.builtins.list_files import ListFilesTool
         from omnigent.tools.builtins.upload_file import UploadFileTool
 
-        for tool in (UploadFileTool(), ListFilesTool(), DownloadFileTool()):
+        self._tools[UploadFileTool.name()] = UploadFileTool(
+            factory=factory, factory_only=not self._spec.tool_groups.files
+        )
+        if not self._spec.tool_groups.files:
+            return
+        for tool in (ListFilesTool(), DownloadFileTool()):
             self._tools[tool.name()] = tool
 
     def _register_browser_tools(self) -> None:
@@ -933,6 +952,7 @@ class ToolManager:
                 # at this point) so the loader can detect collisions
                 # at G27 strictness — fail loud, not silent shadowing.
                 builtin_tool_names=frozenset(self._tools.keys()),
+                isolate_from_workspace=host_tools_isolated_for_spec(self._spec),
             ):
                 if not is_valid_tool_name(tool.name()):
                     _logger.warning(

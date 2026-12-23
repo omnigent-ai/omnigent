@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_TOOL_PARAM,
-  leadPanelSurfaceChanged,
+  sessionPanelSurfaceChanged,
   projectHomePath,
-  projectLeadPanelSearch,
+  projectBoardSessionPanelSearch,
   projectNameFromHomePath,
   projectSessionPanelSearch,
   projectToolSearch,
@@ -29,20 +29,20 @@ describe("project home navigation", () => {
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");
   });
 
-  it("opens the Lead panel on the board and closes conflicting side surfaces", () => {
+  it("opens a team session panel on the board and closes conflicting side surfaces", () => {
     const search = new URLSearchParams(
       "tab=summary&ticket=t1&chat=s1&event=3&tool=team&owner=owner%40example.com",
     );
-    expect(projectLeadPanelSearch(search, "lead/1")).toBe(
-      "owner=owner%40example.com&session=lead%2F1",
+    expect(projectBoardSessionPanelSearch(search, "agent/1")).toBe(
+      "owner=owner%40example.com&session=agent%2F1",
     );
   });
 
   it.each(["session", "ticket", "chat", "event", "tool", "tab"])(
-    "detects a changed %s while the Lead session resolves",
+    "detects a changed %s while a team session resolves",
     (key) => {
       expect(
-        leadPanelSurfaceChanged(
+        sessionPanelSurfaceChanged(
           new URLSearchParams(`${key}=before&folder=notes`),
           new URLSearchParams(`${key}=after&folder=notes`),
         ),
@@ -50,9 +50,9 @@ describe("project home navigation", () => {
     },
   );
 
-  it("ignores unrelated and reordered query parameters while the Lead session resolves", () => {
+  it("ignores unrelated and reordered query parameters while a team session resolves", () => {
     expect(
-      leadPanelSurfaceChanged(
+      sessionPanelSurfaceChanged(
         new URLSearchParams("folder=notes&projectId=p1&owner=first"),
         new URLSearchParams("owner=second&projectId=p2&folder=design"),
       ),
