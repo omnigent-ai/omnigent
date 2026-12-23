@@ -10,7 +10,12 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    PROJECT_MOVE_TARGET_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+)
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -352,26 +357,104 @@ async def test_worker_handles_unavailable_source_project(
     assert SqlAlchemyConversationStore(db_uri).get_conversation(source["id"]).family_id is None
 
 
-@pytest.mark.parametrize("requested", ["other", "none", "source"])
+@pytest.mark.parametrize(
+    ("factory", "requested"),
+    [
+        (False, "other"),
+        (False, "none"),
+        (False, "source"),
+        (False, "tool_none"),
+        # With Factory available, only a project other than the source's takes a new path.
+        (True, "other"),
+        (True, "none"),
+        # The tool's null argument stays an omission with Factory available.
+        (True, "tool_none"),
+    ],
+)
 async def test_a_project_named_in_the_request_wins_over_the_source_project(
-    auth_client, auth_app, db_uri, monkeypatch, requested, orchestration_environment
+    auth_client, auth_app, db_uri, monkeypatch, requested, orchestration_environment, factory
 ):
     auth_client.headers["X-Forwarded-Email"] = "alice"
     source = await _create_session_as(auth_client, "", "alice")
     triage = await _project(auth_client, "Triage")
     await _file(auth_client, db_uri, source["id"], triage)
     other = await _project(auth_client, "Elsewhere")
-    project_id = {"other": other, "none": None, "source": triage}[requested]
+    project_id = {"other": other, "none": None, "source": triage, "tool_none": None}[requested]
 
+    if factory:
+        flags = (
+            "sibling_sessions,factory"
+            if orchestration_environment
+            else "-sibling_sessions,factory"
+        )
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
+
+    placement = {"tool_args" if requested == "tool_none" else "body": {"project_id": project_id}}
     worker_id = await _start_worker(
-        auth_client, auth_app, db_uri, monkeypatch, source, body={"project_id": project_id}
+        auth_client, auth_app, db_uri, monkeypatch, source, **placement
     )
 
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(worker_id)
-    assert worker.project_id == project_id
+    # The tool's existing null argument means omission; the raw route preserves explicit null.
+    assert worker.project_id == (triage if requested == "tool_none" else project_id)
     # Only the source's own project keeps the worker in the source's family.
-    nested = orchestration_environment and requested == "source"
+    nested = orchestration_environment and requested in {"source", "tool_none"}
     assert worker.family_id == (source["id"] if nested else None)
+
+
+@_NESTED_ONLY
+@pytest.mark.parametrize(
+    "mode,destination",
+    [
+        ("off", "other"),
+        ("off", "none"),
+        ("ordinary", "other"),
+        ("ordinary", "none"),
+        ("factory_parent", "other"),
+        ("factory_parent", "none"),
+        ("factory_destination", "other"),
+    ],
+)
+async def test_unfiled_runner_can_choose_an_ordinary_childs_project(
+    auth_client, auth_app, db_uri, mode, destination
+):
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    source = await _create_session_as(auth_client, "", "alice")
+    parent = await _create_session_as(auth_client, "", "alice")
+    parent_project = await _project(auth_client, "Parent project")
+    other_project = await _project(auth_client, "Other project")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_conversation_project(parent["id"], parent_project)
+    if mode in {"factory_parent", "factory_destination"}:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            parent_project if mode == "factory_parent" else other_project,
+            actor_user_id="alice",
+            changes={"enabled": True},
+        )
+    auth_client.headers.update(_bind_runner(db_uri, source["id"]))
+    assert ORCHESTRATION_SOURCE_HEADER not in auth_client.headers
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sibling_sessions" + (",factory" if mode != "off" else "")}
+    )
+    project_id = other_project if destination == "other" else None
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": source["agent_id"],
+            "parent_session_id": parent["id"],
+            "project_id": project_id,
+        },
+    )
+    refused = mode in {"factory_parent", "factory_destination"}
+    assert response.status_code == (403 if refused else 201), response.text
+    if refused:
+        assert store.list_child_conversation_ids_page(parent["id"], limit=1) == []
+    else:
+        child = store.get_conversation(response.json()["id"])
+        assert child.parent_conversation_id == parent["id"]
+        assert child.project_id == project_id
+    assert store.get_conversation(source["id"]).project_id is None
+    assert store.get_conversation(parent["id"]).project_id == parent_project
 
 
 @pytest.mark.parametrize(
@@ -637,7 +720,14 @@ async def _project_tool(client, source, tool_name, **arguments):
 
 
 @_ONE_ENVIRONMENT
-async def test_project_tools_list_and_file_running_sessions(auth_client, peers, db_uri):
+@pytest.mark.parametrize("factory", [False, True])
+async def test_project_tools_list_and_file_running_sessions(
+    auth_app, auth_client, peers, db_uri, factory
+):
+    if factory:
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "sibling_sessions,factory"}
+        )
     source, target, captured = peers
     store = SqlAlchemyConversationStore(db_uri)
     existing_id = await _project(auth_client, "Release prep")
@@ -688,6 +778,32 @@ async def test_project_tools_list_and_file_running_sessions(auth_client, peers, 
     )
     assert unfiled["status"] == "updated" and unfiled["project"] is None
     assert store.get_conversation(target["id"]).project_id is None
+    if factory:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            existing_id, actor_user_id="alice", changes={"enabled": True}
+        )
+        requests: list[httpx.Request] = []
+
+        async def record_request(request: httpx.Request) -> None:
+            requests.append(request)
+
+        auth_client.event_hooks["request"].append(record_request)
+        refused = await _project_tool(
+            auth_client,
+            source,
+            "sys_session_update",
+            session_id=source["id"],
+            project="Refused move",
+        )
+        assert "error" in refused, refused
+        created = next(
+            request
+            for request in requests
+            if request.method == "POST" and request.url.path == "/v1/projects"
+        )
+        assert created.headers[PROJECT_MOVE_TARGET_HEADER] == source["id"]
+        projects = (await auth_client.get("/v1/projects")).json()["data"]
+        assert "Refused move" not in {project["name"] for project in projects}
 
 
 @_ONE_ENVIRONMENT
@@ -782,9 +898,14 @@ async def test_project_update_allows_a_source_shared_with_edit_access(
 
 
 @_ONE_ENVIRONMENT
+@pytest.mark.parametrize("factory", [False, True])
 async def test_organizing_tools_rename_pin_archive_and_manage_projects(
-    auth_client, peers, db_uri, monkeypatch
+    auth_app, auth_client, peers, db_uri, monkeypatch, factory
 ):
+    if factory:
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "sibling_sessions,factory"}
+        )
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
 
