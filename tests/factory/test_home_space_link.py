@@ -1,4 +1,4 @@
-"""Linking a Space to a project's Home tab, against the real stores and no server."""
+"""Guard Home linking permissions and Space eligibility against real stores, without a server."""
 
 import uuid
 from collections.abc import Iterator
@@ -196,20 +196,27 @@ def test_a_shared_home_changed_after_validation_is_not_relinked(
     assert _linked(runtime, project_id) == owner_pick
 
 
-def test_a_project_others_can_edit_is_refused(
-    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore
+@pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE])
+@pytest.mark.parametrize("has_home", [False, True])
+def test_a_shared_project_refuses_an_unrelated_owner_space(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore, level: int, has_home: bool
 ) -> None:
     project_id = _project(db_uri, OWNER)
+    current = published_space(spaces, "Current Home", owner=OWNER) if has_home else None
+    if current is not None:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=OWNER, changes={"home_space_id": current}
+        )
     project = runtime.project(project_id)
     assert project is not None
-    SqlProjectShareProvider(db_uri).grant(project, "bob@example.test", LEVEL_EDIT, actor=OWNER)
+    SqlProjectShareProvider(db_uri).grant(project, "bob@example.test", level, actor=OWNER)
     with pytest.raises(OmnigentError, match="others can edit") as refused:
         _link(runtime, project_id, OWNER, spaces, published_space(spaces, owner=OWNER), None)
     assert refused.value.code == ErrorCode.FORBIDDEN
     assert refused.value.message == (
         "The Home space of a project others can edit is the owner's to choose"
     )
-    assert _linked(runtime, project_id) is None
+    assert _linked(runtime, project_id) == current
 
 
 def test_a_failed_grant_read_refuses(
