@@ -1024,9 +1024,7 @@ class _Projects:
     def __init__(self, member: str) -> None:
         self.member = member
 
-    def session_levels(
-        self, user_id: str | None, sessions: Any, *, loaded_role_sessions: Any = None
-    ) -> dict[str, int]:
+    def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
         return {session.id: LEVEL_EDIT for session in sessions} if user_id == self.member else {}
 
     def shares_input(self, user_id: str, session: Any) -> bool:

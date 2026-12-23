@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -1808,32 +1808,15 @@ class FactoryRuntime:
             if project_id in projects
         }
 
-    def role_labels_needed(self) -> bool:
-        """Whether session authorization needs the role label in its initial read."""
-        from omnigent.factory.sharing_policy import SharingPolicyProvider
-
-        return (
-            self.may_be_enabled()
-            and isinstance(self._access_provider, SharingPolicyProvider)
-            and self._access_provider.role_labels_needed()
-        )
-
     def session_levels(
-        self,
-        user_id: str | None,
-        sessions: Sequence[Conversation],
-        *,
-        loaded_role_sessions: Mapping[str, Conversation] | None = None,
+        self, user_id: str | None, sessions: Sequence[Conversation]
     ) -> dict[str, int]:
         """The session level *user_id* holds on each of *sessions* through its Factory project.
 
         Only top-level sessions in active projects are asked about, at most
         ``MAX_LEVELS_BATCH`` per provider call. Levels other than READ, EDIT and
-        MANAGE are dropped. ``loaded_role_sessions`` may reuse request-local rows
-        only when their identity label was loaded, including a known absence.
+        MANAGE are dropped.
         """
-        from omnigent.factory.sharing_policy import SharingPolicyProvider
-
         projects = self._session_projects(user_id, sessions)
         if not projects or user_id is None:
             return {}
@@ -1842,12 +1825,7 @@ class FactoryRuntime:
             owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
         for chunk in batched(projects, MAX_LEVELS_BATCH):
-            if isinstance(self._access_provider, SharingPolicyProvider):
-                answer = self._access_provider.session_levels(
-                    user_id, chunk, loaded_role_sessions=loaded_role_sessions
-                )
-            else:
-                answer = self._access_provider.session_levels(user_id, chunk)
+            answer = self._access_provider.session_levels(user_id, chunk)
             levels.update(
                 (session_id, answer[session_id])
                 for session_id in chunk

@@ -9,7 +9,7 @@ this single function.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from typing import Protocol
 
@@ -18,11 +18,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
-from omnigent.stores.conversation_store import (
-    PROJECT_IDENTITY_LABEL_KEY,
-    BoundedSessionOwner,
-    ConversationStore,
-)
+from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.uuid import uuid_to_bytes
 
@@ -50,11 +46,7 @@ class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
 
     def session_levels(
-        self,
-        user_id: str | None,
-        sessions: Sequence[Conversation],
-        *,
-        loaded_role_sessions: Mapping[str, Conversation] | None = None,
+        self, user_id: str | None, sessions: Sequence[Conversation]
     ) -> dict[str, int]: ...
 
     def shares_input(self, user_id: str, session: Conversation) -> bool: ...
@@ -93,27 +85,15 @@ def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]
 
 
 def project_session_levels(
-    user_id: str | None,
-    sessions: Sequence[Conversation],
-    *,
-    loaded_role_sessions: Mapping[str, Conversation] | None = None,
+    user_id: str | None, sessions: Sequence[Conversation]
 ) -> dict[str, int]:
     """Session levels *user_id* holds through the projects *sessions* are filed in.
 
     Not cached, so a grant, revoke or opt-out applies on the next check. Empty
-    outside a request and while the project's gate is off. Loaded hints must
-    include the identity label or its known absence; omit partially loaded rows.
+    outside a request and while the project's gate is off.
     """
     access = _project_session_access.get()
-    if access is not None and loaded_role_sessions is not None:
-        return access.session_levels(user_id, sessions, loaded_role_sessions=loaded_role_sessions)
     return access.session_levels(user_id, sessions) if access is not None else {}
-
-
-def project_role_labels_needed() -> bool:
-    """Whether the live project policy needs role labels in an initial hydration."""
-    reader = getattr(_project_session_access.get(), "role_labels_needed", None)
-    return reader is not None and reader() is True
 
 
 def project_shares_input(user_id: str, session: Conversation) -> bool:
@@ -123,19 +103,13 @@ def project_shares_input(user_id: str, session: Conversation) -> bool:
 
 
 def project_level(
-    user_id: str | None,
-    conversation: Conversation,
-    own_level: int | None,
-    *,
-    loaded_role_sessions: Mapping[str, Conversation] | None = None,
+    user_id: str | None, conversation: Conversation, own_level: int | None
 ) -> int | None:
     """The session level *conversation*'s project gives *user_id*, when it could add to
     *own_level*; a project confers at most MANAGE, so MANAGE or more asks nothing."""
     if own_level is not None and own_level >= LEVEL_MANAGE:
         return None
-    return project_session_levels(
-        user_id, [conversation], loaded_role_sessions=loaded_role_sessions
-    ).get(conversation.id)
+    return project_session_levels(user_id, [conversation]).get(conversation.id)
 
 
 # Called with (user, session, level) when this request's own authorization lets a caller
@@ -266,16 +240,7 @@ def _check_session_access(
 
     if permission_store.check_access(user_id, conv.id, required_level):
         return True
-    via_project = project_level(
-        user_id,
-        conv,
-        None,
-        loaded_role_sessions=(
-            {conv.id: conv}
-            if label_keys is None or PROJECT_IDENTITY_LABEL_KEY in label_keys
-            else None
-        ),
-    )
+    via_project = project_level(user_id, conv, None)
     return via_project is not None and via_project >= required_level
 
 

@@ -806,10 +806,8 @@ class _ProjectShares:
     def __init__(self, shares_input: bool) -> None:
         self._shares_input = shares_input
 
-    def session_levels(
-        self, user_id: str | None, sessions: Any, *, loaded_role_sessions: Any = None
-    ) -> dict[str, int]:
-        del user_id, sessions, loaded_role_sessions
+    def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+        del user_id, sessions
         return {}
 
     def shares_input(self, user_id: str, session: Any) -> bool:

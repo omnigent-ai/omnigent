@@ -846,9 +846,7 @@ async def test_a_project_only_editors_write_is_marked_off_the_event_loop(
     class ProjectEditors:
         """A project giving every member edit access to its sessions."""
 
-        def session_levels(
-            self, user_id: str | None, sessions: Any, *, loaded_role_sessions: Any = None
-        ) -> dict[str, int]:
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
             lookups.append(threading.get_ident())
             return {session.id: LEVEL_EDIT for session in sessions} if user_id == "member" else {}
 

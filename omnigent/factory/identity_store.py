@@ -19,13 +19,11 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from sqlalchemy import LargeBinary, delete, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, delete, select, type_coerce, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session
@@ -51,16 +49,14 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
-from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.stores.project_store.factory_seal import open_factory_settings
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
@@ -142,24 +138,6 @@ _T = TypeVar("_T")
 _ANY_SESSION = object()
 #: Omitting an agent reference keeps it; explicit None clears it.
 UNCHANGED_AGENT = object()
-_LEAD_SESSION_BINDINGS: ContextVar[dict[tuple[object, int, str], str | None] | None] = ContextVar(
-    "lead_session_bindings", default=None
-)
-
-
-@contextmanager
-def collect_lead_session_bindings(enabled: bool) -> Iterator[None]:
-    """Reuse authoritative Lead projections only within one synchronous policy call."""
-    token = _LEAD_SESSION_BINDINGS.set({} if enabled else None)
-    try:
-        yield
-    finally:
-        _LEAD_SESSION_BINDINGS.reset(token)
-
-
-def loaded_lead_session_bindings() -> dict[tuple[object, int, str], str | None] | None:
-    """The current policy call's tenant-scoped Lead projections, when collecting."""
-    return _LEAD_SESSION_BINDINGS.get()
 
 
 @dataclass(frozen=True)
@@ -945,52 +923,6 @@ class SqlAlchemyProjectIdentityStore:
         with self._session("select_project_identity") as session:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None
-
-    def bound_session_ids(self, conversations: Sequence[Conversation]) -> set[str]:
-        """Verify a batch against current bindings in at most one bounded indexed read.
-
-        Reuse the current policy call's Lead projection; query only missing bindings.
-        Only ids and active bindings are selected, without opening identity envelopes.
-        A continuation qualifies after it replaces its source's active-session binding.
-        """
-        if len(conversations) > MAX_LEVELS_BATCH:
-            raise ValueError(f"at most {MAX_LEVELS_BATCH} conversations per binding check")
-        candidates: dict[tuple[str, str, str], str] = {}
-        for conversation in conversations:
-            project_id = parse_id(conversation.project_id)
-            identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
-            session_id = self._session_ids.to_stored(conversation.id)
-            if project_id is not None and identity_id is not None and session_id is not None:
-                candidates[project_id, identity_id, session_id] = conversation.id
-        if not candidates:
-            return set()
-        bindings = loaded_lead_session_bindings() or {}
-        verified: set[str] = set()
-        missing: dict[tuple[str, str, str], str] = {}
-        for (project_id, identity_id, session_id), public_id in candidates.items():
-            lead_key = (self._engine, current_workspace_id(), project_id)
-            if identity_id == LEAD_IDENTITY_UUID and lead_key in bindings:
-                if bindings[lead_key] == session_id:
-                    verified.add(public_id)
-            else:
-                missing[project_id, identity_id, session_id] = public_id
-        if not missing:
-            return verified
-        identity = SqlProjectIdentity
-        with self._session("check_role_session_bindings") as session:
-            rows = session.execute(
-                select(identity.project_id, identity.id, identity.active_session_id).where(
-                    identity.workspace_id == current_workspace_id(),
-                    tuple_(identity.project_id, identity.id).in_(
-                        {(project_id, identity_id) for project_id, identity_id, _ in missing}
-                    ),
-                )
-            ).all()
-        return verified | {
-            missing[key]
-            for project_id, identity_id, session_id in rows
-            if (key := (project_id, identity_id, session_id)) in missing
-        }
 
     def active_session_names(self, project_id: str, session_ids: Sequence[str]) -> dict[str, str]:
         """Read only names and active sessions from the project's bounded role range."""

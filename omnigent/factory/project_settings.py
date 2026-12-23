@@ -70,7 +70,6 @@ from omnigent.factory.identity_store import (
     extra_reviewer_identities,
     identity_ids,
     insert_lead_if_missing,
-    loaded_lead_session_bindings,
     named_reviewers,
     normalize_extra_reviewers,
     retired_identities,
@@ -527,14 +526,13 @@ class SqlAlchemyFactorySettingsStore:
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
         )
-        self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
-            self._engine,
+            get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
             immediate=True,
         )
         self._read_session = make_named_managed_session_maker(
-            self._engine,
+            get_or_create_engine(storage_location),
             query_name_prefix="omnigent.factory.project_settings",
         )
 
@@ -567,36 +565,27 @@ class SqlAlchemyFactorySettingsStore:
         ]
         if not candidates:
             return set()
-        bindings = loaded_lead_session_bindings()
-        columns = (
-            (SqlProjectIdentity.project_id, SqlProjectIdentity.active_session_id)
-            if bindings is not None
-            else (SqlProjectIdentity.project_id,)
-        )
         with self._read_session("select_projects_with_lead") as session:
-            rows = session.execute(
-                select(*columns)
-                .prefix_with(
-                    f"/*+ MAX_EXECUTION_TIME({LEAD_LOOKUP_MAX_EXECUTION_MS}) */",
-                    dialect="mysql",
+            return set(
+                session.scalars(
+                    select(SqlProjectIdentity.project_id)
+                    .prefix_with(
+                        f"/*+ MAX_EXECUTION_TIME({LEAD_LOOKUP_MAX_EXECUTION_MS}) */",
+                        dialect="mysql",
+                    )
+                    .prefix_with(
+                        "/* queryName=omnigent.factory.project_settings."
+                        "select_projects_with_lead */",
+                        dialect="mysql",
+                    )
+                    .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlProjectIdentity.workspace_id == current_workspace_id(),
+                        SqlProjectIdentity.project_id.in_(candidates),
+                        SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+                    )
                 )
-                .prefix_with(
-                    "/* queryName=omnigent.factory.project_settings.select_projects_with_lead */",
-                    dialect="mysql",
-                )
-                .with_hint(SqlProjectIdentity, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
-                .where(
-                    SqlProjectIdentity.workspace_id == current_workspace_id(),
-                    SqlProjectIdentity.project_id.in_(candidates),
-                    SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
-                )
-            ).all()
-        if bindings is not None:
-            bindings.update(
-                ((self._engine, current_workspace_id(), project_id), active_session_id)
-                for project_id, active_session_id in rows
             )
-        return {row[0] for row in rows}
 
     def update_session_defaults(
         self,

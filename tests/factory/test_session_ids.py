@@ -7,15 +7,10 @@ from typing import Any
 
 import pytest
 
-from omnigent.db.db_models import workspace_scope
-from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
-from omnigent.factory.identity_store import (
-    SqlAlchemyProjectIdentityStore,
-    collect_lead_session_bindings,
-)
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
+from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.ticket_store import (
     NOTIFICATION_DIGEST_PENDING,
     EventActor,
@@ -24,10 +19,7 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     notification_singleton_recipient,
 )
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
 from tests.factory.test_project_settings import _stages
 
 OWNER = "owner@example.com"
@@ -63,62 +55,6 @@ class DecimalSessionIds:
 
 
 DECIMAL = DecimalSessionIds()
-
-
-@pytest.mark.parametrize("codec", [UUID_SESSION_IDS, DECIMAL], ids=["uuid", "decimal"])
-def test_role_binding_checks_are_one_bounded_tenant_scoped_read(
-    db_uri: str, codec: SessionIdCodec
-) -> None:
-    project_id = _project(db_uri)
-    identities = SqlAlchemyProjectIdentityStore(db_uri, session_ids=codec)
-    session_id = codec.to_public("0" * 30 + "12")
-    lead = identities.get_lead(project_id, actor_user_id=OWNER)
-    assert identities.set_active_session(project_id, lead.id, session_id)
-    conversation = Conversation(
-        id=session_id,
-        root_conversation_id=session_id,
-        project_id=project_id,
-        labels={PROJECT_IDENTITY_LABEL_KEY: "orchestrator"},
-        created_at=0,
-        updated_at=0,
-    )
-    with recorded_statements(db_uri) as statements:
-        assert identities.bound_session_ids([conversation]) == {session_id}
-    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert len(reads) == 1, statements
-    assert "FROM project_identities" in reads[0]
-    assert "project_identities.active_session_id" in reads[0]
-    assert "project_identities.instructions" not in reads[0]
-    settings = SqlAlchemyFactorySettingsStore(db_uri, session_ids=codec)
-    with collect_lead_session_bindings(True):
-        assert settings.projects_turned_on({project_id: {"factory": {"enabled": True}}}) == {
-            project_id
-        }
-        with recorded_statements(db_uri) as statements:
-            assert identities.bound_session_ids([conversation]) == {session_id}
-        assert statements == []
-        with workspace_scope(7), recorded_statements(db_uri) as statements:
-            assert identities.bound_session_ids([conversation]) == set()
-        assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 1
-    assert identities.release_active_session(project_id, lead.id, session_id)
-    with collect_lead_session_bindings(True):
-        settings.projects_turned_on({project_id: {"factory": {"enabled": True}}})
-        with recorded_statements(db_uri) as statements:
-            assert identities.bound_session_ids([conversation]) == set()
-        assert statements == []
-    with recorded_statements(db_uri) as statements:
-        assert identities.bound_session_ids([conversation]) == set()
-    assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 1
-    with workspace_scope(7), recorded_statements(db_uri) as statements:
-        assert identities.bound_session_ids([conversation]) == set()
-    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert len(reads) == 1, statements
-    assert "FROM project_identities" in reads[0]
-    with recorded_statements(db_uri) as statements:
-        assert identities.bound_session_ids([]) == set()
-        with pytest.raises(ValueError, match="at most"):
-            identities.bound_session_ids([conversation] * (MAX_LEVELS_BATCH + 1))
-    assert statements == []
 
 
 def _project(db_uri: str, *, enabled: bool = True) -> str:
