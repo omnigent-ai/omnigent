@@ -19,6 +19,52 @@ from omnigent.server.auth import LEVEL_OWNER
 _ROW_COUNT = 12
 
 
+def test_local_config_scan_keeps_regular_yaml_metadata(tmp_path: Path) -> None:
+    """Discovery skips invalid and non-regular entries while preserving metadata."""
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    configs = tmp_path / ".omnigent" / "agent-configs"
+    configs.mkdir(parents=True)
+    config = configs / "helper.yaml"
+    config.write_text("name: helper\ndescription: Reference helper\n")
+    (configs / "link.yaml").symlink_to(config)
+    (configs / "invalid.yaml").write_text("name: [")
+    (configs / "directory.yaml").mkdir()
+    (configs / "list.yaml").write_text("- item\n")
+
+    assert tool_dispatch._scan_local_agent_configs(configs) == [
+        {"name": "helper", "path": str(config), "description": "Reference helper"}
+    ]
+
+
+@pytest.mark.parametrize("component", [".omnigent", "agent-configs"])
+def test_local_config_scan_refuses_linked_directory(tmp_path: Path, component: str) -> None:
+    """Discovery requires both local config directory components to be directories."""
+    if not tool_dispatch._BUNDLE_WALK_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative traversal is unavailable")
+    config_root = tmp_path / ".omnigent"
+    config_root.mkdir()
+    target = tmp_path / "configs"
+    target.mkdir()
+    target_configs = target / "agent-configs" if component == ".omnigent" else target
+    target_configs.mkdir(exist_ok=True)
+    (target_configs / "helper.yaml").write_text("name: helper\n")
+    link = tmp_path / component if component == ".omnigent" else config_root / component
+    if component == ".omnigent":
+        config_root.rmdir()
+    link.symlink_to(target, target_is_directory=True)
+
+    assert tool_dispatch._scan_local_agent_configs(config_root / "agent-configs") == []
+
+
+def test_local_config_scan_unsupported_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unsupported platform reports no local configs."""
+    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
+    assert tool_dispatch._scan_local_agent_configs(tmp_path) == []
+
+
 def _agent_rows(*, large: bool) -> list[dict[str, object]]:
     return [
         {
@@ -1397,3 +1443,136 @@ async def test_session_project_filter_is_forwarded_and_bound_to_cursor(project):
     assert first["sessions"][0] != second["sessions"][0]
     assert all(query["project"] == project for query in queries)
     assert mismatch == {"error": "sys_session_list: cursor uses different filter arguments"}
+
+
+def _opaque_created_by_server(
+    rows: list[dict[str, object]], requests: list[dict[str, str]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A ``/v1/sessions`` fake whose cursors are opaque tokens, like a token-based store.
+
+    A token names the last row of the page it follows. Any ``after`` that isn't
+    a token (such as a session id) is rejected with 400, and so is a token whose
+    row no longer exists.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/info":
+            return httpx.Response(200, json={"session_list_scoped_archives": True})
+        if path != "/v1/sessions":
+            raise AssertionError(f"unexpected path {path}")
+        requests.append(dict(request.url.params))
+        include_archived = request.url.params.get("include_archived") == "true"
+        visible = [row for row in rows if include_archived or not row["archived"]]
+        after = request.url.params.get("after")
+        start = 0
+        if after is not None:
+            ids = [row["id"] for row in visible]
+            if not after.startswith("token-") or after.removeprefix("token-") not in ids:
+                return httpx.Response(
+                    400, json={"detail": {"code": "SESSION_LIST_CURSOR_INVALID"}}
+                )
+            start = ids.index(after.removeprefix("token-")) + 1
+        end = start + int(request.url.params["limit"])
+        page = visible[start:end]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "has_more": end < len(visible),
+                "last_id": f"token-{page[-1]['id']}" if end < len(visible) else None,
+            },
+        )
+
+    return handler
+
+
+async def _list_created_sessions(
+    client: httpx.AsyncClient, arguments: dict[str, object]
+) -> list[str]:
+    """Follow ``next_cursor`` until the listing ends, failing if it stops advancing."""
+    listed: list[str] = []
+    seen_cursors: set[str] = set()
+    while True:
+        payload = await _call_session(client, {**arguments, "created_by_this_session": True})
+        assert "error" not in payload
+        listed += [row["session_id"] for row in payload["sessions"]]
+        if not payload["page"]["has_more"]["sessions"]:
+            return listed
+        cursor = payload["page"]["next_cursor"]
+        assert cursor not in seen_cursors, "the continuation cursor did not advance"
+        seen_cursors.add(cursor)
+        arguments = {**arguments, "cursor": cursor}
+
+
+# Workers straddle the 1000-row source pages: the last and first rows of
+# adjacent pages, a source page with no workers, and the final row.
+_OPAQUE_WORKERS = {5, 999, 1000, 1999, 3500, 3999}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 2, 3])
+@pytest.mark.parametrize("include_archived", [False, True], ids=["live-only", "archived"])
+async def test_sys_session_list_created_by_this_session_resumes_from_opaque_server_tokens(
+    limit: int, include_archived: bool
+) -> None:
+    """A trimmed created-by page resumes from a server-issued token, never a session id."""
+    rows = _worker_rows(4_000, _OPAQUE_WORKERS)
+    requests: list[dict[str, str]] = []
+    handler = _opaque_created_by_server(rows, requests)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        listed = await _list_created_sessions(
+            client, {"limit": limit, "include_archived": include_archived}
+        )
+
+    expected = [
+        row["id"]
+        for index, row in enumerate(rows)
+        if index in _OPAQUE_WORKERS and (include_archived or not row["archived"])
+    ]
+    assert listed == expected
+    assert all(
+        params.get("after") is None or params["after"].startswith("token-") for params in requests
+    )
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_created_by_this_session_survives_a_removed_boundary_row() -> None:
+    """If the last returned row disappears, the listing still advances and loses nothing."""
+    rows = _worker_rows(1_500, {3, 5, 7, 1_201})
+    handler = _opaque_created_by_server(rows, [])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        first = await _call_session(client, {"limit": 1, "created_by_this_session": True})
+        assert [row["session_id"] for row in first["sessions"]] == ["conv_0003"]
+        rows[:] = [row for row in rows if row["id"] != "conv_0003"]
+        rest = await _list_created_sessions(
+            client, {"limit": 1, "cursor": first["page"]["next_cursor"]}
+        )
+
+    assert rest == ["conv_0005", "conv_0007", "conv_1201"]
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_created_by_this_session_accepts_a_legacy_plain_cursor() -> None:
+    """A cursor minted with a plain server cursor as its position still continues the scan."""
+    rows = _worker_rows(1_500, {3, 5, 7, 1_201})
+    requests: list[dict[str, str]] = []
+    handler = _opaque_created_by_server(rows, requests)
+    filters = tool_dispatch._session_list_filters(None, False, "mine", None, True)
+    legacy_cursor = tool_dispatch._encode_discovery_cursor(
+        "sys_session_list", filters, {"sessions": ("at", "token-conv_0999")}
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        listed = await _list_created_sessions(client, {"limit": 1, "cursor": legacy_cursor})
+
+    assert listed == ["conv_1201"]
+    assert requests[0]["after"] == "token-conv_0999"

@@ -13,6 +13,8 @@ The orchestration here handles composition.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
@@ -20,16 +22,22 @@ from omnigent.llms.context_window import ModelPricing, compute_llm_cost
 from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
-from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.policies.types import INITIAL_USAGE, EvaluationContext, PolicyResult
+from omnigent.policy_label_guard import reject_policy_label_writes
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
+    Phase,
     PolicyAction,
     PolicySpec,
     StateUpdate,
     StateUpdateAction,
 )
 from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+
+#: Runs an evaluation's store writes, passed as one synchronous callable, e.g. on a
+#: worker thread under a per-session lock.
+WriteRunner = Callable[[Callable[[], None]], Awaitable[None]]
 
 # Number of recent conversation items the engine fetches from
 # the conversation store and threads onto :class:`EvaluationContext`
@@ -39,6 +47,208 @@ from omnigent.stores.conversation_store import ConversationStore, DailyCostState
 # ``foo``) rather than generic. Tunable later if needed; pinned
 # here so it surfaces in grep across the engine + prompt layers.
 # See designs/LIVE_POLICIES.md §4.1.
+
+
+# Starts the line of an ASK reason that names every path of a multi-path call
+# needing approval; the native approval popup caps only that line.
+PATHS_NEEDING_APPROVAL_PREFIX = "Paths needing approval: "
+
+
+def _per_path_contexts(ctx: EvaluationContext) -> list[EvaluationContext]:
+    """One context per real target of a tool call whose ``arguments.paths`` names several.
+
+    Each is marked ``path_pass`` and keeps the call's other arguments, with that path
+    exactly as sent as both ``path`` and ``paths`` and ``metadata`` cut down to that file
+    (see :func:`_metadata_for_path`). A listed ``a/X`` or ``b/X`` names the file ``X``
+    only when the call's diff carries it as its ``--- a/X`` or ``+++ b/X`` file header and
+    its partner header or ``X`` itself is also listed (an add or delete pairs with
+    ``/dev/null``), so a single-file diff edit is not fanned out; without that header it
+    may be a file under ``a/`` and gets its own pass. Targets are compared exactly: ``\\``
+    is a filename character on POSIX, so ``d\\f`` and ``d/f`` may be two files and each
+    gets its own pass. Empty for anything else, which is evaluated as sent.
+    """
+    if ctx.phase != Phase.TOOL_CALL or not isinstance(ctx.content, dict):
+        return []
+    arguments = ctx.content.get("arguments")
+    if not isinstance(arguments, dict):
+        return []
+    paths = arguments.get("paths")
+    if not isinstance(paths, list):
+        return []
+    named = [path for path in paths if isinstance(path, str) and path]
+    names = set(named)
+    headers = {header for diff in _call_diffs(arguments) for header in _diff_file_headers(diff)}
+    targets = list(dict.fromkeys(_diff_header_target(path, names, headers) for path in named))
+    if len(targets) < 2:
+        return []
+    metadata = arguments.get("metadata")
+    files = metadata.get("files") if isinstance(metadata, dict) else None
+    index = _FileIndex(files) if isinstance(files, list) else None
+    return [
+        replace(
+            ctx,
+            content={
+                **ctx.content,
+                "arguments": {
+                    **arguments,
+                    **_metadata_for_path(metadata, index, path),
+                    "path": path,
+                    "paths": [path],
+                },
+            },
+            path_pass=True,
+        )
+        for path in targets
+    ]
+
+
+_METADATA_PATH_KEYS = ("filePath", "filepath", "relativePath", "path")
+
+
+class _FileIndex:
+    """The ``files`` entries of a call's metadata, indexed once per call by the paths they name.
+
+    An entry names a path when the two are the same file: equal, or one is the other
+    with a leading directory part (an absolute ``filePath`` and a relative call path).
+    Separators are compared as ``/``.
+    """
+
+    def __init__(self, files: list[object]) -> None:
+        self._by_name: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        self._by_suffix: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for position, entry in enumerate(files):
+            if not isinstance(entry, dict):
+                continue
+            for key in _METADATA_PATH_KEYS:
+                value = entry.get(key)
+                if not isinstance(value, str):
+                    continue
+                name = _slash(value)
+                self._by_name.setdefault(name, []).append((position, entry))
+                for suffix in _segment_suffixes(name):
+                    self._by_suffix.setdefault(suffix, []).append((position, entry))
+
+    def entries_for(self, path: str) -> list[dict[str, Any]]:
+        """The entries naming the same file as *path*, in ``files`` order."""
+        path = _slash(path)
+        found: dict[int, dict[str, Any]] = {}
+        # An entry whose name ends with ``/<path>``, or equals it.
+        for position, entry in self._by_suffix.get(path, []):
+            found[position] = entry
+        # An entry whose name is a ``/``-suffix of *path*.
+        for suffix in _segment_suffixes(path):
+            for position, entry in self._by_name.get(suffix, []):
+                found[position] = entry
+        return [found[position] for position in sorted(found)]
+
+
+def _metadata_for_path(metadata: object, index: _FileIndex | None, path: str) -> dict[str, object]:
+    """``{"metadata": ...}`` for one path pass: the same keys, with a ``files`` list cut to
+    the entries for *path* and a whole-patch ``diff`` replaced by those entries' own patches.
+
+    So each pass carries one file's data, not every file's, and policies that read
+    ``metadata`` still find it. Empty when there is no metadata to carry.
+    """
+    if not isinstance(metadata, dict):
+        return {} if metadata is None else {"metadata": metadata}
+    if index is None:
+        return {"metadata": metadata}
+    own = index.entries_for(path)
+    sliced: dict[str, object] = {**metadata, "files": own}
+    if "diff" in metadata:
+        patches = [entry.get("patch") or entry.get("diff") for entry in own]
+        sliced["diff"] = "\n".join(patch for patch in patches if isinstance(patch, str))
+    return {"metadata": sliced}
+
+
+def _slash(path: str) -> str:
+    """*path* with backslashes written as ``/``, for pairing a metadata entry with its path."""
+    return path.replace("\\", "/")
+
+
+def _segment_suffixes(name: str) -> list[str]:
+    """*name* and each of its suffixes that starts just after a ``/``."""
+    return [name] + [name[index + 1 :] for index, char in enumerate(name) if char == "/"]
+
+
+def _diff_header_target(path: str, names: set[str], headers: set[str]) -> str:
+    """``X`` for an ``a/X`` or ``b/X`` that is a file header in *headers* and whose partner
+    header or ``X`` is also in *names*.
+
+    Exact names only: git writes headers with ``/``, and a looser match could merge two files.
+    """
+    for prefix, marker, partner in (("a/", "--- ", "b/"), ("b/", "+++ ", "a/")):
+        if path.startswith(prefix) and marker + path in headers:
+            rest = path[len(prefix) :]
+            if partner + rest in names or rest in names:
+                return rest
+    return path
+
+
+def _call_diffs(arguments: dict[str, Any]) -> list[str]:
+    """The diff texts a call carries: its ``diff`` or ``patch`` argument and its metadata's."""
+    sources: list[object] = [arguments.get("diff"), arguments.get("patch")]
+    metadata = arguments.get("metadata")
+    if isinstance(metadata, dict):
+        sources.append(metadata.get("diff"))
+        files = metadata.get("files")
+        if isinstance(files, list):
+            for entry in files:
+                if isinstance(entry, dict):
+                    sources += [entry.get("patch"), entry.get("diff")]
+    return [source for source in sources if isinstance(source, str)]
+
+
+_HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _diff_file_headers(diff: str) -> set[str]:
+    """The ``--- NAME`` and ``+++ NAME`` file header lines of a unified diff, tab suffix cut.
+
+    Only a ``---`` line directly followed by a ``+++`` line outside a hunk is a header. Hunk
+    bodies are skipped by their line counts, so a changed line that reads like a header is
+    not one; at a hunk it cannot count, reading stops, so nothing after it is a header.
+    """
+    headers: set[str] = set()
+    lines = [line.removesuffix("\r") for line in diff.split("\n")]
+    old_left = new_left = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if old_left > 0 or new_left > 0:
+            if line.startswith("\\"):
+                continue
+            if line.startswith("-"):
+                old_left -= 1
+            elif line.startswith("+"):
+                new_left -= 1
+            elif line == "" or line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+            else:
+                return headers
+            if old_left < 0 or new_left < 0:
+                return headers
+        elif line.startswith("@@"):
+            counts = _HUNK_HEADER.match(line)
+            if counts is None:
+                return headers
+            old_left, new_left = (
+                int(count) if count is not None else 1 for count in counts.groups()
+            )
+        elif line.startswith("--- ") and index < len(lines) and lines[index].startswith("+++ "):
+            headers.add(line.split("\t", 1)[0])
+            headers.add(lines[index].split("\t", 1)[0])
+            index += 1
+    return headers
+
+
+def _context_path(ctx: EvaluationContext) -> str:
+    content = ctx.content if isinstance(ctx.content, dict) else {}
+    arguments = content.get("arguments") if isinstance(content.get("arguments"), dict) else {}
+    path = arguments.get("path") if isinstance(arguments, dict) else None
+    return path if isinstance(path, str) else ""
 
 
 class PolicyEngine:
@@ -138,17 +348,7 @@ class PolicyEngine:
         self._root_conversation_id = root_conversation_id or conversation_id
         self._labels = dict(initial_labels)
         self._session_state: dict[str, Any] = dict(initial_session_state or {})
-        self._usage: dict[str, float] = dict(
-            initial_usage
-            or {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "total_cost_usd": 0.0,
-            }
-        )
+        self._usage: dict[str, float] = dict(initial_usage or INITIAL_USAGE)
         # Ensure cache-token keys exist even when seeded from old
         # persisted usage that predates cache-token tracking.
         self._usage.setdefault("cache_read_input_tokens", 0)
@@ -245,6 +445,7 @@ class PolicyEngine:
         ctx: EvaluationContext,
         *,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Evaluate the composed policy decision, recording a span.
@@ -261,8 +462,109 @@ class PolicyEngine:
             (phase + content + resolved tool_name).
         :param read_only: When ``True``, skip persistent side effects;
             see :meth:`_evaluate_composed`.
+        :param run_writes: Runs the evaluation's label and session-state
+            writes, e.g. on a worker thread so the caller's event loop does
+            not wait on the store. ``None`` runs them inline.
         :returns: The composed :class:`PolicyResult`.
         """
+        # A call naming several paths is checked path by path; its own decision and
+        # state apply once.
+        per_path = _per_path_contexts(ctx)
+        if per_path:
+            return await self._evaluate_each_path(
+                ctx, per_path, read_only=read_only, run_writes=run_writes
+            )
+        return await self._evaluate_traced(ctx, read_only=read_only, run_writes=run_writes)
+
+    async def _evaluate_each_path(
+        self,
+        ctx: EvaluationContext,
+        per_path: list[EvaluationContext],
+        *,
+        read_only: bool,
+        run_writes: WriteRunner | None = None,
+    ) -> PolicyResult:
+        """
+        Evaluate a multi-path tool call: each path read-only, then the call itself once.
+
+        Path rules see one path at a time, so a call whose first path is allowed is
+        not approved for a later one a rule denies. The per-path passes run without
+        the LLM client and commit nothing; the call's own pass runs once, as sent,
+        and is the only one whose state and labels apply, so counters and limits
+        count the call once whatever it decides. A DENY for any path denies the call;
+        an ASK for any path makes the call an ASK whose reason names every path that
+        needs approval once.
+
+        :param ctx: The call as sent, ``arguments.paths`` included.
+        :param per_path: One context per distinct path, from :func:`_per_path_contexts`.
+        :param read_only: As for :meth:`evaluate`.
+        :param run_writes: As for :meth:`evaluate`; runs the call pass's writes.
+        :returns: The composed decision for the call.
+        """
+        denied: PolicyResult | None = None
+        asking: list[tuple[str, PolicyResult]] = []
+        for path_ctx in per_path:
+            path_result = await self._evaluate_traced(
+                path_ctx, read_only=True, with_llm_client=False
+            )
+            if path_result.action == PolicyAction.DENY:
+                denied = path_result
+                break
+            if path_result.action == PolicyAction.ASK:
+                asking.append((_context_path(path_ctx), path_result))
+        # A path that asks must not commit the call's state before the approval: the
+        # call pass then runs read-only and its state rides on the returned ASK.
+        call_result = await self._evaluate_traced(
+            ctx,
+            read_only=read_only or (denied is None and bool(asking)),
+            run_writes=run_writes,
+        )
+        denied_while_asking = asking and denied is None and not read_only
+        if denied_while_asking and call_result.action == PolicyAction.DENY:
+            # A whole-call rule denied while a path asked. The read-only pass recorded
+            # nothing, so commit the state and labels its DENY carries, as _compose_deny
+            # would have. Evaluating again would call the policies (and any model) twice.
+
+            def write() -> None:
+                self.apply_state_updates(list(call_result.state_updates or []))
+                self.apply_label_writes(dict(call_result.set_labels or {}))
+
+            await _run_write(write, run_writes)
+        if denied is not None or call_result.action == PolicyAction.DENY:
+            return (
+                call_result
+                if call_result.action == PolicyAction.DENY
+                else replace(
+                    call_result,
+                    action=PolicyAction.DENY,
+                    reason=denied.reason if denied is not None else call_result.reason,
+                    deciding_policies=denied.deciding_policies if denied is not None else None,
+                )
+            )
+        if not asking:
+            return call_result
+        paths_line = PATHS_NEEDING_APPROVAL_PREFIX + ", ".join(path for path, _ in asking)
+        if call_result.action == PolicyAction.ASK:
+            reason = "\n".join(part for part in (call_result.reason, paths_line) if part)
+            return replace(call_result, reason=reason)
+        # The call itself was allowed, so the card names the asking paths once each,
+        # without repeating each path's own reason text.
+        return replace(
+            call_result,
+            action=PolicyAction.ASK,
+            reason=paths_line,
+            deciding_policies=asking[0][1].deciding_policies,
+        )
+
+    async def _evaluate_traced(
+        self,
+        ctx: EvaluationContext,
+        *,
+        read_only: bool = False,
+        with_llm_client: bool = True,
+        run_writes: WriteRunner | None = None,
+    ) -> PolicyResult:
+        """:meth:`_evaluate_composed` inside a ``policy.evaluate`` span (see :meth:`evaluate`)."""
         from omnigent.runtime import telemetry
 
         with telemetry.span(
@@ -282,7 +584,12 @@ class PolicyEngine:
                 span=evaluate_span,
                 key="policy.content",
             )
-            result = await self._evaluate_composed(ctx, read_only=read_only)
+            result = await self._evaluate_composed(
+                ctx,
+                read_only=read_only,
+                with_llm_client=with_llm_client,
+                run_writes=run_writes,
+            )
             evaluate_span.set_attribute(
                 "policy.decision",
                 getattr(result.action, "name", str(result.action)),
@@ -304,6 +611,8 @@ class PolicyEngine:
         ctx: EvaluationContext,
         *,
         read_only: bool = False,
+        with_llm_client: bool = True,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Evaluate the composed policy decision for one phase.
@@ -343,6 +652,8 @@ class PolicyEngine:
             ``POST /sessions/{id}/policies/evaluate`` route for
             callers with read-only access, e.g. ``LEVEL_READ``
             collaborators.
+        :param run_writes: Runs the persistent writes; ``None`` runs
+            them inline. See :meth:`evaluate`.
         :returns: The composed :class:`PolicyResult`. Single-
             policy results are always wrapped into a composed
             result here — callers receive ALLOW / ASK / DENY
@@ -368,7 +679,9 @@ class PolicyEngine:
         ctx = self._inject_user_daily_cost(ctx)
         ctx = self._inject_model(ctx)
         ctx = self._inject_labels(ctx)
-        ctx = self._inject_llm_client(ctx)
+        # A per-path pass runs no LLM classifier; the call's own pass does, once.
+        if with_llm_client:
+            ctx = self._inject_llm_client(ctx)
         ctx = self._inject_conversation_id(ctx)
         ctx = self._inject_conversation_title(ctx)
 
@@ -385,13 +698,14 @@ class PolicyEngine:
             if result.state_updates:
                 accumulated_state.extend(result.state_updates)
             if result.action == PolicyAction.DENY:
-                return self._compose_deny(
+                return await self._compose_deny(
                     policy.spec.name,
                     result.reason,
                     accumulated,
                     accumulated_state,
                     deciding_policy_workspace_id=getattr(policy.spec, "workspace_id", None),
                     read_only=read_only,
+                    run_writes=run_writes,
                 )
             if result.data is not None:
                 composed_data = result.data
@@ -421,9 +735,13 @@ class PolicyEngine:
                 deciding_policy_workspace_id=first_ask_workspace_id,
                 data=composed_data,
             )
-        if not read_only:
-            self.apply_label_writes(accumulated)
-            self.apply_state_updates(accumulated_state)
+        if not read_only and (accumulated or accumulated_state):
+
+            def write() -> None:
+                self.apply_label_writes(accumulated)
+                self.apply_state_updates(accumulated_state)
+
+            await _run_write(write, run_writes)
         return PolicyResult(
             action=PolicyAction.ALLOW,
             reason=None,
@@ -432,7 +750,7 @@ class PolicyEngine:
             data=composed_data,
         )
 
-    def _compose_deny(
+    async def _compose_deny(
         self,
         deciding_policy: str,
         reason: str | None,
@@ -441,6 +759,7 @@ class PolicyEngine:
         *,
         deciding_policy_workspace_id: int | None = None,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Build the DENY short-circuit result.
@@ -466,6 +785,8 @@ class PolicyEngine:
             effects (label writes and state updates). The
             returned result still carries ``set_labels`` so the
             caller can see what *would* have been written.
+        :param run_writes: Runs the persistent writes; ``None`` runs
+            them inline. See :meth:`evaluate`.
         :returns: Composed DENY :class:`PolicyResult`.
         """
         accumulated_state = [
@@ -473,9 +794,13 @@ class PolicyEngine:
             for op in accumulated_state
             if not is_reserved_state_key(op.key) or op.key in AUTOMATIC_RUNTIME_STATE_KEYS
         ]
-        if not read_only:
-            self.apply_state_updates(accumulated_state)
-            self.apply_label_writes(accumulated)
+        if not read_only and (accumulated or accumulated_state):
+
+            def write() -> None:
+                self.apply_state_updates(accumulated_state)
+                self.apply_label_writes(accumulated)
+
+            await _run_write(write, run_writes)
         return PolicyResult(
             action=PolicyAction.DENY,
             reason=reason,
@@ -527,7 +852,9 @@ class PolicyEngine:
         - The key has a declared ``LabelDef.values`` list and
           the new value is not in it.
 
-        Keys with no ``LabelDef`` are set freely (omnigent
+        Server-owned labels (the session cap, the desktop Chrome
+        binding) are always refused. Other
+        keys with no ``LabelDef`` are set freely (omnigent
         parity — "unschema'd labels set freely"). The engine
         applies the filtered dict in a single UPSERT through
         the store so either every surviving write lands or
@@ -538,6 +865,7 @@ class PolicyEngine:
             cache on this engine and the persistent row in
             ``conversation_labels`` in one UPSERT transaction.
         """
+        reject_policy_label_writes(set_labels)
         if not set_labels:
             return
         filtered = self._filter_schema_valid(set_labels)
@@ -1072,6 +1400,19 @@ def _apply_one(state: dict[str, Any], op: StateUpdate) -> None:
                     f"APPEND on key {op.key!r}: expected list, got {type(existing).__name__}",
                 )
             existing.append(op.value)
+
+
+async def _run_write(write: Callable[[], None], run_writes: WriteRunner | None) -> None:
+    """
+    Run an evaluation's persistent writes inline, or through the caller's runner.
+
+    :param write: The evaluation's label and session-state writes, in order.
+    :param run_writes: The caller's runner, or ``None`` to run ``write`` inline.
+    """
+    if run_writes is None:
+        write()
+    else:
+        await run_writes(write)
 
 
 async def _dispatch_policy(

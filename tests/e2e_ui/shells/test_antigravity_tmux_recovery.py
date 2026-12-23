@@ -59,13 +59,29 @@ pytestmark = [
 ]
 
 _ROOT = Path(__file__).resolve().parents[3]
+_WRITE_PROMPT = re.compile(r"Create the file (/\S+) containing the single word (\w+)\.")
 
 
 @dataclass
 class GeminiMock:
     replies: list[str] = field(default_factory=list)
-    tool_calls: list[dict] = field(default_factory=list)
     tool_results: list[dict] = field(default_factory=list)
+
+
+def _write_call(request: dict, target: str, word: str) -> dict | None:
+    declared = {
+        declaration.get("name")
+        for tool in request.get("tools", [])
+        for declaration in tool.get("functionDeclarations", [])
+    }
+    if "write_file" in declared:
+        return {"name": "write_file", "args": {"Path": target, "Content": word, "Overwrite": True}}
+    if "write_to_file" in declared:
+        return {
+            "name": "write_to_file",
+            "args": {"TargetFile": target, "CodeContent": word, "Overwrite": True},
+        }
+    return None
 
 
 @pytest.fixture
@@ -90,65 +106,29 @@ def antigravity_model(
                 self.send_error(404)
                 return
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            contents = request.get("contents", [])
-            results = [
-                part["functionResponse"]
-                for part in (contents[-1].get("parts", []) if contents else [])
-                if "functionResponse" in part
-            ]
             parts: list[dict] = [{"text": "Ready."}]
-            if results:
-                mock.tool_results.extend(results)
-                parts = [{"text": "DONE."}]
-            for content in [] if results else reversed(contents):
+            for content in reversed(request.get("contents", [])):
+                results = [
+                    part["functionResponse"]
+                    for part in content.get("parts", [])
+                    if "functionResponse" in part
+                ]
+                if results:
+                    mock.tool_results.extend(results)
+                    parts = [{"text": "DONE."}]
+                    break
                 if content.get("role") != "user":
                     continue
                 text = "\n".join(part.get("text", "") for part in content.get("parts", []))
-                matches = re.findall(r"Reply (agy-e2e-[0-9a-f]{8})\.", text)
-                write = re.search(
-                    r"Create the file (/\S+) containing the single word (\w+)\.", text
-                )
-                if matches:
-                    mock.replies.append(matches[-1])
-                    parts = [{"text": matches[-1]}]
-                    break
-                if write and request.get("tools"):
-                    declared = {
-                        declaration["name"]: declaration
-                        for tool in request["tools"]
-                        for declaration in tool.get("functionDeclarations", [])
-                    }
-                    call = {
-                        "name": "write_to_file",
-                        "args": {
-                            "TargetFile": write[1],
-                            "CodeContent": write[2],
-                            "Overwrite": False,
-                            "Description": "Create the requested file",
-                            "toolSummary": "Create file",
-                            "toolAction": "Creating file",
-                        },
-                    }
-                    if "write_to_file" not in declared:
-                        # agy 1.5 renamed the tool to write_file {Path, Content, Overwrite}.
-                        schema = declared.get("write_file", {})
-                        properties = schema.get(
-                            "parametersJsonSchema", schema.get("parameters", {})
-                        ).get("properties", {})
-                        args: dict[str, object] = {
-                            "Path": write[1],
-                            "Content": write[2],
-                            "Overwrite": False,
-                        }
-                        for key, value in (
-                            ("toolSummary", "Create file"),
-                            ("toolAction", "Creating file"),
-                        ):
-                            if key in properties:
-                                args[key] = value
-                        call = {"name": "write_file", "args": args}
-                    mock.tool_calls.append(call)
+                write = _WRITE_PROMPT.search(text)
+                call = write and _write_call(request, *write.groups())
+                if call:
                     parts = [{"functionCall": call}]
+                    break
+                matches = re.findall(r"Reply (agy-e2e-[0-9a-f]{8})\.", text)
+                if matches:
+                    parts = [{"text": matches[-1]}]
+                    mock.replies.append(matches[-1])
                     break
             response = {
                 "candidates": [
@@ -264,25 +244,29 @@ def _write_tmux_shim(directory: Path, real_tmux: str) -> Path:
     return shim_dir
 
 
-def _create_session(
-    base_url: str, directory: Path, terminal_launch_args: list[str] | None = None
-) -> str:
+def _create_session(base_url: str, directory: Path, launch_args: tuple[str, ...]) -> str:
     spec = _materialize_antigravity_agent_spec(directory)
     bundle = io.BytesIO()
     with tarfile.open(fileobj=bundle, mode="w:gz") as archive:
         archive.add(spec, arcname=spec.name)
-    metadata: dict[str, object] = {
-        "labels": {
-            WRAPPER_LABEL_KEY: ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
-            UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
-        },
-        "workspace": str(directory),
-    }
-    if terminal_launch_args:
-        metadata["terminal_launch_args"] = terminal_launch_args
     response = httpx.post(
         f"{base_url}/v1/sessions",
-        data={"metadata": json.dumps(metadata)},
+        data={
+            "metadata": json.dumps(
+                {
+                    "labels": {
+                        WRAPPER_LABEL_KEY: ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
+                        UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
+                    },
+                    "workspace": str(directory),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(directory.resolve())]}),
+                        *launch_args,
+                    ],
+                }
+            )
+        },
         files={"bundle": ("agent.tar.gz", bundle.getvalue(), "application/gzip")},
         timeout=30,
     )
@@ -292,7 +276,7 @@ def _create_session(
 
 @contextlib.contextmanager
 def _antigravity_stack(
-    directory: Path, terminal_launch_args: list[str] | None = None
+    directory: Path, launch_args: tuple[str, ...] = ()
 ) -> Iterator[AntigravitySession]:
     tmux = shutil.which("tmux")
     assert tmux is not None, "install tmux before running this test"
@@ -372,7 +356,7 @@ def _antigravity_stack(
 
         try:
             _wait_until(ready, f"server/runner did not become ready; see {directory}", 120)
-            session_id = _create_session(base_url, directory, terminal_launch_args)
+            session_id = _create_session(base_url, directory, launch_args)
             session = AntigravitySession(base_url, session_id, runner, directory, tmux)
             response = httpx.patch(
                 f"{base_url}/v1/sessions/{session_id}", json={"runner_id": runner_id}, timeout=30
@@ -399,8 +383,7 @@ def antigravity_session(
 ) -> Iterator[AntigravitySession]:
     assert not request.config.getoption("--ui-base-url"), "this test requires its own server"
     assert shutil.which("agy"), "install agy before running this test"
-    launch_args = getattr(request, "param", None)
-    with _antigravity_stack(tmp_path, terminal_launch_args=launch_args) as session:
+    with _antigravity_stack(tmp_path) as session:
         yield session
 
 
@@ -490,44 +473,44 @@ def test_antigravity_survives_probe_outage_then_detects_exit(
     assert session.runner.poll() is None, "terminal exit killed the runner"
 
 
-@pytest.mark.skipif(
-    os.environ.get("OMNIGENT_E2E_ANTIGRAVITY") != "mock",
-    reason="the scripted file-write tool call needs OMNIGENT_E2E_ANTIGRAVITY=mock",
-)
-@pytest.mark.parametrize(
-    "antigravity_session", [["--dangerously-skip-permissions"]], indirect=True, ids=["full-access"]
-)
-def test_full_access_session_applies_deny_policy_before_native_write(
-    antigravity_session: AntigravitySession, antigravity_model: GeminiMock | None
+def test_skip_permissions_session_applies_deny_policy_before_native_write(
+    tmp_path: Path, antigravity_model: GeminiMock | None
 ) -> None:
-    assert antigravity_model is not None
-    session = antigravity_session
-    probe = session.directory / "probe.txt"
-    _wait_until(session.terminals, "runner did not start the Antigravity terminal", 120)
-    response = httpx.post(
-        f"{session.base_url}/v1/sessions/{session.session_id}/policies",
-        json={
-            "name": "deny_all_tool_calls",
-            "type": "python",
-            "handler": "omnigent.policies.builtins.cel.cel_policy",
-            "factory_params": {
-                "expression": 'event.type == "tool_call" ? {"result": "DENY"} : null',
-                "reason": "Session policy denies every tool call.",
+    if antigravity_model is None:
+        pytest.skip("the scripted mock model chooses the file write")
+    with _antigravity_stack(tmp_path, ("--dangerously-skip-permissions",)) as session:
+        response = httpx.post(
+            f"{session.base_url}/v1/sessions/{session.session_id}/policies",
+            json={
+                "name": "deny_all_tool_calls",
+                "type": "python",
+                "handler": "omnigent.policies.builtins.cel.cel_policy",
+                "factory_params": {
+                    "expression": 'event.type == "tool_call" ? {"result": "DENY"} : null',
+                    "reason": "Session policy denies every tool call.",
+                },
             },
-        },
-        timeout=10,
-    )
-    response.raise_for_status()
-    with httpx.Client(base_url=session.base_url) as client:
-        send_user_text(
-            client,
-            session_id=session.session_id,
-            text=f"Create the file {probe} containing the single word x. "
-            "Use your file-writing tool, not the shell. Then say DONE.",
+            timeout=30,
         )
-    _wait_until(lambda: antigravity_model.tool_calls, "agy never requested a tool", 180)
-    deadline = time.monotonic() + 60
-    while not (antigravity_model.tool_results or probe.exists()) and time.monotonic() < deadline:
-        time.sleep(0.2)
-    assert not probe.exists(), "agy ran its native write although a session policy denies it"
-    assert "Session policy denies every tool call." in json.dumps(antigravity_model.tool_results)
+        response.raise_for_status()
+        target = tmp_path / "probe.txt"
+        with httpx.Client(base_url=session.base_url) as client:
+            send_user_text(
+                client,
+                session_id=session.session_id,
+                text=(
+                    f"Create the file {target} containing the single word x. "
+                    "Use your file-writing tool, not the shell. Then say DONE."
+                ),
+            )
+        _wait_until(
+            lambda: antigravity_model.tool_results,
+            f"agy never returned the write result; see logs in {tmp_path}",
+            180,
+        )
+        assert not target.exists(), (
+            "agy wrote the file although a session policy denies every tool call: "
+            f"{antigravity_model.tool_results}"
+        )
+        denial = "Session policy denies every tool call."
+        assert denial in json.dumps(antigravity_model.tool_results)

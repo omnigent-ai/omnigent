@@ -1,3 +1,5 @@
+import type { Bubble } from "@/lib/renderItems";
+
 /**
  * `/side` side-chat helpers.
  *
@@ -58,6 +60,27 @@ export function usesNativeSideChatFork(harness: string | null | undefined): bool
 }
 
 /**
+ * Whether a session is a Codex native side chat or sub-agent child whose turns
+ * run on the parent's app-server thread, which takes text only.
+ *
+ * Mirrors the server's `_codex_side_chat_thread_id`: a sub-agent child with a
+ * parent and a sub-agent thread id label. A main Codex session is not one.
+ */
+export function isCodexSideChatChild(
+  session:
+    | { kind?: string | null; parentSessionId?: string | null; labels?: Record<string, string> }
+    | null
+    | undefined,
+): boolean {
+  return (
+    session?.kind === "sub_agent" &&
+    !!session.parentSessionId &&
+    session.labels?.["omnigent.wrapper"] === "codex-native-ui-subagent" &&
+    !!session.labels["omnigent.codex_native.subagent_thread_id"]
+  );
+}
+
+/**
  * Whether `text` is a `/side <question>` command.
  *
  * Mirrors `side_chat_question_from_text` in
@@ -73,4 +96,26 @@ export function isSideChatCommand(text: string): boolean {
 export interface SideChatModelSettings {
   modelOverride?: string;
   reasoningEffort?: string | null;
+}
+
+/** Whether the side chat has said something worth summarising: a final-answer text reply. */
+export function sideChatHasAnswer(bubbles: readonly Bubble[]): boolean {
+  return bubbles.some(
+    (bubble) =>
+      bubble.kind === "assistant" &&
+      bubble.items.some(
+        (item) => item.kind === "text" && item.phase !== "commentary" && item.text.trim() !== "",
+      ),
+  );
+}
+
+/**
+ * The message "Send to main chat" puts in the side chat. The agent does the summarising and
+ * delivery, so the main session is named explicitly: a side chat's agent is not told its source.
+ */
+export function sideChatSendToMainPrompt(mainSessionId: string): string {
+  return (
+    "Please write a short summary of this side chat and send it to the main chat " +
+    `(session ${mainSessionId}) with sys_session_message.`
+  );
 }

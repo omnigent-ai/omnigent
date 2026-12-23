@@ -11,6 +11,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,14 +19,21 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosedError, InvalidMessage
 
 import omnigent.inner.codex_native_executor as codex_native_executor
+from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
+    CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
+    CodexSteeredInput,
+    acknowledge_steered_input,
     clear_active_turn_id_if_matches,
+    clear_bridge_startup_error,
+    end_startup_pending,
     read_bridge_state,
     read_codex_config_effort,
     read_codex_config_model,
+    take_steered_inputs,
     update_active_turn_id,
     write_bridge_startup_error,
     write_bridge_startup_timeout,
@@ -36,12 +44,15 @@ from omnigent.inner.codex_native_executor import CodexNativeExecutor
 from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
+    ExecutorWait,
     InjectionDeliveryAmbiguous,
     NativeTurnAcceptance,
+    TextChunk,
     TurnComplete,
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.native.input_diagnostics import input_delivery_scope
+from tests.harnesses.codex_native.forwarder._support import _deliver_to_parent, _RecordingClient
 
 # A 1x1 transparent PNG, base64-encoded — a real decodable image small
 # enough to embed, used to prove image blocks are materialized to disk
@@ -111,6 +122,10 @@ class _FakeCodexNativeClient:
         :returns: None.
         """
         self.closed = True
+
+    def discard_transport(self) -> None:
+        """The failed fake connection is no longer usable before cleanup/reconnect."""
+        self.connected = False
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """
@@ -379,6 +394,114 @@ def test_compact_steer_timeout_keeps_input_undelivered_and_bridge_turn(
     assert draining_client.accepted_inputs == []
     state = read_bridge_state(tmp_path)
     assert state is not None and state.active_turn_id == "turn_compact"
+
+
+@pytest.mark.parametrize("live_injection", [False, True], ids=["run-turn", "live-steer"])
+@pytest.mark.parametrize(
+    ("settlement", "after_seconds"),
+    [
+        ("completed", 70.0),
+        ("superseded", 150.0),
+        ("session_id", 75.0),
+        ("thread_id", 75.0),
+        ("socket_path", 75.0),
+        ("codex_home", 75.0),
+        ("missing", 75.0),
+        ("cancelled", 75.0),
+        ("never", 240.0),
+    ],
+)
+async def test_compact_steer_retains_input_past_one_minute(
+    draining_client,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    live_injection: bool,
+    settlement: str,
+    after_seconds: float,
+) -> None:
+    _seed_bridge(tmp_path, active_turn_id="turn_compact")
+    original = read_bridge_state(tmp_path)
+    assert original is not None
+    draining_client.delivery_errors = [_compact_steer_refusal()]
+    elapsed_seconds = 0.0
+
+    async def advance_compaction(seconds: float) -> None:
+        nonlocal elapsed_seconds
+        elapsed_seconds += seconds
+        if elapsed_seconds >= after_seconds:
+            if settlement == "cancelled":
+                raise asyncio.CancelledError
+            if settlement == "missing":
+                (tmp_path / "state.json").unlink()
+            elif settlement in {"completed", "superseded"}:
+                write_bridge_state(
+                    tmp_path,
+                    replace(
+                        original,
+                        active_turn_id=None if settlement == "completed" else "turn_new",
+                    ),
+                )
+            elif settlement != "never":
+                write_bridge_state(
+                    tmp_path, replace(original, **{settlement: "replacement"}, active_turn_id=None)
+                )
+        await asyncio.sleep(0)
+
+    # Advance only the executor's clock; the real test loop and RPC peer remain intact.
+    executor_asyncio = SimpleNamespace(**vars(asyncio))
+    executor_asyncio.sleep = advance_compaction
+    executor_asyncio.get_running_loop = lambda: SimpleNamespace(time=lambda: elapsed_seconds)
+    monkeypatch.setattr(codex_native_executor, "asyncio", executor_asyncio)
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+
+    async def send():
+        if live_injection:
+            return await executor.enqueue_session_message("main", "queued input")
+        return [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "queued input"}], [], ""
+            )
+        ]
+
+    if settlement == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await send()
+    else:
+        result = await send()
+        delivered = settlement in {"completed", "superseded"}
+        if live_injection:
+            assert result is delivered
+        elif delivered:
+            assert [type(event) for event in result] == [TurnComplete]
+        else:
+            [failure] = result
+            assert isinstance(failure, ExecutorError)
+            assert failure.undelivered is True
+            assert failure.preserve_session is True
+            if settlement == "never":
+                assert failure.code == "codex_compacting"
+            else:
+                assert "changed" in failure.message
+
+    assert elapsed_seconds == after_seconds
+    assert draining_client.closes == 1
+    delivered = settlement in {"completed", "superseded"}
+    assert draining_client.accepted_inputs == (
+        [[{"type": "text", "text": "queued input"}]] if delivered else []
+    )
+    assert len(draining_client.requests) == (2 if delivered else 1)
+    if settlement == "completed":
+        assert draining_client.requests[-1][0] == "turn/start"
+    elif settlement == "superseded":
+        assert draining_client.requests[-1][1]["expectedTurnId"] == "turn_new"
+    elif settlement in {"never", "cancelled"}:
+        assert read_bridge_state(tmp_path) == original
+    elif settlement == "missing":
+        assert read_bridge_state(tmp_path) is None
+    else:
+        current = read_bridge_state(tmp_path)
+        assert current is not None and getattr(current, settlement) == "replacement"
 
 
 @pytest.mark.parametrize(
@@ -717,6 +840,16 @@ _PROJECT_CONFIG_REFUSAL = (
             "provider unavailable",
             "codex_provider_changed",
         ),
+        (
+            -32600,
+            {
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "previous",
+                "requiredModelProvider": "gateway",
+            },
+            "provider not allowed",
+            "codex_provider_changed",
+        ),
         (-32600, {"type": "modelProviderMismatch"}, "provider unavailable", None),
         (
             -32600,
@@ -749,6 +882,7 @@ _PROJECT_CONFIG_REFUSAL = (
     ids=[
         "mismatch",
         "missing-provider",
+        "policy-conflict",
         "missing-detail",
         "unrelated-type",
         "internal-error",
@@ -1251,7 +1385,57 @@ def test_codex_delivery_records_input_and_accepted_native_turn(
         assert attrs["outcome"] == "rpc_accepted_missing_turn_id"
         assert state.active_turn_id == active_turn_id
         assert events[0].native_acceptance is None
+        if active_turn_id is not None:
+            # An unacknowledged steer leaves no record to deliver again.
+            take_steered_inputs(tmp_path, active_turn_id, interrupted=True)
+            assert not acknowledge_steered_input(tmp_path, "c" * 32, active_turn_id)
     assert "private prompt" not in json.dumps(attrs)
+
+
+@pytest.mark.parametrize("active_turn_id", [None, "turn_existing"])
+def test_accepted_codex_steer_is_kept_until_its_turn_ends(
+    active_turn_id: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An interrupt drops unread steers, so each accepted steer keeps a ``turn/start`` copy."""
+    _FakeCodexNativeClient.requests = []
+    _FakeCodexNativeClient.created = []
+    _FakeCodexNativeClient.next_turn = 1
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _FakeCodexNativeClient
+    )
+    _seed_bridge(tmp_path, active_turn_id=active_turn_id)
+    identity = {
+        "input_stable_id": "a" * 32,
+        "pending_id": "pending_" + "b" * 32,
+        "delivery_attempt_id": "c" * 32,
+        "input_enqueued_at_ms": 12345,
+    }
+    with input_delivery_scope(identity, response_id="resp_delivery"):
+        _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "change of plan")
+
+    [(method, params)] = [
+        request
+        for request in _FakeCodexNativeClient.requests
+        if request[0] in {"turn/start", "turn/steer"}
+    ]
+    assert params["clientUserMessageId"] == "c" * 32
+    if active_turn_id is None:
+        assert method == "turn/start"
+        assert take_steered_inputs(tmp_path, "turn_1", interrupted=True) == []
+        return
+    assert method == "turn/steer"
+    assert take_steered_inputs(tmp_path, "turn_steered", interrupted=True) == [
+        CodexSteeredInput(
+            turn_id="turn_steered",
+            client_message_id="c" * 32,
+            turn_start_params={
+                "threadId": "thread_123",
+                "input": params["input"],
+                "environments": [{"environmentId": "local", "cwd": str(Path.cwd())}],
+                "clientUserMessageId": "c" * 32,
+            },
+        )
+    ]
 
 
 def test_web_started_codex_turn_returns_without_waiting_for_terminal_event(
@@ -1568,7 +1752,7 @@ def test_shell_followup_waits_for_a_model_turn(
     """An accepted shell turn must finish before ordinary input starts inference."""
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.created = []
-    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0)
+    monkeypatch.setattr(codex_native_executor, "_SHELL_TURN_WAIT_SECONDS", 0.01)
     _seed_bridge(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -1576,8 +1760,6 @@ def test_shell_followup_waits_for_a_model_turn(
         shell_observed = asyncio.Event()
 
         class _RunningShellClient(_FakeCodexNativeClient):
-            native_active_turn_id = "turn_shell"
-
             async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
                 if method == "turn/steer" and params["input"] == []:
                     shell_observed.set()
@@ -1596,6 +1778,9 @@ def test_shell_followup_waits_for_a_model_turn(
                     "",
                 )
             ]
+        queued = read_bridge_state(tmp_path)
+        assert queued is not None and queued.pending_shell_command_id is not None
+        _RunningShellClient.native_active_turn_id = "turn_shell"
         update_active_turn_id(tmp_path, "turn_shell")
         followup_executor = CodexNativeExecutor(bridge_dir=tmp_path) if restart else executor
 
@@ -1726,7 +1911,6 @@ def test_unobserved_shell_blocks_followup_after_executor_restart(
         pending = asyncio.create_task(followup())
         await asyncio.wait_for(fence_submitted.wait(), 2)
         assert not pending.done()
-        # A passive idle snapshot can precede queued shell startup; the fence cannot.
         idle_bridge = read_bridge_state(tmp_path)
         assert idle_bridge is not None and idle_bridge.active_turn_id is None
         if replacement_field is not None:
@@ -2277,50 +2461,234 @@ def test_image_block_is_sent_as_local_image_not_inline_base64(
     )
 
 
-def test_resize_notice_is_encoded_in_model_visible_image_path(
+@pytest.mark.parametrize(
+    ("context_error", "submission_fails", "live_delivery"),
+    [
+        (None, False, False),
+        (-32601, False, False),
+        (None, True, False),
+        (-32602, False, True),
+    ],
+    ids=["supported", "unsupported", "submission-fails", "rejected-live"],
+)
+def test_resize_notice_and_framework_context_preserve_native_input(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    context_error: int | None,
+    submission_fails: bool,
+    live_delivery: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Codex receives resize metadata without adding user-visible text."""
+    from omnigent.factory.backlog import RECOVERY_GUIDANCE
+    from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
+    from omnigent.inner.native_attachments import framework_text_notice_block
+
+    context_supported = context_error is None
+    rpc_order = []
+    settings_rejected = False
+
+    class ContextClient(_FakeCodexNativeClient):
+        async def request(self, method, params=None):
+            nonlocal settings_rejected
+            rpc_order.append(method)
+            if method == "thread/settings/update" and submission_fails and not settings_rejected:
+                settings_rejected = True
+                raise CodexAppServerResponseError({"code": -32602, "message": "Settings rejected"})
+            if method == "thread/inject_items" and context_error is not None:
+                raise CodexAppServerResponseError(
+                    {"code": context_error, "message": "Context rejected"}
+                )
+            return await super().request(method, params)
+
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.next_turn = 1
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
-        _FakeCodexNativeClient,
+        ContextClient,
     )
     _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
-    async def run() -> None:
-        async for _ in executor.run_turn(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_image", "image_url": _PNG_DATA_URI},
-                        {
-                            "type": "_omnigent_framework_notice",
-                            "source_metadata": {"width": 4600, "height": 3400},
-                        },
-                        {"type": "input_text", "text": "inspect this"},
-                    ],
-                },
-            ],
-            [],
-            "",
-        ):
-            pass
+    if submission_fails:
+        import time
 
-    asyncio.run(run())
+        import httpx
+        from fastapi import HTTPException
+
+        from omnigent.entities import Conversation
+        from omnigent.factory.backlog import RoleBacklog
+        from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+        from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+        backlog = RoleBacklog()
+        backlog.enabled = lambda: True
+        conversation = Conversation(
+            id="conv_123",
+            root_conversation_id="conv_123",
+            created_at=time.time(),
+            updated_at=time.time(),
+            project_id="project_example",
+            harness_override="codex-native",
+            labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+        )
+        backlog.observe(
+            conversation.project_id,
+            "stalled_work",
+            conversation.id,
+            "generation",
+            True,
+            time.time(),
+        )
+
+        async def retry():
+            adapter = ExecutorAdapter(executor_factory=lambda: executor)
+            app = adapter.build()
+            app.state.conversation_id = conversation.id
+            app.state.harness_auth_token = "spawn-token"
+            responses = []
+
+            async def capture(response):
+                await response.aread()
+                responses.append(response)
+
+            body = SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "inspect this"}]},
+            )
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://harness.example.test",
+                    headers={"Authorization": "Bearer spawn-token"},
+                    event_hooks={"response": [capture]},
+                ) as client:
+                    with pytest.raises(HTTPException) as rejected:
+                        await _forward_native_terminal_message(
+                            client,
+                            conversation.id,
+                            conversation,
+                            body,
+                            model_override="example-model",
+                            factory=SimpleNamespace(backlog=backlog),
+                            native_stream_recovery_supported=True,
+                        )
+                    assert rejected.value.status_code == 502
+                    failed = next(
+                        json.loads(line[5:])
+                        for line in responses[0].text.splitlines()
+                        if line.startswith("data: {") and '"response.failed"' in line
+                    )
+                    error = failed["response"]["error"]
+                    assert error["code"] == "codex_settings_update_failed"
+                    assert error["undelivered"] is True
+                    assert failed["framework_context_injected"] is True
+                    assert "Settings rejected" in error["message"]
+                    await _forward_native_terminal_message(
+                        client,
+                        conversation.id,
+                        conversation,
+                        body,
+                        model_override="example-model",
+                        factory=SimpleNamespace(backlog=backlog),
+                        native_stream_recovery_supported=True,
+                    )
+            finally:
+                await adapter.on_shutdown()
+            assert all(not stall.noted_at for stall in backlog.stalls.values())
+            assert rpc_order.count("thread/inject_items") == 1
+            assert (
+                rpc_order.index("thread/inject_items")
+                < rpc_order.index("thread/settings/update")
+                < rpc_order.index("turn/start")
+            )
+            assert next(
+                params
+                for method, params in _FakeCodexNativeClient.requests
+                if method == "turn/start"
+            )["input"] == [{"type": "text", "text": "inspect this"}]
+
+        asyncio.run(retry())
+        return
+
+    async def run(include_context=True):
+        content = [
+            {"type": "input_image", "image_url": _PNG_DATA_URI},
+            {
+                "type": "_omnigent_framework_notice",
+                "source_metadata": {"width": 4600, "height": 3400},
+            },
+            {"type": "input_text", "text": "inspect this"},
+            *([framework_text_notice_block(RECOVERY_GUIDANCE)] if include_context else []),
+        ]
+        if live_delivery:
+            update_active_turn_id(tmp_path, "turn_active")
+            return await executor.enqueue_session_message("conv_123", content)
+        return [
+            event
+            async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
+        ]
+
+    events = asyncio.run(run())
+    if live_delivery:
+        assert events is True
+    else:
+        complete = next((event for event in events if isinstance(event, TurnComplete)), None)
+        assert complete is not None, events
+        assert bool(complete.framework_context_injected) is context_supported
 
     start = next(
-        params for method, params in _FakeCodexNativeClient.requests if method == "turn/start"
+        params
+        for method, params in _FakeCodexNativeClient.requests
+        if method == ("turn/steer" if live_delivery else "turn/start")
     )
     image = start["input"][0]
     assert image["type"] == "localImage"
     assert "downscaled-from-4600x3400" in image["path"]
     assert start["input"][1] == {"type": "text", "text": "inspect this"}
     assert len(start["input"]) == 2
+
+    if not context_supported:
+        if live_delivery:
+            assert rpc_order.index("thread/inject_items") < rpc_order.index("turn/steer")
+            return
+        assert complete.framework_context_injected is None
+        followup = asyncio.run(run(include_context=False))
+        assert any(isinstance(event, TurnComplete) for event in followup), followup
+        followup_input = next(
+            params["input"]
+            for method, params in reversed(_FakeCodexNativeClient.requests)
+            if method == "turn/start"
+        )
+        assert followup_input[0]["type"] == "localImage"
+        assert "downscaled-from-4600x3400" in followup_input[0]["path"]
+        assert followup_input[1:] == [{"type": "text", "text": "inspect this"}]
+        assert (
+            len(
+                [
+                    record
+                    for record in caplog.records
+                    if record.name == codex_native_executor.__name__
+                    and "rejected framework context injection" in record.getMessage()
+                ]
+            )
+            == 1
+        )
+        return
+
+    assert rpc_order.index("thread/inject_items") < rpc_order.index("turn/start")
+    context = next(
+        params
+        for method, params in _FakeCodexNativeClient.requests
+        if method == "thread/inject_items"
+    )
+    assert context["items"][0] == {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": RECOVERY_GUIDANCE}],
+    }
 
 
 def test_resize_paths_preserve_multiple_images_and_cached_originals(tmp_path: Path) -> None:
@@ -3293,6 +3661,84 @@ def test_steer_ack_does_not_restore_a_turn_completed_meanwhile(
     assert state.active_turn_id is None
 
 
+@pytest.mark.parametrize("receipt", ["dropped", "read", "unlisted"])
+def test_steer_interrupted_before_its_acknowledgement_is_delivered_once(
+    receipt: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The forwarder can handle Esc's interrupt before the steer's ack is recorded."""
+    client_message_id = "c" * 32
+    listed_turn = {
+        "id": "turn_0" if receipt == "unlisted" else "turn_a",
+        "items": [{"type": "userMessage", "clientId": client_message_id, "content": []}]
+        if receipt == "read"
+        else [],
+    }
+
+    class _InterruptBeforeAckClient(_FakeCodexNativeClient):
+        """Let the forwarder end the steered turn before acknowledging the steer."""
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "thread/turns/list":
+                type(self).requests.append((method, params))
+                return {"result": {"data": [listed_turn]}}
+            if method != "turn/steer":
+                return await super().request(method, params)
+            type(self).requests.append((method, params))
+            await _deliver_to_parent(
+                _RecordingClient(),
+                tmp_path,
+                fwd._CodexForwarderState(),
+                {
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "thread_123",
+                        "turn": {"id": "turn_a", "status": "interrupted"},
+                    },
+                },
+                codex_client=self,
+            )
+            return {"result": {"turnId": "turn_a"}}
+
+    _InterruptBeforeAckClient.requests = []
+    _InterruptBeforeAckClient.created = []
+    _InterruptBeforeAckClient.next_turn = 1
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _InterruptBeforeAckClient,
+    )
+    _seed_bridge(tmp_path, active_turn_id="turn_a")
+    with input_delivery_scope({"delivery_attempt_id": client_message_id}):
+        events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "change of plan")
+
+    deliveries = [
+        (method, params)
+        for method, params in _InterruptBeforeAckClient.requests
+        if method in {"turn/start", "turn/steer"}
+    ]
+    [event] = events
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    if receipt == "unlisted":
+        assert isinstance(event, ExecutorError) and event.code == "codex_delivery_unconfirmed"
+        assert [method for method, _params in deliveries] == ["turn/steer"]
+    elif receipt == "read":
+        assert isinstance(event, TurnComplete) and event.native_acceptance is not None
+        assert [method for method, _params in deliveries] == ["turn/steer"]
+        assert event.native_acceptance.response_id == "codex_turn_a"
+        assert state.active_turn_id is None
+    else:
+        assert isinstance(event, TurnComplete) and event.native_acceptance is not None
+        (_, steer), (start_method, start) = deliveries
+        assert start_method == "turn/start"
+        assert start["input"] == steer["input"]
+        assert start["clientUserMessageId"] == client_message_id
+        assert event.native_acceptance.response_id == "codex_turn_1"
+        assert state.active_turn_id == "turn_1"
+    assert take_steered_inputs(tmp_path, "turn_a", interrupted=True) == []
+
+
 async def test_concurrent_steering_during_turn_start_is_not_dropped(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3929,6 +4375,95 @@ def test_run_turn_surfaces_coded_startup_failure(
     assert "HQ7M-2KPD" not in str(record.attributes)
 
 
+def _publish_started_thread(bridge_dir: Path) -> None:
+    """Publish bridge state, then clear the record, in the runner's thread-start order."""
+    _start_state(bridge_dir)
+    clear_bridge_startup_error(bridge_dir)
+
+
+def _record_sign_in_prompt(bridge_dir: Path) -> None:
+    """Replace the still-starting record with the one a later sign-in prompt leaves."""
+    write_bridge_startup_error(
+        bridge_dir,
+        "Codex is waiting for a sign-in in this session's terminal.",
+        code="databricks_sign_in_pending",
+        title="Codex can't start until you sign in to Databricks",
+        remediation="Open the sign-in link and sign in.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("startup_outcome", "expected_error_code"),
+    [
+        (_publish_started_thread, None),
+        (_record_sign_in_prompt, "databricks_sign_in_pending"),
+        (end_startup_pending, "codex_app_server_stopped"),
+    ],
+    ids=["thread-started", "sign-in-prompt", "launch-ended"],
+)
+def test_run_turn_holds_the_message_while_codex_is_still_starting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    startup_outcome: Callable[[Path], None],
+    expected_error_code: str | None,
+) -> None:
+    """
+    A still-starting record holds the message until startup resolves, instead of failing it.
+
+    The runner records that Codex is still starting when its pane outlives the
+    thread-start budget, then keeps waiting. The turn says once why the message
+    waits and keeps polling: a thread start delivers the message exactly once,
+    while a sign-in prompt or the launch ending fails it, undelivered, with that cause.
+    """
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    hold_polls: list[float] = []
+
+    async def _resolve_startup_on_second_poll(seconds: float) -> None:
+        hold_polls.append(seconds)
+        if len(hold_polls) == 2:
+            startup_outcome(tmp_path)
+
+    monkeypatch.setattr(asyncio, "sleep", _resolve_startup_on_second_poll)
+    write_bridge_startup_error(
+        tmp_path,
+        "Codex is still starting in this session's terminal.",
+        code=CODEX_STARTUP_PENDING_CODE,
+        title="Codex is still starting",
+    )
+    write_bridge_startup_timeout(tmp_path, 120.0)
+
+    events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "hello")
+
+    notice, *waits, outcome = events
+    assert isinstance(notice, TextChunk)
+    assert "your message will be sent once it's ready" in notice.text.lower()
+    # A keep-alive per check, and one more before a submission, refresh only the idle watchdog.
+    submitted = expected_error_code is None
+    assert [type(event) for event in waits] == [ExecutorWait] * (3 if submitted else 2)
+    assert hold_polls == [0.25, 0.25]
+    if expected_error_code is None:
+        assert isinstance(outcome, TurnComplete)
+        assert _FakeCodexNativeClient.requests == [
+            (
+                "turn/start",
+                {
+                    "threadId": "thread_123",
+                    "input": [{"type": "text", "text": "hello"}],
+                    "environments": [{"environmentId": "local", "cwd": str(tmp_path)}],
+                },
+            )
+        ]
+    else:
+        assert isinstance(outcome, ExecutorError)
+        assert outcome.code == expected_error_code
+        assert outcome.undelivered is True
+        assert _FakeCodexNativeClient.requests == []
+
+
 class _UnreachableClient(_FakeCodexNativeClient):
     """Fail the connect the way a vanished app-server does; ``error`` says how."""
 
@@ -4270,6 +4805,161 @@ async def test_transport_failure_keeps_native_work_running(
         assert not native_running
 
 
+@pytest.mark.parametrize("context_failure", ["disconnected", "timeout"])
+async def test_context_transport_failure_preserves_active_turn_through_scaffold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_failure: str
+) -> None:
+    """Failed context delivery cannot cancel an independent turn or prevent a retry."""
+    import time
+
+    import httpx
+    from fastapi import HTTPException
+
+    from omnigent.entities import Conversation
+    from omnigent.factory.backlog import RoleBacklog
+    from omnigent.inner.native_attachments import framework_context_ids, framework_notices
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.routes._sessions.orchestration import _forward_native_terminal_message
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    monkeypatch.setattr(codex_native_executor, "_DELIVERY_RPC_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setenv(codex_native_executor.CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR, "conv_123")
+    requests = []
+    delivered = []
+    native_running = True
+    fail_context = True
+
+    async def handle(websocket: ServerConnection) -> None:
+        nonlocal native_running, fail_context
+        async for raw in websocket:
+            request = json.loads(raw)
+            if "id" not in request:
+                continue
+            method = request["method"]
+            requests.append(method)
+            if method == "thread/inject_items" and fail_context:
+                fail_context = False
+                if context_failure == "disconnected":
+                    websocket.transport.abort()
+                else:
+                    await websocket.wait_closed()
+                return
+            result = {}
+            if method == "turn/interrupt":
+                native_running = False
+            if method == "turn/steer":
+                assert request["params"]["expectedTurnId"] == "turn_active"
+                delivered.append(request["params"]["input"])
+                result = {"turnId": "turn_active"}
+            await websocket.send(json.dumps({"id": request["id"], "result": result}))
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        _start_state(tmp_path)
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        write_bridge_state(
+            tmp_path,
+            replace(
+                state,
+                socket_path=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+                active_turn_id="turn_active",
+            ),
+        )
+        adapter = ExecutorAdapter(
+            executor_factory=lambda: CodexNativeExecutor(bridge_dir=tmp_path)
+        )
+        app = adapter.build()
+        app.state.conversation_id = state.session_id
+        app.state.harness_auth_token = "spawn-token"
+        now = int(time.time())
+        conversation = Conversation(
+            id=state.session_id,
+            root_conversation_id=state.session_id,
+            created_at=now,
+            updated_at=now,
+            project_id="project_example",
+            harness_override="codex-native",
+            labels={PROJECT_IDENTITY_LABEL_KEY: "role_example"},
+        )
+        backlog = RoleBacklog()
+        backlog.enabled = lambda: True
+        backlog.observe(
+            "project_example", "ticket_example", conversation.id, "generation", True, now
+        )
+        body = SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": "continue the work"}],
+            },
+        )
+        responses = []
+        outbound = []
+
+        async def capture(response: httpx.Response) -> None:
+            await response.aread()
+            responses.append(response)
+            outbound.append(json.loads(response.request.content)["content"])
+
+        async def forward(client: httpx.AsyncClient) -> None:
+            await _forward_native_terminal_message(
+                client,
+                conversation.id,
+                conversation,
+                body,
+                factory=SimpleNamespace(backlog=backlog),
+                native_stream_recovery_supported=True,
+            )
+
+        try:
+            async with (
+                asyncio.timeout(5),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://harness.example.test",
+                    headers={"Authorization": "Bearer spawn-token"},
+                    event_hooks={"response": [capture]},
+                ) as client,
+            ):
+                with pytest.raises(HTTPException) as rejected:
+                    await forward(client)
+                assert rejected.value.status_code == 502
+                response = responses[0]
+                assert response.status_code == 200, response.text
+                if adapter._abandoned_executor_cleanup is not None:
+                    await adapter._abandoned_executor_cleanup
+                assert native_running
+                assert "turn/interrupt" not in requests
+                assert not delivered
+                events = [
+                    json.loads(line[5:])
+                    for line in response.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                failed = next(event for event in events if event["type"] == "response.failed")
+                assert failed["response"]["error"]["undelivered"] is True
+                assert not next(iter(backlog.notes.values())).accepted_at
+                assert all(not stall.noted_at for stall in backlog.stalls.values())
+                preserved = adapter._executor
+                assert preserved is not None
+
+                await forward(client)
+                retry = responses[1]
+                assert retry.status_code == 200, retry.text
+                assert '"response.completed"' in retry.text, retry.text
+                assert all(framework_notices(content) for content in outbound)
+                assert framework_context_ids(outbound[0]) != framework_context_ids(outbound[1])
+                assert next(iter(backlog.notes.values())).accepted_at
+                assert delivered == [[{"type": "text", "text": "continue the work"}]]
+                assert "turn/start" not in requests
+                assert "turn/interrupt" not in requests
+                assert native_running
+                assert adapter._executor is preserved
+        finally:
+            await adapter.on_shutdown()
+
+
 def test_run_turn_leaves_non_connection_connect_failures_unclassified(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4420,24 +5110,287 @@ def test_bridge_state_polling_backs_off_after_fast_window(
     assert isinstance(events[0], ExecutorError)
 
 
+def test_run_turn_waits_for_the_state_when_the_record_clears_first(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A held message keeps waiting when its record clears before the bridge state appears.
+
+    A sign-in can be recorded and finished between two polls of the hold; the
+    runner clears that record before Plan setup and publishes the bridge state
+    after it. The message then waits for the state as it would at launch, and
+    is sent once, with no error in between.
+    """
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    polls: list[float] = []
+
+    async def _clear_then_publish(seconds: float) -> None:
+        polls.append(seconds)
+        if len(polls) == 1:
+            clear_bridge_startup_error(tmp_path)
+        elif len(polls) == 3:
+            _start_state(tmp_path)
+
+    monkeypatch.setattr(asyncio, "sleep", _clear_then_publish)
+    write_bridge_startup_error(
+        tmp_path, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+    )
+    write_bridge_startup_timeout(tmp_path, 120.0)
+
+    events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "hello")
+
+    assert [type(event) for event in events] == [
+        TextChunk,
+        ExecutorWait,
+        ExecutorWait,
+        TurnComplete,
+    ]
+    # One hold poll, then the bounded wait's fast polls until the state appears.
+    assert polls == [0.25, 0.05, 0.05]
+    assert [method for method, _params in _FakeCodexNativeClient.requests] == ["turn/start"]
+
+
 @pytest.mark.asyncio
-async def test_cancelled_bridge_polling_wait_exits_cleanly(tmp_path: Path) -> None:
-    """Cancelling a queued first turn interrupts its polling sleep."""
+async def test_interrupt_during_submission_stops_the_turn_codex_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A Stop that races ``turn/start`` interrupts the turn Codex accepts, once its id is known.
+
+    Codex can accept a message before its turn id is recorded. The interrupt
+    waits for the submission in flight instead of finding no recorded turn and
+    stopping nothing, then interrupts the accepted turn.
+    """
+    accept_turn = asyncio.Event()
+    submitting = asyncio.Event()
+
+    class _SlowAckClient(_FakeCodexNativeClient):
+        requests: list[tuple[str, dict[str, Any]]] = []
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "turn/start":
+                submitting.set()
+                await accept_turn.wait()
+            return await super().request(method, params)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _SlowAckClient
+    )
+    _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
+    async def _run() -> list[object]:
+        return [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}], [], ""
+            )
+        ]
+
+    turn = asyncio.create_task(_run())
+    await asyncio.wait_for(submitting.wait(), timeout=5)
+    interrupt = asyncio.create_task(executor.interrupt_session("session"))
+    await asyncio.sleep(0)
+    assert not interrupt.done()
+    accept_turn.set()
+
+    assert await asyncio.wait_for(interrupt, timeout=5) is True
+    assert [type(event) for event in await turn] == [TurnComplete]
+    accepted = read_bridge_state(tmp_path)
+    assert accepted is not None
+    assert [method for method, _params in _SlowAckClient.requests] == [
+        "turn/start",
+        "turn/interrupt",
+    ]
+    assert _SlowAckClient.requests[1][1] == {
+        "threadId": "thread_123",
+        "turnId": accepted.active_turn_id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_interrupt_does_not_wait_for_a_steer_held_for_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    Stop interrupts a compacting turn at once, even while a steer waits for it to settle.
+
+    Only a turn start awaiting Codex's acknowledgment is waited for. A steer
+    refused during compaction waits up to a minute for the very turn change the
+    interrupt causes, so waiting for it would leave Stop doing nothing meanwhile.
+    """
+
+    class _CompactingClient(_FakeCodexNativeClient):
+        requests: list[tuple[str, dict[str, Any]]] = []
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "turn/steer":
+                type(self).requests.append((method, params))
+                raise _compact_steer_refusal()
+            return await super().request(method, params)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _CompactingClient
+    )
+    _seed_bridge(tmp_path, active_turn_id="turn_compact")
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+    steer = asyncio.create_task(executor.enqueue_session_message("session", "hello"))
+    async with asyncio.timeout(5):
+        while not _CompactingClient.requests:
+            await asyncio.sleep(0.01)
+
+    try:
+        async with asyncio.timeout(2):
+            assert await executor.interrupt_session("session") is True
+        assert _CompactingClient.requests[-1] == (
+            "turn/interrupt",
+            {"threadId": "thread_123", "turnId": "turn_compact"},
+        )
+    finally:
+        steer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await steer
+
+
+def test_a_refused_submission_after_a_late_hold_reports_its_own_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A refusal after the hold reports Codex's cause, not the still-starting record held on.
+
+    The still-starting record can land just after the hold check, so the locked
+    read finds it and the message holds again. Once Codex starts, an otherwise
+    unclassified ``turn/start`` refusal must fail the turn with that refusal,
+    not tell the person their message will still be sent.
+    """
+
+    class _RefusingClient(_FakeCodexNativeClient):
+        requests: list[tuple[str, dict[str, Any]]] = []
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "turn/start":
+                raise CodexAppServerResponseError({"code": -32603, "message": "synthetic refusal"})
+            return await super().request(method, params)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _RefusingClient
+    )
+    real_state_read = codex_native_executor.read_bridge_state_result
+    locked_reads = 0
+
+    def _record_lands_after_the_hold_check(bridge_dir: Path) -> Any:
+        nonlocal locked_reads
+        locked_reads += 1
+        if locked_reads == 1:
+            write_bridge_startup_error(
+                bridge_dir, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+            )
+        return real_state_read(bridge_dir)
+
+    async def _start_codex(_seconds: float) -> None:
+        if codex_native_executor.read_bridge_startup_error(tmp_path) is not None:
+            _publish_started_thread(tmp_path)
+
+    monkeypatch.setattr(
+        codex_native_executor, "read_bridge_state_result", _record_lands_after_the_hold_check
+    )
+    monkeypatch.setattr(asyncio, "sleep", _start_codex)
+    write_bridge_startup_timeout(tmp_path, 120.0)
+
+    events = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "hello")
+
+    error = events[-1]
+    assert isinstance(error, ExecutorError)
+    assert "synthetic refusal" in error.message
+    assert error.code != CODEX_STARTUP_PENDING_CODE
+    assert "sent once it's ready" not in error.message
+
+
+def test_stop_as_codex_finishes_starting_submits_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    A Stop that lands in the hold's last poll ends the turn before the message is sent.
+
+    The adapter checks for Stop only between events. When the thread starts in
+    the same poll the Stop arrived in, the hold still yields once more, so the
+    adapter sees the Stop and closes the turn with nothing submitted.
+    """
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    stopped = False
+
+    async def _stop_while_codex_starts(_seconds: float) -> None:
+        nonlocal stopped
+        _publish_started_thread(tmp_path)
+        stopped = True
+
+    monkeypatch.setattr(asyncio, "sleep", _stop_while_codex_starts)
+    write_bridge_startup_error(
+        tmp_path, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+    )
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+
+    async def _drive_like_the_adapter() -> list[object]:
+        events: list[object] = []
+        turn = executor.run_turn(
+            [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}], [], ""
+        )
+        async for event in turn:
+            events.append(event)
+            if stopped:
+                break
+        await turn.aclose()
+        return events
+
+    events = asyncio.run(_drive_like_the_adapter())
+
+    assert [type(event) for event in events] == [TextChunk, ExecutorWait, ExecutorWait]
+    assert _FakeCodexNativeClient.requests == []
+
+
+@pytest.mark.parametrize("startup_pending", [False, True], ids=["bounded-wait", "startup-hold"])
+@pytest.mark.asyncio
+async def test_cancelled_bridge_polling_wait_exits_cleanly(
+    tmp_path: Path, startup_pending: bool
+) -> None:
+    """Cancelling a queued first turn interrupts its polling sleep, also while Codex starts."""
+    if startup_pending:
+        write_bridge_startup_error(
+            tmp_path, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+        )
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+    events: list[object] = []
+
     async def _drive() -> None:
-        async for _event in executor.run_turn(
+        async for event in executor.run_turn(
             [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
             [],
             "",
         ):
-            pass
+            events.append(event)
 
     task = asyncio.create_task(_drive())
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    # A held message ends with its notice alone: nothing failed and nothing was sent.
+    assert [type(event) for event in events] == (
+        [TextChunk, ExecutorWait] if startup_pending else []
+    )
 
 
 @pytest.mark.parametrize(

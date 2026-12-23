@@ -68,7 +68,7 @@ import shutil
 import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ._cwd_scan import MaskedEntry, MaskKind, merge_scan_roots, scan_cwd_mask_entries
@@ -80,14 +80,18 @@ from ._seccomp import (
     SeccompRule,
     apply_baseline_denylist,
     apply_seccomp_filter,
+    baseline_denylist_rules,
+    export_seccomp_filter,
     scmp_act_errno,
 )
 from .datamodel import HostWritePathSpec, OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     HOST_SANDBOX_BACKEND_ENV,
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
+    _contained_relative_grant,
     register_backend,
 )
 
@@ -100,10 +104,8 @@ _LOGGER = logging.getLogger(__name__)
 _PR_SET_NO_NEW_PRIVS = 38
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. ``.venv`` is whitelisted so the
-# common Python project layout (per the project's CLAUDE.md guidance to
-# use ``.venv`` with ``uv``) keeps working out of the box.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # Read-only directory binds that make the standard Linux toolchain
 # usable inside the sandbox (libc, dynamic linker, system Python and
@@ -249,6 +251,22 @@ def _should_bind_host_proc() -> bool:
 # ---------------------------------------------------------------------------
 # Backend
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BwrapRequestFds:
+    """Caller-owned info pipe and two distinct empty program files for one request."""
+
+    info_fd: int
+    baseline_fd: int
+    hardening_fd: int
+
+    def __post_init__(self) -> None:
+        descriptors = (self.info_fd, self.baseline_fd, self.hardening_fd)
+        if len(set(descriptors)) != 3 or any(
+            not 0 <= descriptor <= 2_147_483_647 for descriptor in descriptors
+        ):
+            raise ValueError("Request launcher requires three distinct C file descriptors")
 
 
 class BwrapSandboxBackend(SandboxBackend):
@@ -422,7 +440,17 @@ class BwrapSandboxBackend(SandboxBackend):
             *policy.write_files,
             *_default_readonly_bind_sources(),
         ]
-        roots = [_path_identity(root, follow_symlinks=True) for root in granted]
+        roots = [
+            _path_identity(
+                root,
+                follow_symlinks=True,
+                # The merged /etc/hosts overlay is a launch-time snapshot, so track content edits.
+                track_file_changes=(
+                    policy.tcp_egress_hosts_path is not None and str(root) == "/etc/hosts"
+                ),
+            )
+            for root in granted
+        ]
         interpreter_binds = _ensure_executable_visible(argv, cwd_resolved)
         interpreter_binds += _interpreter_reexpose_after_mask(argv, _tmpfs_mask_dirs(masks))
         return (
@@ -440,6 +468,8 @@ class BwrapSandboxBackend(SandboxBackend):
         cwd: Path,
         chdir: Path | None = None,
         target: str | None = None,
+        *,
+        _request_fds: BwrapRequestFds | None = None,
     ) -> list[str]:
         """
         Build the ``bwrap`` argv that wraps *argv* with the hermetic
@@ -473,6 +503,9 @@ class BwrapSandboxBackend(SandboxBackend):
             the same treatment ``argv[0]`` (the Python interpreter)
             already receives.  ``None`` when the target is already
             reachable via the standard mounts.
+        :param _request_fds: Internal request-init mode. The caller owns
+            the info pipe and two empty, rewound program files, and must
+            retain the init and launcher lifetimes before admitting work.
         :returns: A complete ``bwrap`` argv ready for
             ``subprocess.Popen`` — never an empty list.
 
@@ -485,14 +518,49 @@ class BwrapSandboxBackend(SandboxBackend):
         ``SandboxPolicy.spawn_env_allowlist`` prune in
         :func:`omnigent.inner.sandbox.run_launcher`.
         """
+        if _request_fds is not None:
+            if not policy.active or policy.backend_type != self.type_name:
+                raise ValueError("Request init requires an active linux_bwrap policy")
+            program_fds = (_request_fds.baseline_fd, _request_fds.hardening_fd)
+            program_files = [os.fstat(descriptor) for descriptor in program_fds]
+            if len({(file.st_dev, file.st_ino) for file in program_files}) != 2:
+                raise ValueError("Request filters require distinct program files")
+            if any(
+                not stat.S_ISREG(file.st_mode)
+                or file.st_size != 0
+                or os.lseek(descriptor, 0, os.SEEK_CUR) != 0
+                for descriptor, file in zip(program_fds, program_files, strict=True)
+            ):
+                raise ValueError("Request filters require empty, rewound regular files")
+            export_seccomp_filter(baseline_denylist_rules(), _request_fds.baseline_fd)
+            os.lseek(_request_fds.baseline_fd, 0, os.SEEK_SET)
+            export_seccomp_filter(_bwrap_extra_seccomp_rules(), _request_fds.hardening_fd)
+            os.lseek(_request_fds.hardening_fd, 0, os.SEEK_SET)
+
         policy = self.prepare_launcher_policy(policy)
-        if policy.tcp_egress and policy.tcp_egress_socket_path is None:
+        needs_tcp_broker = bool(
+            policy.tcp_egress
+            or policy.tcp_egress_hosts_path is not None
+            or policy.tcp_egress_loopback_bindings
+        )
+        if needs_tcp_broker and policy.tcp_egress_socket_path is None:
             raise ValueError("tcp_egress requires its parent broker before sandbox launch")
+        hosts_overlay: Path | None = None
+        if policy.tcp_egress_hosts_path is not None:
+            hosts_overlay = Path(policy.tcp_egress_hosts_path)
+            if not hosts_overlay.is_absolute():
+                raise ValueError("tcp_egress_hosts_path must be an absolute path")
+            resolved_hosts = hosts_overlay.resolve(strict=False)
+            for write_root in policy.write_roots:
+                if resolved_hosts.is_relative_to(write_root.resolve(strict=False)):
+                    raise ValueError("tcp_egress_hosts_path must stay outside sandbox write roots")
         cwd_resolved = cwd.resolve(strict=False)
         chdir_target = chdir.resolve(strict=False) if chdir is not None else cwd_resolved
         bwrap_args: list[str] = ["bwrap"]
 
         for path in _default_readonly_bind_sources():
+            if path == "/etc/hosts" and hosts_overlay is not None:
+                continue
             bwrap_args += ["--ro-bind-try", path, path]
 
         # Fresh procfs by default; bind outer /proc where nested sandboxes deny
@@ -556,6 +624,15 @@ class BwrapSandboxBackend(SandboxBackend):
         # caller also added the parent to read_paths or write_paths).
         for fpath in policy.write_files:
             bwrap_args += ["--bind-try", str(fpath), str(fpath)]
+
+        if hosts_overlay is not None:
+            # Bind after read_roots, cwd, and write grants so grants covering /etc or /etc/hosts
+            # cannot shadow the redirect overlay; --ro-bind fails closed if the source is missing.
+            bwrap_args += ["--ro-bind", str(hosts_overlay), "/etc/hosts"]
+
+        # Read-only entries inside a write grant; emitted after it so they win.
+        for path in policy.read_only_paths or []:
+            bwrap_args += ["--ro-bind", str(path), str(path)]
 
         # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
         # ``write_paths`` root that aren't on the allowlist, plus any
@@ -633,6 +710,17 @@ class BwrapSandboxBackend(SandboxBackend):
             or policy.tcp_egress_socket_path is not None
         ):
             bwrap_args.append("--unshare-net")
+
+        if _request_fds is not None:
+            bwrap_args += [
+                "--as-pid-1",
+                "--info-fd",
+                str(_request_fds.info_fd),
+                "--add-seccomp-fd",
+                str(_request_fds.baseline_fd),
+                "--add-seccomp-fd",
+                str(_request_fds.hardening_fd),
+            ]
 
         # Namespacing + lifecycle hardening.
         # - ``--unshare-pid``: the helper sees only its own process tree.
@@ -722,15 +810,15 @@ class BwrapSandboxBackend(SandboxBackend):
            :func:`_bwrap_extra_seccomp_rules` (clone-with-CLONE_NEW*
            mask, clone3 deny, socket family allowlist).
 
-        After seccomp, if the policy carries egress relay config, a
-        TCP-to-Unix relay daemon is started in a background thread so
-        that HTTP clients routed via ``HTTP_PROXY`` can reach the
-        parent's egress proxy through the bind-mounted Unix socket.
+        After seccomp, if the policy carries egress relay config or
+        ``tcp_egress_loopback_bindings``, background TCP-to-Unix relay
+        daemons are started inside the sandbox's private network namespace.
 
         :param policy: The :class:`SandboxPolicy` for this helper.
-            Consulted for :attr:`egress_relay_port` and
-            :attr:`egress_socket_path` to conditionally start the
-            in-namespace relay.
+            Consulted for :attr:`egress_relay_port`, :attr:`egress_socket_path`,
+            :attr:`tcp_egress_socket_path`, and
+            :attr:`tcp_egress_loopback_bindings` to conditionally start the
+            in-namespace relays.
         """
         _set_no_new_privs()
         apply_baseline_denylist()
@@ -751,6 +839,23 @@ class BwrapSandboxBackend(SandboxBackend):
                 policy.egress_relay_port,
                 policy.egress_socket_path,
             )
+
+        if policy.tcp_egress_loopback_bindings:
+            if policy.tcp_egress_socket_path is None:
+                raise ValueError("tcp_egress loopback relay requires its parent broker socket")
+            from omnigent.inner.tcp_egress_wire import TOKEN_ENV, start_tcp_egress_relays
+
+            # Helper and terminal launches do not prune TOKEN_ENV from the sandbox environment.
+            token = os.environ.get(TOKEN_ENV)
+            if not token:
+                raise OSError("TCP egress loopback relay requires broker authentication token")
+            # Daemon thread stays alive for the sandbox process lifetime, matching egress/relay.py.
+            handle = start_tcp_egress_relays(
+                policy.tcp_egress_loopback_bindings,
+                policy.tcp_egress_socket_path,
+                token,
+            )
+            handle.wait_ready()
 
 
 # ---------------------------------------------------------------------------
@@ -935,8 +1040,25 @@ def _resolve_grant(cwd: Path, root: str) -> Path:
     access, so a symlink there must not block the launch.
     """
     resolved = _resolve_root(cwd, root)
+    if _single_grant_resolution_enabled() and not _is_unchecked_grant(root):
+        return Path(_contained_relative_grant(cwd, root, os.path.expanduser(root)))
     _check_relative_grant_containment(cwd, root)
     return resolved
+
+
+def _single_grant_resolution_enabled() -> bool:
+    """Return whether relative grants bind the containment-checked path.
+
+    ``OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED=0`` restores the earlier
+    two-resolution behaviour as a kill switch.
+    """
+    return os.environ.get("OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED", "").strip() != "0"
+
+
+def _is_unchecked_grant(root: str) -> bool:
+    """Return whether *root* is an absolute, ``~`` or ``..`` grant, which the
+    containment check deliberately leaves to the spec author."""
+    return Path(os.path.expanduser(root)).is_absolute() or ".." in Path(root).parts
 
 
 def _is_same_path(a: Path, b: Path) -> bool:

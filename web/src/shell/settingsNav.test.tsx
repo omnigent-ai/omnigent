@@ -26,18 +26,24 @@ const mocks = vi.hoisted(() => ({
   enabledConnections: [] as string[],
   nestedAgents: false,
   advisor: false,
+  memory: false as boolean | undefined,
+  loading: false,
 }));
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({
-    accounts_enabled: mocks.accountsEnabled,
-    login_url: mocks.loginUrl,
-    single_user: mocks.singleUser,
-    agent_install: mocks.agentInstall,
-    enabled_connections: mocks.enabledConnections,
-    sibling_sessions: mocks.nestedAgents,
-    proactive_agent_available: mocks.advisor,
-  }),
+  useServerInfo: () =>
+    mocks.loading
+      ? "loading"
+      : {
+          accounts_enabled: mocks.accountsEnabled,
+          login_url: mocks.loginUrl,
+          single_user: mocks.singleUser,
+          agent_install: mocks.agentInstall,
+          enabled_connections: mocks.enabledConnections,
+          sibling_sessions: mocks.nestedAgents,
+          proactive_agent_available: mocks.advisor,
+          memory: mocks.memory,
+        },
 }));
 // Admin gating is now mode-agnostic, sourced from `/v1/me` via useIsAdmin
 // (not the accounts-only `/auth/me` useMe hook), so the Admin group appears
@@ -49,6 +55,7 @@ vi.mock("@/hooks/useIsAdmin", () => ({
 import {
   SettingsSidebarBody,
   settingsNavGroups,
+  settingsSectionTitle,
   useSettingsRoute,
   useTrackSettingsReturn,
 } from "./settingsNav";
@@ -74,10 +81,28 @@ beforeEach(() => {
   mocks.enabledConnections = [];
   mocks.nestedAgents = false;
   mocks.advisor = false;
+  mocks.memory = false;
+  mocks.loading = false;
 });
 afterEach(cleanup);
 
 describe("settingsNavGroups", () => {
+  it.each([false, true])("gates memory navigation and deep links: %s", (enabled) => {
+    mocks.memory = enabled;
+    renderBody();
+    const item = screen.queryByRole("link", { name: "Manage memory" });
+    expect(!!item).toBe(enabled);
+    if (item) {
+      expect(item).toHaveAttribute("href", "/settings/managed-memory");
+      expect(
+        screen.getByRole("link", { name: "Import sessions" }).compareDocumentPosition(item) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(routeHook("/ml/omnigent-embed/settings/managed-memory").section).toBe(
+      enabled ? "managed-memory" : "general",
+    );
+  });
   it("starts general preferences with a General gear entry", () => {
     const general = settingsNavGroups(false, false).find((group) => group.title === "General");
     expect(general?.items[0]).toMatchObject({
@@ -136,6 +161,25 @@ describe("settingsNavGroups", () => {
     ]);
   });
 
+  it("shows Notifications only in the macOS desktop navigation", () => {
+    const ids = (desktop: boolean, mac: boolean) =>
+      settingsNavGroups(
+        false,
+        desktop,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        mac,
+      ).flatMap((group) => group.items.map((item) => item.id));
+    expect(ids(true, true)).toContain("notifications");
+    expect(ids(true, false)).not.toContain("notifications");
+    expect(ids(false, false)).not.toContain("notifications");
+  });
+
   it("includes the Admin group (Members / Policies / Sharing) for any admin, in accounts OR OIDC mode", () => {
     const ids = (accountsEnabled: boolean, isAdmin: boolean) =>
       settingsNavGroups(accountsEnabled, false, isAdmin)
@@ -172,6 +216,33 @@ describe("settingsNavGroups", () => {
         .find((i) => i.id === "integrations");
     expect(item(false)).toBeUndefined();
     expect(item(true)).toMatchObject({ id: "integrations", label: "Sandbox Integrations" });
+  });
+});
+
+describe("settingsSectionTitle", () => {
+  it.each([
+    ["general", "General · Settings"],
+    ["appearance", "Appearance · Settings"],
+    ["harnesses", "Harnesses · Settings"],
+    ["custom-agents", "Custom agents · Settings"],
+    ["git", "Git · Settings"],
+    ["integrations", "Sandbox Integrations · Settings"],
+    ["mcp", "MCP · Settings"],
+    ["shortcuts", "Keyboard shortcuts · Settings"],
+    ["import", "Import sessions · Settings"],
+    ["managed-memory", "Manage memory · Settings"],
+    ["account", "Account · Settings"],
+    ["notifications", "Notifications · Settings"],
+    ["cli", "Local CLI · Settings"],
+    ["updates", "Updates · Settings"],
+    // The Admin group has its own General, so its sections say which settings they are.
+    ["admin", "General · Admin settings"],
+    ["members", "Members · Admin settings"],
+    ["policies", "Policies · Admin settings"],
+    ["sharing", "Sharing · Admin settings"],
+    ["archived", "Archived sessions · Settings"],
+  ] as const)("titles %s as %s", (section, title) => {
+    expect(settingsSectionTitle(section)).toBe(title);
   });
 });
 
@@ -409,6 +480,31 @@ describe("SettingsSidebarBody", () => {
 });
 
 describe("useSettingsRoute", () => {
+  it("treats the memory route like an unknown route until the capability is enabled", () => {
+    mocks.loading = true;
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <MemoryRouter initialEntries={["/settings/managed-memory"]}>{children}</MemoryRouter>
+    );
+    const route = renderHook(() => useSettingsRoute(), { wrapper });
+    expect(route.result.current.section).toBe("general");
+
+    mocks.loading = false;
+    mocks.memory = undefined;
+    route.rerender();
+    expect(route.result.current.section).toBe("general");
+
+    mocks.memory = true;
+    route.rerender();
+    expect(route.result.current.section).toBe("managed-memory");
+
+    mocks.memory = false;
+    route.rerender();
+    expect(route.result.current.section).toBe("general");
+    expect(routeHook("/settings/import").section).toBe("import");
+    expect(routeHook("/settings/appearance").section).toBe("appearance");
+    expect(routeHook("/settings/not-a-section").section).toBe("general");
+  });
+
   it.each([false, true])("gates the admin general route on nesting=%s", (enabled) => {
     mocks.nestedAgents = enabled;
     expect(routeHook("/settings/admin")).toEqual({

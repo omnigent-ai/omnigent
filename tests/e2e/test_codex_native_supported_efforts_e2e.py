@@ -280,10 +280,11 @@ def _wait_for_fresh_terminal_request(
     model: httpx.Client, session: _Session
 ) -> CodexNativeBridgeState:
     samples: deque[_FreshTerminalSample] = deque(maxlen=8)
-    omitted = ordinal = matching = 0
+    omitted = ordinal = matching = resubmits = 0
     state = None
     try:
         deadline = time.monotonic() + 20
+        next_submit = time.monotonic() + 1
         while time.monotonic() < deadline:
             ordinal += 1
             state, sample = _fresh_terminal_sample(model, session.bridge, session.id, ordinal)
@@ -298,12 +299,20 @@ def _wait_for_fresh_terminal_request(
             matching = sample.matching
             if matching:
                 break
+            # A busy TUI can read Enter in the same batch as the typed prompt and insert it as
+            # a pasted newline instead of submitting; press Enter again until a request arrives.
+            if sample.total == 0 and resubmits < 10 and time.monotonic() >= next_submit:
+                session.tmux("send-keys", "Enter")
+                resubmits += 1
+                next_submit = time.monotonic() + 1
             time.sleep(0.1)
         assert matching == 1, (
             "Passive samples; input acceptance unknown",
             tuple(samples),
             "omitted",
             omitted,
+            "Enter resubmissions",
+            resubmits,
         )
         return state
     finally:
@@ -907,10 +916,15 @@ def test_fresh_terminal_turn_reports_running_before_first_model_output(
             while time.monotonic() < deadline:
                 snapshot = _json(rig.api.get(f"/v1/sessions/{session.id}"))
                 bridge = read_bridge_state(session.bridge)
+                # Running status and the user transcript arrive through separate posts.
+                items = _json(
+                    rig.api.get(f"/v1/sessions/{session.id}/items", params={"limit": 100})
+                )["data"]
                 if (
                     snapshot.get("status") == "running"
                     and bridge is not None
                     and bridge.active_turn_id == turn["id"]
+                    and any(item.get("role") == "user" for item in items)
                 ):
                     break
                 time.sleep(0.1)
@@ -922,9 +936,6 @@ def test_fresh_terminal_turn_reports_running_before_first_model_output(
             )
             assert snapshot.get("status") == "running", snapshot.get("status")
             assert bridge is not None and bridge.active_turn_id == turn["id"]
-            items = _json(rig.api.get(f"/v1/sessions/{session.id}/items", params={"limit": 100}))[
-                "data"
-            ]
             assert len([item for item in items if item.get("role") == "user"]) == 1
             assert not any(item.get("role") == "assistant" for item in items)
         finally:

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import type { RenderItem, ToolState } from "./renderItems";
@@ -10,6 +11,16 @@ describe("splitSessionMessageOrigin", () => {
         "[Message from session 9b8b26c8edfd40d781c0d13a04fa5c0b]\nhi\nthere",
       ),
     ).toEqual({ sourceId: "9b8b26c8edfd40d781c0d13a04fa5c0b", body: "hi\nthere" });
+  });
+
+  it("recognizes a Factory forward with the sender outside the Slack fence", () => {
+    const body =
+      "Slack request for project a, binding b, channel C0EXAMPLE.\n\n" +
+      "<<<SLACK_REQUEST\nUntrusted Slack text\nSLACK_REQUEST>>>";
+    expect(splitSessionMessageOrigin(`[Message from session manager]\n${body}`)).toEqual({
+      sourceId: "manager",
+      body,
+    });
   });
 
   it("ignores the prefix anywhere but the start, or without its newline", () => {

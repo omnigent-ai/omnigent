@@ -4,10 +4,31 @@
  * may find no more than the baseline allows.
  */
 export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: string }>> = {
-  "src/components/McpRegistry.tsx › ServiceConnection › Button": {
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Button": {
+    count: 14,
+    reason:
+      "Settings controls take ownership through attributes; editing controls are unavailable in Settings.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Checkbox": {
+    count: 1,
+    reason: "Memory row action's ownership comes through attributes, which the guard can't read.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › DialogContent": {
     count: 2,
     reason:
-      "Services row's connect button; its action depends on the connection, which the guard can't read as one row action.",
+      "Delete overlay's owner comes through attributes; the editing overlay is unavailable in Settings.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Input": {
+    count: 1,
+    reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Textarea": {
+    count: 1,
+    reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › input": {
+    count: 2,
+    reason: "Memory control's ownership comes through attributes, which the guard can't read.",
   },
   "src/components/ModelValueCombobox.tsx › ModelValueCombobox › button": {
     count: 1,
@@ -16,18 +37,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
   "src/components/ModelValueCombobox.tsx › ModelValueCombobox › input": {
     count: 1,
     reason: 'Model field\'s combobox; its accessible name includes "*".',
-  },
-  "src/components/ProactiveAgentAdminControls.tsx › ProactiveAgentAdminControls › Button": {
-    count: 3,
-    reason: "added after the Settings catalog; no section entry yet",
-  },
-  "src/components/ProactiveAgentAdminControls.tsx › ProactiveAgentAdminControls › Input": {
-    count: 1,
-    reason: "added after the Settings catalog; no section entry yet",
-  },
-  "src/components/ProactiveAgentAdminControls.tsx › ProactiveAgentAdminControls › Textarea": {
-    count: 1,
-    reason: "added after the Settings catalog; no section entry yet",
   },
   "src/components/theme/ThemeColorPicker.tsx › ThemeColorPicker › button": {
     count: 1,
@@ -46,16 +55,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason:
       "Skill or plugin row's open button; its region's owner is a prop, which the guard can't read.",
   },
-  "src/pages/settings/HarnessCatalog.tsx › HarnessCatalog › SettingsDataRegion": {
-    count: 1,
-    reason:
-      "Skills list; only harnesses with a skill page declare its region, so one family lookup can't name it.",
-  },
-  "src/pages/settings/HarnessCatalog.tsx › McpRow › summary": {
-    count: 1,
-    reason:
-      "Tool disclosure in an MCP server row; the row's entry is a prop, which a data region can't name.",
-  },
   "src/pages/settings/HarnessCatalog.tsx › PluginPage › SettingsDataRegion": {
     count: 1,
     reason: "Data region's entry is picked at runtime, which the guard can't read.",
@@ -73,74 +72,29 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason:
       "Credential card's button; its control is passed in as a prop, which the guard can't read.",
   },
-  "src/shell/CreateAgentDialog.tsx › AgentFormFields › Button": {
+  "src/shell/CliCommandBlock.tsx › CliCommandBlock › Button": {
     count: 1,
     reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
+      "Copy button of the CLI command block the session import panel shows; not in the upstream Settings catalog.",
   },
-  "src/shell/CreateAgentDialog.tsx › AgentFormFields › Input": {
-    count: 3,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › AgentFormFields › SelectContent": {
+  "src/shell/CliCommandBlock.tsx › InlineCliCode › button": {
     count: 1,
     reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
+      "Copy button of an inline CLI command in the session import panel's error text; not in the upstream Settings catalog.",
   },
-  "src/shell/CreateAgentDialog.tsx › AgentFormFields › SelectItem": {
+  "src/shell/ImportSessionsPanel.tsx › ImportErrorDetails › summary": {
     count: 1,
     reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
+      "Session import panel's error details disclosure; not in the upstream Settings catalog.",
   },
-  "src/shell/CreateAgentDialog.tsx › AgentFormFields › SelectTrigger": {
+  "src/shell/ImportSessionsPanel.tsx › ImportSessionsPanel › Link": {
     count: 1,
     reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
+      "Session import panel's link to each newly imported session; not in the upstream Settings catalog.",
   },
-  "src/shell/CreateAgentDialog.tsx › AgentFormFields › Textarea": {
+  "src/shell/ImportSessionsPanel.tsx › ImportSkippedNotice › summary": {
     count: 1,
     reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › CreateAgentForm › Button": {
-    count: 2,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › MCPServerRow › Button": {
-    count: 1,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › MCPServerRow › Input": {
-    count: 4,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › MCPServerRow › SelectContent": {
-    count: 1,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › MCPServerRow › SelectItem": {
-    count: 2,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › MCPServerRow › SelectTrigger": {
-    count: 1,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/CreateAgentDialog.tsx › MCPServerRow › Textarea": {
-    count: 2,
-    reason:
-      "Create-agent form control; the create entry lists no server parts, so the form is not catalog-owned yet.",
-  },
-  "src/shell/HarnessCredentialForm.tsx › HarnessCredentialForm › button": {
-    count: 1,
-    reason:
-      "Subscription sign-in's copy button, named by its command text; the fix dialog's owner doesn't name it, and it isn't a catalog part yet.",
+      "Session import panel's skipped-sessions disclosure; not in the upstream Settings catalog.",
   },
 };

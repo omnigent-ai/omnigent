@@ -2,7 +2,7 @@ import { arrayMove } from "@dnd-kit/sortable";
 import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 import { getOptimisticTitle } from "@/lib/optimisticTitles";
-import { PROJECT_LABEL_KEY, PINNED_LABEL_KEY } from "@/lib/sessionListCache";
+import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   DEFAULT_AUTOMATION_PROJECT,
   SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -178,27 +178,27 @@ export function getConversationAgentType(conversation: Conversation): string {
  * ``null`` until identity resolves and is then treated as "not the owner" for
  * shared rows, so they never flash into the viewer's own lists.
  */
-export function isOwnedByViewer(conversation: Conversation, viewerId: string | null): boolean {
+export function isOwnedByViewer(
+  conversation: Pick<Conversation, "owner">,
+  viewerId: string | null,
+): boolean {
   const owner = conversation.owner ?? null;
   if (owner === null) return true;
   return owner === viewerId;
 }
 
-/**
- * Dual-read project membership shared by the sidebar folders and the Canvas
- * tabs: the session carries the first-class ``project_id`` OR the legacy
- * ``omni_project`` label of this name, and — filing being owner-only — the
- * viewer owns it.
- */
+/** Project folders and Canvas tabs contain only viewer-owned members. */
 export function sessionBelongsToProject(
-  conversation: Conversation,
+  conversation: Pick<Conversation, "owner" | "project_id"> & {
+    labels?: Record<string, string> | null;
+  },
   project: { id: string | null; name: string },
   viewerId: string | null,
 ): boolean {
   return (
     isOwnedByViewer(conversation, viewerId) &&
-    ((project.id !== null && conversation.project_id === project.id) ||
-      conversation.labels?.[PROJECT_LABEL_KEY] === project.name)
+    project.id !== null &&
+    conversation.project_id === project.id
   );
 }
 
@@ -231,7 +231,8 @@ export function sessionInSidebarFolder(
   includeSharedRuns: boolean,
 ): boolean {
   return (
-    sessionBelongsToProject(conversation, project, viewerId) ||
+    (project.id !== null &&
+      sessionBelongsToProject(conversation, { ...project, id: project.id }, viewerId)) ||
     (includeSharedRuns &&
       project.name === DEFAULT_AUTOMATION_PROJECT &&
       isSharedAutomationRun(conversation, viewerId))
@@ -416,6 +417,40 @@ export function moveCustomOrder(
   if (from < 0 || to < 0 || from === to) return null;
   const savedEnd = Math.max(newIds.length + savedIds.length, from + 1, to + 1);
   return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
+}
+
+/**
+ * Save each fork directly below its source, as dragging it down onto the
+ * source would, when one list and group hold both. Best effort: other forks
+ * keep their slot. Null when no fork moves.
+ */
+export function placeForksBelowSources(
+  order: SidebarCustomOrder,
+  rows: Conversation[],
+  lists: readonly Conversation[][],
+  groupTitles: ReadonlyMap<string, string> | null,
+  forkSources: ReadonlyMap<string, string>,
+  activeOverride: ActiveChatOverride | null,
+  frozenKeys: Map<string, number> | null,
+): SidebarCustomOrder | null {
+  let placed = order;
+  for (const [forkId, sourceId] of forkSources) {
+    const fork = rows.find((row) => row.id === forkId);
+    const source = rows.find((row) => row.id === sourceId);
+    if (!fork || !source || placed.ids.includes(forkId)) continue;
+    // A fork no newer than Custom's cutoff sorts as history; leave it to those rules.
+    if (fork.created_at <= order.since) continue;
+    const sameList = lists.some(
+      (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
+    );
+    if (!sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
+    const moved = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys);
+    // The drop lands a fork from above right below the source's slot, but one
+    // already below it (behind a row from the same second) above; skip that one.
+    const slot = moved?.ids.indexOf(customOrderId(fork)) ?? -1;
+    if (moved && slot > 0 && moved.ids[slot - 1] === customOrderId(source)) placed = moved;
+  }
+  return placed === order ? null : placed;
 }
 
 /** Status groups, in the order the grouped sidebar renders them. */
