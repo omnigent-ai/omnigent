@@ -314,9 +314,18 @@ class AgentSessionScope:
             return
         if target is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
-        peer = operation != "own" and target.id in self._ordinary_peers(
-            connection, source, [target], cache, fresh=fresh_source
-        )
+        if operation == "own":
+            # A runner's reports follow its other requests when nothing involved uses Factory.
+            lineage = self._lineage(target, cache)
+            peer = lineage is not None and self.ordinary_scope(
+                connection,
+                source,
+                next((item.project_id for item in lineage if item.project_id), None),
+            )
+        else:
+            peer = target.id in self._ordinary_peers(
+                connection, source, [target], cache, fresh=fresh_source
+            )
         if not peer and self.hidden(target, source, cache):
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
         if self._permission_store is not None and not check_session_access(

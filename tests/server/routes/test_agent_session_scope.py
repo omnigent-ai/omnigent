@@ -18,7 +18,11 @@ from fastapi import FastAPI
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.planes.routes import iter_effective_routes, original_route
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -966,3 +970,137 @@ async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(
     assert (
         await client.patch(path, headers=alice["agent"], json={"title": "Changed"})
     ).status_code == 403
+
+
+@pytest.fixture
+async def answering_runner(monkeypatch: pytest.MonkeyPatch):
+    """Stand in for live runners: they accept whatever the server forwards to them."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+        base_url="http://runner",
+    ) as runner:
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=runner)
+        )
+        yield
+
+
+async def _native_session(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, *, filed: bool
+) -> SimpleNamespace:
+    """Alice's session on a registered runner, with the headers its forwarder sends."""
+    from tests.server.helpers import register_test_runner
+
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    project = await _project_id(client, "Ordinary") if filed else None
+    session = _session(db_uri, agent_id, project_id=project)
+    token = _bind_runner(db_uri, session)
+    runner_id = token_bound_runner_id(token[RUNNER_TUNNEL_TOKEN_HEADER])
+    register_test_runner(app, runner_id, owner=ALICE)
+    return SimpleNamespace(
+        agent_id=agent_id,
+        project=project,
+        session=session,
+        runner_id=runner_id,
+        headers={**_as_user(ALICE), **token},
+    )
+
+
+def _notice(text: str) -> dict[str, Any]:
+    return {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "message",
+            "item_data": {
+                "role": "assistant",
+                "agent": "codex-native-ui",
+                "content": [{"type": "output_text", "text": text}],
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("filed", [False, True], ids=["unfiled", "ordinary-project"])
+async def test_a_native_clear_rotates_an_ordinary_session_while_factory_is_on(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    answering_runner: None,
+    filed: bool,
+) -> None:
+    """A forwarder's `/clear`: a fresh session takes the runner, and the old one hears it ended."""
+    client = multi_user_client
+    native = await _native_session(multi_user_app, client, db_uri, filed=filed)
+    _set_factory(multi_user_app, True)
+    store = SqlAlchemyConversationStore(db_uri)
+
+    body: dict[str, Any] = {"agent_id": native.agent_id}
+    if native.project:
+        body |= {"project_id": native.project, "workspace": None, "git": None}
+    created = await client.post("/v1/sessions", headers=native.headers, json=body)
+    assert created.status_code == 201, created.text
+    replacement = created.json()["id"]
+    bound = await client.patch(
+        f"/v1/sessions/{replacement}", headers=native.headers, json={"runner_id": native.runner_id}
+    )
+    assert bound.status_code == 200, bound.text
+    released = await client.patch(
+        f"/v1/sessions/{native.session}", headers=native.headers, json={"runner_id": ""}
+    )
+    assert released.status_code == 200, released.text
+    assert store.get_conversation(replacement).runner_id == native.runner_id
+    assert store.get_conversation(replacement).project_id == native.project
+    assert store.get_conversation(native.session).runner_id is None
+
+    # The runner no longer hosts the old session, and still closes it out.
+    for event in (
+        {"type": "external_session_status", "data": {"status": "idle"}},
+        _notice("Continue in the new chat."),
+        {"type": "external_session_superseded", "data": {"target_conversation_id": replacement}},
+    ):
+        sent = await client.post(
+            f"/v1/sessions/{native.session}/events", headers=native.headers, json=event
+        )
+        assert sent.status_code == 202, (event["type"], sent.text)
+    items = await client.get(f"/v1/sessions/{native.session}/items", headers=_as_user(ALICE))
+    assert "Continue in the new chat." in items.text
+
+
+async def test_a_resumed_sessions_runner_reports_for_an_earlier_subagent(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    answering_runner: None,
+) -> None:
+    """A sub-agent keeps the runner it was created under; its session's next runner reports."""
+    from tests.server.helpers import register_test_runner
+
+    client = multi_user_client
+    native = await _native_session(multi_user_app, client, db_uri, filed=True)
+    _set_factory(multi_user_app, True)
+    store = SqlAlchemyConversationStore(db_uri)
+    started = await client.post(
+        f"/v1/sessions/{native.session}/events",
+        headers=native.headers,
+        json={"type": "external_codex_subagent_start", "data": {"thread_id": "thread-child"}},
+    )
+    assert started.status_code == 202, started.text
+    child = started.json()["child_session_id"]
+
+    next_token = "runner-token-after-a-restart"
+    next_runner_id = token_bound_runner_id(next_token)
+    register_test_runner(multi_user_app, next_runner_id, owner=ALICE)
+    store.replace_runner_id(native.session, next_runner_id)
+    assert store.get_conversation(child).runner_id == native.runner_id
+    next_runner = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: next_token}
+    for event in (
+        {"type": "external_session_status", "data": {"status": "running"}},
+        _notice("Sub-agent result."),
+    ):
+        sent = await client.post(f"/v1/sessions/{child}/events", headers=next_runner, json=event)
+        assert sent.status_code == 202, (event["type"], sent.text)
+    items = await client.get(f"/v1/sessions/{child}/items", headers=_as_user(ALICE))
+    assert "Sub-agent result." in items.text
