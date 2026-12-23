@@ -22,7 +22,10 @@ class ScheduledTaskDispatchStore(Protocol):
         """Select persisted cursor maintenance before serving requests."""
         ...
 
-    def configure_trigger_polling(self, seconds: int | None) -> None:
+    def configure_trigger_polling(
+        self,
+        seconds: int | Callable[[ScheduledTask], int] | None,
+    ) -> None:
         """Set how soon a saved trigger automation first polls; ``None`` keeps its schedule."""
         ...
 
@@ -39,7 +42,11 @@ class ScheduledTaskDispatchStore(Protocol):
     ) -> list[ScheduledTask]: ...
 
     def purge_deleted_tasks(
-        self, *, after: DeletedTaskCursor | None = None, limit: int = 100
+        self,
+        *,
+        after: DeletedTaskCursor | None = None,
+        limit: int = 100,
+        on_purged: Callable[[ScheduledTask], None] | None = None,
     ) -> DeletedTaskCursor | None:
         """Clean bounded run pages, returning progress within and across deleted tasks."""
         ...
@@ -126,18 +133,19 @@ class ScheduledTaskDispatchStore(Protocol):
         next_run_at: int,
         host_id: str | None,
         running_since: int | None,
+        error_code: str = "previous_run_active",
     ) -> ScheduledTaskRun | None:
         """Advance an unchanged task past its due occurrence, recording it as ``skipped``.
 
         For a task whose ``overlap_mode`` is ``skip`` while its previous run is still
-        going: the run gets ``error_code`` ``previous_run_active``, and a retry still
-        waiting is superseded as a claim would. With *running_since*, the write first
-        checks again, under the task lock, that :meth:`has_unfinished_run` still
-        holds. It records nothing if that run ended meanwhile, or if only stale
-        runs it cannot read past are in the way, which it fails. Pass ``None`` when
-        the session the task continues is what is busy. Returns None then, and if
-        the task changed since it was listed; an occurrence that already has a run
-        only advances.
+        going: the run gets ``error_code`` ``previous_run_active``, or *error_code* when
+        another reason to skip applies, and a retry still waiting is superseded as a
+        claim would. With *running_since*, the write first checks again, under the task
+        lock, that :meth:`has_unfinished_run` still holds. It records nothing if that run
+        ended meanwhile, or if only stale runs it cannot read past are in the way, which
+        it fails. Pass ``None`` when the session the task continues is what is busy.
+        Returns None then, and if the task changed since it was listed; an occurrence
+        that already has a run only advances.
         """
         ...
 
@@ -310,5 +318,36 @@ class ScheduledTaskDispatchStore(Protocol):
         :param now: The clock the commit reads, e.g. ``time.time``.
         :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
         :returns: The finished run, or ``None`` when the run's lease no longer matches.
+        """
+        ...
+
+    def defer_timer_firing(
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        retry_at: int,
+        deadline: int,
+        error: str,
+        error_code: str,
+    ) -> ScheduledTaskRun | None:
+        """Return a claimed timer firing unsent, due again at *retry_at* on the same host.
+
+        Under the task lock and the run's live startup lease, as ``hand_back_timer_firing``,
+        but the timer keeps its host. A one-shot that its claim completed is active again.
+        The run records ``skipped`` with *error* and *error_code*, or ``timer_cancelled``
+        when the timer was deleted first.
+
+        :param run: The claimed firing, e.g. a ``StartupLease``'s run.
+        :param now: The clock the commit reads, e.g. ``time.time``.
+        :param retry_at: When the timer is due again, as a Unix time; at least a second
+            after the commit, so the next claim gets its own trigger key.
+        :param deadline: The latest the timer may be due again, as a Unix time. If the
+            commit would make it due later, nothing is written.
+        :param error: Why the firing went unsent, e.g. ``"Could not act as the timer's owner."``.
+        :param error_code: Its code, e.g. ``"owner_identity_unavailable"``.
+        :returns: The finished run; the run still ``starting``, for the caller to finish,
+            when the timer would be due after *deadline*; or ``None`` when the run's lease
+            no longer matches.
         """
         ...

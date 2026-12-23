@@ -699,6 +699,11 @@ def test_many_values_on_one_line_scan_in_linear_time() -> None:
         pytest.param("_MAX_RESULT_SCAN_DECODES", "[1] " * 1_000_000, id="decodes"),
         pytest.param("_MAX_RESULT_SCAN_CHARS", "\n".join(["[1]"] * 2_000), id="chars"),
         pytest.param("_MAX_RESULT_SCAN_NODES", [[1]] * 2_000, id="nodes_of_a_structured_result"),
+        pytest.param(
+            "_MAX_RESULT_SCAN_CHARS",
+            "Error: " + "x" * 2_000 + "\n{}",
+            id="chars_of_a_prose_prefix",
+        ),
     ],
 )
 def test_a_result_past_the_scan_budget_scores_its_riskiest_label(
