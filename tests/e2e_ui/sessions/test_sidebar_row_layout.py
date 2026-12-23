@@ -9,6 +9,7 @@ measure.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -294,7 +295,9 @@ def test_collapsing_sessions_keeps_the_sidebar_row_width(
         page = browser.new_page(viewport={"width": 1280, "height": 720})
         page.goto(f"{live_server}/")
         sessions = page.get_by_role("button", name="Sessions", exact=True)
-        expect(page.get_by_role("link", name=f"{prefix}-00")).to_be_visible(timeout=30_000)
+        # The list is windowed, so wait for any seeded row rather than the oldest one.
+        seeded_rows = page.get_by_role("link", name=re.compile(rf"^{re.escape(prefix)}-\d+"))
+        expect(seeded_rows.first).to_be_visible(timeout=30_000)
         assert _list_overflows(page)
         expanded_width = _section_width(page, "Projects")
 

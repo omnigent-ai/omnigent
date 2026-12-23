@@ -85,10 +85,10 @@ export function ProjectLinkCreate({
                 onCreateFolder();
               }}
             >
-              <FolderPlusIcon className="size-4" /> Folder…
+              <FolderPlusIcon className="size-4" /> Folder
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!available} onSelect={() => setDialogInstance({})}>
-              <LinkIcon className="size-4" /> Link…
+              <LinkIcon className="size-4" /> Link
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
