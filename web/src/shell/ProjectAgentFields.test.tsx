@@ -141,6 +141,17 @@ describe("shared project agent fields", () => {
         JSON.stringify({ agentId: null, model: NONE, effort: NONE, mode: NONE }),
       );
       if (role) {
+        // Re-picking the inherited agent keeps the role's other choices.
+        fireEvent.pointerDown(screen.getByTestId("project-settings-model"), {
+          button: 0,
+          pointerType: "mouse",
+        });
+        fireEvent.click(screen.getByRole("option", { name: "Opus" }));
+        const picked = screen.getByTestId("selection").textContent ?? "";
+        expect(picked).not.toContain(`"model":"${NONE}"`);
+        fireEvent.pointerDown(agent, { button: 0, pointerType: "mouse" });
+        fireEvent.click(screen.getByRole("menuitem", { name: "Project default (Claude Code)" }));
+        expect(screen.getByTestId("selection")).toHaveTextContent(picked);
         fireEvent.click(screen.getByRole("button", { name: "Lock owner fields" }));
         expect(agent).toBeDisabled();
         expect(permission).toBeDisabled();

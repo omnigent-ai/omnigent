@@ -1368,11 +1368,23 @@ describe("a role's session settings", () => {
     { projectConfig: {}, from: "ag_claude", label: "Cursor", mode: "ask" },
     { projectConfig: {}, from: "ag_claude", label: "Devin", mode: "accept-edits" },
     { projectConfig: {}, from: "ag_claude", label: "Codex", mode: undefined },
+    {
+      projectConfig: {
+        agent_id: "ag_cursor",
+        harness: "cursor-native",
+        permission_mode: "auto-review",
+      },
+      from: "ag_codex",
+      overrides: { harness: "codex-native" },
+      label: "Project default (Cursor)",
+      mode: undefined,
+    },
   ])(
     "resets or preserves dependent settings when picking $label ($projectConfig)",
-    async ({ projectConfig, from, label, mode }) => {
+    async ({ projectConfig, from, overrides, label, mode }) => {
       serve({ owned: true, projectConfig });
       const dialog = renderSettings(from, {
+        ...overrides,
         model: "saved-model",
         effort: "high",
         permission_mode: "plan",
@@ -1395,7 +1407,7 @@ describe("a role's session settings", () => {
         expect(within(dialog).getByTestId("factory-identity-model")).toHaveTextContent(
           sameHarness ? "saved-model" : "Project default",
         );
-        if (label === "Cursor")
+        if (label.includes("Cursor"))
           expect(within(dialog).queryByTestId("factory-identity-effort")).toBeNull();
         else
           expect(within(dialog).getByTestId("factory-identity-effort")).toHaveTextContent(
@@ -1409,6 +1421,40 @@ describe("a role's session settings", () => {
             ? { permission_mode: mode }
             : {},
       );
+    },
+  );
+
+  it.each([
+    {
+      agent: "ag_cursor",
+      harness: "cursor-native",
+      projectMode: "plan",
+      label: "Cursor",
+      mode: "ask",
+    },
+    {
+      agent: "ag_devin",
+      harness: "devin-native",
+      projectMode: "smart",
+      label: "Devin",
+      mode: "accept-edits",
+    },
+  ])(
+    "gives a role its own $label agent a mode over the same project harness",
+    async ({ agent, harness, projectMode, label, mode }) => {
+      serve({
+        owned: true,
+        projectConfig: { agent_id: agent, harness, permission_mode: projectMode },
+      });
+      const dialog = renderSettings(null, { model: "saved-model", effort: "high" });
+      await pickOption(dialog, "Agent", label);
+      // An own agent stops the project's mode from reaching the role, and these harnesses need one.
+      expect(JSON.parse(within(dialog).getByTestId("settings-overrides").textContent!)).toEqual({
+        model: "saved-model",
+        effort: "high",
+        permission_mode: mode,
+      });
+      expect(within(dialog).queryByText(/Choose a permission mode/)).toBeNull();
     },
   );
 

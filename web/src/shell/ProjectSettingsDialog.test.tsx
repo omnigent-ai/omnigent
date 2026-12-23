@@ -1101,13 +1101,18 @@ describe("ProjectSettingsDialog", () => {
     });
   const ladder = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
 
-  it.each([undefined, "auto"])(
-    "resets defaults when replacing a stored harness %s",
-    async (harness) => {
+  // A null catalog harness is a native agent whose spec failed to load; its name still identifies it.
+  it.each<[string | undefined, string | null]>([
+    [undefined, "claude-native"],
+    [undefined, null],
+    ["auto", "claude-native"],
+  ])(
+    "resets defaults when replacing a stored harness %s (catalog harness %s)",
+    async (harness, catalogHarness) => {
       factoryEnabledMock.value = true;
       availableAgentsMock.mockReturnValue({
         data: [
-          claudeAgent(),
+          { ...claudeAgent(), harness: catalogHarness },
           codexAgent(),
           pickerAgent({
             id: "ag_custom",
@@ -1131,12 +1136,13 @@ describe("ProjectSettingsDialog", () => {
       });
       renderDialog();
       await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
-      if (harness === undefined) {
-        fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-        fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_custom"));
-        expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Opus");
-        expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
-      }
+      // Another agent on the same harness, or the selected agent again, keeps the defaults.
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      fireEvent.click(
+        screen.getByTestId(`new-chat-landing-agent-${harness ? "ag_claude" : "ag_custom"}`),
+      );
+      expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Opus");
+      expect(screen.getByTestId("project-settings-effort")).toHaveTextContent("High");
       fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
       fireEvent.click(screen.getByTestId("new-chat-landing-agent-ag_codex"));
       // Without a saved harness there's no mode to offer, so none is saved without one.

@@ -138,10 +138,12 @@ export function ProjectAgentFields({
     // Keep only the shown level, and only if the new model's ladder can run it.
     if (choices.effortClearsOnModel(pinned(effortValue), pinned(next))) setEffort(NONE);
   };
+  const agentHarness = (agent: AvailableAgent | null) =>
+    nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
   const selectAgent = (agent: AvailableAgent | null) => {
-    const nextHarness =
-      nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent?.harness ?? null;
-    const currentHarness = permissionHarness || selectedAgent?.harness || "";
+    if (agent && agent.id === agentId) return;
+    const nextHarness = agentHarness(agent);
+    const currentHarness = permissionHarness || agentHarness(selectedAgent) || "";
     if (canonicalNativeHarness(nextHarness ?? "") !== canonicalNativeHarness(currentHarness)) {
       setModel(NONE);
       setEffort(NONE);
@@ -172,7 +174,8 @@ export function ProjectAgentFields({
                 ? {
                     label: inheritLabels.agent,
                     selected: agentId === null,
-                    onSelect: () => selectAgent(null),
+                    // Re-picking the default, like re-picking an agent, changes nothing.
+                    onSelect: () => agentId !== null && selectAgent(null),
                   }
                 : undefined
             }
