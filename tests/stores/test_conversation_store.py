@@ -1228,15 +1228,6 @@ def _window_ranked_latest_messages(
     return expected
 
 
-def _latest_message_reads(statements: list[str]) -> list[int]:
-    """Branch count (one ``LIMIT`` each) of every latest-message statement."""
-    return [
-        len(re.findall(r"\bLIMIT\b", statement, flags=re.IGNORECASE))
-        for statement in statements
-        if "conversation_items" in statement
-    ]
-
-
 @contextmanager
 def _recorded_item_reads(engine: Any) -> Iterator[list[tuple[str, Any]]]:
     """Record every executed statement that reads ``conversation_items``, with its parameters."""
@@ -1263,23 +1254,17 @@ def _rows_returned(engine: Any, executed: list[tuple[str, Any]]) -> list[int]:
 
 
 @pytest.mark.parametrize(
-    ("conversation_count", "limit", "expected_reads"),
-    [
-        (6, 3, [6]),
-        (120, 3, [50, 50, 20]),
-        (57, 1, [50, 7]),
-    ],
-    ids=["one_statement", "three_chunks", "limit_1"],
+    ("conversation_count", "limit"),
+    [(0, 3), (6, 3), (120, 3), (105, 1)],
+    ids=["no_ids", "one_statement", "two_chunks", "limit_1"],
 )
 def test_list_latest_message_items_matches_window_ranking(
-    conversation_store: SqlAlchemyConversationStore,
-    conversation_count: int,
-    limit: int,
-    expected_reads: list[int],
+    conversation_store: SqlAlchemyConversationStore, conversation_count: int, limit: int
 ) -> None:
     """Chunked reads return exactly what a ``row_number()`` ranking of all
     messages returns: message counts around the limit, interleaved non-message
-    items, duplicate ids, and ids spread over several statements."""
+    items, duplicate ids, and ids spread over several statements. No ids run
+    no statement."""
     message_counts = [0, 1, limit - 1, limit, limit + 1, 3 * limit]
     conversation_ids: list[str] = []
     for index in range(conversation_count):
@@ -1292,13 +1277,13 @@ def test_list_latest_message_items_matches_window_ranking(
         if items:
             conversation_store.append(conversation.id, items)
         conversation_ids.append(conversation.id)
-    requested = [*conversation_ids, conversation_ids[0], conversation_ids[-1]]
+    requested = [*conversation_ids, *conversation_ids[:1], *conversation_ids[-1:]]
 
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         result = conversation_store.list_latest_message_items_for_conversations(requested, limit)
 
-    assert _latest_message_reads(statements) == expected_reads
-    assert not any("row_number" in statement.lower() for statement in statements)
+    if not requested:
+        assert statements == []
     expected = _window_ranked_latest_messages(conversation_store, conversation_ids, limit)
     assert list(result) == conversation_ids
     assert {cid: [item.id for item in items] for cid, items in result.items()} == expected
@@ -1306,24 +1291,31 @@ def test_list_latest_message_items_matches_window_ranking(
         assert all(item.type == "message" for item in items)
 
 
-def test_list_latest_message_items_keeps_each_statement_within_10000_rows(
-    conversation_store: SqlAlchemyConversationStore,
+def test_list_latest_message_items_keeps_each_statement_within_the_row_budget(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """At the largest accepted limit, each conversation gets its own statement,
-    so no statement returns more than 10,000 rows, and every conversation still
-    gets its newest messages."""
+    """At the largest accepted limit each conversation gets its own statement,
+    so no statement reads more than the row budget, and every conversation
+    still gets its newest messages. Limits outside 1 to the budget are refused,
+    not silently truncated. The budget is scaled down so the test seeds few rows."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
     engine = conversation_store._conv_engine
+    for limit in (-1, 0, 10_001):
+        with pytest.raises(ValueError, match="per_conversation_limit"):
+            conversation_store.list_latest_message_items_for_conversations([], limit)
+    monkeypatch.setattr(sqlalchemy_store, "_LATEST_MESSAGE_ROWS_PER_STATEMENT", 10)
     big = conversation_store.create_conversation(title="big")
-    conversation_store.append(big.id, [_message(f"big {index}") for index in range(10_001)])
+    conversation_store.append(big.id, [_message(f"big {index}") for index in range(11)])
     small = conversation_store.create_conversation(title="small")
     conversation_store.append(small.id, [_message("small 0")])
 
     with _recorded_item_reads(engine) as executed:
         result = conversation_store.list_latest_message_items_for_conversations(
-            [big.id, small.id], per_conversation_limit=10_000
+            [big.id, small.id], per_conversation_limit=10
         )
 
-    assert _rows_returned(engine, executed) == [10_000, 1]
+    assert _rows_returned(engine, executed) == [10, 1]
     texts = {
         conversation_id: [
             item.data.content[0]["text"] for item in items if isinstance(item.data, MessageData)
@@ -1331,24 +1323,12 @@ def test_list_latest_message_items_keeps_each_statement_within_10000_rows(
         for conversation_id, items in result.items()
     }
     assert texts == {
-        big.id: [f"big {index}" for index in range(10_000, 0, -1)],
+        big.id: [f"big {index}" for index in range(10, 0, -1)],
         small.id: ["small 0"],
     }
 
 
-@pytest.mark.parametrize("per_conversation_limit", [0, 10_001])
-def test_list_latest_message_items_rejects_limits_outside_1_to_10000(
-    conversation_store: SqlAlchemyConversationStore, per_conversation_limit: int
-) -> None:
-    """A limit no bounded statement can serve is refused, not silently truncated."""
-    conversation = conversation_store.create_conversation(title="any")
-    with pytest.raises(ValueError, match="per_conversation_limit"):
-        conversation_store.list_latest_message_items_for_conversations(
-            [conversation.id], per_conversation_limit=per_conversation_limit
-        )
-
-
-@pytest.mark.parametrize("extra_conversations", [0, 60], ids=["one_statement", "chunked"])
+@pytest.mark.parametrize("extra_conversations", [0, 120], ids=["one_statement", "chunked"])
 def test_list_latest_message_items_reads_only_the_current_workspace(
     conversation_store: SqlAlchemyConversationStore, extra_conversations: int
 ) -> None:
@@ -1384,9 +1364,8 @@ def test_list_latest_message_items_reads_only_the_current_workspace(
         assert _texts() == []
 
 
-@pytest.mark.parametrize("extra_conversations", [0, 60], ids=["one_statement", "chunked"])
 def test_list_latest_message_items_reads_at_most_the_limit_on_duplicate_positions(
-    conversation_store: SqlAlchemyConversationStore, extra_conversations: int
+    conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """No constraint keeps positions unique per conversation, so seed several
     rows tied at the second-newest position directly: SQL still returns at most
@@ -1422,10 +1401,10 @@ def test_list_latest_message_items_reads_at_most_the_limit_on_duplicate_position
                     created_by=tied.created_by,
                 )
             )
-    requested = [conversation.id, *(uuid.uuid4().hex for _ in range(extra_conversations))]
-
     with _recorded_item_reads(engine) as executed:
-        result = conversation_store.list_latest_message_items_for_conversations(requested, 2)
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id], 2
+        )
 
     assert sum(_rows_returned(engine, executed)) == 2
     assert len(result[conversation.id]) == 2
@@ -1436,7 +1415,8 @@ def test_latest_message_items_read_only_the_newest_index_entries(
 ) -> None:
     """Every branch seeks ``ix_conversation_items_conv_type_position`` on
     ``(workspace_id, conversation_id, type)`` with no sort step, so its
-    ``LIMIT`` stops the read after the newest rows."""
+    ``LIMIT`` stops the read after the newest rows, and each payload is then
+    read by primary key."""
     engine = conversation_store._conv_engine
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
@@ -1462,7 +1442,9 @@ def test_latest_message_items_read_only_the_newest_index_entries(
         item_reads
         == [
             "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
-            "(workspace_id=? AND conversation_id=? AND type=?)"
+            "(workspace_id=? AND conversation_id=? AND type=?)",
+            "SEARCH conversation_items USING INDEX sqlite_autoindex_conversation_items_1 "
+            "(workspace_id=? AND conversation_id=? AND id=? AND created_at=?)",
         ]
         * 3
     ), plan

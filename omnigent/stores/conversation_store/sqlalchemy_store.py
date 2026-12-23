@@ -17,7 +17,6 @@ from typing import Any, ClassVar, Literal, Protocol, cast
 from sqlalchemy import (
     Cast,
     ColumnElement,
-    CompoundSelect,
     Integer,
     LargeBinary,
     Select,
@@ -1474,59 +1473,63 @@ def _remap_item_file_references(
     return changed
 
 
-# Most UNION ALL branches (one per conversation) in a latest-message statement;
-# each branch adds its full select to the statement text.
-_LATEST_MESSAGE_BRANCHES_PER_STATEMENT = 50
-# Most rows one latest-message statement may return: UNION ALL branch bounds sum
+# Most UNION ALL branches (one per conversation) in a latest-message statement.
+# Fewer, longer statements measured no faster; 100 branches bind 501 values,
+# under SQLite's conservative 999.
+_LATEST_MESSAGE_BRANCHES_PER_STATEMENT = 100
+# Most keys one latest-message statement may read: UNION ALL branch bounds sum
 # to at most 10,001 (docs/DATABASE_BEST_PRACTICES.md, "Bounded queries and
 # pagination"). Also the largest per-conversation limit accepted.
 _LATEST_MESSAGE_ROWS_PER_STATEMENT = 10_000
 
 
 @functools.lru_cache(maxsize=_LATEST_MESSAGE_BRANCHES_PER_STATEMENT)
-def _latest_message_items_statement(branch_count: int) -> Select[Any] | CompoundSelect[Any]:
+def _latest_message_items_statement(branch_count: int) -> Select[Any]:
     """
-    The newest-messages ``UNION ALL`` for ``branch_count`` conversations, with every value bound.
-
-    A ``LIMIT`` per conversation lets each branch stop after its newest ``n``
-    index entries; one ranking over all the conversations would read every
-    message of each. Branches are subqueries because SQLite rejects ``LIMIT``
-    on a compound member. Cached per branch count because building, or
-    ``.params()``-copying, a compound select costs time per branch on every
-    call. ``search_text`` is left out because the preview never reads it.
-
-    :param branch_count: Number of conversations the statement reads, between 1
-        and ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT``.
-    :returns: Statement binding ``workspace_id``, ``message_type``,
-        ``per_conversation_limit`` and ``conversation_id_<index>`` per branch.
+    Per-conversation ``LIMIT`` branches select only primary keys, so a materialized derived
+    table copies keys, not payloads; branches are subqueries as SQLite rejects ``LIMIT`` there.
     """
+    workspace_id = bindparam("workspace_id")
     branches = [
         select(
-            select(
-                SqlConversationItem.conversation_id,
-                SqlConversationItem.id,
-                SqlConversationItem.response_id,
-                SqlConversationItem.created_at,
-                SqlConversationItem.status,
-                SqlConversationItem.position,
-                SqlConversationItem.type,
-                SqlConversationItem.data,
-                SqlConversationItem.created_by,
-            )
-            .where(
-                SqlConversationItem.workspace_id == bindparam("workspace_id"),
-                SqlConversationItem.conversation_id == bindparam(f"conversation_id_{index}"),
-                SqlConversationItem.type == bindparam("message_type"),
-            )
-            .order_by(desc(SqlConversationItem.position))
-            .limit(bindparam("per_conversation_limit", type_=Integer))
-            .subquery()
+            SqlConversationItem.conversation_id,
+            SqlConversationItem.id,
+            SqlConversationItem.created_at,
         )
+        .where(
+            SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id == bindparam(f"conversation_id_{index}"),
+            SqlConversationItem.type == bindparam("message_type"),
+        )
+        .order_by(desc(SqlConversationItem.position))
+        .limit(bindparam("per_conversation_limit", type_=Integer))
         for index in range(branch_count)
     ]
     if branch_count == 1:
-        return branches[0]
-    return union_all(*branches)
+        newest_keys = branches[0].subquery("newest_keys")
+    else:
+        newest_keys = union_all(*(select(branch.subquery()) for branch in branches)).subquery(
+            "newest_keys"
+        )
+    return select(
+        SqlConversationItem.conversation_id,
+        SqlConversationItem.id,
+        SqlConversationItem.response_id,
+        SqlConversationItem.created_at,
+        SqlConversationItem.status,
+        SqlConversationItem.position,
+        SqlConversationItem.type,
+        SqlConversationItem.data,
+        SqlConversationItem.created_by,
+    ).join(
+        newest_keys,
+        and_(
+            SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id == newest_keys.c.conversation_id,
+            SqlConversationItem.id == newest_keys.c.id,
+            SqlConversationItem.created_at == newest_keys.c.created_at,
+        ),
+    )
 
 
 def _latest_message_items_parameters(
@@ -5316,8 +5319,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         Return newest message items for multiple conversations.
 
         Reads only the newest ``per_conversation_limit`` message rows of each
-        conversation rather than every message of each: a ``UNION ALL`` with a
-        ``LIMIT``-capped branch per conversation, in chunks of at most
+        conversation rather than every message of each, in chunks of at most
         ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT`` conversations and
         ``_LATEST_MESSAGE_ROWS_PER_STATEMENT`` rows, in one session. This keeps
         child-session summary rendering to a few queries instead of an N+1
@@ -5339,6 +5341,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         unique_ids = list(dict.fromkeys(conversation_ids))
         result: dict[str, list[ConversationItem]] = {cid: [] for cid in unique_ids}
+        if not unique_ids:
+            return result
         chunk_size = min(
             _LATEST_MESSAGE_BRANCHES_PER_STATEMENT,
             _LATEST_MESSAGE_ROWS_PER_STATEMENT // per_conversation_limit,
