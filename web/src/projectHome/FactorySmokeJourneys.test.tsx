@@ -1640,11 +1640,13 @@ it("reads activity, loads earlier history and follows an output link", async () 
 });
 
 it("folds edits after intervening notes and preserves the unread marker", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
   const server = serve();
   server.eventPageSize = 3;
   const edit = (position: number): TicketEvent => ({
     ...comment(position, ""),
-    created_at: Math.floor(Date.now() / 1000) - Math.max(0, 5 - position) * 60,
+    created_at: Math.floor(Date.now() / 1000) - 430 - Math.max(0, 5 - position) * 10,
     kind: "updated",
     session_id: "lead-session",
     payload: { changes: { description: `Progress ${position}` } },
@@ -1696,8 +1698,14 @@ it("folds edits after intervening notes and preserves the unread marker", async 
   const actor = within(folded).getByText("Lead");
   expect(actor).toHaveTextContent("Lead, on behalf of you");
   expect(within(actor).getByText(", on behalf of you")).toHaveClass("sr-only");
-  expect(within(folded).getByText("now")).toBeVisible();
-  expect(within(folded).getByText(/since/)).toHaveTextContent("since 4m");
+  expect(within(folded).getByText("7m")).toBeVisible();
+  expect(within(folded).queryByText(/since/)).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(within(folded).getByText("7m", { exact: true })).toBeVisible();
+  expect(within(folded).getByText(/since/)).toHaveTextContent("since 8m");
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(within(folded).getByText("8m")).toBeVisible();
+  expect(within(folded).queryByText(/since/)).toBeNull();
   expect(screen.getByText("Next step: review the fix")).toBeVisible();
   expect(screen.getByTestId("factory-ticket-unread-divider").nextElementSibling).toHaveTextContent(
     "Hide 2 agent notes",
