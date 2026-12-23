@@ -157,6 +157,10 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.project_session_cleanup import (
+    archive_and_unfile_project_family,
+    require_family_in_project,
+)
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -701,50 +705,19 @@ async def _require_role_sessions_stay(
         )
 
 
-async def _refuse_role_project_move(
-    request: Request,
-    session_id: str,
-    body: UpdateSessionRequest,
-    *,
-    user_id: str | None,
-    conversation_store: ConversationStore,
-    permission_store: PermissionStore | None,
-    project_store: ProjectStore | None,
-) -> list[Conversation] | None:
-    """Refuse a project move that would take a role session out of its project, before writes.
-
-    A role's session belongs to its Factory project, and filing a family moves every
-    member. Runs no query unless the deployment may enable Factory, and checks the caller
-    owns each member before saying why.
-
-    :returns: The family it read for a project move, so the move doesn't read it again.
-    :raises OmnigentError: ``CONFLICT`` when a role session would leave its project.
-    """
-    factory = getattr(request.app.state, "factory", None)
-    if factory is None or not factory.may_be_enabled():
-        return None
-    if body.project_id is None:
-        return None
-    members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
-    # The move path's own representative check, first as there, so a member gets that error.
-    active = [member for member in members if not member.archived]
-    if members and (active or members)[0].id != session_id:
-        raise OmnigentError(
-            "Only the family representative can move or pin the family",
-            code=ErrorCode.CONFLICT,
+def _is_project_delete_patch(body: UpdateSessionRequest) -> bool:
+    """Older web clients archive and unfile each representative before deleting its project."""
+    return (
+        body.archived is True
+        and body.project_id == ""
+        and (
+            body.model_fields_set == {"archived", "project_id"}
+            or (
+                body.model_fields_set == {"archived", "project_id", "labels"}
+                and body.labels == {RETIRED_PROJECT_LABEL_KEY: ""}
+            )
         )
-    for member in members:
-        await _require_access(
-            user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
-        )
-    # Deleting a project archives and unfiles each family: a role session archived by this
-    # request may leave, but unfiling moves the whole family, so no other live role may.
-    if body.archived is True and not body.project_id:
-        others = [member for member in members if member.id != session_id and not member.archived]
-        await _require_role_sessions_stay(factory, project_store, others, None)
-        return members
-    await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
-    return members
+    )
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -5177,6 +5150,13 @@ def register_core_routes(
                 or member.project_id != cleanup_project.id
             ):
                 raise OmnigentError("Project member changed", code=ErrorCode.CONFLICT)
+            if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+                await asyncio.to_thread(
+                    require_archive_outside_source_lineage, request, session_id, conversation_store
+                )
+                await _require_archive_spares_source_runner(
+                    request, session_id, conversation_store
+                )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
         if not await _set_session_archived(
             request,
@@ -5663,25 +5643,8 @@ def register_core_routes(
             snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
             return snapshot
         # Validate membership and nesting before runner or session writes.
-        role_checked_family = (
-            await _refuse_role_project_move(
-                request,
-                session_id,
-                body,
-                user_id=user_id,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                project_store=project_store,
-            )
-            if set_project
-            else None
-        )
         if set_project or family_pin_value is not None:
-            members = (
-                role_checked_family
-                if role_checked_family is not None
-                else await asyncio.to_thread(conversation_store.get_session_family, session_id)
-            )
+            members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
             if family_pin_value is not None and (conv is None or conv.family_id is None):
                 raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
             active = [member for member in members if not member.archived]
@@ -5691,8 +5654,7 @@ def register_core_routes(
                     code=ErrorCode.CONFLICT,
                 )
             if set_project:
-                # The role check already confirmed the caller owns every member it read.
-                for member in members if role_checked_family is None else []:
+                for member in members:
                     await _require_access(
                         user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
                     )
@@ -5701,6 +5663,38 @@ def register_core_routes(
                         'project_id must be a project id or "" to unfile; '
                         "omit the field to leave membership unchanged",
                         code=ErrorCode.INVALID_INPUT,
+                    )
+                if conv.project_id and _is_project_delete_patch(body):
+                    projects = await asyncio.to_thread(
+                        factory_projects, conversation_store.storage_location, [conv.project_id]
+                    )
+                    project = projects.get(conv.project_id)
+                    if project is not None:
+                        if project.user_id != user_id:
+                            raise OmnigentError(
+                                "Only the project owner can clean up its sessions",
+                                code=ErrorCode.FORBIDDEN,
+                            )
+                        if not members:
+                            raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                        require_family_in_project(members, project.id)
+                        await archive_and_unfile_project_family(
+                            request, user_id, project, members, conversation_store
+                        )
+                        return await updated_session_snapshot(
+                            request, user_id, session_id, include_usage
+                        )
+                factory = getattr(request.app.state, "factory", None)
+                if factory is not None and factory.may_be_enabled():
+                    protected = members
+                    if body.archived is True and body.project_id == "":
+                        protected = [
+                            member
+                            for member in members
+                            if member.id != session_id and not member.archived
+                        ]
+                    await _require_role_sessions_stay(
+                        factory, project_store, protected, body.project_id or None
                     )
                 target_factory = False
                 if body.project_id:
@@ -6591,6 +6585,11 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        return await updated_session_snapshot(request, user_id, session_id, include_usage)
+
+    async def updated_session_snapshot(
+        request: Request, user_id: str | None, session_id: str, include_usage: bool
+    ) -> SessionResponse:
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )

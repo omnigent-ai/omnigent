@@ -3859,9 +3859,9 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
-        :param expected_project_id: Required source project when detaching orphan metadata.
+        :param expected_project_id: Required source project for every updated member.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
-            conversation has no metadata row.
+            conversation has no matching metadata row. A changed family raises a conflict.
         """
 
         source = self.get_conversation(conversation_id)
@@ -3874,21 +3874,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id == conversation_id,
                 )
-                if source is not None:
-                    statement = statement.where(SqlConversationMetadata.family_id.is_(None))
-                else:
+                statement = statement.where(SqlConversationMetadata.family_id.is_(None))
+                if expected_project_id is not None:
                     statement = statement.where(
                         SqlConversationMetadata.project_id == expected_project_id
                     )
                 result = session.execute(statement.values(project_id=project_id))
                 if not cast(_RowCountResult, result).rowcount:
-                    if source is None:
-                        return False
-                    if (
-                        session.get(
-                            SqlConversationMetadata, (current_workspace_id(), conversation_id)
-                        )
-                        is None
+                    meta = session.get(
+                        SqlConversationMetadata, (current_workspace_id(), conversation_id)
+                    )
+                    if meta is None or (
+                        expected_project_id is not None and meta.project_id != expected_project_id
                     ):
                         return False
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
@@ -3927,16 +3924,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if self._conv_engine is self._engine:
                         clear_legacy_labels(labels_session, ids)
                 else:
+                    if expected_project_id is not None:
+                        raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                     ids = [conversation_id]
-            result = session.execute(
-                update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(ids),
-                )
-                .values(project_id=project_id)
+            statement = update(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id.in_(ids),
             )
-            return cast(_RowCountResult, result).rowcount > 0
+            if expected_project_id is not None:
+                statement = statement.where(
+                    SqlConversationMetadata.family_id == family_id,
+                    SqlConversationMetadata.project_id == expected_project_id,
+                )
+            result = session.execute(statement.values(project_id=project_id))
+            count = cast(_RowCountResult, result).rowcount
+            if expected_project_id is not None and count != len(ids):
+                raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
+            return count > 0
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed and self._conv_engine is not self._engine:

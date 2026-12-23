@@ -585,9 +585,9 @@ the header menu), and each place is a separate entry point.
   canonical Factory role rows show their project as information and hide direct
   project/nest reassignment in the header, sidebar, drag actions, bulk filing and
   session palette. Rename, pin and reorder remain available. Factory off restores
-  the normal actions. This is a UI convenience: an ordinary nest representative
-  can still file its whole family, including a hidden role member; API and CLI
-  filing rules are unchanged.
+  the normal actions. The server also refuses moves into or out of a Factory
+  project, including through a family representative. The project owner can
+  archive and unfile its members when deleting the project.
   `omnigent claude|codex --project NAME` files a new native session at creation,
   creating the project if missing and keeping the launch directory as workspace.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
@@ -1392,7 +1392,10 @@ archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
 For a Factory project with tickets, it also asks before permanently removing tickets
-and their activity. Both confirmations precede any session changes. After sessions
+and their activity. Both confirmations precede any session changes. For an active
+Factory project, the project owner's confirmation archives and unfiles every
+member's sessions in bounded batches and stops their runners. Older clients can
+still archive and unfile families they own with the session PATCH. After sessions
 are archived, ticket cleanup reports progress in bounded batches; an error keeps
 the dialog open for retry. Cancelling before cleanup starts leaves data unchanged;
 closing after a partial failure keeps the changes already completed.

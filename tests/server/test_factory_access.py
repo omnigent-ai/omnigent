@@ -512,7 +512,17 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cleanup_case", ["live", "manager", "off", "capped-orphan", "split-family", "mid-batch-off"]
+    "cleanup_case",
+    [
+        "live",
+        "manager",
+        "off",
+        "capped-orphan",
+        "split-family",
+        "mid-batch-off",
+        "legacy-client",
+        "moved-family",
+    ],
 )
 async def test_factory_project_session_cleanup_and_delete(
     runtime_init: None, db_uri: str, tmp_path: Path, cleanup_case: str
@@ -532,6 +542,7 @@ async def test_factory_project_session_cleanup_and_delete(
             session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
             delete_url = f"/v1/projects/{project_id}"
+            unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
             if cleanup_case == "manager":
                 permissions.revoke(ALICE, session_id)
                 permissions.grant(BOB, session_id, LEVEL_OWNER)
@@ -539,16 +550,20 @@ async def test_factory_project_session_cleanup_and_delete(
                     refused = await client.post(cleanup_url, headers=AS_BOB)
                 assert refused.status_code == 404, refused.text
                 assert not any(map(is_write_statement, statements))
+                refused = await client.patch(
+                    f"/v1/sessions/{session_id}", json=unfile, headers=AS_BOB
+                )
+                assert refused.status_code == 403
+                assert sessions.get_conversation(session_id).project_id == project_id
                 assert (await client.delete(delete_url, headers=AS_BOB)).status_code == 404
                 assert projects.get(project_id, user_id=ALICE) is not None
                 return
             summaries = (await client.get("/v1/sessions/projects", headers=AS_ALICE)).json()
             assert summaries[0]["factory_enabled"] and summaries[0]["project_sessions_cleanup"]
             assert summaries[0]["sessions_follow_project_acl"] is True
-            unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
             before = sessions.get_conversation(session_id)
             refused = await client.patch(
-                f"/v1/sessions/{session_id}", json=unfile, headers=AS_ALICE
+                f"/v1/sessions/{session_id}", json={**unfile, "title": "Rename"}, headers=AS_ALICE
             )
             assert refused.status_code == 403, refused.text
             assert sessions.get_conversation(session_id) == before
@@ -570,6 +585,58 @@ async def test_factory_project_session_cleanup_and_delete(
                 member_ids.append(member.id)
             sessions.add_new_sibling(session_id, member_ids[1], user_id=ALICE, move_existing=True)
             sessions.update_conversation(session_id, archived=True)
+            if cleanup_case == "legacy-client":
+                permissions.grant(ALICE, member_ids[1], LEVEL_OWNER)
+                representative = await client.patch(
+                    f"/v1/sessions/{member_ids[1]}", json=unfile, headers=AS_ALICE
+                )
+                assert representative.status_code == 200, representative.text
+                assert (
+                    representative.json().items()
+                    >= {"id": member_ids[1], "archived": True, "project_id": None}.items()
+                )
+                archived = await client.patch(
+                    f"/v1/sessions/{session_id}", json={"archived": True}, headers=AS_ALICE
+                )
+                assert archived.status_code == 200, archived.text
+                deleted = await client.delete(delete_url, headers=AS_ALICE)
+                assert deleted.status_code == 200, deleted.text
+                assert projects.get(project_id, user_id=ALICE) is None
+                for member in sessions.get_session_family(session_id):
+                    assert member.archived and member.project_id is None
+                    assert "omni_project" not in member.labels
+                return
+            if cleanup_case == "moved-family":
+                other = await client.post(
+                    "/v1/projects", json={"name": "Elsewhere"}, headers=AS_ALICE
+                )
+                other_id = other.json()["id"]
+                archive = app.state.session_archive
+
+                async def move_after_last_archive(request, user_id, member_id, **kwargs):
+                    result = await archive(request, user_id, member_id, **kwargs)
+                    if member_id == member_ids[1]:
+                        _set_opt_in(db_uri, project_id, enabled=False)
+                        assert sessions.set_conversation_project(session_id, other_id)
+                    return result
+
+                app.state.session_archive = move_after_last_archive
+                try:
+                    conflict = await client.post(cleanup_url, headers=AS_ALICE)
+                finally:
+                    app.state.session_archive = archive
+                assert conflict.status_code == 409, conflict.text
+                assert conflict.json()["error"]["cleanup_code"] == "partly_completed"
+                assert {m.project_id for m in sessions.get_session_family(session_id)} == {
+                    other_id
+                }
+                _set_opt_in(db_uri, project_id, enabled=True)
+                retry = await client.post(cleanup_url, headers=AS_ALICE)
+                assert retry.status_code == 200 and retry.json() == {"remaining": False}
+                assert {m.project_id for m in sessions.get_session_family(session_id)} == {
+                    other_id
+                }
+                return
             orphan_id = None
             if cleanup_case == "capped-orphan":
                 assert session_id > max(member_ids[1:])

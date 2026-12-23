@@ -12746,6 +12746,49 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
     assert store.get_conversation(later.id).family_id == head.id
 
 
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_cleanup_requires_expected_project_for_all_members(request, store_name, monkeypatch):
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.errors import OmnigentError
+
+    store = request.getfixturevalue(store_name)
+    expected, other = "a" * 32, "b" * 32
+    standalone = store.create_conversation(project_id=other)
+    assert not store.set_conversation_project(standalone.id, None, expected_project_id=expected)
+    assert store.get_conversation(standalone.id).project_id == other
+    assert store.set_conversation_project(standalone.id, None, expected_project_id=other)
+
+    source = store.create_conversation(project_id=expected)
+    sibling = store.create_conversation(project_id=expected)
+    store.add_new_sibling(source.id, sibling.id, user_id="alice")
+    store.set_labels(source.id, {RETIRED_PROJECT_LABEL_KEY: "Old"})
+    store.set_labels(sibling.id, {RETIRED_PROJECT_LABEL_KEY: "Old"})
+    # Missing history must not make cleanup detach one member of a family.
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_conversation", lambda _: None)
+        with pytest.raises(OmnigentError, match="family changed"):
+            store.set_conversation_project(source.id, None, expected_project_id=expected)
+    # Simulate a member moving after cleanup selected the family.
+    with Session(store._engine) as session:
+        meta = session.get(SqlConversationMetadata, (current_workspace_id(), sibling.id))
+        meta.project_id = other
+        session.commit()
+    with pytest.raises(OmnigentError, match="family changed projects"):
+        store.set_conversation_project(source.id, None, expected_project_id=expected)
+    assert store.get_conversation(source.id).project_id == expected
+    assert store.get_conversation(sibling.id).project_id == other
+    assert all(
+        RETIRED_PROJECT_LABEL_KEY in store.get_conversation(member.id).labels
+        for member in (source, sibling)
+    )
+    with Session(store._engine) as session:
+        meta = session.get(SqlConversationMetadata, (current_workspace_id(), sibling.id))
+        meta.project_id = expected
+        session.commit()
+    assert store.set_conversation_project(source.id, None, expected_project_id=expected)
+    assert all(member.project_id is None for member in store.get_session_family(source.id))
+
+
 @pytest.mark.parametrize("split_database", [False, True])
 def test_family_project_move_preserves_ordinary_labels(tmp_path, split_database):
     """Filing and unfiling clear retired labels on every member, preserving ordinary labels."""

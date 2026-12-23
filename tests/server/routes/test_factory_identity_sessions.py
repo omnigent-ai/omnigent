@@ -7726,18 +7726,20 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     }
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
-    # Archiving does not let even the project owner unfile a live role.
+    # The older client's project deletion request archives a role before detaching it.
     writer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=ALICE, name="Writer", agent_id=IDENTITY_AGENT_ID
     )
     leaving_role = await _filed_session(on, project_id, project_identity_id=writer.id)
     unfile = {"archived": True, "project_id": "", "labels": {"omni_project": ""}}
     deleting = await on.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
-    assert deleting.status_code == 403, deleting.text
+    assert deleting.status_code == 200, deleting.text
     left = conversations.get_conversation(leaving_role)
-    assert left is not None and not left.archived and left.project_id == project_id
-    # Archiving a representative unfiles its family, so a live role sibling still holds it.
-    holding = await on.patch(f"/v1/sessions/{plain}", json=unfile, headers=HEADERS)
+    assert left is not None and left.archived and left.project_id is None
+    # Other combined edits still cannot unfile the representative's live role sibling.
+    holding = await on.patch(
+        f"/v1/sessions/{plain}", json={**unfile, "title": "Rename"}, headers=HEADERS
+    )
     assert holding.status_code == 409, holding.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {project_id}
 
@@ -7755,9 +7757,9 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
-    deleting = await off.patch(f"/v1/sessions/{leaving_role}", json=unfile, headers=HEADERS)
+    deleting = await off.patch(f"/v1/sessions/{solo_role}", json=unfile, headers=HEADERS)
     assert deleting.status_code == 200, deleting.text
-    left = conversations.get_conversation(leaving_role)
+    left = conversations.get_conversation(solo_role)
     assert left is not None and left.archived and left.project_id is None
 
 

@@ -28,6 +28,10 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.server.auth import AuthProvider
+from omnigent.server.project_session_cleanup import (
+    archive_and_unfile_project_family,
+    require_family_in_project,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     factory_project_runtime_target,
@@ -456,14 +460,7 @@ def create_projects_router(
                 )
                 if members and not any(member.project_id == project_id for member in members):
                     continue
-                if any(member.project_id != project_id for member in members):
-                    raise OmnigentError(
-                        "Session family spans projects; turn Factory off for the project, "
-                        "then have an owner move or unfile the family's representative "
-                        "before retrying cleanup.",
-                        code=ErrorCode.CONFLICT,
-                        fields={"cleanup_code": "family_spans_projects"},
-                    )
+                require_family_in_project(members, project_id)
                 member_count = len(members) or 1
                 if member_count > remaining_members:
                     break
@@ -490,23 +487,9 @@ def create_projects_router(
                             conversation_store.delete_label, session_id, RETIRED_PROJECT_LABEL_KEY
                         )
                     continue
-                for member in members:
-                    if not await request.app.state.session_archive(
-                        request, user_id, member.id, cleanup_project=project
-                    ):
-                        raise OmnigentError("Session archive failed", code=ErrorCode.CONFLICT)
-                # Once all members are archived, the original member represents the family.
-                if not await asyncio.to_thread(
-                    conversation_store.set_conversation_project,
-                    members[0].id,
-                    None,
-                    expected_project_id=project_id,
-                ):
-                    raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
-                for member in members:
-                    await asyncio.to_thread(
-                        conversation_store.delete_label, member.id, RETIRED_PROJECT_LABEL_KEY
-                    )
+                await archive_and_unfile_project_family(
+                    request, user_id, project, members, conversation_store
+                )
             remaining = await asyncio.to_thread(
                 conversation_store.list_project_conversation_ids_page, project_id, limit=1
             )

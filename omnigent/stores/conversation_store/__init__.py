@@ -2346,9 +2346,9 @@ class ConversationStore(ABC):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
-        :param expected_project_id: Required source project when detaching orphan metadata.
+        :param expected_project_id: Required source project for every updated member.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
-            conversation has no metadata row.
+            conversation has no matching metadata row. A changed family raises a conflict.
         """
 
     @abstractmethod
