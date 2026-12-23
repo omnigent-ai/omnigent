@@ -39,6 +39,7 @@ from omnigent.factory import file_comments, file_folders, files
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_routes import Cursor, TicketId, run_write
+from omnigent.planes.image_admission import image_admission_gate
 from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES, MAX_IMAGE_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
@@ -49,7 +50,6 @@ from omnigent.server.routes._sessions.helpers import (
     _if_none_match_matches,
     _read_upload_capped,
 )
-from omnigent.server.routes.sessions.routes_resources import _get_image_compression_gate
 
 FileId = Annotated[str, Path(max_length=64)]
 CommentId = Annotated[str, Path(max_length=64)]
@@ -167,7 +167,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 )
                 # Large images hold memory, so they share the session uploads' admission gate.
                 admission = (
-                    _get_image_compression_gate()
+                    image_admission_gate()
                     if content_type in _COMPRESSIBLE_IMAGE_MIMES
                     else contextlib.nullcontext()
                 )
@@ -348,7 +348,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                     await body.write(chunk)
             await body.seek(0)
             admission = (
-                _get_image_compression_gate()
+                image_admission_gate()
                 if content_type in _COMPRESSIBLE_IMAGE_MIMES
                 else contextlib.nullcontext()
             )

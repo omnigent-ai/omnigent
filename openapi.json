@@ -1311,6 +1311,42 @@
         "title": "ChartSource",
         "type": "object"
       },
+      "ChildQuestionWake": {
+        "description": "The parent reservation and deadline a runner is trying to announce.",
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "elicitation_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Elicitation Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "generation": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Generation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "elicitation_id",
+          "generation",
+          "expires_at"
+        ],
+        "title": "ChildQuestionWake",
+        "type": "object"
+      },
       "ChildSessionList": {
         "description": "Paginated list of child sessions; `data` is a page of `ChildSessionSummary`.",
         "properties": {
@@ -9736,6 +9772,11 @@
             "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
+          "factory_project_settings_changes": {
+            "default": false,
+            "title": "Factory Project Settings Changes",
+            "type": "boolean"
+          },
           "factory_project_updates": {
             "default": false,
             "title": "Factory Project Updates",
@@ -10067,6 +10108,11 @@
             },
             "title": "Session Event Types",
             "type": "array"
+          },
+          "session_fork_continuation": {
+            "default": false,
+            "title": "Session Fork Continuation",
+            "type": "boolean"
           },
           "session_fork_workspaces": {
             "default": true,
@@ -12060,6 +12106,18 @@
             "description": "Optional per-event LLM model override used when this event starts a fresh agent turn. Distinct from the session's bound agent; it substitutes for the agent spec's `llm.model` for that turn.",
             "title": "Model Override"
           },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional identity limiting a runner wake to a live child question."
+          },
           "tools": {
             "anyOf": [
               {
@@ -12175,6 +12233,18 @@
             "default": false,
             "description": "Opt-in for the DANGEROUS codex-native full-bypass (`--dangerously-bypass-approvals-and-sandbox`) on the fork. The source's bypass label is ALWAYS dropped on a fork (a bypass-armed source can never silently re-arm its clone), so this is the only way a fork enables it \u2014 an explicit, banner-gated opt-in from the dialog, mirroring the new-session approval selector. `True` stamps `omnigent.codex_native.bypass_sandbox` on the fork; `False` / omitted leaves the fork in Codex's normal approval/sandbox stance. Only meaningful for a codex-native target; ignored otherwise.",
             "title": "Codex Bypass Sandbox",
+            "type": "boolean"
+          },
+          "continuation": {
+            "default": false,
+            "description": "The fork carries the source's conversation on rather than starting a new one, as a rewind does. It is shared as the source is (the source's grants, and its public access only where still allowed) instead of with the creation defaults, and only the source's owner may ask. A history of more than `FORK_CONTINUATION_MAX_ITEMS` items, or a source with more than `CONTINUATION_MAX_GRANTS` grants, is refused with a 400 rather than copied in part, and so is the field while `GET /v1/info` does not report `session_fork_continuation`. Mutually exclusive with `side_chat`.",
+            "title": "Continuation",
+            "type": "boolean"
+          },
+          "empty": {
+            "default": false,
+            "description": "With `continuation`, the fork copies none of the source's items, as a rewind to before the first prompt does; it is still shared as the source is. Mutually exclusive with `up_to_response_id`.",
+            "title": "Empty",
             "type": "boolean"
           },
           "host_id": {
@@ -13326,6 +13396,22 @@
       "SessionListItem": {
         "description": "Lightweight session summary for `GET /v1/sessions` list responses.\n\nSame shape as `SessionResponse` minus `items`.",
         "properties": {
+          "additional_pull_request_numbers": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Numbers of the other linked pull requests, in display order, for finding sessions by PR number.",
+            "title": "Additional Pull Request Numbers"
+          },
           "agent_id": {
             "description": "Durable identifier of the bound agent.",
             "title": "Agent Id",
@@ -16440,6 +16526,17 @@
             ],
             "default": null,
             "title": "Model Override"
+          },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "tools": {
             "anyOf": [
@@ -33620,7 +33717,7 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.\nEvery non-template create by a shared project's Lead is marked as a Home candidate.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {

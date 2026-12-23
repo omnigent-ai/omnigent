@@ -545,6 +545,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, ExecutorError):
+                        ctx.framework_context_injected = event.framework_context_injected
                         _turn_outcome = "error"
                         log_input_event(
                             _logger,
@@ -1069,7 +1070,9 @@ class ExecutorAdapter(HarnessApp):
         label = self._harness_label
         # Extra field, stamped only when present so other cards serialize unchanged.
         extras: dict[str, Any] = (
-            {"ask_user_question": ask_user_question} if ask_user_question else {}
+            {"ask_user_question": ask_user_question, "tool_name": tool_name}
+            if ask_user_question
+            else {}
         )
         return ElicitationRequestParams(
             mode="form",
@@ -1466,6 +1469,8 @@ class ExecutorAdapter(HarnessApp):
             # Capture provider-reported usage for the response.completed payload.
             _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
+            ctx.framework_context_injected = event.framework_context_injected
+            ctx.framework_context_ids = event.framework_context_ids
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 
