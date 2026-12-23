@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from omnigent.db.db_models import (
     SqlConversation,
     SqlConversationMetadata,
+    SqlHost,
     SqlProjectSessionCleanupIntent,
 )
 from omnigent.db.query_context import current_query_name
@@ -356,6 +357,56 @@ async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
             assert watched_level() == levels[-1]
     fallback = LEVEL_READ if direct_read else None
     assert levels == [LEVEL_EDIT, None, LEVEL_EDIT, fallback]
+
+
+@pytest.mark.asyncio
+async def test_session_list_private_cursor_crosses_revoked_page(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        first = _seed_session(db_uri, ALICE)
+        hidden, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
+        last = _seed_session(db_uri, ALICE)
+        for session_id in (first, hidden, last):
+            permissions.grant(BOB, session_id, LEVEL_READ)
+        _shares(db_uri, project_id, None)
+        # Give the three generated sessions distinct sort positions.
+        with get_or_create_engine(db_uri).begin() as conn:
+            for created, session_id in enumerate((first, hidden, last), 1):
+                conn.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.id == session_id)
+                    .values(created_at=created, updated_at=created)
+                )
+        params = {"visibility": "shared", "order": "asc", "limit": 1}
+        page = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()
+        assert [row["id"] for row in page["data"]] == [first]
+        params["after"] = page["last_id"]
+        denied = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()
+        assert denied["data"] == [] and denied["has_more"] is True
+        assert hidden not in str(denied)
+        assert denied["page_boundary"] is None
+        assert denied["last_id"].startswith("slc1.")
+        params["after"] = denied["last_id"]
+        next_page = await client.get("/v1/sessions", params=params, headers=AS_BOB)
+        assert [row["id"] for row in next_page.json()["data"]] == [last]
+        assert (
+            await client.get("/v1/sessions", params=params, headers=AS_ALICE)
+        ).status_code == 400
+        assert (
+            await client.get("/v1/sessions", params={**params, "order": "desc"}, headers=AS_BOB)
+        ).status_code == 400
+        backward = {"visibility": "shared", "order": "asc", "limit": 1, "before": last}
+        denied = (await client.get("/v1/sessions", params=backward, headers=AS_BOB)).json()
+        assert denied["data"] == [] and hidden not in str(denied)
+        backward["before"] = denied["first_id"]
+        previous = await client.get("/v1/sessions", params=backward, headers=AS_BOB)
+        assert [row["id"] for row in previous.json()["data"]] == [first]
+        permissions.revoke(BOB, hidden)
+        stale = await client.get("/v1/sessions", params=params, headers=AS_BOB)
+        assert stale.status_code == 400 and hidden not in stale.text
 
 
 @pytest.mark.asyncio
@@ -889,6 +940,82 @@ async def test_project_cleanup_recovers_missing_family_history(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("split_database", [False, True])
+@pytest.mark.parametrize("missing_member_in_factory", [False, True])
+async def test_session_move_checks_missing_family_placements(
+    tmp_path: Path, split_database: bool, missing_member_in_factory: bool
+) -> None:
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    db_uri = f"sqlite:///{tmp_path / 'move.db'}"
+    conversation_uri = f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None
+    sessions = SqlAlchemyConversationStore(db_uri, conversation_uri)
+    app, _provider = _app(db_uri, tmp_path, LiveFlags(), conversation_store=sessions)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    try:
+        async with _client(app) as client:
+            source_response = await client.post(
+                "/v1/projects", json={"name": "Source"}, headers=AS_ALICE
+            )
+            target_response = await client.post(
+                "/v1/projects", json={"name": "Target"}, headers=AS_ALICE
+            )
+            factory_response = await client.post(
+                "/v1/projects", json={"name": "Factory"}, headers=AS_ALICE
+            )
+            assert source_response.status_code == target_response.status_code == 200
+            assert factory_response.status_code == 200
+            source_project_id = source_response.json()["id"]
+            target_project_id = target_response.json()["id"]
+            factory_project_id = factory_response.json()["id"]
+            _set_opt_in(db_uri, factory_project_id, enabled=True)
+
+            representative = sessions.create_conversation(
+                agent_id=AGENT_ID, project_id=source_project_id
+            )
+            missing_history = sessions.create_conversation(
+                agent_id=AGENT_ID, project_id=source_project_id
+            )
+            sessions.add_new_sibling(representative.id, missing_history.id, user_id=ALICE)
+            permissions.grant(ALICE, representative.id, LEVEL_OWNER)
+            permissions.grant(ALICE, missing_history.id, LEVEL_OWNER)
+
+            if missing_member_in_factory:
+                with sessions._engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == missing_history.id)
+                        .values(project_id=factory_project_id)
+                    )
+            with sessions._conv_engine.begin() as connection:
+                connection.execute(
+                    sa.delete(SqlConversation).where(SqlConversation.id == missing_history.id)
+                )
+
+            before = sessions.get_session_family_placements(representative.id)
+            assert set(before) == {representative.id, missing_history.id}
+            response = await client.patch(
+                f"/v1/sessions/{representative.id}",
+                json={"project_id": target_project_id},
+                headers=AS_ALICE,
+            )
+
+            if missing_member_in_factory:
+                assert response.status_code == 403, response.text
+                assert sessions.get_session_family_placements(representative.id) == before
+            else:
+                assert response.status_code == 200, response.text
+                assert sessions.get_session_family_placements(representative.id) == {
+                    representative.id: target_project_id,
+                    missing_history.id: target_project_id,
+                }
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 async def test_legacy_project_delete_cleans_foreign_sessions_in_bounded_passes(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1266,22 +1393,56 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
                         background_enabled=lambda: background_gate["open"],
                         schema_ready=second.state.project_store.factory_tables_ready,
                     )
+                    with intent_store._engine.connect() as connection:
+                        cleanup_generation = connection.scalar(
+                            sa.select(SqlHost.project_session_cleanup_generation).where(
+                                SqlHost.workspace_id == 0, SqlHost.host_id == host_b
+                            )
+                        )
+                    assert cleanup_generation is not None
                     with recorded_statements(engines=[intent_store._engine]) as worker_statements:
-                        await worker.process_host(host_b, 0)
+                        await worker.process_host(host_b, 0, cleanup_generation)
                     if not background_gate_open:
                         assert not any(
                             "project_session_cleanup_intents" in statement
                             for statement in worker_statements
                         )
                         assert not loaded(remote_member.id).archived
+                        original_cleanup_generation = cleanup_generation
+                        with intent_store._engine.connect() as connection:
+                            assert (
+                                connection.scalar(
+                                    sa.select(SqlHost.project_session_cleanup_generation).where(
+                                        SqlHost.workspace_id == 0, SqlHost.host_id == host_b
+                                    )
+                                )
+                                == original_cleanup_generation
+                            )
                         refusal = await a.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
                         assert refusal.status_code == 409
                         assert refusal.json()["error"]["cleanup_code"] == "members_remaining"
                         assert refusal.json()["error"]["retryable"] is True
+                        with intent_store._engine.connect() as connection:
+                            cleanup_generation = connection.scalar(
+                                sa.select(SqlHost.project_session_cleanup_generation).where(
+                                    SqlHost.workspace_id == 0, SqlHost.host_id == host_b
+                                )
+                            )
+                        assert cleanup_generation is not None
+                        assert cleanup_generation != original_cleanup_generation
                         background_gate["open"] = True
-                        await worker.process_host(host_b, 0)
+                        await worker.process_host(host_b, 0, cleanup_generation)
                     cleaned = loaded(remote_member.id)
                     assert cleaned.archived and cleaned.project_id is None
+                    with intent_store._engine.connect() as connection:
+                        assert (
+                            connection.scalar(
+                                sa.select(SqlHost.project_session_cleanup_generation).where(
+                                    SqlHost.workspace_id == 0, SqlHost.host_id == host_b
+                                )
+                            )
+                            is None
+                        )
                 else:
                     url = f"/v1/projects/{project_id}/sessions:cleanup"
                     response = await a.post(url, headers=AS_ALICE)
@@ -1417,16 +1578,17 @@ async def test_project_cleanup_worker_coalesces_host_heartbeats() -> None:
     finish = asyncio.Event()
     calls = 0
 
-    async def process_host(host_id: str, workspace_id: int) -> None:
+    async def process_host(host_id: str, workspace_id: int, cleanup_generation: str) -> None:
         nonlocal calls
         assert (host_id, workspace_id) == ("a" * 32, 0)
+        assert cleanup_generation == "generation"
         calls += 1
         started.set()
         await finish.wait()
 
     worker.process_host = process_host  # type: ignore[method-assign]
-    worker.schedule_host("a" * 32, 0)
-    worker.schedule_host("a" * 32, 0)
+    worker.schedule_host("a" * 32, 0, "generation")
+    worker.schedule_host("a" * 32, 0, "generation")
     await started.wait()
     assert calls == 1
     finish.set()

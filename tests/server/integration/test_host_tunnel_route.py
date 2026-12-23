@@ -409,12 +409,12 @@ async def test_host_tunnel_heartbeat_failure_does_not_kill_ping_loop(
     original_heartbeat = store.heartbeat
     calls = 0
 
-    def flaky_heartbeat(host_id: str) -> None:
+    def flaky_heartbeat(host_id: str, **kwargs) -> None:
         nonlocal calls
         calls += 1
         if calls <= failures:
             raise RuntimeError("private-store-error-detail")
-        original_heartbeat(host_id)
+        original_heartbeat(host_id, **kwargs)
 
     monkeypatch.setattr(store, "heartbeat", flaky_heartbeat)
     comm = await _connect_route(app, _TUNNEL_PATH)
@@ -570,7 +570,7 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     loop = asyncio.get_running_loop()
     heartbeat_failed = asyncio.Event()
 
-    def fail_heartbeat(_host_id: str) -> None:
+    def fail_heartbeat(_host_id: str, **_kwargs) -> None:
         loop.call_soon_threadsafe(heartbeat_failed.set)
         raise RuntimeError("temporary store failure")
 
@@ -2339,6 +2339,9 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
     store = HostStore(db_uri)
     fail = False
 
+    def unavailable_cleanup_gate() -> bool:
+        raise RuntimeError("cleanup gate unavailable")
+
     def heartbeat(
         host_id: str,
         *,
@@ -2346,10 +2349,12 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
         token_ttl_s: int | None,
         observed_at: int,
         cancelled: Callable[[], bool],
+        cleanup_wakeup_enabled: bool,
     ) -> None:
         assert host_id == _HOST_ID
         assert observed_at == int(clock)
         assert not cancelled()
+        assert not cleanup_wakeup_enabled
         try:
             if fail:
                 raise RuntimeError("temporary renewal failure")
@@ -2359,7 +2364,12 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
     monkeypatch.setattr(store, "heartbeat", heartbeat)
     task = asyncio.create_task(
         tunnel_mod._heartbeat_loop(
-            requested, host_id=_HOST_ID, host_store=store, managed_token="token", token_ttl_s=600
+            requested,
+            host_id=_HOST_ID,
+            host_store=store,
+            managed_token="token",
+            token_ttl_s=600,
+            project_cleanup_background_enabled=unavailable_cleanup_gate,
         )
     )
     try:
@@ -2377,6 +2387,68 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
                 "token",
                 expected_ttl,
             )
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_heartbeat_schedules_only_marked_cleanup_when_gate_is_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+
+    gate = {"open": False}
+    requested = asyncio.Event()
+    heartbeat_done: asyncio.Queue[tuple[bool, str | None]] = asyncio.Queue()
+    callback_done = asyncio.Event()
+    scheduled: list[tuple[int, str, str]] = []
+    loop = asyncio.get_running_loop()
+
+    class FakeStore:
+        def heartbeat(self, host_id: str, *, cleanup_wakeup_enabled: bool) -> str | None:
+            assert host_id == _HOST_ID
+            generation = "cleanup-generation" if cleanup_wakeup_enabled else None
+            loop.call_soon_threadsafe(
+                heartbeat_done.put_nowait, (cleanup_wakeup_enabled, generation)
+            )
+            return generation
+
+    async def on_host_heartbeat(workspace_id: int, host_id: str, generation: str) -> None:
+        scheduled.append((workspace_id, host_id, generation))
+        callback_done.set()
+
+    task = asyncio.create_task(
+        tunnel_mod._heartbeat_loop(
+            requested,
+            host_id=_HOST_ID,
+            host_store=FakeStore(),  # type: ignore[arg-type]
+            workspace_id=42,
+            on_host_heartbeat=on_host_heartbeat,
+            project_cleanup_background_enabled=lambda: gate["open"],
+        )
+    )
+    try:
+        requested.set()
+        assert await asyncio.wait_for(heartbeat_done.get(), timeout=budget(1.0)) == (False, None)
+        await asyncio.sleep(0)
+        assert scheduled == []
+
+        gate["open"] = True
+        requested.set()
+        assert await asyncio.wait_for(heartbeat_done.get(), timeout=budget(1.0)) == (
+            True,
+            "cleanup-generation",
+        )
+        await asyncio.wait_for(callback_done.wait(), timeout=budget(1.0))
+        assert scheduled == [(42, _HOST_ID, "cleanup-generation")]
+
+        gate["open"] = False
+        callback_done.clear()
+        requested.set()
+        assert await asyncio.wait_for(heartbeat_done.get(), timeout=budget(1.0)) == (False, None)
+        await asyncio.sleep(0)
+        assert scheduled == [(42, _HOST_ID, "cleanup-generation")]
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):

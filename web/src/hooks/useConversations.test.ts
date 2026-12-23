@@ -5261,7 +5261,127 @@ describe("useDeleteProject", () => {
       .spyOn(projectsApi, "deleteProjectTickets")
       .mockResolvedValue({ deleted: 0, removed_rows: 0, remaining: 0 });
     onTestFinished(() => preview.mockRestore());
+    const sessionPreview = vi
+      .spyOn(projectsApi, "previewProjectSessionCleanup")
+      .mockResolvedValue(0);
+    onTestFinished(() => sessionPreview.mockRestore());
   });
+
+  it.each(["working", "incomplete", "limit", "uncertain", "older-server"] as const)(
+    "previews all Factory members before deletion (%s)",
+    async (scenario) => {
+      vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
+      const calls: string[] = [];
+      let page = 0;
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url.startsWith("/v1/sessions?"))
+          return mockResponse({ data: [{ id: "owner", status: "idle" }], has_more: false });
+        if (url.includes("sessions:cleanup-preview")) {
+          if (scenario === "older-server") return mockResponse({}, { status: 404, ok: false });
+          if (scenario === "limit")
+            return mockResponse({
+              working: 0,
+              uncertain: false,
+              next_after: String(++page).padStart(4, "0"),
+            });
+          if (!url.includes("after="))
+            return mockResponse({ working: 0, uncertain: false, next_after: "a" });
+          if (scenario === "incomplete") return mockResponse({}, { status: 503, ok: false });
+          return mockResponse({
+            working: scenario === "uncertain" ? 0 : 1,
+            uncertain: scenario === "uncertain",
+            next_after: null,
+          });
+        }
+        if (url.endsWith("sessions:cleanup")) return mockResponse({ remaining: false });
+        if (init?.method === "DELETE") return mockResponse({ deleted: true });
+        throw new Error(`Unexpected request: ${url}`);
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [{ id: "p_1", factory_enabled: true, project_sessions_cleanup: true }],
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      await act(async () => {
+        if (scenario === "incomplete" || scenario === "limit") {
+          await expect(result.current.mutateAsync({ id: "p_1", name: "Board" })).rejects.toThrow();
+        } else {
+          expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+            status: "needs_running_confirmation",
+            runningCount: scenario === "working" ? 1 : "unknown",
+          });
+        }
+      });
+      expect(calls.every((call) => call.startsWith("GET "))).toBe(true);
+      if (scenario === "limit") expect(page).toBe(20);
+      if (scenario !== "incomplete" && scenario !== "limit") {
+        await act(async () => {
+          expect(
+            await result.current.mutateAsync({ id: "p_1", name: "Board", stopRunning: true }),
+          ).toMatchObject({ status: "deleted" });
+        });
+        expect(
+          calls.some((call) => call.startsWith("POST ") && call.endsWith("sessions:cleanup")),
+        ).toBe(true);
+        expect(calls.some((call) => call.startsWith("DELETE "))).toBe(true);
+      }
+    },
+  );
+
+  it.each(["before-cleanup", "before-retry"] as const)(
+    "rechecks activity %s without stopping a newly working member",
+    async (phase) => {
+      vi.mocked(projectsApi.previewProjectSessionCleanup).mockRestore();
+      let previews = 0;
+      const calls: string[] = [];
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        calls.push(`${method} ${url}`);
+        if (url.startsWith("/v1/sessions?")) return mockResponse({ data: [], has_more: false });
+        if (url.includes("sessions:cleanup-preview")) {
+          previews++;
+          return mockResponse({
+            working: previews === (phase === "before-cleanup" ? 2 : 4) ? 1 : 0,
+            uncertain: false,
+            next_after: null,
+          });
+        }
+        if (url.endsWith("sessions:cleanup")) return mockResponse({ remaining: false });
+        if (method === "DELETE")
+          return mockResponse(
+            { error: { code: "conflict", cleanup_code: "members_remaining" } },
+            { ok: false, status: 409 },
+          );
+        throw new Error(`Unexpected request: ${url}`);
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [{ id: "p_1", factory_enabled: true, project_sessions_cleanup: true }],
+      );
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      await act(async () => {
+        expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+          status: "needs_running_confirmation",
+          runningCount: 1,
+          ...(phase === "before-retry" && { partialCleanup: true }),
+        });
+      });
+      expect(
+        calls.filter((call) => call.includes("POST ") && call.endsWith("sessions:cleanup")),
+      ).toHaveLength(phase === "before-retry" ? 1 : 0);
+      if (phase === "before-retry") expect(invalidate).toHaveBeenCalled();
+    },
+  );
 
   it("confirms tickets before any session change and preserves running confirmation", async () => {
     vi.mocked(projectsApi.deleteProjectTickets).mockResolvedValue({

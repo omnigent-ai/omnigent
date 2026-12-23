@@ -64,6 +64,86 @@ async def test_cleanup_label_reads_remain_projected(
 
 
 @pytest.mark.asyncio
+async def test_cleanup_preview_counts_collaborator_activity_across_pages(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.test_factory_access import AS_BOB, BOB
+
+    class FactoryOn(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id in (ALICE, BOB)
+
+    app, _ = _app(db_uri, tmp_path, FactoryOn())
+    store = SqlAlchemyConversationStore(db_uri)
+    try:
+        async with _client(app) as client:
+            root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            for index in range(128):
+                store.create_conversation(
+                    agent_id=AGENT_ID, project_id=project, conversation_id=f"{index + 1:032x}"
+                )
+            collaborator = store.create_conversation(
+                agent_id=AGENT_ID, project_id=project, conversation_id="f" * 32
+            )
+            awaiting = store.create_conversation(
+                agent_id=AGENT_ID, project_id=project, conversation_id="d" * 32
+            )
+            background = store.create_conversation(
+                agent_id=AGENT_ID, project_id=project, conversation_id="c" * 32
+            )
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.grant(BOB, collaborator.id, LEVEL_OWNER)
+            store.set_session_live_status(collaborator.id, "running")
+            store.set_pending_elicitation_count(awaiting.id, 1)
+            store.set_background_work_running(background.id, True)
+            engine = get_or_create_engine(db_uri)
+            statements: list[str] = []
+
+            def record(_conn, _cursor, sql, _params, _ctx, _many):
+                statements.append(sql.lower().strip())
+
+            sa.event.listen(engine, "before_cursor_execute", record)
+            try:
+                url = f"/v1/projects/{project}/sessions:cleanup-preview"
+                first = await client.get(url, headers=AS_ALICE)
+                assert first.status_code == 200, first.text
+                assert first.json()["working"] == 0
+                cursor = first.json()["next_after"]
+                assert cursor is not None
+                second = await client.get(url, params={"after": cursor}, headers=AS_ALICE)
+                assert second.status_code == 200, second.text
+                assert second.json() == {"working": 3, "uncertain": False, "next_after": None}
+                assert (await client.get(url, headers=AS_BOB)).status_code == 404
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", record)
+            assert not any(sql.startswith(("insert", "update", "delete")) for sql in statements)
+            owner_row = store.get_conversation(root)
+            collaborator_row = store.get_conversation(collaborator.id)
+            assert owner_row is not None and owner_row.project_id == project
+            assert collaborator_row is not None and not collaborator_row.archived
+            store.create_conversation(
+                agent_id=AGENT_ID,
+                project_id=project,
+                conversation_id="e" * 32,
+                runner_id="a" * 32,
+            )
+            uncertain = await client.get(url, params={"after": cursor}, headers=AS_ALICE)
+            assert uncertain.json()["uncertain"] is True
+            from omnigent.server.routes._sessions.common import _session_status_cache
+
+            _session_status_cache["e" * 32] = "running"
+            try:
+                cached = await client.get(url, params={"after": cursor}, headers=AS_ALICE)
+                assert cached.json() == {"working": 4, "uncertain": False, "next_after": None}
+            finally:
+                _session_status_cache.pop("e" * 32, None)
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("family", [False, True])
 async def test_cleanup_does_not_archive_a_session_moved_before_write(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: bool

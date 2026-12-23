@@ -354,6 +354,25 @@ describe("project folder header context menu", () => {
     expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
   });
 
+  it("asks before Delete when collaborator activity is unknown", () => {
+    mocks.deleteProject.mutate.mockImplementationOnce(
+      (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>
+        opts.onSuccess?.({ status: "needs_running_confirmation", runningCount: "unknown" }),
+    );
+    renderSidebar();
+    fireEvent.contextMenu(folderHeader());
+    fireEvent.click(screen.getByTestId("delete-project"));
+    fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
+    expect(screen.getByTestId("delete-project-running-warning")).toHaveTextContent(
+      "Some sessions may have agents still working",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete anyway" }));
+    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+      { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: true },
+      expect.anything(),
+    );
+  });
+
   it.each([3, "unknown"])("requires irreversible ticket confirmation for %s", (ticketCount) => {
     mocks.deleteProject.mutate.mockImplementationOnce(
       (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>

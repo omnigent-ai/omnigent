@@ -259,6 +259,13 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
+    def clear_session_cleanup_generation(
+        self, host_id: str, generation: str, *, workspace_id: int
+    ) -> bool:
+        """Clear a host wake only when its generation still matches and no intents remain."""
+        ...
+
+    @abstractmethod
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:
         """Read saved IDs; None means alphabetical order."""
         raise NotImplementedError

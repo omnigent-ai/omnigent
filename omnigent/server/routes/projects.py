@@ -28,6 +28,8 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
+from omnigent.runtime import pending_elicitations
+from omnigent.server import session_live_state
 from omnigent.server.auth import AuthProvider
 from omnigent.server.project_session_cleanup import (
     apply_project_family_cleanup,
@@ -516,6 +518,58 @@ def create_projects_router(
                 fields={"cleanup_code": "partly_completed", "retryable": True},
             ) from error
         return bool(remaining)
+
+    @router.get("/projects/{project_id}/sessions:cleanup-preview")
+    async def preview_project_session_cleanup(
+        request: Request, project_id: str, after: str | None = Query(default=None, max_length=64)
+    ) -> dict[str, Any]:
+        """Preview working Factory members in bounded pages without changing them."""
+        user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if not project_uses_factory(project):
+            raise OmnigentError(
+                "Factory is off", code=ErrorCode.CONFLICT, fields={"cleanup_code": "factory_off"}
+            )
+        if conversation_store is None:
+            raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
+
+        ids = await asyncio.to_thread(
+            conversation_store.list_project_conversation_ids_page,
+            project.id,
+            after=after,
+            limit=_PROJECT_DELETE_PAGE_SIZE + 1,
+        )
+        page = ids[:_PROJECT_DELETE_PAGE_SIZE]
+        conversations = await asyncio.to_thread(
+            conversation_store.get_conversations, page, label_keys=()
+        )
+        counts, _ = pending_elicitations.counts_and_revisions_for(page)
+        working = sum(
+            1
+            for conv in conversations.values()
+            if not conv.archived
+            and (
+                session_live_state.cached_session_status(conv.id) in ("running", "waiting")
+                or conv.live_status in ("running", "waiting")
+                or max(counts.get(conv.id, 0), conv.pending_elicitation_count or 0) > 0
+                or conv.background_work_running is True
+            )
+        )
+        uncertain = len(conversations) != len(page) or any(
+            not conv.archived
+            and conv.runner_id is not None
+            and conv.live_status is None
+            and session_live_state.cached_session_status(conv.id) is None
+            for conv in conversations.values()
+        )
+        return {
+            "working": working,
+            "uncertain": uncertain,
+            "next_after": page[-1] if len(ids) > len(page) else None,
+        }
 
     @router.post("/projects/{project_id}/sessions:cleanup")
     async def cleanup_project_sessions(request: Request, project_id: str) -> dict[str, bool]:

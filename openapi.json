@@ -12389,7 +12389,7 @@
         "type": "object"
       },
       "SessionList": {
-        "description": "Paginated list of sessions; `data` is a page of `SessionListItem`.",
+        "description": "Session page. Cursors may be opaque; an empty page may still have more results.",
         "properties": {
           "data": {
             "items": {
@@ -23403,6 +23403,68 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/sessions:cleanup-preview": {
+      "get": {
+        "description": "Preview working Factory members in bounded pages without changing them.",
+        "operationId": "preview_project_session_cleanup_v1_projects__project_id__sessions_cleanup_preview_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Project Session Cleanup V1 Projects  Project Id  Sessions Cleanup Preview Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Project Session Cleanup",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/runners": {
       "get": {
         "description": "Return currently online runners owned by the requesting user.\n\nWhen auth is active, only runners whose tunnel was\nestablished by the same user are returned. Without auth,\nall online runners are listed (single-user / dev mode).\n\n**Returns:** A `{\"data\": [...]}` list with runner ids and advertised harnesses.",
@@ -24832,7 +24894,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions after this session ID in sort order, e.g. `\"conv_abc123\"`.",
+            "description": "Forward cursor, from a prior page's `last_id`.",
             "in": "query",
             "name": "after",
             "required": false,
@@ -24849,7 +24911,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions before this session ID.",
+            "description": "Backward cursor, from a prior page's `first_id`. Cursors may be opaque and expire; restart when one is stale. Pages may be empty while `has_more` is true.",
             "in": "query",
             "name": "before",
             "required": false,

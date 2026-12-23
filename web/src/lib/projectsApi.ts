@@ -213,6 +213,52 @@ export interface ProjectSessionCleanupBudget {
   requests: number;
 }
 
+/** Count working Factory members; distinguish older servers from Factory-off projects. */
+export async function previewProjectSessionCleanup(
+  id: string,
+): Promise<number | "unknown" | "unsupported" | null> {
+  let after: string | undefined;
+  let working = 0;
+  let uncertain = false;
+  for (let page = 0; page < 20; page++) {
+    const query = after ? `?after=${encodeURIComponent(after)}` : "";
+    // Each cursor comes from the preceding page.
+    // oxlint-disable-next-line no-await-in-loop
+    const response = await authenticatedFetch(
+      `/v1/projects/${encodeURIComponent(id)}/sessions:cleanup-preview${query}`,
+    );
+    if (response.status === 404 || response.status === 405) return "unsupported";
+    if (!response.ok) {
+      // oxlint-disable-next-line no-await-in-loop
+      const error = await apiErrorFromResponse(response);
+      if (error.status === 409 && error.errorFields.cleanup_code === "factory_off") return null;
+      throw error;
+    }
+    // oxlint-disable-next-line no-await-in-loop
+    const progress = (await response.json()) as {
+      working?: unknown;
+      uncertain?: unknown;
+      next_after?: unknown;
+    };
+    if (
+      typeof progress.working !== "number" ||
+      !Number.isSafeInteger(progress.working) ||
+      progress.working < 0 ||
+      typeof progress.uncertain !== "boolean" ||
+      (progress.next_after !== null &&
+        (typeof progress.next_after !== "string" ||
+          !progress.next_after ||
+          progress.next_after <= (after ?? "")))
+    )
+      throw new Error("Invalid session cleanup preview.");
+    working += progress.working;
+    uncertain ||= progress.uncertain;
+    if (progress.next_after === null) return uncertain ? "unknown" : working;
+    after = progress.next_after as string;
+  }
+  throw new Error("Session cleanup preview is incomplete. Retry deleting the project.");
+}
+
 /** Clean up Factory sessions; false asks the caller to use session PATCHes. */
 export async function cleanupProjectSessions(
   id: string,

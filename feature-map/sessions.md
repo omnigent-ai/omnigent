@@ -1393,6 +1393,10 @@ same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
+For Factory projects the preview includes collaborators' sessions; an incomplete
+preview stops deletion, and an unavailable status or older server asks for
+confirmation without claiming a count. Activity is a snapshot and can change
+after the final check.
 For a Factory project with tickets, it also asks before permanently removing tickets
 and their activity. Both confirmations precede any session changes. For an active
 Factory project, the project owner's confirmation archives and unfiles every

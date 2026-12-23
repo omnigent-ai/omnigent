@@ -13,6 +13,7 @@ from starlette.requests import Request as StarletteRequest
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
@@ -173,8 +174,8 @@ class ProjectSessionCleanupWorker:
         self._schema_ready = schema_ready or (lambda: True)
         self._host_tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
 
-    def schedule_host(self, host_id: str, workspace_id: int) -> None:
-        """Coalesce host heartbeats into one supervised cleanup pass per host."""
+    def schedule_host(self, host_id: str, workspace_id: int, cleanup_generation: str) -> None:
+        """Schedule marked host work, coalescing repeated observations of its generation."""
         if not self._background_enabled():
             return
         key = (workspace_id, host_id)
@@ -182,15 +183,17 @@ class ProjectSessionCleanupWorker:
         if current is not None and not current.done():
             return
         task = asyncio.create_task(
-            self._run_scheduled_host(host_id, workspace_id),
+            self._run_scheduled_host(host_id, workspace_id, cleanup_generation),
             name=f"project-session-cleanup:{host_id}",
         )
         self._host_tasks[key] = task
         task.add_done_callback(lambda done: self._forget_host_task(key, done))
 
-    async def _run_scheduled_host(self, host_id: str, workspace_id: int) -> None:
+    async def _run_scheduled_host(
+        self, host_id: str, workspace_id: int, cleanup_generation: str
+    ) -> None:
         try:
-            await self.process_host(host_id, workspace_id)
+            await self.process_host(host_id, workspace_id, cleanup_generation)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -209,8 +212,13 @@ class ProjectSessionCleanupWorker:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def process_host(self, host_id: str, workspace_id: int) -> None:
-        """Run at most one claimed family pass for a host heartbeat."""
+    async def process_host(
+        self,
+        host_id: str,
+        workspace_id: int,
+        cleanup_generation: str | None = None,
+    ) -> None:
+        """Run one host pass, clearing only the generation that scheduled it."""
         factory = getattr(self._app.state, "factory", None)
         if (
             not self._background_enabled()
@@ -227,9 +235,16 @@ class ProjectSessionCleanupWorker:
                 host_id,
                 workspace_id=workspace_id,
             )
-            if intent is None:
-                return
-            await self._process_intent(intent)
+            if intent is not None:
+                await self._process_intent(intent)
+        clear_generation = getattr(self._project_store, "clear_session_cleanup_generation", None)
+        if cleanup_generation is not None and callable(clear_generation):
+            await to_thread_joined(
+                clear_generation,
+                host_id,
+                cleanup_generation,
+                workspace_id=workspace_id,
+            )
 
     async def _process_intent(self, intent: ProjectSessionCleanupIntent) -> None:
         with (

@@ -64,6 +64,15 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+# Relay-observed status shared by session views and project cleanup previews.
+session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+
+
+def cached_session_status(session_id: str) -> str | None:
+    """Return this replica's latest relay status, if present."""
+    return session_status_cache.get(session_id)
+
+
 # Statuses the live-status codec can encode. Derived from the codec's own
 # map so the two never drift. ``SessionStatusEvent.status`` additionally
 # permits ``"launching"`` (runner-local sub-agent bookkeeping that never

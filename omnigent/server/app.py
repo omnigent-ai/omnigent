@@ -7502,10 +7502,12 @@ def create_app(
             )
         app.state.project_session_cleanup_worker = project_cleanup_worker
 
-        async def _on_host_heartbeat(workspace_id: int, host_id: str) -> None:
+        async def _on_host_heartbeat(
+            workspace_id: int, host_id: str, cleanup_generation: str
+        ) -> None:
             worker = app.state.project_session_cleanup_worker
             if worker is not None:
-                worker.schedule_host(host_id, workspace_id)
+                worker.schedule_host(host_id, workspace_id, cleanup_generation)
 
         app.include_router(
             create_host_tunnel_router(
@@ -7521,6 +7523,7 @@ def create_app(
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
                 on_host_heartbeat=_on_host_heartbeat,
+                project_cleanup_background_enabled=factory_background_open,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
                 chrome_profile_setup=(

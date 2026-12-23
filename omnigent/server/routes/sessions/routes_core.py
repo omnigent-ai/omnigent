@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import re
 import secrets
@@ -72,6 +73,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    StaleCursorError,
     WrongReplicaError,
 )
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
@@ -3927,10 +3929,10 @@ def register_core_routes(
 
         :param limit: Maximum number of sessions to return
             (1-1000, default 20).
-        :param after: Cursor — return sessions after this
-            session ID in sort order, e.g. ``"conv_abc123"``.
-        :param before: Cursor — return sessions before this
-            session ID.
+        :param after: Forward cursor, from a prior page's ``last_id``.
+        :param before: Backward cursor, from a prior page's ``first_id``.
+            Cursors may be opaque and expire; restart when one is stale.
+            Pages may be empty while ``has_more`` is true.
         :param agent_id: When set, only return sessions bound
             to this agent, e.g. ``"ag_abc123"``. ``None``
             returns sessions across all agents.
@@ -4002,6 +4004,46 @@ def register_core_routes(
         after = after or None
         before = before or None
         normalized_query = search_query if search_query else None
+        cursor_query = hashlib.sha256(
+            json.dumps(
+                [
+                    agent_id,
+                    agent_name,
+                    order,
+                    sort_by,
+                    normalized_query,
+                    search_scope,
+                    include_archived,
+                    kind,
+                    project,
+                    pinned,
+                    expand_families,
+                    visibility,
+                ],
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        cursor_store = getattr(request.app.state, "user_settings_store", None)
+        private_cursors: dict[str, str] = {}
+        for direction, cursor in (("after", after), ("before", before)):
+            if cursor is None or not cursor.startswith("slc1."):
+                continue
+            if cursor_store is None:
+                raise StaleCursorError(cursor)
+            position = await asyncio.to_thread(
+                cursor_store.resolve_session_list_cursor,
+                cursor,
+                user_id=user_id,
+                query=cursor_query,
+                direction=direction,
+            )
+            if position is None:
+                raise StaleCursorError(cursor)
+            private_cursors[position] = cursor
+            if direction == "after":
+                after = position
+            else:
+                before = position
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
         #   because owner-level implies access.
@@ -4178,7 +4220,12 @@ def register_core_routes(
                 batches=batches,
             )
 
-        reads = await asyncio.to_thread(_read_page)
+        try:
+            reads = await asyncio.to_thread(_read_page)
+        except StaleCursorError as error:
+            if error.cursor_id in private_cursors:
+                raise StaleCursorError(private_cursors[error.cursor_id]) from None
+            raise
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
@@ -4250,6 +4297,36 @@ def register_core_routes(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
             items = [item for item in items if item.id not in hidden]
+        visible_ids = {item.id for item in items}
+        policy_can_filter = (
+            permission_store is not None
+            and user_id is not None
+            and factory_session_policy_enabled()
+        ) or agent_scope_enabled(request)
+        hidden_first = (
+            page.first_id if policy_can_filter and page.first_id not in visible_ids else None
+        )
+        hidden_last = (
+            page.last_id if policy_can_filter and page.last_id not in visible_ids else None
+        )
+        first_id, last_id = page.first_id, page.last_id
+        if hidden_first is not None or hidden_last is not None:
+            if cursor_store is None:
+                raise OmnigentError(
+                    "Session list continuation unavailable", code=ErrorCode.CONFLICT
+                )
+            private_first, private_last = await asyncio.to_thread(
+                cursor_store.save_session_list_cursors,
+                user_id=user_id,
+                query=cursor_query,
+                before=hidden_first,
+                after=hidden_last,
+            )
+            first_id = private_first if hidden_first is not None else first_id
+            last_id = private_last if hidden_last is not None else last_id
+        page_boundary = reads.page_boundary
+        if policy_can_filter and page_boundary and page_boundary["id"] not in visible_ids:
+            page_boundary = None
         result = PaginatedList(
             # Preserve FastAPI's SQLAlchemy-prefix label filtering without
             # recursively re-encoding every field of these JSON-ready rows.
@@ -4260,11 +4337,11 @@ def register_core_routes(
                 )
                 for item in items
             ],
-            first_id=page.first_id,
-            last_id=page.last_id,
+            first_id=first_id,
+            last_id=last_id,
             has_more=page.has_more,
         ).model_dump()
-        result["page_boundary"] = reads.page_boundary
+        result["page_boundary"] = page_boundary
         return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(
@@ -5693,6 +5770,8 @@ def register_core_routes(
             snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
             return snapshot
         # Validate membership and nesting before runner or session writes.
+        family_placements: dict[str, str | None] | None = None
+        protected_factory_project_ids: set[str] = set()
         if set_project or family_pin_value is not None:
             if cleanup_patch:
                 members = await asyncio.to_thread(
@@ -5788,21 +5867,25 @@ def register_core_routes(
                     if owned is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
                     target_factory = project_uses_factory(owned)
-                moving = [
-                    member
-                    for member in [pre_write_conv, *members]
-                    if member is not None and member.project_id != (body.project_id or None)
-                ]
-                factory_source_ids = (
+                family_placements = await asyncio.to_thread(
+                    conversation_store.get_session_family_placements, session_id
+                )
+                target_project_id = body.project_id or None
+                moving_sources = {
+                    source_project_id
+                    for source_project_id in family_placements.values()
+                    if source_project_id != target_project_id
+                }
+                protected_factory_project_ids = (
                     await asyncio.to_thread(
                         factory_project_ids,
                         conversation_store.storage_location,
-                        [member.project_id for member in moving if member.project_id],
+                        sorted(project_id for project_id in moving_sources if project_id),
                     )
-                    if moving and not target_factory
+                    if moving_sources and not target_factory
                     else set()
                 )
-                if moving and (target_factory or factory_source_ids):
+                if moving_sources and (target_factory or protected_factory_project_ids):
                     raise OmnigentError(
                         "Sessions cannot move into or out of a Factory project. "
                         "Create a new session in the project instead.",
@@ -6591,7 +6674,11 @@ def register_core_routes(
             )
         if set_project:
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project, session_id, body.project_id or None
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                expected_family_placements=family_placements,
+                protected_project_ids=protected_factory_project_ids,
             )
             if not filed:
                 raise _session_not_found()

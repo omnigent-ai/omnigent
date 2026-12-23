@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import zstandard
 from sqlalchemy import (
@@ -28,13 +28,14 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.engine import Connection, Engine, RowMapping
+from sqlalchemy.engine import Connection, CursorResult, Engine, RowMapping
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import (
+    SqlHost,
     SqlPreference,
     SqlProject,
     SqlProjectSessionCleanupIntent,
@@ -1072,7 +1073,10 @@ class SqlAlchemyProjectStore(ProjectStore):
         *,
         owner_user_id: str | None,
     ) -> bool:
-        """Persist one family intent only while the caller still owns a Factory project."""
+        """Persist and signal family work while the caller owns the project and host exists.
+
+        A missing or deleted host is retried by the owner after the host registers again.
+        """
         now = now_epoch()
 
         def write(session: Session) -> bool:
@@ -1091,6 +1095,9 @@ class SqlAlchemyProjectStore(ProjectStore):
                     code=ErrorCode.CONFLICT,
                     fields={"retryable": True},
                 )
+            host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
+            if host is None or host.deleted_at is not None:
+                return False
             intent_id = (current_workspace_id(), project_id, host_id, session_id)
             intent = session.get(SqlProjectSessionCleanupIntent, intent_id, with_for_update=True)
             if intent is None:
@@ -1110,6 +1117,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 intent.created_at = now
                 intent.available_at = now
                 intent.lease_token = None
+            host.project_session_cleanup_generation = secrets.token_hex(16)
             return True
 
         return run_write_transaction(
@@ -1258,6 +1266,43 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         run_write_transaction(
             self._session_immediate, "complete_project_session_cleanup_intent", write
+        )
+
+    def clear_session_cleanup_generation(
+        self, host_id: str, generation: str, *, workspace_id: int
+    ) -> bool:
+        """Clear one wake generation only after every host intent has been removed."""
+        if not self.session_cleanup_intent_tables_ready():
+            return False
+
+        def write(session: Session) -> bool:
+            host = session.get(SqlHost, (workspace_id, host_id), with_for_update=True)
+            if host is None or host.project_session_cleanup_generation != generation:
+                return False
+            remaining = session.scalar(
+                select(literal(1))
+                .select_from(SqlProjectSessionCleanupIntent)
+                .where(
+                    SqlProjectSessionCleanupIntent.workspace_id == workspace_id,
+                    SqlProjectSessionCleanupIntent.host_id == host_id,
+                )
+                .limit(1)
+            )
+            if remaining is not None:
+                return False
+            result = session.execute(
+                update(SqlHost)
+                .where(
+                    SqlHost.workspace_id == workspace_id,
+                    SqlHost.host_id == host_id,
+                    SqlHost.project_session_cleanup_generation == generation,
+                )
+                .values(project_session_cleanup_generation=None)
+            )
+            return cast(CursorResult[tuple[object]], result).rowcount == 1
+
+        return run_write_transaction(
+            self._session_immediate, "clear_project_session_cleanup_generation", write
         )
 
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:

@@ -3897,6 +3897,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         project_id: str | None,
         *,
         expected_project_id: str | None = None,
+        expected_family_placements: Mapping[str, str | None] | None = None,
+        protected_project_ids: Collection[str] | None = None,
         require_archived: bool = False,
     ) -> bool:
         """
@@ -3908,6 +3910,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
         :param expected_project_id: Required source project for every updated member.
+        :param expected_family_placements: Required family member and source placement snapshot.
+        :param protected_project_ids: Projects that cannot be entered or left by this move.
         :param require_archived: Detach only if every member remains archived through commit.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
@@ -3927,6 +3931,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationLabel.key == RETIRED_PROJECT_LABEL_KEY,
                 )
             )
+
+        protected = set(protected_project_ids or ())
+
+        def require_allowed_placements(placements: Mapping[str, str | None]) -> None:
+            if any(
+                source_project_id != project_id
+                and (source_project_id in protected or project_id in protected)
+                for source_project_id in placements.values()
+            ):
+                raise OmnigentError(
+                    "Sessions cannot move into or out of a Factory project. "
+                    "Create a new session in the project instead.",
+                    code=ErrorCode.FORBIDDEN,
+                )
 
         def finish_archived_detach(
             metadata: Session, conversations: Session, ids: list[str]
@@ -3971,6 +3989,20 @@ class SqlAlchemyConversationStore(ConversationStore):
         if family_id is None:
 
             def move_standalone(session: Session) -> bool:
+                if expected_family_placements is not None:
+                    meta = session.get(
+                        SqlConversationMetadata, (current_workspace_id(), conversation_id)
+                    )
+                    actual = (
+                        {meta.id: meta.project_id}
+                        if meta is not None and meta.family_id is None
+                        else {}
+                    )
+                    if dict(expected_family_placements) != actual:
+                        raise OmnigentError(
+                            "Session family changed projects", code=ErrorCode.CONFLICT
+                        )
+                    require_allowed_placements(actual)
                 statement = update(SqlConversationMetadata).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id == conversation_id,
@@ -3980,8 +4012,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                     statement = statement.where(
                         SqlConversationMetadata.project_id == expected_project_id
                     )
+                if expected_family_placements is not None:
+                    expected_source = expected_family_placements[conversation_id]
+                    statement = statement.where(
+                        SqlConversationMetadata.project_id.is_(None)
+                        if expected_source is None
+                        else SqlConversationMetadata.project_id == expected_source
+                    )
                 result = session.execute(statement.values(project_id=project_id))
-                if not cast(_RowCountResult, result).rowcount:
+                count = cast(_RowCountResult, result).rowcount
+                if expected_family_placements is not None and count != 1:
+                    raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
+                if not count:
                     meta = session.get(
                         SqlConversationMetadata, (current_workspace_id(), conversation_id)
                     )
@@ -4000,13 +4042,32 @@ class SqlAlchemyConversationStore(ConversationStore):
             operation = "unfile_orphan_project_session" if source is None else "move_session"
             return run_write_transaction(self._session_immediate, operation, move_standalone)
 
-        def family_members(session: Session) -> list[str]:
+        def family_members(
+            session: Session, *, check_expected_placements: bool = True
+        ) -> list[str]:
             meta = session.get(SqlConversationMetadata, (current_workspace_id(), conversation_id))
             if meta is None or meta.family_id is None:
                 return []
             if meta.family_id != family_id:
                 raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-            return self._family_member_ids(session, family_id)
+            ids = self._family_member_ids(session, family_id)
+            if expected_family_placements is not None and check_expected_placements:
+                placements = {
+                    row.id: row.project_id
+                    for row in session.execute(
+                        select(
+                            SqlConversationMetadata.id, SqlConversationMetadata.project_id
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(ids),
+                            SqlConversationMetadata.family_id == family_id,
+                        )
+                    ).all()
+                }
+                if dict(expected_family_placements) != placements:
+                    raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
+                require_allowed_placements(placements)
+            return ids
 
         def update_members(session: Session, ids: list[str]) -> bool:
             statement = update(SqlConversationMetadata).where(
@@ -4018,8 +4079,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.family_id == family_id,
                     SqlConversationMetadata.project_id == expected_project_id,
                 )
+            if expected_family_placements is not None:
+                statement = statement.where(
+                    or_(
+                        *(
+                            and_(
+                                SqlConversationMetadata.id == member_id,
+                                SqlConversationMetadata.project_id.is_(None)
+                                if source_project_id is None
+                                else SqlConversationMetadata.project_id == source_project_id,
+                            )
+                            for member_id, source_project_id in expected_family_placements.items()
+                        )
+                    )
+                )
             result = session.execute(statement.values(project_id=project_id))
             count = cast(_RowCountResult, result).rowcount
+            if expected_family_placements is not None and count != len(ids):
+                raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
             if expected_project_id is not None and count != len(ids):
                 raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
             return count > 0
@@ -4052,7 +4129,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             def clear_labels(session: Session) -> None:
                 self._lock_session_family(session, family_id)
-                ids = family_members(session)
+                ids = family_members(session, check_expected_placements=False)
                 if ids:
                     with self._profile_label_session(session) as labels_session:
                         clear_legacy_labels(labels_session, ids)
@@ -6776,14 +6853,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
                 )
+            # A backwards page must select the nearest preceding rows first.
+            backwards = before is not None and after is None
+            page_sort = (asc if is_desc else desc) if backwards else sort_fn
             stmt = stmt.order_by(
-                sort_fn(sort_col),
-                sort_fn(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
+                page_sort(sort_col),
+                page_sort(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
             ).limit(limit + 1)
             rows = list(session.execute(stmt).all())
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
+            if backwards:
+                rows.reverse()
             row_ids = [r.id for r in rows]
             # Fetch labels for all returned conversations in a single IN-clause
             # query so the list-path is O(1) queries regardless of page size.

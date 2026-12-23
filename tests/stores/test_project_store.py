@@ -20,16 +20,19 @@ from sqlalchemy.exc import IntegrityError
 import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
 from omnigent.db.db_models import (
+    SqlHost,
     SqlProject,
     SqlProjectSessionCleanupIntent,
     SqlProjectShare,
     SqlProjectTicketCounter,
+    workspace_scope,
 )
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import create_small_pool_engine, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import (
     _PROJECT_CLEANUP_INTENT_TTL_SECONDS,
@@ -226,6 +229,108 @@ def test_factory_cleanup_waits_for_cleanup_intent_migration(db_uri: str) -> None
     assert incomplete.value.fields == {"retryable": True}
     assert unavailable.value.fields == {"retryable": True}
     assert not any("FROM project_session_cleanup_intents" in statement for statement in statements)
+
+
+def test_cleanup_intent_records_and_clears_host_generation_by_compare_and_set(
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    hosts = HostStore(db_uri)
+    project_id = _factory_project(store, "factory-cleanup-generation")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.workspace_id == 0, SqlProject.id == project_id)
+            .values(config='{"factory":{"enabled":true}}')
+        )
+    host_id, session_id = "a" * 32, "b" * 32
+    hosts.upsert_on_connect(host_id, "cleanup-host", "owner@example.test")
+
+    assert store.record_session_cleanup_intent(
+        project_id, host_id, session_id, owner_user_id="owner@example.test"
+    )
+    with store._engine.connect() as connection:
+        generation = connection.scalar(
+            sa.select(SqlHost.project_session_cleanup_generation).where(
+                SqlHost.workspace_id == 0, SqlHost.host_id == host_id
+            )
+        )
+    assert isinstance(generation, str) and len(generation) == 32
+    assert store.clear_session_cleanup_generation(host_id, generation, workspace_id=0) is False
+
+    # Re-enqueueing changes the generation, so an older completed pass cannot clear it.
+    assert store.record_session_cleanup_intent(
+        project_id, host_id, session_id, owner_user_id="owner@example.test"
+    )
+    with store._engine.connect() as connection:
+        current_generation = connection.scalar(
+            sa.select(SqlHost.project_session_cleanup_generation).where(
+                SqlHost.workspace_id == 0, SqlHost.host_id == host_id
+            )
+        )
+    assert isinstance(current_generation, str) and len(current_generation) == 32
+    assert current_generation != generation
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectSessionCleanupIntent).where(
+                SqlProjectSessionCleanupIntent.workspace_id == 0,
+                SqlProjectSessionCleanupIntent.host_id == host_id,
+            )
+        )
+    assert store.clear_session_cleanup_generation(host_id, generation, workspace_id=0) is False
+    assert store.clear_session_cleanup_generation(host_id, current_generation, workspace_id=0)
+    with store._engine.connect() as connection:
+        assert (
+            connection.scalar(
+                sa.select(SqlHost.project_session_cleanup_generation).where(
+                    SqlHost.workspace_id == 0, SqlHost.host_id == host_id
+                )
+            )
+            is None
+        )
+
+
+def test_cleanup_intent_retry_marks_recreated_host_and_checks_owner_and_workspace(
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyProjectStore(db_uri)
+    hosts = HostStore(db_uri)
+    project_id = _factory_project(store, "factory-cleanup-recreated-host")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.workspace_id == 0, SqlProject.id == project_id)
+            .values(config='{"factory":{"enabled":true}}')
+        )
+    host_id, session_id = "c" * 32, "d" * 32
+
+    # A missing host cannot accept new work; an authorized retry after reconnect can.
+    assert not store.record_session_cleanup_intent(
+        project_id, host_id, session_id, owner_user_id="owner@example.test"
+    )
+    hosts.upsert_on_connect(host_id, "reconnected-host", "owner@example.test")
+    assert not store.record_session_cleanup_intent(
+        project_id, host_id, session_id, owner_user_id="other@example.test"
+    )
+    with workspace_scope(1):
+        assert not store.record_session_cleanup_intent(
+            project_id, host_id, session_id, owner_user_id="owner@example.test"
+        )
+    assert store.record_session_cleanup_intent(
+        project_id, host_id, session_id, owner_user_id="owner@example.test"
+    )
+    with store._engine.connect() as connection:
+        assert (
+            connection.scalar(
+                sa.select(sa.func.count())
+                .select_from(SqlProjectSessionCleanupIntent)
+                .where(
+                    SqlProjectSessionCleanupIntent.workspace_id == 0,
+                    SqlProjectSessionCleanupIntent.host_id == host_id,
+                )
+            )
+            == 1
+        )
 
 
 def test_cleanup_intent_claim_queries_follow_bounded_indexes(

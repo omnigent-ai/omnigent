@@ -12830,6 +12830,53 @@ def test_cleanup_requires_expected_project_for_all_members(request, store_name):
 
 
 @pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_family_move_checks_expected_placements_and_protected_projects(request, store_name):
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    store = request.getfixturevalue(store_name)
+    source_project_id, changed_project_id, target_project_id = (
+        "a" * 32,
+        "b" * 32,
+        "c" * 32,
+    )
+    representative = store.create_conversation(project_id=source_project_id)
+    missing_history = store.create_conversation(project_id=source_project_id)
+    store.add_new_sibling(representative.id, missing_history.id, user_id="alice")
+    expected = store.get_session_family_placements(representative.id)
+
+    with pytest.raises(OmnigentError) as protected:
+        store.set_conversation_project(
+            representative.id,
+            target_project_id,
+            expected_family_placements=expected,
+            protected_project_ids={source_project_id},
+        )
+    assert protected.value.code == ErrorCode.FORBIDDEN
+    assert store.get_session_family_placements(representative.id) == expected
+
+    with Session(store._engine) as session:
+        metadata = session.get(
+            SqlConversationMetadata, (current_workspace_id(), missing_history.id)
+        )
+        assert metadata is not None
+        metadata.project_id = changed_project_id
+        session.commit()
+
+    with pytest.raises(OmnigentError) as changed:
+        store.set_conversation_project(
+            representative.id,
+            target_project_id,
+            expected_family_placements=expected,
+        )
+    assert changed.value.code == ErrorCode.CONFLICT
+    assert store.get_session_family_placements(representative.id) == {
+        representative.id: source_project_id,
+        missing_history.id: changed_project_id,
+    }
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
 @pytest.mark.parametrize("shape", ["standalone", "family"])
 def test_project_cleanup_requires_all_expected_members_archived(request, store_name, shape):
     from omnigent.errors import OmnigentError
