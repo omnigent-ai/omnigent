@@ -103,7 +103,7 @@ def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
         ("product-ok", "approve"),
     ]
     assert view["stored_commits"] == [
-        {"id": "approved", "sha": "a" * 40, "freshness": "unverified"}
+        {"id": "approved", "key": "approved", "sha": "a" * 40, "freshness": "unverified"}
     ]
     for caller in (
         editor,
@@ -571,7 +571,7 @@ def test_routed_ask_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> N
 
 
 def test_configured_kind_policy_grid() -> None:
-    from omnigent.factory.signoffs import applies
+    from omnigent.factory.signoffs import applies, pending_sign_offs
     from omnigent.factory.work_rules import ApprovalCondition, ApprovalRule
 
     rules = software_template()
@@ -612,8 +612,67 @@ def test_configured_kind_policy_grid() -> None:
         assert not applies(rules, rule, labels | mismatch, OWNER, OWNER, "open")
     assert applies(rules, rule, {"kind": "bug"}, EDITOR, OWNER, "open")
 
+    from pydantic import ValidationError
+
+    from omnigent.factory.ticket_routes import TicketSignOff
+
+    for field in ("id", "key"):
+        action = TicketSignOff.model_validate({field: "product-ok", "snapshot": "a" * 64})
+        assert action.id == "product-ok" and "key" not in action.model_dump()
+        approval = ApprovalRule.model_validate(
+            {field: "product-ok", "name": "Product", "when": [{}]}
+        )
+        assert approval.id == "product-ok"
+    for identity in ({}, {"id": "product-ok", "key": "risk-ok"}):
+        with pytest.raises(ValidationError):
+            TicketSignOff.model_validate({**identity, "snapshot": "a" * 64})
+    assert (
+        TicketSignOff.model_validate(
+            {"id": "product-ok", "key": "product-ok", "snapshot": "a" * 64}
+        ).id
+        == "product-ok"
+    )
+    with pytest.raises(ValidationError):
+        ApprovalRule.model_validate(
+            {"id": "product-ok", "key": "risk-ok", "name": "Product", "when": [{}]}
+        )
+
+    paired = ApprovalRule(
+        name="Stage and kind",
+        when=[
+            ApprovalCondition(kinds=["feature"], stages=["review"]),
+            ApprovalCondition(kinds=["bug"], stages=["in_progress"]),
+        ],
+    )
+    for kind, stage, expected in [
+        ("feature", "review", True),
+        ("bug", "in_progress", True),
+        ("feature", "in_progress", False),
+        ("bug", "review", False),
+        ("feature", "open", False),
+        ("other", "review", False),
+    ]:
+        assert applies(rules, paired, {"kind": kind}, OWNER, OWNER, stage) is expected
+
+    moving = {
+        "requested_by": EDITOR,
+        "owner": OWNER,
+        "stage_id": "in_progress",
+        "settings": software_template().document(),
+    }
+    moving["settings"] = {"work_rules": moving["settings"]}
+    assert pending_sign_offs([], **moving) == []
+    assert pending_sign_offs([], previous_stage_id="review", **moving) == ["approved"]
+    assert (
+        pending_sign_offs(
+            [{"key": "approved", "value": "a" * 40}], previous_stage_id="review", **moving
+        )
+        == []
+    )
+
 
 def test_approval_rules_replace_implicit_requirements() -> None:
+    from omnigent.factory.asks import open_ask, route_ask
     from omnigent.factory.role_guidance import LEAD_SKILL, _kind_policy_applied, for_session
     from omnigent.factory.signoffs import pending_sign_offs
     from omnigent.factory.work_rules import default_work_rules
@@ -631,7 +690,7 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     guidance = _kind_policy_applied(LEAD_SKILL, settings)
     assert "every change gets an independent review" not in guidance
     assert "An empty list requires none" in guidance
-    assert "Only when an `approved` rule matches" in for_session(
+    assert "match the Technical review (`approved`) approval at that destination" in for_session(
         None, router_id=None, settings=settings
     )
     custom = "a" * 32
@@ -640,8 +699,26 @@ def test_approval_rules_replace_implicit_requirements() -> None:
         {"id": "product-ok", "name": "Product", "when": [{"risk": False}]},
         {"id": custom, "name": "Legal", "when": [{"requester": "external"}]},
     ]
-    assert pending_sign_offs(labels, **options) == []
-    assert pending_sign_offs(labels[:1], **options) == ["product-ok"]
+    assert pending_sign_offs(labels, **options) == ["approved"]
+    assert pending_sign_offs(labels[:1], **options) == ["product-ok", "approved"]
+    ordinary = route_ask(
+        labels[:1], **options, members={OWNER: LEVEL_MANAGE}, asker=None, question="Who can help?"
+    )
+    assert ordinary.reason == "question"
+    settings["work_rules"] = {"format": 99}
+    assert pending_sign_offs(labels, **options) == ["owner-ok"]
+    assert pending_sign_offs([*labels, {"key": "owner-ok", "value": "a" * 40}], **options) == []
+    asked = [*labels, {"key": "needs-human", "value": "Please approve completion"}]
+    routed = route_ask(
+        asked,
+        **options,
+        members={OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE},
+        asker=None,
+        question=None,
+    )
+    assert routed.reason == "owner-ok" and routed.responders == (OWNER,)
+    opened = open_ask(asked, None, **options)
+    assert opened and opened.reason == "owner-ok" and opened.responders == (OWNER,)
 
 
 def test_delegated_decisions(board: tuple[FactoryRuntime, str], db_uri: str) -> None:

@@ -13903,7 +13903,7 @@ describe("Config contents", () => {
             ...template.approvals[0],
 
             when: [
-              template.approvals[0].when[0],
+              { ...template.approvals[0].when[0], kinds: ["feature"], stages: ["done"] },
               { ...template.approvals[0].when[0], kinds: ["bug"] },
             ],
           },
@@ -13922,6 +13922,13 @@ describe("Config contents", () => {
       );
       const condition = section.getByRole("button", { name: "Edit condition 1" });
       fireEvent.click(condition);
+      const selectedStageMenu = within(await screen.findByRole("dialog"));
+      fireEvent.click(selectedStageMenu.getByText("Stage"));
+      expect(selectedStageMenu.getByRole("button", { name: "Done" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      fireEvent.click(selectedStageMenu.getByRole("button", { name: "Done" }));
       fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
       await waitFor(() => expect(condition).toHaveFocus());
       fireEvent.click(section.getByText("Save"));
@@ -13933,7 +13940,7 @@ describe("Config contents", () => {
             {
               id: "approved",
 
-              when: [{ kinds: [] }, { kinds: ["bug"] }],
+              when: [{ kinds: ["feature"], stages: [] }, { kinds: ["bug"] }],
             },
           ],
         },
@@ -14009,6 +14016,8 @@ describe("Config contents", () => {
       server.refuse = false;
       fireEvent.click(section.getByText("Save"));
       await section.findByText("Legal");
+      expect(section.getByText("Stage Review")).toBeVisible();
+      expect(section.getByText("Ask before starting")).toBeVisible();
       expect(section.getByText("priority = high")).toBeVisible();
       const overflow = section.getByRole("button", { name: /^\+1 approver/ });
       fireEvent.pointerUp(overflow, { pointerType: "touch" });
@@ -14067,29 +14076,48 @@ describe("Config contents", () => {
       expect(writes()[4]).toMatchObject({ work_rules: { format: 3, approvals: [] } });
     });
 
-    it("keeps kind, requester and risk editable on servers without label filters", async () => {
-      const { server, writes } = serveWorkRules(true);
-      server.delegation = true;
-      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
-      const section = within(await screen.findByRole("region", { name: "Approvals" }));
-      fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
-      fireEvent.click(section.getByRole("button", { name: "Add condition" }));
-      const menu = within(await screen.findByRole("dialog"));
-      expect(menu.queryByText("Labels")).toBeNull();
-      fireEvent.click(menu.getByText("Bug"));
-      fireEvent.click(menu.getByText("Requester"));
-      fireEvent.click(menu.getByText("External requester"));
-      fireEvent.click(menu.getByText("Risk"));
-      await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
-      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-      fireEvent.click(section.getByText("Save"));
-      await section.findByRole("button", { name: "Edit Technical review" });
-      const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
-      expect(saved?.[0].when).toMatchObject([
-        { kinds: ["bug"], requester: "external", risk: false },
-      ]);
-      expect(saved?.[0].when[0]).not.toHaveProperty("labels");
-    });
+    it.each([false, true])(
+      "keeps kind, requester and risk editable without label filters (previous contract: %s)",
+      async (previousContract) => {
+        const { server, writes } = serveWorkRules(true, template, previousContract);
+        server.delegation = true;
+        renderHome(
+          true,
+          `/projects/Payments?tab=rules&rules_section=approvals&ticket=${TICKET_ID}`,
+        );
+        const section = within(await screen.findByRole("region", { name: "Approvals" }));
+        fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
+        fireEvent.click(section.getByRole("button", { name: "Add condition" }));
+        const menu = within(await screen.findByRole("dialog"));
+        expect(menu.queryByText("Labels")).toBeNull();
+        fireEvent.click(menu.getByText("Bug"));
+        fireEvent.click(menu.getByText("Requester"));
+        fireEvent.click(menu.getByText("External requester"));
+        fireEvent.click(menu.getByText("Risk"));
+        await chooseRule(menu.getByRole("button", { name: "Risk label" }), "Exclude risk");
+        fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+        fireEvent.click(section.getByText("Save"));
+        await section.findByRole("button", { name: "Edit Technical review" });
+        const saved = (writes()[0] as { work_rules: FactoryWorkRules }).work_rules.approvals;
+        expect(saved?.[0].when).toMatchObject([
+          { kinds: ["bug"], requester: "external", risk: false },
+        ]);
+        expect(saved?.[0].when[0]).not.toHaveProperty("labels");
+        expect(saved?.[0]).not.toHaveProperty("key");
+        expect(saved?.[0]).not.toHaveProperty("required");
+        expect(saved?.[0]).not.toHaveProperty("enabled");
+        if (previousContract) {
+          fireEvent.click(
+            within(screen.getByRole("navigation", { name: "Project views" })).getByRole("link", {
+              name: "Board",
+            }),
+          );
+          const panel = await screen.findByTestId("factory-ticket-panel");
+          expect(await within(panel).findByText("Previous risk approval")).toBeVisible();
+          expect(within(panel).getByText("Before completing")).toBeVisible();
+        }
+      },
+    );
 
     it("protects a draft when another save changes the approval list", async () => {
       const { server, writes } = serveWorkRules(true);
@@ -14150,7 +14178,11 @@ describe("Config contents", () => {
       fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse", ctrlKey: false });
       fireEvent.click(await screen.findByRole("menuitemradio", { name }));
     }
-    function serveWorkRules(unified = false, software: FactoryWorkRules = template) {
+    function serveWorkRules(
+      unified = false,
+      software: FactoryWorkRules = template,
+      previousContract = false,
+    ) {
       const server = {
         stages: [
           { id: "review", name: "Review" },
@@ -14171,13 +14203,55 @@ describe("Config contents", () => {
           stages: { stages: server.stages },
           approval_delegation: server.delegation,
           approval_label_filters: server.labelFilters,
-          work_rules: server.saved ?? (unified ? template : defaults),
+          work_rules:
+            server.saved ??
+            (previousContract
+              ? {
+                  format: 2,
+                  kinds: [feature, bug],
+                  approvals: [
+                    {
+                      key: "approved",
+                      name: "Technical review",
+                      required: true,
+                      enabled: true,
+                      when: [{ kinds: [], requester: "any", risk: null }],
+                    },
+                  ],
+                }
+              : unified
+                ? template
+                : defaults),
           software_template: software,
           kind_slots_available: 32 - (server.saved ?? defaults).kinds.length,
           approval_limits: { ordinary: 20, confirmation_id: "f".repeat(32) },
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {
+          if (previousContract && path.endsWith("/sign-offs")) {
+            const row = {
+              key: "risk-ok",
+              name: "Previous risk approval",
+              required: true,
+              ask_at: "completion",
+              applies: true,
+              recorded: false,
+              scope: "ticket",
+              eligible: false,
+              action: null,
+              unavailable_reason: null,
+            };
+            return [
+              200,
+              {
+                snapshot: "a".repeat(64),
+                last_position: ticket().last_position,
+                approvals: [row],
+                pending: [row],
+                stored_commits: [],
+              },
+            ];
+          }
           if (path === project + "/factory/shares")
             return [
               200,
@@ -14302,7 +14376,9 @@ describe("Config contents", () => {
       fireEvent.click(section.getByRole("checkbox", { name: "Product approval" }));
       expect(writes()).toEqual([]);
       fireEvent.click(section.getByText("Apply template"));
-      await waitFor(() => expect(writes()).toEqual([{ work_rules: { ...template, kinds: [] } }]));
+      await waitFor(() =>
+        expect(writes()).toMatchObject([{ work_rules: { ...template, kinds: [] } }]),
+      );
       expect(await section.findByRole("button", { name: "Edit Technical review" })).toBeVisible();
       expect(section.queryByRole("button", { name: /Preview software/ })).toBeNull();
     });

@@ -664,6 +664,57 @@ function query(
   return text ? `?${text}` : "";
 }
 
+// Deprecated previous-response fields; remove compatibility in 0.30.0.
+function normalizeApproval<T extends { id: string }>(
+  approval: T & { key?: string; required?: boolean; enabled?: boolean },
+): T {
+  const normalized = { ...approval, id: approval.id ?? approval.key ?? "" };
+  delete normalized.key;
+  delete normalized.required;
+  delete normalized.enabled;
+  return normalized;
+}
+
+function normalizeWorkRules(rules: FactoryWorkRules): FactoryWorkRules {
+  return {
+    ...rules,
+    approvals: rules.approvals?.map((rule) => ({
+      ...normalizeApproval(rule),
+      when: rule.when.map((group) => ({ ...group, stages: group.stages ?? [] })),
+    })),
+  };
+}
+
+function normalizeFactoryResponse<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  if ("work_rules" in value || "software_template" in value) {
+    const settings = value as T & FactorySettings;
+    return {
+      ...settings,
+      ...(settings.work_rules && { work_rules: normalizeWorkRules(settings.work_rules) }),
+      ...(settings.software_template && {
+        software_template: normalizeWorkRules(settings.software_template),
+      }),
+    };
+  }
+  if ("approvals" in value && "pending" in value && "snapshot" in value) {
+    const signOffs = value as T & TicketSignOffs;
+    return {
+      ...signOffs,
+      approvals: signOffs.approvals.map((row) => ({
+        ...normalizeApproval(row),
+        stages: row.stages ?? [],
+      })),
+      pending: signOffs.pending.map((row) => ({
+        ...normalizeApproval(row),
+        stages: (row as { stages?: string[] }).stages ?? [],
+      })),
+      stored_commits: signOffs.stored_commits.map(normalizeApproval),
+    };
+  }
+  return value;
+}
+
 async function request<T>(
   path: string,
   init?: AuthenticatedRequestInit,
@@ -676,7 +727,7 @@ async function request<T>(
         ? await managerSetupFetch(path, init)
         : await authenticatedFetch(path, init);
     if (!res.ok) throw await apiErrorFromResponse(res);
-    const value = (await res.json()) as T;
+    const value = normalizeFactoryResponse((await res.json()) as T);
     observer?.succeeded();
     return value;
   } catch (error) {
@@ -847,7 +898,7 @@ async function readFactoryFormResponse<T>(res: Response): Promise<T> {
     }
     throw await apiErrorFromResponse(res);
   }
-  return (await res.json()) as T;
+  return normalizeFactoryResponse((await res.json()) as T);
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
@@ -1719,7 +1770,7 @@ export async function setHomeSpace(
     return setHomeSpace(projectId, null);
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
-  return res.json() as Promise<FactorySettings>;
+  return normalizeFactoryResponse((await res.json()) as FactorySettings);
 }
 
 /** Older servers reject the conditional unlink field before applying any changes. */

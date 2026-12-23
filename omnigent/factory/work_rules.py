@@ -46,6 +46,24 @@ WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
 
 
+def approval_id_input(value: Any) -> Any:
+    # Deprecated key request alias; remove in 0.30.0. Equal id and key pass for round-trips.
+    if isinstance(value, dict) and "key" in value:
+        if "id" in value and value["id"] != value["key"]:
+            raise ValueError("id and key must match when both are sent")
+        value = dict(value)
+        value["id"] = value.pop("key")
+    return value
+
+
+def reject_legacy_work_rules_edit(document: object) -> None:
+    # Deprecated format-2 editor reload response; remove in 0.30.0.
+    if isinstance(document, dict) and document.get("format") == 2:
+        raise OmnigentError(
+            "Reload the approvals editor before saving work rules", code=ErrorCode.CONFLICT
+        )
+
+
 class _Rule(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
@@ -121,6 +139,19 @@ class ApprovalRule(_Rule):
     ask_at: Literal["start", "completion"] = "completion"
     approvers: Approvers | None = Field(default=None, exclude_if=lambda value: value is None)
     when: list[ApprovalCondition] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _identity_alias(cls, value: Any) -> Any:
+        # Deprecated enabled/required request aliases, true only; remove in 0.30.0.
+        value = approval_id_input(value)
+        if isinstance(value, dict) and ("enabled" in value or "required" in value):
+            if value.get("enabled", True) is not True or value.get("required", True) is not True:
+                raise ValueError("Optional approvals were removed; send only required approvals")
+            value = {
+                key: item for key, item in value.items() if key not in ("enabled", "required")
+            }
+        return value
 
 
 def _distinct_approvals(rules: list[ApprovalRule]) -> list[ApprovalRule]:
@@ -217,6 +248,13 @@ class WorkRules(_Rule):
         """The canonical JSON document used by settings storage and API reads."""
         return self.model_dump(mode="json")
 
+    def api_document(self) -> dict[str, Any]:
+        document = self.document()
+        # Deprecated response aliases; remove in 0.30.0.
+        for rule in document["approvals"]:
+            rule.update(key=rule["id"], enabled=True, required=True)
+        return document
+
     def approval_rules(self) -> list[ApprovalRule]:
         return self.approvals
 
@@ -247,6 +285,8 @@ def _approvals_too_large(rules: list[ApprovalRule]) -> bool:
 
 def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
+    if draft:
+        reject_legacy_work_rules_edit(document)
     try:
         rules = WorkRules.model_validate(document)
     except ValidationError as exc:
@@ -307,6 +347,9 @@ class InvalidWorkRules:
     kinds: tuple[KindRule, ...] = ()
 
     def document(self) -> None:
+        return None
+
+    def api_document(self) -> None:
         return None
 
 
@@ -427,6 +470,7 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
         rules = validate_work_rules(stored)
         stages = project_stages(settings)
         reviewed = review_stage(settings, stages)
+        active_stages = {stage.id for stage in stages.stages if not stage.is_complete}
         converting = settings.get(WORK_RULES_SETTING, {}).get("format") in (1, 2)
         approvals = []
         for rule in rules.approvals:
@@ -434,8 +478,11 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
             for condition in rule.when:
                 stage_ids = (
                     [reviewed.id]
-                    if converting and rule.id == "approved" and reviewed
-                    else [stage_id for stage_id in condition.stages if stages.get(stage_id)]
+                    if converting
+                    and rule.id == "approved"
+                    and reviewed
+                    and reviewed.id in active_stages
+                    else [stage_id for stage_id in condition.stages if stage_id in active_stages]
                 )
                 conditions.append(condition.model_copy(update={"stages": stage_ids}))
             approvals.append(rule.model_copy(update={"when": conditions}))

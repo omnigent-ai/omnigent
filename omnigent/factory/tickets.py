@@ -85,7 +85,6 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.signoffs import (
     APPROVED_LABEL,
-    GATE_LABELS,
     KIND_LABEL,
     NEEDS_HUMAN_LABEL,
     RISK_LABEL,
@@ -824,6 +823,7 @@ def _settle(
     after: list[dict[str, str]],
     requested_by: str | None,
     stage_id: str,
+    previous_stage_id: str | None = None,
     latest_ask: TicketEvent | None,
     comment: str | None,
     explicit: bool,
@@ -852,6 +852,7 @@ def _settle(
         requested_by=requested_by,
         owner=owner,
         stage_id=stage_id,
+        previous_stage_id=previous_stage_id,
         settings=settings,
     )
     routing_labels = original_labels if original_labels is not None else after
@@ -869,6 +870,7 @@ def _settle(
             else needs_human(routing_labels),
             roles=reads.role_names,
             stage_id=stage_id,
+            previous_stage_id=previous_stage_id,
             settings=settings,
         )
         stored_question = comment if comment is not None else needs_human(after)
@@ -890,11 +892,16 @@ def _settle(
     acted = current is not None and answers(caller, current)
     if explicit or not acted:
         return _Settled(after, previous=current, acted=acted)
-    signed = [key for key in given if key in GATE_LABELS]
+    signed = [key for key in given if key in SIGN_OFFS]
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(
-        after, requested_by=requested_by, owner=owner, stage_id=stage_id, settings=settings
+        after,
+        requested_by=requested_by,
+        owner=owner,
+        stage_id=stage_id,
+        previous_stage_id=previous_stage_id,
+        settings=settings,
     ):
         cleared_by = signed[-1]
     else:
@@ -1190,6 +1197,7 @@ def update_ticket(
             after=labels_after(ticket.labels, added, sorted(removed)),
             requested_by=ticket.requested_by,
             stage_id=moved_to.id if moved_to else ticket.stage_id,
+            previous_stage_id=ticket.stage_id if moved_to else None,
             latest_ask=latest,
             comment=posted["text"] if posted is not None else None,
             explicit=explicit,

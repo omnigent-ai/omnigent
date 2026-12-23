@@ -1036,9 +1036,12 @@ def test_work_rules_settings_validation_grid(
         {"format": 99},
         {"kinds": []},
         {"kinds": [*boundary, boundary[0]], "approvals": []},
-        {"kinds": [{"id": "Feature", "name": "Feature"}]},
-        {"kinds": [{"id": "feature", "name": " "}]},
-        {"kinds": [{"id": "feature", "name": "Feature", "start": {"instructions": "é" * 257}}]},
+        {"kinds": [{"id": "Feature", "name": "Feature"}], "approvals": []},
+        {"kinds": [{"id": "feature", "name": " "}], "approvals": []},
+        {
+            "kinds": [{"id": "feature", "name": "Feature", "start": {"instructions": "é" * 257}}],
+            "approvals": [],
+        },
         {
             "kinds": [{**kind, "start": {"instructions": "x" * 512}} for kind in boundary],
             "approvals": [],
@@ -1046,7 +1049,7 @@ def test_work_rules_settings_validation_grid(
         {
             "approvals": [
                 {
-                    "key": "approved",
+                    "id": "approved",
                     "name": "Review",
                     "when": [{"no_kind": True, "kinds": ["feature"]}],
                 }
@@ -1062,6 +1065,19 @@ def test_work_rules_settings_validation_grid(
         expected_config='"' + work_rules_fingerprint({}) + '"',
     )
     assert saved and project_work_rules(factory_settings(saved.config)) == software_template()
+    for stage_id in ("missing", "done"):
+        invalid_stage = {
+            **template,
+            "approvals": [
+                {
+                    "id": "approved",
+                    "name": "Review",
+                    "when": [{"stages": [stage_id]}],
+                }
+            ],
+        }
+        with pytest.raises(OmnigentError, match="non-end stages"):
+            store_work_rules({}, invalid_stage)
     stored = {"work_rules": template}
     with pytest.raises(OmnigentError, match="Product approval"):
         store_work_rules(stored, TicketKindChange(action="remove", value="feature"))
@@ -1136,7 +1152,14 @@ def test_work_rules_settings_validation_grid(
     assert configured["work_rules"]["approvals"] == converted["approvals"]
     with pytest.raises(OmnigentError):
         validate_work_rules(
-            {**template, "approvals": [*full, {"key": "approved", "name": "Extra", "when": [{}]}]}
+            {
+                **template,
+                "approvals": [
+                    {"id": rule["key"], "name": rule["name"], "when": rule["when"]}
+                    for rule in full
+                ]
+                + [{"id": "approved", "name": "Extra", "when": [{}]}],
+            }
         )
     # Converted approvals retain the owner restrictions in the smaller format.
     for index, rule in enumerate(full):

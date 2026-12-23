@@ -47,6 +47,9 @@ function parts(group: ApprovalCondition, work: FactoryWorkRules, stages: Factory
     fields.push({
       id: "stage",
       name: "Stage",
+      summary:
+        "Stage " +
+        group.stages.map((id) => stages.find((stage) => stage.id === id)?.name ?? id).join(", "),
       value: group.stages
         .map((id) => stages.find((stage) => stage.id === id)?.name ?? id)
         .join(", "),
@@ -88,7 +91,7 @@ export function describe(
 ) {
   return (
     parts(group, work, stages)
-      .map(({ name, value }) => name + ": " + value)
+      .map(({ name, value }) => name + (name === "Stage" ? " " : ": ") + value)
       .join(" AND ") || "All tickets"
   );
 }
@@ -291,7 +294,7 @@ function GroupMenu({
           })}
         {attribute === "Stage" &&
           stages
-            .filter((stage) => !stage.is_complete)
+            .filter((stage) => !stage.is_complete || group.stages?.includes(stage.id))
             .map(({ id, name }) => {
               const checked = group.stages?.includes(id) ?? false;
               return (

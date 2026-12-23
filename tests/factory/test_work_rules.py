@@ -4,7 +4,6 @@ from copy import deepcopy
 
 import pytest
 
-from omnigent.errors import OmnigentError
 from omnigent.factory.signoffs import applies
 from omnigent.factory.work_rules import (
     WorkRules,
@@ -50,11 +49,22 @@ def test_saved_approval_conversion(has_review: bool, version: int) -> None:
     original = deepcopy(old)
     settings["work_rules"] = old
     if version == 1:
-        settings["work_rules_approvals"] = old["approvals"]
-        settings["work_rules"] = {"format": 1, "kinds": []}
+        settings["work_rules"] = {"format": 1, "kinds": [{"id": "retired", "name": "Retired"}]}
+        settings["work_rules_retired_kinds"] = ["retired"]
+        settings["work_rules_approvals"] = [
+            *old["approvals"],
+            {
+                "key": "owner-ok",
+                "name": "Retired approval",
+                "enabled": False,
+                "required": True,
+                "when": [{"kinds": ["retired"]}],
+            },
+        ]
     rules = project_work_rules(settings)
     assert isinstance(rules, WorkRules)
     assert rules.format == 3
+    assert not rules.kinds
     assert [rule.id for rule in rules.approvals] == ["product-ok", "approved"]
     paused, review = rules.approvals
     assert applies(rules, paused, {}, None, None, "open")
@@ -67,38 +77,31 @@ def test_saved_approval_conversion(has_review: bool, version: int) -> None:
     )
     assert old == original
     assert check_work_rules_change(settings, rules.document())["format"] == 3
+    view = rules.api_document()
+    assert all(
+        rule["key"] == rule["id"] and rule["enabled"] and rule["required"]
+        for rule in view["approvals"]
+    )
+    assert all(
+        not {"key", "enabled", "required"}.intersection(rule)
+        for rule in rules.document()["approvals"]
+    )
 
 
-def test_retired_kind_approval_is_removed() -> None:
-    settings = {
-        "work_rules": {"format": 1, "kinds": [{"id": "retired", "name": "Retired"}]},
-        "work_rules_retired_kinds": ["retired"],
-        "work_rules_approvals": [
-            {
-                "key": "product-ok",
-                "name": "Product",
-                "enabled": False,
-                "required": True,
-                "when": [{"kinds": ["retired"]}],
-            }
-        ],
-    }
-    rules = project_work_rules(settings)
-    assert isinstance(rules, WorkRules)
-    assert not rules.approvals and not rules.kinds
+@pytest.mark.parametrize("stage_id", ["removed", "done"])
+def test_deleted_stage_read_and_stage_revision(stage_id: str) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.module import FactorySettingsChange
 
-
-@pytest.mark.parametrize("stage", ["missing", "done"])
-def test_approval_stage_save_refusals(stage: str) -> None:
+    with pytest.raises(OmnigentError, match="Reload the approvals editor") as refused:
+        FactorySettingsChange.model_validate(
+            {"work_rules": {"format": 2, "kinds": [], "approvals": []}}
+        )
+    assert refused.value.code == ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError, match="Reload the approvals editor"):
+        check_work_rules_change({}, {"format": 2, "kinds": [], "approvals": []})
     document = software_template().document()
-    document["approvals"][0]["when"][0]["stages"] = [stage]
-    with pytest.raises(OmnigentError, match="non-end stages"):
-        check_work_rules_change({}, document)
-
-
-def test_deleted_stage_read_and_stage_revision() -> None:
-    document = software_template().document()
-    document["approvals"][0]["when"][0]["stages"] = ["removed"]
+    document["approvals"][0]["when"][0]["stages"] = [stage_id]
     rules = project_work_rules({"work_rules": document})
     assert isinstance(rules, WorkRules)
     review = rules.approvals[0]

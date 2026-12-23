@@ -25,6 +25,7 @@ from typing import Any
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.mentions import mentioned_people
 from omnigent.factory.signoffs import (
+    APPROVED_LABEL,
     NEEDS_HUMAN_LABEL,
     OWNER_OK_LABEL,
     PRODUCT_OK_LABEL,
@@ -128,6 +129,7 @@ def route_ask(
     requested_by: str | None,
     owner: str | None,
     stage_id: str,
+    previous_stage_id: str | None = None,
     members: Mapping[str, int],
     asker: str | None,
     question: str | None,
@@ -141,27 +143,36 @@ def route_ask(
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
     pending = pending_sign_offs(
-        labels, requested_by=requested_by, owner=owner, stage_id=stage_id, settings=settings
+        labels,
+        requested_by=requested_by,
+        owner=owner,
+        stage_id=stage_id,
+        previous_stage_id=previous_stage_id,
+        settings=settings,
     )
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
     # When only product approval is owed, an unrelated agent question stays a question.
     product_question = (
-        pending == [PRODUCT_OK_LABEL]
+        [key for key in pending if key != APPROVED_LABEL] == [PRODUCT_OK_LABEL]
         and asker is None
         and text is not None
         and not _ASKS_FOR_PRODUCT_OK.search(f"{text} {needs_human(labels) or ''}")
     )
+    others = [user for user in members if user != asker]
+    named = mentioned_people(text or "", others, roles=roles)
+    # A question that names someone keeps going to them, even while Technical review is owed.
+    lone_approval = pending == [APPROVED_LABEL]
     if OWNER_OK_LABEL in pending:
         reason, routed = OWNER_OK_LABEL, [owner]
-    elif pending and not product_question:
+    elif lone_approval and not named:
+        reason, routed = APPROVED_LABEL, [owner]
+    elif pending and not product_question and not lone_approval:
         reason = PRODUCT_OK_LABEL if PRODUCT_OK_LABEL in pending else RISK_OK_LABEL
         routed = [owner, *sorted(managers)]
     else:
         reason = QUESTION
-        others = [user for user in members if user != asker]
-        named = mentioned_people(text or "", others, roles=roles)
         if named:
             routed = list(named)
         elif requested_by in members and requested_by != asker:
@@ -191,6 +202,7 @@ def open_ask(
     requested_by: str | None,
     owner: str | None,
     stage_id: str,
+    previous_stage_id: str | None = None,
     settings: Mapping[str, Any] | None = None,
 ) -> Ask | None:
     """The ticket's open ask: its latest ``ask`` event while ``needs-human`` is set.
@@ -203,10 +215,19 @@ def open_ask(
     if latest is not None:
         return Ask.from_event(latest)
     pending = pending_sign_offs(
-        labels, requested_by=requested_by, owner=owner, stage_id=stage_id, settings=settings
+        labels,
+        requested_by=requested_by,
+        owner=owner,
+        stage_id=stage_id,
+        previous_stage_id=previous_stage_id,
+        settings=settings,
     )
     reason = next(
-        (key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)),
+        (
+            key
+            for key in pending
+            if key in (OWNER_OK_LABEL, PRODUCT_OK_LABEL, RISK_OK_LABEL, APPROVED_LABEL)
+        ),
         QUESTION,
     )
     return Ask(reason, (owner,) if owner else (), needs_human(labels) or None)

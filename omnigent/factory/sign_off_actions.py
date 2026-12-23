@@ -188,6 +188,10 @@ def _view(
             {
                 **details,
                 "id": key,
+                # Deprecated response aliases; remove in 0.30.0.
+                "key": key,
+                "enabled": True,
+                "required": True,
                 "name": rule.name,
                 "stages": list(
                     dict.fromkeys(stage for condition in rule.when for stage in condition.stages)
@@ -211,7 +215,8 @@ def _view(
             key=lambda row: row["id"] != RISK_OK_LABEL,
         ),
         "stored_commits": [
-            {"id": key, "sha": values[key], "freshness": "unverified"}
+            # Deprecated key response alias; remove in 0.30.0.
+            {"id": key, "key": key, "sha": values[key], "freshness": "unverified"}
             for key in (APPROVED_LABEL, OWNER_OK_LABEL)
             if key in values
         ],

@@ -27,7 +27,6 @@ from omnigent.factory.ticket_kinds import normalize_kind
 from omnigent.factory.work_rules import (
     ApprovalRule,
     WorkRules,
-    default_work_rules,
     project_work_rules,
 )
 from omnigent.server.auth import LEVEL_MANAGE
@@ -107,20 +106,25 @@ def pending_sign_offs(
     requested_by: str | None,
     owner: str | None,
     stage_id: str,
+    previous_stage_id: str | None = None,
     settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
+    """Sign-offs still owed at either stage of a write, in :data:`SIGN_OFFS` order."""
     values = label_values(labels)
     rules = project_work_rules(settings or {})
     if not isinstance(rules, WorkRules):
-        rules = default_work_rules()
+        return [] if OWNER_OK_LABEL in values else [OWNER_OK_LABEL]
     required = {
         rule.id
         for rule in rules.approval_rules()
-        if not rule.approvers and applies(rules, rule, values, requested_by, owner, stage_id)
+        if not rule.approvers
+        and any(
+            applies(rules, rule, values, requested_by, owner, stage)
+            for stage in (stage_id, previous_stage_id)
+            if stage is not None
+        )
     }
-    # Landing blocks, review and commit matching never change a human ask's routing.
-    return [key for key in GATE_LABELS if key in required and key not in values]
+    return [key for key in SIGN_OFFS if key in required and key not in values]
 
 
 def _forbidden(message: str) -> OmnigentError:
