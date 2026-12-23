@@ -372,6 +372,7 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 class ServerInfoResponse(BaseModel):
     factory_available: bool = False
+    factory_connection_providers: list[str]
     factory_ticket_cleanup: bool = True
     accounts_enabled: bool
     single_user: bool
@@ -2722,6 +2723,7 @@ def create_app(
     *,
     plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
+    factory_connection_providers: Callable[[Request], list[str]] | None = None,
     default_agents_seeded: bool = False,
     suppressed_agent_names: frozenset[str] = frozenset(),
     preference_store: PreferenceStore | None = None,
@@ -2969,6 +2971,11 @@ def create_app(
         open to ``ON`` when unset or unrecognized. Reported by
         ``GET /v1/info`` as ``sharing_mode`` so the web app can gate its
         Share controls to match.
+    :param factory_connection_providers: Resolve the Factory Connections create-provider
+        list for each ``GET /v1/info`` request. Deployments can read live, workspace-scoped
+        flags here. Existing connections remain manageable regardless of the list.
+        Defaults to Slack, Jira, Linear, GitHub and PagerDuty. This endpoint is
+        probed before login, so overrides must tolerate missing identity/workspace context.
     :param sidebar_owner_filter_all_default: Optional override for the sidebar owner
         default. A callable is evaluated on each /v1/info request. If omitted, use
         the frontend feature value from the current feature provider.
@@ -4089,6 +4096,12 @@ def create_app(
     # Read by the import route per request.
     app.state.import_save_concurrency = import_save_concurrency
     app.state.sidebar_owner_filter_all_default = sidebar_owner_filter_all_default
+    # Pre-login probes need defaults without identity or workspace context.
+    app.state.factory_connection_providers = (
+        factory_connection_providers
+        if factory_connection_providers is not None
+        else lambda _request: ["slack", "jira", "linear", "github", "pagerduty"]
+    )
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
     app.state.policy_modules = list(policy_modules or [])
@@ -5488,7 +5501,7 @@ def create_app(
         }
 
     @app.get("/v1/info", response_model=ServerInfoResponse)
-    async def info() -> ServerInfoResponse:
+    async def info(request: Request) -> ServerInfoResponse:
         """Runtime capabilities probe for the SPA + CLI.
 
         Returned at app boot by the frontend (and by ``omnigent
@@ -5664,6 +5677,7 @@ def create_app(
                 "factory_available": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_connection_providers": app.state.factory_connection_providers(request),
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,

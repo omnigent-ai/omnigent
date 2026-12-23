@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ConnectionRow, ConnectionList, ConnectionListState } from "./ConnectionRow";
 import { ReplySettingsSection } from "./ReplySettingsFields";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { factoryConnectionProviders, isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
@@ -167,6 +167,7 @@ function EnabledSlackLinksSettings({
   canManage: boolean;
   selectedId?: string;
 }) {
+  const info = useServerInfo();
   const queryClient = useQueryClient();
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
@@ -248,10 +249,14 @@ function EnabledSlackLinksSettings({
     onSettled: refresh,
   });
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
-  const canLink = canManage && links.isSuccess && currentLinks.length === 0;
+  const canLink =
+    canManage &&
+    factoryConnectionProviders(info).includes("slack") &&
+    links.isSuccess &&
+    currentLinks.length === 0;
   const channelId = draft.channel_id.trim();
   const submit = () => {
-    if (!channelId || link.isPending) return;
+    if (!canLink || !channelId || link.isPending) return;
     link.mutate({
       channel_id: channelId,
       ...(draft.team_id.trim() ? { team_id: draft.team_id.trim() } : {}),

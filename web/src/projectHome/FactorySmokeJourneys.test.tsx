@@ -200,6 +200,7 @@ function serve({
   let remainingRoutingRefusals = routingRefusals;
   let projectConfig = config;
   const state = {
+    info: { ...INFO, ticket_activity_push: push } as ServerInfo,
     enabled,
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
@@ -306,7 +307,7 @@ function serve({
     if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
       return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
     if (path === "/v1/me") return json({ user_id: OWNER });
-    if (path === "/v1/info") return json({ ...INFO, ticket_activity_push: push });
+    if (path === "/v1/info") return json(state.info);
     if (path === "/v1/scheduled-tasks" && method === "POST") {
       state.taskCreates.push(body);
       const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
