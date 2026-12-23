@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -29,10 +30,12 @@ from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server import session_wake
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import _session_status_cache, running_session_ids
-from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -148,6 +151,7 @@ def _failed_receipt_write(
         "router-closed",
         "stale-cleanup",
         "destination-race",
+        "destination-race-asleep-router",
         "lost-claim",
         "progress",
         "stopped",
@@ -172,6 +176,7 @@ def _failed_receipt_write(
         "archive-clear-failure",
         "late-stop-write",
         "restart-running",
+        "asleep-router",
     ],
 )
 async def test_stuck_tool_call_router_lead_by_default_grid(
@@ -202,6 +207,20 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
         )
     )
+    sleeping_router = scenario in {"asleep-router", "destination-race-asleep-router"}
+    wake_starts: list[str] = []
+    if scenario == "destination-race-asleep-router":
+        monkeypatch.setattr(
+            "omnigent.server.startup_inputs.start_session_wake",
+            lambda conv, *_args, **_kwargs: wake_starts.append(conv.id),
+        )
+    if sleeping_router:
+        # A router with a host and no live runner holds its notice for the host.
+        delivery_features = (Feature.FACTORY, Feature.HOST_SAVED_INPUT_SCAN)
+        app.state.feature_flags = FeatureFlags(
+            frozenset((*delivery_features, Feature.SAVED_MESSAGE_DELIVERY))
+        )
+        app.state.tunnel_registry = TunnelRegistry()
     delivery = InProcessTurnDelivery(app, inputs)
     now = [0.0]
     replacements = {}
@@ -226,7 +245,15 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         workspaces = (
             (0,)
             if scenario
-            in {"query-budget", "batch-budget", "destination-race", "lost-claim", "stale-cleanup"}
+            in {
+                "query-budget",
+                "batch-budget",
+                "destination-race",
+                "destination-race-asleep-router",
+                "lost-claim",
+                "stale-cleanup",
+                "asleep-router",
+            }
             else (0, 41)
         )
         for workspace in workspaces:
@@ -239,8 +266,14 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     agent_id=uuid.uuid4().hex,
                     runner_id=f"router-{workspace}",
                     labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+                    host_id="f" * 32 if sleeping_router else None,
+                    workspace="/workspace" if sleeping_router else None,
                 )
-                if scenario not in {"router-replaced-empty", "router-archived", "router-closed"}:
+                if not sleeping_router and scenario not in {
+                    "router-replaced-empty",
+                    "router-archived",
+                    "router-closed",
+                }:
                     stores.touch_runner_liveness([router.runner_id], int(time.time()))
                 factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, router.id)
                 worker = stores.create_conversation(
@@ -375,7 +408,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         if scenario == "late-stop-write":
             # Stop on the clock boundary, after the checker read but before its label write.
             stop_on_clock.update(workspaces)
-        if scenario in {"destination-race", "lost-claim"}:
+        if scenario in {"destination-race", "destination-race-asleep-router", "lost-claim"}:
             # Fence a real in-flight save against a router change on another replica.
             with _paused_check_read(db_uri) as (entered, release):
                 first = asyncio.create_task(check.check_once())
@@ -408,13 +441,14 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                         clock=clock,
                         running_sessions=running_session_ids,
                     )
-                    if scenario == "destination-race":
+                    if scenario != "lost-claim":
                         await second.check_once()
                 finally:
                     release.set()
                     await asyncio.wait_for(first, 10)
             with workspace_scope(0):
                 assert stores.get_item(router_id, receipt) is None
+                assert wake_starts == []
                 if scenario == "lost-claim":
                     assert stores.get_item(replacement.id, receipt) is None
                     assert (
@@ -425,6 +459,55 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                 assert len(stores.list_pending_inputs(replacement.id)) == 1
                 assert (
                     stores.get_conversation(worker_id).labels["omnigent.stuck.notified"] == receipt
+                )
+            return
+        if scenario == "asleep-router":
+            # The held notice keeps its claim until delivery runs; a failed wake retries later.
+            wakes: list[str] = []
+            # The first wake fails; the second starts the runner.
+            outcomes = iter([None, object()])
+            wake_now = [0.0]
+            sent: list[str] = []
+
+            async def wake(**kwargs: Any) -> tuple[object | None, Any]:
+                wakes.append(kwargs["session_id"])
+                return next(outcomes), kwargs["conv"]
+
+            async def dispatch(
+                context: StartupInputContext, session_id: str, event: SessionEventInput
+            ) -> dict[str, bool | str]:
+                assert await context.claim(stores, session_id)
+                sent.append(event.data["content"][0]["text"])
+                return {"queued": True}
+
+            monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", wake)
+            monkeypatch.setattr(session_wake, "wake_clock", lambda: wake_now[0])
+            inputs.dispatch = dispatch
+            await check.check_once()
+            with workspace_scope(0):
+                pin = stores.get_conversation(worker_id).labels["omnigent.stuck.notified"]
+                receipt = pin.split(":", 1)[0]
+                # Saved, with the claim still in its pending "receipt:router" form.
+                assert pin.split(":", 1)[1:] == [router_id]
+                assert [item.id for item in stores.list_pending_inputs(router_id)] == [receipt]
+            await poll_until_async(lambda: wakes == [router_id], timeout_s=10)
+            wake_now[0] += 3600
+            await check.check_once()
+            await poll_until_async(lambda: len(wakes) == 2, timeout_s=10)
+            with workspace_scope(0):
+                assert [item.id for item in stores.list_pending_inputs(router_id)] == [receipt]
+                assert stores.get_conversation(worker_id).labels["omnigent.stuck.notified"] == pin
+            app.state.tunnel_registry.register(
+                "router-0",
+                _IdleSocket(),
+                HelloFrame(runner_version="0.0.0", frame_protocol_version=1),
+            )
+            inputs.runner_changed(app, "router-0")
+            await poll_until_async(lambda: len(sent) == 1, timeout_s=10)
+            await check.check_once()
+            with workspace_scope(0):
+                assert stores.get_conversation(worker_id).labels["omnigent.stuck.notified"] == (
+                    receipt
                 )
             return
         failure = (

@@ -14,13 +14,35 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { CopyFromChromeChoice, PINNED_FOOTER_CLASS } from "./ChromeBrowserCopyFromChrome";
+import {
+  CopyFromChromeChoice,
+  PINNED_FOOTER_CLASS,
+  type SignInsPlace,
+} from "./ChromeBrowserCopyFromChrome";
 import { navigableStartUrl } from "./chromeBrowserProtocol";
-import type { CopySignInsResult } from "./chromeBrowserSetupApi";
+import type { CopySignInsResult, CopySites } from "./chromeBrowserSetupApi";
 
 const INVALID_START_PAGE = "Enter an http:// or https:// address.";
 // The choices and their fields scroll when the dialog is taller than the viewport.
 const DIALOG_BODY_CLASS = "-mx-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-1";
+
+const WINDOW_TEXT: Record<SignInsPlace, { description: string; explain: string; warning: string }> =
+  {
+    host: {
+      description: "Sign this host's Chrome in to sites, so this tab and agents can use them.",
+      explain:
+        "A Chrome window opens on this session's host so you can sign in. Agents and this tab can't reach Chrome until you finish.",
+      warning: "Every agent on this host can use this sign-in and act as that account.",
+    },
+    mac: {
+      description:
+        "Sign your Mac's Chrome in to sites, so this tab and the agents you allow can use them.",
+      explain:
+        "A Chrome window opens on this Mac so you can sign in. Close it when you're done; agents and this tab can't reach Chrome until then.",
+      warning:
+        "Every session you let use your Mac's Chrome can use this sign-in and act as that account.",
+    },
+  };
 
 /** A way the dialog adds sign-ins to the host's Chrome. */
 export type SignInMethod = "copy" | "window";
@@ -36,8 +58,8 @@ interface SignInChoice {
 const SIGN_IN_CHOICES: readonly SignInChoice[] = [
   {
     method: "copy",
-    title: "Copy from my Chrome",
-    description: "Use the sites you're already signed in to.",
+    title: "Import from Chrome",
+    description: "Bring your sign-ins over from your everyday Chrome.",
     recommended: true,
   },
   {
@@ -60,6 +82,8 @@ export interface ChromeBrowserAddSignInsDialogProps {
   windowAvailable: boolean;
   /** Whether the host can copy cookies from the owner's everyday Chrome. */
   copyAvailable: boolean;
+  /** Import can take every site; an older host or shell takes chosen ones only. */
+  allSitesAvailable?: boolean;
   /** The choice picked when the dialog opens; the first offered when absent. */
   initialMethod?: SignInMethod;
   /** What a copy would use, or why it can't run; null while the host is asked. */
@@ -67,7 +91,9 @@ export interface ChromeBrowserAddSignInsDialogProps {
   /** Open the sign-in window at *startUrl*. */
   onOpenWindow: (startUrl: string) => void;
   /** Copy the cookies of *domains* from the owner's everyday Chrome. */
-  onCopy: (domains: string[]) => void;
+  onCopy: (sites: CopySites) => void;
+  /** Where the sign-ins go: the host's Chrome, unless the tab shows the desktop's Mac Chrome. */
+  place?: SignInsPlace;
 }
 
 export function ChromeBrowserAddSignInsDialog({
@@ -78,10 +104,12 @@ export function ChromeBrowserAddSignInsDialog({
   error,
   windowAvailable,
   copyAvailable,
+  allSitesAvailable = false,
   initialMethod,
   copyPreview,
   onOpenWindow,
   onCopy,
+  place = "host",
 }: ChromeBrowserAddSignInsDialogProps) {
   const choices = SIGN_IN_CHOICES.filter((choice) =>
     choice.method === "copy" ? copyAvailable : windowAvailable,
@@ -101,6 +129,8 @@ export function ChromeBrowserAddSignInsDialog({
             busy={busy}
             error={error}
             copyPreview={copyPreview}
+            allSitesAvailable={allSitesAvailable}
+            place={place}
             onCancel={() => onOpenChange(false)}
             onOpenWindow={onOpenWindow}
             onCopy={onCopy}
@@ -118,6 +148,8 @@ function AddSignInsForm({
   busy,
   error,
   copyPreview,
+  allSitesAvailable,
+  place,
   onCancel,
   onOpenWindow,
   onCopy,
@@ -128,9 +160,11 @@ function AddSignInsForm({
   busy: boolean;
   error: string | null;
   copyPreview: CopySignInsResult | null;
+  allSitesAvailable: boolean;
+  place: SignInsPlace;
   onCancel: () => void;
   onOpenWindow: (startUrl: string) => void;
-  onCopy: (domains: string[]) => void;
+  onCopy: (sites: CopySites) => void;
 }) {
   const choiceId = useId();
   const fieldId = useId();
@@ -153,9 +187,7 @@ function AddSignInsForm({
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <DialogHeader className="shrink-0">
         <DialogTitle>Add sign-ins</DialogTitle>
-        <DialogDescription>
-          Sign this host&apos;s Chrome in to sites, so this tab and agents can use them.
-        </DialogDescription>
+        <DialogDescription>{WINDOW_TEXT[place].description}</DialogDescription>
       </DialogHeader>
       <div data-dialog-body className={DIALOG_BODY_CLASS}>
         {/* Cards, not tabs, so more ways can be listed above without changing the layout. */}
@@ -201,6 +233,8 @@ function AddSignInsForm({
         {method === "copy" && (
           <CopyFromChromeChoice
             preview={copyPreview}
+            allSitesAvailable={allSitesAvailable}
+            place={place}
             currentUrl={currentUrl}
             onCancel={onCancel}
             onCopy={onCopy}
@@ -209,10 +243,7 @@ function AddSignInsForm({
         )}
         {method === "window" && (
           <form onSubmit={submit} noValidate className="flex flex-col gap-4">
-            <p className="text-muted-foreground text-xs">
-              A Chrome window opens on this session&apos;s host so you can sign in. Agents and this
-              tab can&apos;t reach Chrome until you finish.
-            </p>
+            <p className="text-muted-foreground text-xs">{WINDOW_TEXT[place].explain}</p>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor={fieldId}>Start page</Label>
               <Input
@@ -242,7 +273,7 @@ function AddSignInsForm({
             </div>
             <p className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs">
               <TriangleAlertIcon aria-hidden className="mt-px size-3.5 shrink-0 text-warning" />
-              Every agent on this host can use this sign-in and act as that account.
+              {WINDOW_TEXT[place].warning}
             </p>
             <DialogFooter className={PINNED_FOOTER_CLASS}>
               <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>

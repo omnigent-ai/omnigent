@@ -599,6 +599,7 @@ can start whenever its trigger lands.
   wait for customer evidence that cross-session project memory/context is wanted
   before committing to a storage + agent-surface design.
 - ⏸️ **Phase 4 — label consolidation (postponed; not required for the feature).**
+  **0.27.0 update:** the server and runner label path was removed without a backfill or schema change; membership is `project_id` only, and the plan below is historical.
   Because the server dual-reads (a session is "in project X" if it has *either* a
   `project_id` *or* the `omni_project` label — see §13), the first-class feature
   works end-to-end without touching the label path, so this whole phase is

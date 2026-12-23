@@ -1444,6 +1444,17 @@ def test_hidden_mcp_summary_keeps_shape_without_credentials() -> None:
         assert secret not in dumped
 
 
+def test_hidden_mcp_summary_omits_origin_taken_from_environment() -> None:
+    server = MCPServerConfig(
+        name="internal",
+        transport="http",
+        url="https://mcp.internal.example:9443/sse",
+        url_host_from_env=True,
+    )
+    assert mcp_server_summary(server, reveal_endpoint=False).url is None
+    assert mcp_server_summary(server, reveal_endpoint=True).url == server.url
+
+
 def test_revealed_mcp_summary_is_the_full_endpoint() -> None:
     assert mcp_server_summary(_HTTP_SERVER, reveal_endpoint=True).url == _HTTP_SERVER.url
     assert mcp_server_summary(_STDIO_SERVER, reveal_endpoint=True).args == _STDIO_SERVER.args
