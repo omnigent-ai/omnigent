@@ -42,12 +42,26 @@ export function sessionFamilyGroups(rows: readonly Conversation[]): Map<string, 
   return families;
 }
 
-/** Retain each family's position, with its representative before any visible peers. */
+function isLocalDraft(row: Conversation): boolean {
+  return row.provisional === true || row.nested_draft_source_id !== undefined;
+}
+
+/** Keep each family's slot in `rows`: head, then local drafts, then members in `memberOrder`. */
 export function orderSessionFamilies(
   rows: readonly Conversation[],
   collapsedFamilies?: CollapsedSessionFamilies,
+  memberOrder: readonly Conversation[] = rows,
 ): Conversation[] {
   const families = sessionFamilyGroups(rows);
+  const position = new Map(memberOrder.map((row, index) => [row.id, index]));
+  const rank = (row: Conversation) => position.get(row.id) ?? position.size;
+  for (const members of families.values()) {
+    const nested = members.splice(1);
+    members.push(
+      ...nested.filter(isLocalDraft),
+      ...nested.filter((row) => !isLocalDraft(row)).sort((a, b) => rank(a) - rank(b)),
+    );
+  }
   const emitted = new Set<string>();
   const result: Conversation[] = [];
   for (const row of rows) {
@@ -56,8 +70,7 @@ export function orderSessionFamilies(
     const collapsed = row.family && collapsedFamilies?.has(row.family.id);
     for (const member of members) {
       const retainDraft =
-        collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED &&
-        (member.provisional || member.nested_draft_source_id !== undefined);
+        collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED && isLocalDraft(member);
       if (!emitted.has(member.id) && (!collapsed || member === members[0] || retainDraft))
         result.push(member);
       emitted.add(member.id);
@@ -80,9 +93,7 @@ export function heldFolderRows(
   if (!open) return [];
   const familyId = open.family?.id;
   if (familyId === undefined) return [open];
-  const members = sessionFamilyGroups(rows.filter((row) => row.family?.id === familyId)).get(
-    familyId,
-  )!;
+  const members = orderSessionFamilies(rows.filter((row) => row.family?.id === familyId));
   if (!collapsedFamilies.has(familyId) || members[0] === open) return members;
   return collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED
     ? orderSessionFamilies(members, collapsedFamilies)
