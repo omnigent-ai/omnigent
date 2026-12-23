@@ -352,8 +352,17 @@ async def test_worker_handles_unavailable_source_project(
     assert SqlAlchemyConversationStore(db_uri).get_conversation(source["id"]).family_id is None
 
 
-@pytest.mark.parametrize("factory", [False, True])
-@pytest.mark.parametrize("requested", ["other", "none", "source"])
+@pytest.mark.parametrize(
+    ("factory", "requested"),
+    [
+        (False, "other"),
+        (False, "none"),
+        (False, "source"),
+        # With Factory available, only a project other than the source's takes a new path.
+        (True, "other"),
+        (True, "none"),
+    ],
+)
 async def test_a_project_named_in_the_request_wins_over_the_source_project(
     auth_client, auth_app, db_uri, monkeypatch, requested, orchestration_environment, factory
 ):

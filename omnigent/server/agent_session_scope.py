@@ -47,7 +47,8 @@ SESSION_SCOPE_LABEL_KEYS = (
     _TURN_LEVEL_CAP_LABEL,
 )
 SessionOperation = Literal["read", "peer_message", "change", "own"]
-# Where a request keeps its resolved agent origins.
+# Where a request keeps its verified origin, and the projects resolved for it.
+_ORIGIN_SCOPE_KEY = "omnigent.agent_scope_origin"
 _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 
@@ -126,14 +127,22 @@ class AgentSessionScope:
             return False, None
         return True, next((item.project_id for item in lineage if item.project_id), None)
 
-    def _calling_sessions(self, connection: HTTPConnection, cache: dict[str, Any]) -> list[Any]:
-        origin = resolve_agent_origin(
-            connection,
-            owner=self._owner(connection),
-            auth_provider=self._auth_provider,
-            conversation_store=self._conversations,
-            permission_store=self._permission_store,
-        )
+    def _calling_sessions(
+        self, connection: HTTPConnection, cache: dict[str, Any], *, fresh: bool = False
+    ) -> list[Any]:
+        # An HTTP request verifies its origin once, as it resolves its projects once.
+        keep = connection.scope.get("type") == "http" and not fresh
+        origin = connection.scope.get(_ORIGIN_SCOPE_KEY) if keep else None
+        if origin is None:
+            origin = resolve_agent_origin(
+                connection,
+                owner=self._owner(connection),
+                auth_provider=self._auth_provider,
+                conversation_store=self._conversations,
+                permission_store=self._permission_store,
+            )
+            if keep:
+                connection.scope[_ORIGIN_SCOPE_KEY] = origin
         if origin.overflow:
             return []
         return [
@@ -162,7 +171,7 @@ class AgentSessionScope:
         if keep and _SOURCE_SCOPE_KEY in connection.scope:
             result = connection.scope[_SOURCE_SCOPE_KEY]
         else:
-            result = self._source(connection, {} if cache is None else cache)
+            result = self._source(connection, {} if cache is None else cache, fresh=fresh)
             if keep:
                 connection.scope[_SOURCE_SCOPE_KEY] = result
         if (
@@ -173,8 +182,10 @@ class AgentSessionScope:
             return None
         return result
 
-    def _source(self, connection: HTTPConnection, cache: dict[str, Any]) -> AgentSource:
-        sessions = self._calling_sessions(connection, cache)
+    def _source(
+        self, connection: HTTPConnection, cache: dict[str, Any], *, fresh: bool = False
+    ) -> AgentSource:
+        sessions = self._calling_sessions(connection, cache, fresh=fresh)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
             lineage = self._lineage(session, cache)
@@ -185,7 +196,14 @@ class AgentSessionScope:
             )
         return AgentSource(tuple(filed))
 
-    def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
+    def _own_target(
+        self,
+        connection: HTTPConnection,
+        target: Any,
+        cache: dict[str, Any],
+        *,
+        fresh: bool = False,
+    ) -> bool:
         if ORCHESTRATION_SOURCE_HEADER in connection.headers:
             if (
                 normalize_uuid(connection.headers.get(ORCHESTRATION_SOURCE_HEADER, ""))
@@ -194,7 +212,7 @@ class AgentSessionScope:
                 return False
             # Resolve before ancestry, so a broken chain cannot block the source itself.
             return target.id in {
-                session.id for session in self._calling_sessions(connection, cache)
+                session.id for session in self._calling_sessions(connection, cache, fresh=fresh)
             }
         return runner_hosts_session(
             connection,
@@ -300,14 +318,19 @@ class AgentSessionScope:
         operation: SessionOperation = "change",
         *,
         fresh_source: bool = False,
+        cache: dict[str, Any] | None = None,
     ) -> None:
-        """Check a path or secondary session reference before any side effect."""
+        """Check a path or secondary session reference before any side effect.
+
+        *cache* holds the rows a caller's other checks in this request read or will read.
+        """
         if not agent_scope_enabled(connection):
             return
         ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
-        cache: dict[str, Any] = {} if ancestry is None else ancestry
+        if cache is None:
+            cache = {} if ancestry is None else ancestry
         target = self._get(session_id, cache)
-        if target is not None and self._own_target(connection, target, cache):
+        if target is not None and self._own_target(connection, target, cache, fresh=fresh_source):
             return
         source = self.source(connection, cache, fresh=fresh_source)
         if source is None:
@@ -489,9 +512,8 @@ class AgentSessionScope:
         if not agent_scope_enabled(connection):
             return project_id
         cache: dict[str, Any] = {}
-        source = self.source(connection, cache)
         if parent_id:
-            self.require(connection, parent_id, "change")
+            self.require(connection, parent_id, "change", cache=cache)
             parent = self._get(parent_id, cache)
             lineage = self._lineage(parent, cache) if parent else None
             if lineage is None:
@@ -499,13 +521,15 @@ class AgentSessionScope:
                     "The parent's project could not be checked", code=ErrorCode.FORBIDDEN
                 )
             selected = next((item.project_id for item in lineage if item.project_id), None)
-            if (
-                explicit_project
-                and source is not None
-                and self.ordinary_scope(connection, source, selected, project_id)
-            ):
-                return project_id
+            # Only a project other than the parent's needs the caller's origins.
+            if explicit_project and (project_id or None) != selected:
+                source = self.source(connection, cache)
+                if source is not None and self.ordinary_scope(
+                    connection, source, selected, project_id
+                ):
+                    return project_id
         else:
+            source = self.source(connection, cache)
             if source is None:
                 return project_id
             projects = {project for _, project in source.sessions if project is not None}
@@ -552,9 +576,10 @@ class AgentSessionScope:
     def _require_patch_scope(
         self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
     ) -> None:
-        """Check a placement patch, including runner confirmation, off the event loop."""
-        self.require(connection, session_id, "read")
+        """Check a patch that moves or rebinds a session, off the event loop."""
         cache: dict[str, Any] = {}
+        # One change check covers the whole patch, on the rows the placement rule reads.
+        self.require(connection, session_id, "change", cache=cache)
         target = self._get(session_id, cache)
         if target is not None and _TURN_LEVEL_CAP_LABEL in target.labels:
             # A capped replacement can confirm the inherited runner without rebinding it.
@@ -618,6 +643,7 @@ class AgentSessionScope:
                     await asyncio.to_thread(
                         self._require_patch_scope, connection, session_id, body
                     )
+                    return  # The placement check already ran the change check.
             if method == "POST" and path.endswith("/events"):
                 return  # Parsed events are authorized together by the handler.
             operation: SessionOperation = "read" if method in {"GET", "HEAD"} else "change"

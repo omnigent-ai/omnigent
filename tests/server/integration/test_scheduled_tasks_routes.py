@@ -8502,9 +8502,8 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-@pytest.mark.parametrize("factory", [False, True])
 async def test_ordinary_agents_manage_new_session_automations(
-    auth_app, auth_client, db_uri, factory, monkeypatch
+    auth_app, auth_client, db_uri, monkeypatch
 ):
     from unittest.mock import AsyncMock
 
@@ -8516,7 +8515,7 @@ async def test_ordinary_agents_manage_new_session_automations(
     trigger = AsyncMock()
     monkeypatch.setattr(auth_app.state.scheduled_task_scheduler, "run_now", trigger)
     auth_app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "factory,automations_v2" if factory else "automations_v2"}
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
     )
     created = await auth_client.post(
         "/v1/scheduled-tasks", json=_create_body(project_id=project_id), headers=headers

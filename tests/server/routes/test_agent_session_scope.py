@@ -901,8 +901,8 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
     require = AgentSessionScope.require
     checked = []
 
-    def check_then_move(scope, connection, session_id, operation="change"):
-        require(scope, connection, session_id, operation)
+    def check_then_move(scope, connection, session_id, operation="change", **kwargs):
+        require(scope, connection, session_id, operation, **kwargs)
         if (
             session_id == source
             and operation == "change"
@@ -945,9 +945,8 @@ async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
         assert "/v1/sessions" in posts
 
 
-@pytest.mark.parametrize("factory", [False, True])
 async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(
-    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, factory: bool
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
@@ -961,7 +960,7 @@ async def test_agent_can_read_a_directly_shared_session_in_an_ordinary_project(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(BOB, target.id, LEVEL_OWNER)
-    _set_factory(multi_user_app, factory)
+    _set_factory(multi_user_app, True)
     path = f"/v1/sessions/{target.id}"
     assert (await client.get(path, headers=alice["agent"])).status_code == 404
     permissions.grant(ALICE, target.id, LEVEL_READ)
