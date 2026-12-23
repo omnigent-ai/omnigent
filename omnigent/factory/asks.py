@@ -280,6 +280,6 @@ def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> 
     matched = re.fullmatch(
         request + wrapped_target + r"(?:[ \t]+at[ \t]+[0-9a-f]{7,40})?[ \t]*[?.]?",
         ask.question.strip(),
-        re.I,
+        re.I | re.A,
     )
     return matched is not None

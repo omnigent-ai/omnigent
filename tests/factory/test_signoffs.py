@@ -438,6 +438,7 @@ def test_reviewer_approval_retains_the_manager_authors_level_cap(
     [
         (None, False, False),
         ("Please merge {url}", False, True),
+        ("Please merge https://g\u0131thub.com/{repository}/pull/{number}", False, False),
         ("Please merge {url} and {other_url}?", False, False),
         ("Please merge {url} after #{other_number}", False, False),
         ("Please merge {url} and {other_url}:", False, False),
@@ -462,6 +463,7 @@ def test_reviewer_approval_retains_the_manager_authors_level_cap(
     ids=[
         "no-question",
         "merge-url",
+        "confusable-host",
         "multiple-pull-requests",
         "dependent-pull-request",
         "multiple-pull-requests-colon",
