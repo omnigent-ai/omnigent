@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
+from omnigent.factory.memory_layout import PROJECT_MEMORY_FOLDERS
 from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
 from omnigent.factory.work_rules import project_work_rules
 
@@ -151,6 +152,14 @@ or to a `cancelled` one when the work is dropped, a duplicate or no longer wante
 way, post its final update: one plain-language comment for people, with `final` set to
 true, saying what was delivered or decided, what it means for them, any caveats or
 follow-ups, and links to the key evidence."""
+
+_BOARD_BASICS += (
+    "\n\n### Shared project memory\n"
+    "The Lead files each shared entry under the suggested /project/ layout: "
+    + ", ".join(PROJECT_MEMORY_FOLDERS)
+    + ". Other roles name the folder when suggesting a memory to the Lead. "
+    "See the memory tools for entry conventions."
+)
 
 #: How the project's router handles incoming work: triage, filing, assigning and kind.
 ROUTING_SECTION = """\

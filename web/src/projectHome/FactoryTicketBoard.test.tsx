@@ -7163,7 +7163,7 @@ describe("Factory project tools", () => {
     panel = await screen.findByRole("tabpanel", { name: "Team" });
     members = within(panel).getByRole("list", { name: "Team members" });
     // A member with no session opens at that member in Rules → Agent teams.
-    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    fireEvent.click(within(members).getByRole("button", { name: /^Reviewer/ }));
     const reviewer = await screen.findByTestId("factory-team-editor");
     expect(screen.getByRole("heading", { name: "Agent teams" })).toHaveFocus();
     expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
