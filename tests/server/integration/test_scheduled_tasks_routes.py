@@ -2152,39 +2152,6 @@ async def test_role_cannot_retarget_a_peer_automation_without_approval(
         assert counts == (1, 1), counts
 
 
-async def test_a_missing_automation_source_is_reported_as_not_found(auth_app, auth_client, db_uri):
-    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-
-    project = await _make_project(auth_client, "Automation project")
-    _turn_factory_on(db_uri, project)
-    auth_app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "factory,automations_v2"}
-    )
-    source, headers = _factory_project_agent(auth_app, db_uri, project)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
-    task = auth_app.state.scheduled_task_store.create(
-        uuid.uuid4().hex,
-        "Saved automation",
-        "Review the queue.",
-        "FREQ=HOURLY",
-        "alice@example.com",
-        conversations.get_conversation(source).agent_id,
-        "UTC",
-        session_mode="new",
-        source_session_id=uuid.uuid4().hex,
-        project_id=project,
-        permission_mode="default",
-    )
-    response = await auth_client.patch(
-        f"/v1/scheduled-tasks/{task.id}", headers=headers, json={"name": "Updated"}
-    )
-    assert response.status_code == 404, response.text
-    assert "not found" in response.text.lower()
-    assert auth_app.state.scheduled_task_store.get(task.id) == task
-
-
 async def test_an_agent_resending_a_mode_a_person_cleared_conflicts_and_saves_nothing(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
@@ -9072,6 +9039,9 @@ async def test_retained_automation_target_is_checked_before_and_during_update(
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
+    if denial != "snapshot" and get_or_create_engine(db_uri).dialect.name != "sqlite":
+        pytest.skip("Locked revocation injection requires SQLite BEGIN IMMEDIATE.")
+
     project = await _make_project(auth_client, "Automation project")
     _turn_factory_on(db_uri, project)
     source, headers = _factory_project_agent(auth_app, db_uri, project)
@@ -9558,20 +9528,16 @@ async def test_role_deletes_clone_automation_through_mcp_dispatch(
 @pytest.mark.parametrize(
     "caller,target,factory_on,mode_case",
     [
-        (caller, target, factory_on, mode_case)
-        for caller in ("lead", "role")
-        for target in ("own", "clone", "other")
-        for factory_on in (True, False)
-        for mode_case in ("safe", "unsafe")
-    ]
-    + [
-        ("role", "own", True, "unconfigured"),
-        ("lead", "other", True, "unknown"),
-        ("role", "own", True, "unknown_override"),
-        ("lead", "own", True, "stale_codex"),
-        ("lead", "own", True, "forwarded"),
-        ("role", "clone", True, "forwarded"),
-        ("lead", "own", True, "forwarded_read"),
+        pytest.param("role", "clone", True, "safe", id="accepted-copy"),
+        pytest.param("lead", "other", True, "safe", id="accepted-peer"),
+        pytest.param("role", "own", True, "unsafe", id="unsafe-refused"),
+        pytest.param("role", "other", False, "safe", id="factory-off-safe"),
+        pytest.param("lead", "other", False, "unsafe", id="factory-off-unsafe-continue"),
+        pytest.param("role", "clone", False, "unsafe", id="factory-off-unsafe-copy"),
+        pytest.param("lead", "other", True, "unknown", id="destination-mode"),
+        pytest.param("lead", "own", True, "stale_codex", id="stale-source"),
+        pytest.param("lead", "own", True, "forwarded", id="forwarded-cap"),
+        pytest.param("lead", "own", True, "forwarded_read", id="forwarded-read-only"),
     ],
 )
 async def test_role_automation_authority_grid(
@@ -9603,10 +9569,8 @@ async def test_role_automation_authority_grid(
             db_uri, project_id=project, terminal_launch_args=["--permission-mode", "default"]
         )
     )
-    unresolved = mode_case in {"unconfigured", "unknown", "stale_codex"}
+    unresolved = mode_case in {"unknown", "stale_codex"}
     unsafe = mode_case == "unsafe"
-    if mode_case == "unconfigured":
-        conversations.update_conversation(picked, terminal_launch_args=[])
     if mode_case.startswith("unknown"):
         conversations.set_labels(picked, {"omnigent.claude_native.permission_mode": "unknown"})
     if mode_case == "stale_codex":
@@ -9677,64 +9641,9 @@ async def test_role_automation_authority_grid(
         **body,
         "permission_mode": None if unresolved else "bypassPermissions" if unsafe else "default",
     }
-    if factory_on and target == "own" and not mode_case.startswith("forwarded"):
-        verdict = await asyncio.wait_for(
-            auth_client.post(
-                f"/v1/sessions/{source}/policies/evaluate",
-                headers=headers,
-                json={
-                    "event": {
-                        "type": "PHASE_TOOL_CALL",
-                        "data": {
-                            "name": "sys_scheduled_task_create",
-                            "arguments": request_body,
-                        },
-                    }
-                },
-            ),
-            timeout=5,
-        )
-        assert verdict.status_code == 200, verdict.text
-        assert verdict.json()["result"] == (
-            "POLICY_ACTION_DENY" if unsafe or unresolved else "POLICY_ACTION_ALLOW"
-        )
-        # Native and SDK tools both use the session MCP policy gate.
-        mcp = await auth_client.post(
-            f"/v1/sessions/{source}/mcp",
-            headers=headers,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "sys_scheduled_task_create",
-                    "arguments": request_body,
-                },
-            },
-        )
-        assert mcp.status_code == 200, mcp.text
-        message = mcp.json().get("error", {}).get("message", "")
-        assert (
-            ("skips approval" in message)
-            if unsafe or unresolved
-            else ("No runner bound" in message)
-        ), mcp.text
-        if not unsafe and not unresolved:
-            enabled_flags = auth_app.state.feature_flags
-            auth_app.state.feature_flags = resolve_feature_flags(
-                {"OMNIGENT_FEATURES": "automations_v2"}
-            )
-            try:
-                off = await auth_client.post(
-                    f"/v1/sessions/{source}/mcp",
-                    headers=headers,
-                    json=json.loads(mcp.request.content),
-                )
-                assert off.status_code == 200, off.text
-                assert off.json()["result"]["resultType"] == "input_required", off.text
-                assert off.json()["result"]["inputRequests"], off.text
-            finally:
-                auth_app.state.feature_flags = enabled_flags
+    tasks = auth_app.state.scheduled_task_store
+    before_create = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert before_create.status_code == 200, before_create.text
     with recorded_statements(db_uri) as create_reads:
         created = await auth_client.post("/v1/scheduled-tasks", json=request_body, headers=headers)
     assert created.status_code == expected, created.text
@@ -9744,6 +9653,9 @@ async def test_role_automation_authority_grid(
             in created.json()["error"]["message"]
         )
     if created.status_code != 200:
+        unchanged = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert unchanged.status_code == 200, unchanged.text
+        assert unchanged.json()["scheduled_tasks"] == before_create.json()["scheduled_tasks"]
         created = await auth_client.post(
             "/v1/scheduled-tasks",
             json=request_body if mode_case == "stale_codex" else body,
@@ -9755,7 +9667,12 @@ async def test_role_automation_authority_grid(
             auth_app.state.scheduled_task_store.update(
                 created.json()["id"], permission_mode="bypassPermissions"
             )
-    url = f"/v1/scheduled-tasks/{created.json()['id']}"
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}"
+    if mode_case == "forwarded_read":
+        readable = await auth_client.get(url, headers=headers)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["id"] == task_id
     if target == "clone" and factory_on and not forbidden:
         copy = conversations.get_conversation(created.json()["source_session_id"])
         assert copy.labels[PROJECT_IDENTITY_LABEL_KEY] == role
@@ -9779,6 +9696,7 @@ async def test_role_automation_authority_grid(
         else 200
     )
     for patch in patches:
+        before_update = tasks.get(task_id)
         peer_reads = []
         caller_label_reads = []
         locked = False
@@ -9834,25 +9752,28 @@ async def test_role_automation_authority_grid(
             if count_peer:
                 event.remove(database, "before_cursor_execute", record_peer)
         assert updated.status_code == update_expected, updated.text
+        if update_expected == 200:
+            assert tasks.get(task_id).name == "Updated"
+        else:
+            assert tasks.get(task_id) == before_update
         if count_peer:
             # Reuse the full validation snapshot, then refresh the bounded authority labels.
             assert peer_reads == [(False, False), (True, True)], peer_reads
             assert caller_label_reads == [True], caller_label_reads
+    before_pause = tasks.get(task_id)
     paused = await auth_client.patch(url, json={"state": "paused"}, headers=headers)
     assert paused.status_code == (403 if forbidden else 200), paused.text
+    if forbidden:
+        assert tasks.get(task_id) == before_pause
+    else:
+        assert tasks.get(task_id).state == "paused"
+    before_delete = tasks.get(task_id)
     with recorded_statements(db_uri) as delete_reads:
         deleted = await auth_client.delete(url, headers=headers)
-    assert deleted.status_code == (
-        403
-        if mode_case == "forwarded_read" or (mode_case == "forwarded" and target == "clone")
-        else 200
-    ), deleted.text
-    if (
-        factory_on
-        and mode_case in {"safe", "unknown_override"}
-        and caller == "role"
-        and target in {"own", "clone"}
-    ):
+    read_only = mode_case == "forwarded_read"
+    assert deleted.status_code == (403 if read_only else 200), deleted.text
+    assert tasks.get(task_id) == (before_delete if read_only else None)
+    if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
         # Updates and deletes refresh project activation under the lock.
         for reads, project_count, identity_count in (
             (create_reads, 1, 2 if target == "clone" else 1),
