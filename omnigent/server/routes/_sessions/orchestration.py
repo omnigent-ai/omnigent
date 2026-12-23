@@ -21,7 +21,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import httpx
 from fastapi import (
@@ -176,7 +176,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS, require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -545,6 +545,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
+    FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -3274,6 +3275,317 @@ async def _persist_model_change_note(
     )
     persisted_items = await asyncio.to_thread(conversation_store.append, session_id, [item])
     _publish_external_conversation_item(session_id, persisted_items[0])
+
+
+#: Newest sub-agent children a fork checks for an in-flight turn: one page,
+#: so a parent with thousands of children costs one bounded read per check.
+#: With the three session-scope label keys hydrated per child, 100 keeps the
+#: bulk label read under the 500-key ``IN`` cap.
+_FORK_RUNNING_CHILD_SCAN_LIMIT = 100
+
+
+def _running_child_conversations(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> list[Conversation]:
+    """
+    Return the newest sub-agent children of *session_id* whose turn is still in flight.
+
+    Reads one page of the :data:`_FORK_RUNNING_CHILD_SCAN_LIMIT` newest
+    children, so a running child older than that is not reported. Status
+    comes from the relay-fed cache first, then the persisted
+    ``live_status`` mirror, so a replica without the runner tunnel agrees.
+
+    :param session_id: Parent session id, e.g. ``"conv_parent987"``.
+    :param conversation_store: Store the children are read from.
+    :returns: The ``running``/``waiting`` children among the newest page,
+        oldest first.
+    """
+    # Read the id window in the parent index's own order, so the database never
+    # sorts a timestamp tie group, then hydrate just that window. Archived rows
+    # are skipped here rather than in SQL.
+    newest = conversation_store.list_child_conversation_ids_page(
+        session_id, limit=_FORK_RUNNING_CHILD_SCAN_LIMIT
+    )
+    # Only the labels the session-scope visibility check reads are hydrated;
+    # nothing after it reads a child label.
+    by_id = conversation_store.get_conversations(
+        [child_id for child_id, _ in newest], label_keys=SESSION_SCOPE_LABEL_KEYS
+    )
+    children = [by_id[child_id] for child_id, _ in newest if child_id in by_id]
+    return [
+        child
+        for child in reversed(children)
+        if not child.archived
+        and _session_status_cache.get(child.id, child.live_status) in _MID_TURN_STATUSES
+    ]
+
+
+def _children_dispatched_in_copied_history(
+    fork_id: str,
+    children: list[Conversation],
+    conversation_store: ConversationStore,
+) -> list[Conversation]:
+    """
+    Keep the children the fork's copied history can know about.
+
+    A fork carries no dispatch receipt for a child created after its newest
+    copied item — one cut at an earlier response, or one dispatched after the
+    copy finished — so naming it would describe context the fork's agent never
+    saw. Copied items keep the source's timestamps, so that item marks the
+    fork point. Timestamps are whole seconds, so a child created in the same
+    second is kept: over-naming a child for one second is harmless, while
+    dropping one would recreate the silent receipt this notice explains.
+
+    :param fork_id: The fork's session id, e.g. ``"conv_fork123"``.
+    :param children: The source's in-flight children.
+    :param conversation_store: Store the fork's items are read from.
+    :returns: The children created no later than the fork's newest copied item.
+    """
+    newest = conversation_store.list_items(fork_id, limit=1, order="desc").data
+    if not newest:
+        return []
+    cutoff = newest[0].created_at
+    return [child for child in children if child.created_at <= cutoff]
+
+
+# Error-item classifier for the info notice a fork opens with when its source
+# still had sub-agents in flight.
+FORK_SOURCE_SUBAGENTS_RUNNING_CODE = "fork_source_subagents_running"
+
+
+class _SubagentWording(NamedTuple):
+    """Count-dependent words shared by the fork's agent note and visible notice."""
+
+    noun: str
+    these: str
+    was: str
+    they_stay: str
+    they_keep: str
+    results: str
+    wake: str
+    them: str
+
+
+def _fork_subagent_wording(count: int) -> _SubagentWording:
+    """
+    Pick singular or plural wording for *count* in-flight sub-agents.
+
+    :param count: Number of children named by the notice, e.g. ``1``.
+    :returns: The words to splice into the note and notice text.
+    """
+    if count == 1:
+        return _SubagentWording(
+            noun="1 sub-agent",
+            these="this sub-agent",
+            was="was",
+            they_stay="it stays",
+            they_keep="It keeps",
+            results="its result",
+            wake="wake notice",
+            them="it",
+        )
+    return _SubagentWording(
+        noun=f"{count} sub-agents",
+        these="these sub-agents",
+        was="were",
+        they_stay="they stay",
+        they_keep="They keep",
+        results="their results",
+        wake="wake notices",
+        them="them",
+    )
+
+
+#: Running children named in a fork's notices; the rest are counted.
+_FORK_NOTICE_MAX_NAMED_CHILDREN = 10
+#: Longest child title quoted in a fork's notices, in characters.
+_FORK_NOTICE_TITLE_MAX_CHARS = 80
+
+
+def _one_printable_line(text: str) -> str:
+    """
+    Fold *text* to one line, turning control characters into spaces.
+
+    :param text: Free text, e.g. ``"fix\\nthe\\x1b[2Jtest"``.
+    :returns: The text with whitespace runs and control characters collapsed
+        to single spaces, e.g. ``"fix the [2Jtest"``; empty when nothing is left.
+    """
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+
+
+def _fork_running_subagent_labels(children: list[Conversation]) -> list[str]:
+    """
+    Name each in-flight child as ``"<title> (session <id>)"`` for the fork notices.
+
+    Titles are user- or agent-written, so each is folded to one printable
+    line and capped, and at most :data:`_FORK_NOTICE_MAX_NAMED_CHILDREN` are
+    named. A title with nothing printable falls back to the agent name or id.
+
+    :param children: The source's in-flight children.
+    :returns: One label per named child, in input order, plus an
+        ``"N more"`` entry when some are left unnamed.
+    """
+    labels: list[str] = []
+    for child in children[:_FORK_NOTICE_MAX_NAMED_CHILDREN]:
+        title = next(
+            (
+                folded
+                for raw in (
+                    title_without_closed_marker(child.title, conversation_id=child.id),
+                    child.sub_agent_name,
+                )
+                if raw and (folded := _one_printable_line(raw))
+            ),
+            child.id,
+        )
+        if len(title) > _FORK_NOTICE_TITLE_MAX_CHARS:
+            title = title[: _FORK_NOTICE_TITLE_MAX_CHARS - 1] + "…"
+        labels.append(f"{title} (session {child.id})")
+    unnamed = len(children) - _FORK_NOTICE_MAX_NAMED_CHILDREN
+    if unnamed > 0:
+        labels.append(f"{unnamed} more")
+    return labels
+
+
+def _fork_running_subagents_agent_note(source_id: str, children: list[Conversation]) -> str:
+    """
+    Build the hidden ``[System: ...]`` context a fork agent sees on its first turn.
+
+    Harnesses that replay the fork's items feed it directly. A native fork
+    that would clone the source's own transcript rebuilds it from the
+    fork's items instead (see :func:`_persist_fork_running_subagents_note`).
+
+    :param source_id: The forked session's id, e.g. ``"conv_src456"``.
+    :param children: The source's in-flight children; must be non-empty.
+    :returns: The multi-line note text.
+    """
+    words = _fork_subagent_wording(len(children))
+    lines = [
+        f"[System: forked while {words.noun} {words.was} still running — "
+        f"{words.they_stay} with the original session]",
+        f"This session was forked from {source_id} while {words.these} {words.was} still running:",
+        *(f"- {label}" for label in _fork_running_subagent_labels(children)),
+        f"{words.they_keep} running under the original session {source_id}: {words.results} and "
+        f"{words.wake} arrive in that session's inbox, not this one, and sys_cancel_task cannot "
+        f'stop {words.them} from here. Dispatch receipts copied into this history ("Result will '
+        "appear in your inbox\") refer to the original's inbox. Read a sub-agent's progress with "
+        f"sys_session_get_history on its session id; to collect {words.results} or stop "
+        f"{words.them}, use the original session.",
+    ]
+    return "\n".join(lines)
+
+
+def _fork_running_subagents_notice(source_id: str, children: list[Conversation]) -> ErrorData:
+    """
+    Build the info notice the fork's transcript shows for sub-agents left with the source.
+
+    :param source_id: The forked session's id, e.g. ``"conv_src456"``.
+    :param children: The source's in-flight children; must be non-empty.
+    :returns: An info-level :class:`ErrorData` naming the children and the source.
+    """
+    labels = ", ".join(_fork_running_subagent_labels(children))
+    words = _fork_subagent_wording(len(children))
+    return ErrorData(
+        source="execution",
+        code=FORK_SOURCE_SUBAGENTS_RUNNING_CODE,
+        level="info",
+        title=f"{words.noun} stayed with the original session",
+        message=f"Forked from {source_id} while still running: {labels}.",
+        cause=(
+            f"This session was cloned from {source_id} while {labels} {words.was} still running. "
+            f"{words.they_keep} running under the original session, so {words.results} and "
+            f"{words.wake} go there, not here, and this session cannot stop {words.them}. "
+            "Dispatch receipts copied into this history refer to the original session's inbox."
+        ),
+        remediation=(
+            f"Open the original session {source_id} to collect {words.results} "
+            f"or stop {words.them}."
+        ),
+    )
+
+
+#: Native harnesses whose fork launch rebuilds the CLI transcript from the
+#: fork's items when no clone directive is set. Hermes and opencode-native
+#: only carry history by cloning the source session, so they keep the
+#: directive and their agent never sees the note.
+_NOTE_REBUILD_NATIVE_HARNESSES: frozenset[str] = frozenset(
+    {"claude-native", "native-claude", "codex-native", "native-codex"}
+)
+
+
+async def _persist_fork_running_subagents_note(
+    fork_id: str,
+    source_id: str,
+    children: list[Conversation],
+    conversation_store: ConversationStore,
+    *,
+    rebuild_native_transcript: bool,
+) -> None:
+    """
+    Append the running-sub-agents notice to a freshly forked session.
+
+    A fork never adopts its source's children, so its copied dispatch
+    receipts promise inbox results that only reach the source. One append
+    adds a hidden ``is_meta`` user-role ``[System: ...]`` note that harnesses
+    replaying the fork's items feed the agent, then an info-level error item
+    the UI renders as a notice card. The notice must stay last: the runner
+    resumes a history that ends on a user message as an unanswered turn,
+    which would start a model turn as soon as the fork binds a runner.
+
+    A same-family native fork would otherwise clone the source's own CLI
+    transcript, which lacks the note. For a harness in
+    :data:`_NOTE_REBUILD_NATIVE_HARNESSES`, dropping that one-shot directive
+    makes the runner's carry-history path rebuild the transcript from the
+    fork's items, note included, as it already does for truncated and
+    cross-family forks. Other harnesses keep the clone and their history.
+
+    :param fork_id: The fork's session id, e.g. ``"conv_fork123"``.
+    :param source_id: The forked session's id, e.g. ``"conv_src456"``.
+    :param children: The source's in-flight children; must be non-empty.
+    :param conversation_store: Store used to append the items.
+    :param rebuild_native_transcript: Drop the fork's clone directive so its
+        native transcript is rebuilt from items; only for harnesses in
+        :data:`_NOTE_REBUILD_NATIVE_HARNESSES`.
+    """
+    response_id = generate_task_id()
+    items = [
+        NewConversationItem(
+            type="message",
+            response_id=response_id,
+            data=MessageData(
+                role="user",
+                is_meta=True,
+                content=[
+                    {
+                        "type": "input_text",
+                        "text": _fork_running_subagents_agent_note(source_id, children),
+                    }
+                ],
+            ),
+        ),
+        NewConversationItem(
+            type="error",
+            response_id=response_id,
+            data=_fork_running_subagents_notice(source_id, children),
+        ),
+    ]
+    # Drop the clone directive first: a failed append then leaves a fork that
+    # rebuilds from items, never one that clones a transcript without the note.
+    # A failed delete must not cost the user the visible notice, so it's logged
+    # and the append still runs.
+    try:
+        if rebuild_native_transcript:
+            await asyncio.to_thread(
+                conversation_store.delete_label, fork_id, FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+            )
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "failed to drop the native clone directive of fork %s; its agent may miss the note",
+            fork_id,
+            exc_info=True,
+        )
+    await asyncio.to_thread(conversation_store.append, fork_id, items)
 
 
 async def _resolve_native_delivery(
@@ -18745,6 +19057,8 @@ def _read_session_snapshot_inputs(
 
 
 __all__ = [
+    "FORK_SOURCE_SUBAGENTS_RUNNING_CODE",
+    "_NOTE_REBUILD_NATIVE_HARNESSES",
     "_accumulate_session_usage",
     "_archive_stop",
     "_best_effort_stop",
@@ -18755,6 +19069,7 @@ __all__ = [
     "_cancel_pending_archive_stop",
     "_cancel_runner_relays",
     "_child_session_summaries_from_conversations",
+    "_children_dispatched_in_copied_history",
     "_create_session_from_bundle",
     "_create_session_from_existing_agent",
     "_detached_stop_tasks",
@@ -18769,6 +19084,10 @@ __all__ = [
     "_evaluate_input_policy",
     "_evaluate_tool_call_policy",
     "_fetch_model_options",
+    "_fork_running_subagent_labels",
+    "_fork_running_subagents_agent_note",
+    "_fork_running_subagents_notice",
+    "_fork_subagent_wording",
     "_forward_event_to_runner",
     "_forward_native_subagent_terminal_failure",
     "_forward_native_terminal_message",
@@ -18792,6 +19111,7 @@ __all__ = [
     "_persist_external_conversation_items",
     "_persist_external_devin_subagent_start",
     "_persist_external_session_usage",
+    "_persist_fork_running_subagents_note",
     "_persist_host_launch_failure_turn",
     "_persist_model_change_note",
     "_persist_native_cumulative_usage",
@@ -18809,6 +19129,7 @@ __all__ = [
     "_run_managed_launch",
     "_run_managed_wake",
     "_runner_reject_detail",
+    "_running_child_conversations",
     "_schedule_deferred_elicitation_clear",
     "_spawn_archive_stop",
     "_spawn_native_approval_popup_forward",

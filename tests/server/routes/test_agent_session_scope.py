@@ -226,6 +226,37 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_its_sta
             )
         ) == set(children.values())
 
+    # A fork of the parent names only the running sub-agents the caller may see.
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.server.routes import sessions as sessions_module
+
+    conversations.append(
+        parent.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_dispatch",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "dispatch the workers"}]
+                ),
+            )
+        ],
+    )
+    for child_id in children.values():
+        sessions_module._session_status_cache[child_id] = "running"
+    try:
+        fork = await client.post(f"/v1/sessions/{parent.id}/fork", headers=agent, json={})
+    finally:
+        for child_id in children.values():
+            sessions_module._session_status_cache.pop(child_id, None)
+    assert fork.status_code == 201, fork.text
+    fork_items = json.dumps(
+        [item.model_dump(mode="json") for item in conversations.list_items(fork.json()["id"]).data]
+    )
+    assert children[parent.project_id] in fork_items
+    assert hidden_child not in fork_items
+    assert hidden_child not in fork.text
+
     conversations.set_session_usage(parent.id, {"total_cost_usd": 1.0})
     conversations.set_session_usage(children[parent.project_id], {"total_cost_usd": 2.0})
     conversations.set_session_usage(hidden_child, {"total_cost_usd": 4.0})

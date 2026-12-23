@@ -282,7 +282,19 @@ function subAgentNamedKey(parentId: string): readonly unknown[] {
 
 interface UseChildSessionsResult {
   children: ChildSessionInfo[];
+  /** No data yet (first load). */
   isLoading: boolean;
+  /**
+   * A fetch is in flight, including a background refetch of cached data.
+   * Optional so existing hook mocks stay valid; absent reads as false.
+   */
+  isFetching?: boolean;
+  /**
+   * The list has been loaded at least once (it may be empty). False while it
+   * is held without a request (``fetchWhenEmpty: false`` and nothing cached).
+   * Optional so existing hook mocks stay valid; absent reads as true.
+   */
+  hasData?: boolean;
   error: Error | null;
 }
 
@@ -329,7 +341,7 @@ export function useChildSessions(
 ): UseChildSessionsResult {
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
   const queryClient = useQueryClient();
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, isFetching, error } = useQuery({
     queryKey:
       sessionId === null
         ? ["conversation", null, "child_sessions"]
@@ -348,6 +360,8 @@ export function useChildSessions(
   return {
     children: data ?? NO_CHILD_SESSIONS,
     isLoading,
+    isFetching,
+    hasData: data !== undefined,
     error: (error as Error | null) ?? null,
   };
 }

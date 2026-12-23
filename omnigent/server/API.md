@@ -1462,6 +1462,39 @@ shape as `GET /v1/sessions/{id}` — with status `"idle"` and all
 copied items in chronological order. Clients must bind a runner
 before opening the fork's SSE stream or posting events.
 
+A fork never adopts the source's sub-agent (child) sessions. Children
+whose turn is still in flight when the copy begins keep running under
+the source: their results and wake notices land in the source's inbox,
+and the fork's `sys_cancel_task` cannot stop them. The fork's copied
+history then ends with two items that say so: a hidden `is_meta`
+user-role `[System: forked while N sub-agents were still running — …]`
+note that harnesses replaying the fork's items feed the agent on its
+first turn, and an info-level `error` item
+(`code: "fork_source_subagents_running"`, `level: "info"`) whose title,
+cause and remediation name those children and the source session id for
+the user. A same-family native fork (Claude Code, Codex) that writes this
+note drops its `omnigent.fork.source_external_session_id` directive, so
+the runner rebuilds the native transcript from the fork's items, note
+included, instead of cloning the source's own transcript. Such a fork
+keeps only what the item rebuild carries. The fork's launch harness decides
+this: a copied per-session harness override wins over the agent's. Hermes
+and opencode-native carry history only by cloning the source's native
+session, so they keep the directive and their agent never sees the note;
+only the user sees the notice. At most 10 children are named,
+each title folded to one printable line and capped at 80 characters.
+Only the source's newest 100 children are checked, once before and once
+after the copy, archived ones included in that count, so a running child
+older than those isn't named. The
+notice is the last item so the fork does
+not look like an unanswered turn when it binds a runner. Only children
+created no later than the fork's newest copied item are named — a fork
+truncated with `up_to_response_id` omits later dispatches, and so does a
+child dispatched after the copy finished — since the fork holds no
+dispatch receipt for them. A child that is dispatched and finishes
+entirely while the history is being copied is not named either; its
+result still reaches the source. A source with no in-flight children
+gets neither item.
+
 ### Move Session to a New Sandbox
 
 ```

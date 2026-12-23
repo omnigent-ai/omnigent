@@ -952,9 +952,9 @@ async def test_child_sessions_busy_reflects_relay_status_cache(
     ``busy`` mirrors ``_session_status_cache`` when it has data —
     matching the same precedence the single GET uses for ``status``.
 
-    The tasks table is gone, so the cache is the exclusive source of
-    busy state. Asserts each of the four cached values the live relay
-    can produce maps to the expected ``busy``.
+    The cache takes precedence over the persisted ``live_status`` mirror.
+    Asserts each of the four cached values the live relay can produce maps
+    to the expected ``busy``.
 
     :param client: The test HTTP client.
     :param db_uri: Per-test SQLite database URI.
@@ -982,6 +982,51 @@ async def test_child_sessions_busy_reflects_relay_status_cache(
         assert row["busy"] is expected_busy
     finally:
         sessions_module._session_status_cache.pop(child.id, None)
+
+
+@pytest.mark.parametrize(
+    "live_status,expected_busy",
+    [("running", True), ("waiting", True), ("idle", False), (None, False)],
+)
+async def test_child_sessions_busy_falls_back_to_persisted_live_status(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_status: str | None,
+    expected_busy: bool,
+) -> None:
+    """
+    Without a cache entry, ``busy`` follows the row's persisted ``live_status``.
+
+    The relay cache lives only on the replica holding the runner tunnel, so
+    a replica without it (or a restarted server) must still report a child
+    whose last persisted status is in flight as busy — the same fallback the
+    sidebar and the fork's running-sub-agent notice use.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param live_status: Persisted status written to the child's row, or
+        ``None`` for a child that never reported one.
+    :param expected_busy: Expected ``busy`` field value in the summary.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=session["id"],
+        title="researcher:auth",
+        agent_id=session["agent_id"],
+    )
+    if live_status is not None:
+        conv_store.set_session_live_status(child.id, live_status)
+    sessions_module._session_status_cache.pop(child.id, None)
+
+    resp = await client.get(f"/v1/sessions/{session['id']}/child_sessions")
+    assert resp.status_code == 200
+    row = resp.json()["data"][0]
+    assert row["busy"] is expected_busy
 
 
 @pytest.mark.parametrize(
@@ -3530,3 +3575,275 @@ async def test_clear_replacement_of_a_child_stays_under_its_parent(
     replacement = response.json()
     assert replacement["id"] != child["id"]
     assert replacement["parent_session_id"] == parent["id"]
+
+
+# ── fork while a sub-agent runs: native forks rebuild with the note ─────
+
+
+async def _fork_with_native_source(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    child_running: bool,
+    harness: str = "claude-native",
+    harness_override: str | None = None,
+) -> tuple[str, str, Conversation, SqlAlchemyConversationStore]:
+    """
+    Fork a source that owns a native CLI session and one sub-agent child.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    :param child_running: Whether the child's turn is in flight at fork time.
+    :param harness: The source agent's native harness, e.g. ``"hermes-native"``.
+    :param harness_override: Optional per-session harness the source (and its
+        fork) launches instead of the agent's, e.g. ``"claude-native"``.
+    :returns: ``(source_id, fork_id, child, store)``.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    agent = await create_test_agent(
+        client,
+        name=f"fork-{harness}",
+        executor={"type": "omnigent", "config": {"harness": harness}},
+    )
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert created.status_code == 201, created.text
+    source = created.json()
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store.set_external_session_id(source["id"], "native-source-session")
+    if harness_override is not None:
+        conv_store.update_conversation(source["id"], harness_override=harness_override)
+    child = _seed_child(
+        conv_store=conv_store,
+        parent_id=source["id"],
+        title="claude:fix\nthe flaky test",
+        agent_id=source["agent_id"],
+    )
+    # The dispatch receipt the fork copies; a child newer than every copied item isn't noted.
+    conv_store.append(
+        source["id"],
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_dispatch",
+                data=MessageData(
+                    role="assistant",
+                    agent="test-agent",
+                    content=[{"type": "output_text", "text": "Result will appear in your inbox."}],
+                ),
+            )
+        ],
+    )
+    sessions_module._session_status_cache[child.id] = "running" if child_running else "idle"
+    try:
+        fork = await client.post(f"/v1/sessions/{source['id']}/fork", json={})
+    finally:
+        sessions_module._session_status_cache.pop(child.id, None)
+    assert fork.status_code == 201, fork.text
+    return source["id"], fork.json()["id"], child, conv_store
+
+
+@pytest.mark.parametrize(
+    ("harness", "harness_override", "child_running", "drops_directive"),
+    [
+        ("claude-native", None, True, True),
+        ("codex-native", None, True, True),
+        ("claude-native", None, False, False),
+        ("hermes-native", None, True, False),
+        # The fork launches its copied override, not the agent's harness.
+        ("claude-native", "hermes-native", True, False),
+        ("hermes-native", "claude-native", True, True),
+        # An SDK-bound agent gets no carry-history label, so its native
+        # override can't rebuild from items and must keep its clone.
+        ("claude-sdk", "claude-native", True, False),
+    ],
+)
+async def test_fork_drops_the_native_clone_directive_only_when_it_notes_running_children(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    harness: str,
+    harness_override: str | None,
+    child_running: bool,
+    drops_directive: bool,
+) -> None:
+    """
+    A Claude or Codex native fork that names running sub-agents rebuilds instead of cloning.
+
+    Cloning the source's own CLI transcript would skip the hidden note, so
+    the fork's agent would keep waiting on its copied inbox receipts. A fork
+    with nothing to note keeps the faithful clone, and so does Hermes, which
+    carries fork history only by cloning and has no rebuild from items.
+    """
+    from omnigent.stores.conversation_store import (
+        FORK_CARRY_HISTORY_LABEL_KEY,
+        FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
+    )
+
+    _source_id, fork_id, child, conv_store = await _fork_with_native_source(
+        client,
+        db_uri,
+        child_running=child_running,
+        harness=harness,
+        harness_override=harness_override,
+    )
+    fork = conv_store.get_conversation(fork_id)
+    assert fork is not None
+    items = (await client.get(f"/v1/sessions/{fork_id}/items")).json()["data"]
+    notes = [item for item in items if item.get("is_meta") and child.id in json.dumps(item)]
+    assert len(notes) == (1 if child_running else 0)
+    if drops_directive:
+        assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels
+        # Dropping the clone is only safe when the runner will rebuild from items.
+        assert fork.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+    else:
+        assert fork.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY) == "native-source-session"
+
+
+async def test_native_fork_rebuilds_its_transcript_with_the_running_children_note(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Any,
+) -> None:
+    """
+    The carry-history rebuild of a noted fork hands the note to Claude Code and Codex.
+
+    Both converters read the fork's items as the runner fetches them, so the
+    agent sees which sub-agents stayed with the original. The child's title
+    is folded to one line before it reaches the agent.
+    """
+    from omnigent.harnesses.claude_native import main as claude_native_main
+    from omnigent.harnesses.codex_native import main as codex_native_main
+
+    source_id, fork_id, child, _conv_store = await _fork_with_native_source(
+        client, db_uri, child_running=True
+    )
+    items = (await client.get(f"/v1/sessions/{fork_id}/items")).json()["data"]
+
+    claude_records = claude_native_main._claude_transcript_records_from_session_items(
+        items,
+        session_id=fork_id,
+        external_session_id="native-fork-session",
+        cwd=tmp_path,
+        bridge_dir=tmp_path,
+    )
+    claude_notes = [
+        record for record in claude_records if child.id in json.dumps(record.get("message"))
+    ]
+    assert len(claude_notes) == 1
+    assert claude_notes[0].get("isMeta") is True
+    assert source_id in json.dumps(claude_notes[0]["message"])
+    assert "claude:fix the flaky test" in json.dumps(claude_notes[0]["message"])
+
+    codex_records = codex_native_main._codex_rollout_records_from_session_items(
+        items,
+        session_id=fork_id,
+        external_session_id="019e96aa-0be2-7343-8d3b-6f914d60936b",
+        cwd=tmp_path,
+        model_provider="openai",
+        cli_version="0.154.0",
+    )
+    codex_notes = [
+        record
+        for record in codex_records
+        if record["type"] == "response_item"
+        and record["payload"].get("role") == "user"
+        and child.id in json.dumps(record["payload"])
+    ]
+    assert len(codex_notes) == 1
+
+
+async def test_fork_notice_names_children_on_one_printable_line(db_uri: str) -> None:
+    """
+    Child titles reach the fork's agent note folded, stripped of control characters and capped.
+
+    A title is user- or agent-written text quoted into hidden agent context;
+    one with nothing printable must still name the child, not leave a blank.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    parent = conv_store.create_conversation()
+    titles = ["claude:ok\x1b[2J\nnext", "\t \n", "claude:" + "x" * 200]
+    children = [
+        _seed_child(conv_store=conv_store, parent_id=parent.id, title=title) for title in titles
+    ]
+    children += [
+        _seed_child(conv_store=conv_store, parent_id=parent.id, title=f"claude:extra-{index}")
+        for index in range(orchestration._FORK_NOTICE_MAX_NAMED_CHILDREN)
+    ]
+
+    labels = orchestration._fork_running_subagent_labels(children)
+
+    assert len(labels) == orchestration._FORK_NOTICE_MAX_NAMED_CHILDREN + 1
+    assert labels[-1] == f"{len(children) - orchestration._FORK_NOTICE_MAX_NAMED_CHILDREN} more"
+    assert all(label.isprintable() for label in labels)
+    assert labels[0] == f"claude:ok [2J next (session {children[0].id})"
+    assert labels[1] == f"{children[1].id} (session {children[1].id})"
+    long_title = labels[2].removesuffix(f" (session {children[2].id})")
+    assert len(long_title) == orchestration._FORK_NOTICE_TITLE_MAX_CHARS
+
+
+async def test_fork_running_child_check_reads_one_newest_page(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The fork's running-child check reads one bounded page of the newest children.
+
+    A parent with thousands of sub-agents is forked by a user on demand, and
+    the route checks twice; paging through every child would read them all
+    each time. A running child older than the page is the accepted miss.
+    """
+    from sqlalchemy import update
+
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlConversation
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    parent = conv_store.create_conversation()
+    children = [
+        _seed_child(conv_store=conv_store, parent_id=parent.id, title=f"claude:worker-{index}")
+        for index in range(4)
+    ]
+    # Distinct creation times make "newest" well defined; same-second children
+    # would tie-break by id, not insertion order.
+    with conv_store._conv_engine.begin() as conn:
+        for index, child in enumerate(children):
+            conn.execute(
+                update(SqlConversation)
+                .where(SqlConversation.id == child.id)
+                .values(created_at=1_700_000_000 + index)
+            )
+    conv_store.update_conversation(children[3].id, archived=True)
+    calls: list[dict[str, Any]] = []
+    real_page = conv_store.list_child_conversation_ids_page
+
+    def counting_page(parent_conversation_id: str, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return real_page(parent_conversation_id, **kwargs)
+
+    monkeypatch.setattr(conv_store, "list_child_conversation_ids_page", counting_page)
+    hydrations: list[tuple[str, ...] | None] = []
+    real_get = conv_store.get_conversations
+
+    def recording_get(ids: list[str], *, label_keys: tuple[str, ...] | None = None) -> Any:
+        hydrations.append(label_keys)
+        return real_get(ids, label_keys=label_keys)
+
+    monkeypatch.setattr(conv_store, "get_conversations", recording_get)
+    monkeypatch.setattr(orchestration, "_FORK_RUNNING_CHILD_SCAN_LIMIT", 3)
+    for child in children:
+        sessions_module._session_status_cache[child.id] = "running"
+    try:
+        running = orchestration._running_child_conversations(parent.id, conv_store)
+    finally:
+        for child in children:
+            sessions_module._session_status_cache.pop(child.id, None)
+
+    assert calls == [{"limit": 3}]
+    # Only the labels the visibility check reads, so ids x keys stays under 500.
+    from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
+
+    assert hydrations == [SESSION_SCOPE_LABEL_KEYS]
+    assert [child.id for child in running] == [children[1].id, children[2].id]

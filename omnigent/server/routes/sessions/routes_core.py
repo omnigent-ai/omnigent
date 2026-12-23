@@ -117,6 +117,7 @@ from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_scope,
     scope_session_create,
+    visible_sessions,
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -214,6 +215,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
     SessionLiveness,
+    _agent_canonical_harness,
     _agent_carries_cursor_fork_history,
     _agent_carries_native_fork_history,
     _agent_forks_opencode_native_session,
@@ -280,11 +282,13 @@ from omnigent.server.routes._sessions.helpers import (
     tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _NOTE_REBUILD_NATIVE_HARNESSES,
     HOST_OFFLINE_HOLD_S,
     _best_effort_stop,
     _build_session_list_item,
     _build_session_response,
     _cancel_pending_archive_stop,
+    _children_dispatched_in_copied_history,
     _create_session_from_bundle,
     _create_session_from_existing_agent,
     _ensure_native_terminal_ready,
@@ -297,10 +301,12 @@ from omnigent.server.routes._sessions.orchestration import (
     _mark_session_moving,
     _NativeTerminalCheck,
     _persist_external_conversation_item,
+    _persist_fork_running_subagents_note,
     _persist_model_change_note,
     _publish_runner_recovered_status,
     _read_session_snapshot_inputs,
     _run_managed_launch,
+    _running_child_conversations,
     _session_is_moving,
     _session_is_starting,
     _settle_orphaned_running_rows,
@@ -360,6 +366,7 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY as _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import (
+    FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_CONTINUATION_MAX_ITEMS,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -6474,7 +6481,16 @@ def register_core_routes(
         top-level conversation (no parent, its own spawn-tree root, its
         own owner grant), so it appears in the sidebar and outlives the
         parent. The source keeps running under its parent untouched,
-        and the fork does not adopt the source's own children.
+        and the fork does not adopt the source's own children. Children
+        still in flight when the source is forked therefore keep
+        reporting to the source; the fork's copied history then ends
+        with a hidden agent note and a visible info notice naming them
+        and the source, so neither the user nor the fork's agent waits
+        on results that go to the source's inbox. Only children created
+        no later than the fork's newest copied item are named; a child
+        dispatched and finished entirely during the copy is not. A
+        same-family native fork that gets the note rebuilds its CLI
+        transcript from the fork's items instead of cloning the source's.
 
         ``body.host_type: "managed"`` gives the fork its own
         server-provisioned sandbox instead of leaving it unbound for the
@@ -7280,6 +7296,25 @@ def register_core_routes(
                     _delete_stored_session_bundle_after_failure, artifact_store, clone_location
                 )
 
+        # Read the source's in-flight sub-agents before copying its history: one
+        # that finishes during the copy still reported to the source, and the
+        # fork's copied receipt for it still needs the notice appended below.
+        try:
+            # Only children this caller may see are named, as on the child list.
+            running_children = await visible_sessions(
+                request,
+                await asyncio.to_thread(
+                    _running_child_conversations, source_id, conversation_store
+                ),
+            )
+        except Exception:
+            running_children = []
+            _logger.warning(
+                "failed to list the running sub-agents of session %s before forking it",
+                source_id,
+                exc_info=True,
+            )
+
         # Mac Chrome provenance, read only for a tracked source tree, whatever
         # ``chrome_browser`` reads for this request: a fork by anyone but the source tree's
         # owner holds another person's input.
@@ -7408,6 +7443,66 @@ def register_core_routes(
                         source_id,
                         exc_info=True,
                     )
+
+        # Re-list after the copy too: a child dispatched during it has its receipt
+        # in the fork as well (one that also finished within the copy is missed; its
+        # result still reaches the source). A failed re-list keeps the pre-copy set.
+        try:
+            known_children = {child.id for child in running_children}
+            running_children.extend(
+                child
+                for child in await visible_sessions(
+                    request,
+                    await asyncio.to_thread(
+                        _running_child_conversations, source_id, conversation_store
+                    ),
+                )
+                if child.id not in known_children
+            )
+        except Exception:
+            _logger.warning(
+                "failed to re-list the running sub-agents of session %s after forking it",
+                source_id,
+                exc_info=True,
+            )
+        # Best-effort like the file rows above: the fork already exists, so a
+        # failed notice must not orphan it.
+        if running_children:
+            try:
+                noted_children = await asyncio.to_thread(
+                    _children_dispatched_in_copied_history,
+                    new_conv.id,
+                    running_children,
+                    conversation_store,
+                )
+                if noted_children:
+                    # The harness the fork launches: a copied per-session
+                    # override wins over the bound agent's, as at launch.
+                    fork_harness = (
+                        new_conv.harness_override
+                        or continuation_harness
+                        or await asyncio.to_thread(_agent_canonical_harness, base_agent)
+                    )
+                    await _persist_fork_running_subagents_note(
+                        new_conv.id,
+                        source_id,
+                        noted_children,
+                        conversation_store,
+                        # Only a fork the runner will rebuild from items may lose
+                        # its clone directive; without the carry-history flag a
+                        # native launch would start with no history at all.
+                        rebuild_native_transcript=(
+                            fork_harness in _NOTE_REBUILD_NATIVE_HARNESSES
+                            and new_conv.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
+                        ),
+                    )
+            except Exception:
+                _logger.warning(
+                    "failed to note the running sub-agents of session %s in fork %s",
+                    source_id,
+                    new_conv.id,
+                    exc_info=True,
+                )
 
         # Grant ownership BEFORE scheduling the managed launch, mirroring
         # both create paths: a managed-guard failure (misconfigured server,
