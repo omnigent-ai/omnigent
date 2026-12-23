@@ -705,9 +705,12 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self, conversations: ConversationStore, hosts: HostRegistry, *, app: Any | None = None
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        self._app = app
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -2254,6 +2257,11 @@ class ManagedStartupInputs:
             if item.status != "incomplete":
                 continue
             automatic = automatic_kind(item, session_id) in EXPIRABLE_AUTOMATIC_KINDS
+            counting = (
+                automatic
+                and self._app is not None
+                and _feature_enabled(self._app, Feature.SAVED_MESSAGE_DELIVERY)
+            )
             try:
                 changed = await to_thread_joined(
                     self.conversations.transition_pending_input,
@@ -2262,7 +2270,7 @@ class ManagedStartupInputs:
                     expected="incomplete",
                     status=None if automatic else "failed",
                     created_at=item.created_at,
-                    expired_since=item.created_at if automatic else None,
+                    expired_since=item.created_at if counting else None,
                     label_change=LabelChange(STARTUP_LABEL, _only_stopped),
                 )
             except _StartupResumed:

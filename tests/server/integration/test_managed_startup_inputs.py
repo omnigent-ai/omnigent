@@ -1299,13 +1299,14 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
         "post_stop",  # A message saved after Stop still reaches the agent.
         "repair_reconnect",  # Reconnect repairs authored leftovers and summarises automatic ones.
         "repair_message",  # A new message repairs the same leftovers without being discarded.
+        "repair_with_post_stop_messages",  # Repair delivers new rows and fails only submissions.
         "post_stop_pair_accepts",  # Admission must preserve both inputs saved after Stop.
         "post_stop_pair_reconnect",  # Reconnect must preserve both inputs saved after Stop.
-        "post_stop_pair_enqueue",  # Enqueue repair must preserve another accepted input.
+        "post_stop_pair_enqueue",  # Enqueue repair preserves a concurrent sender's saved input.
         "claim_before_commit",  # Stop joins a paused claim before deciding what it discarded.
         "claim_after_commit",  # Stop joins a committed claim and retains its undelivered row.
         "late_during_stop",  # Stop rechecks a late claim and discards an unsent arrival.
-        "handed_over_automatic",  # A stopped automatic submission contributes to catch-up.
+        "handed_over_automatic",  # Automatic submissions count only with the live flag on.
     ],
 )
 async def test_stopped_startup_queue(
@@ -1324,6 +1325,10 @@ async def test_stopped_startup_queue(
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
     repairing = scenario.startswith("repair_")
+    if repairing:
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "saved_message_delivery"}
+        )
     try:
         if scenario.startswith("post_stop_pair_"):
             await startup._deliver(env.app, session_id, entry)
@@ -1503,21 +1508,25 @@ async def test_stopped_startup_queue(
             return
         if scenario == "handed_over_automatic":
             await startup.cancel(session_id)
-            automatic = await startup.enqueue(
-                session_id,
-                _message_event("Submitted automatic update"),
-                user_id=None,
-                headers=Headers(),
-                first=False,
-                automatic="ticket_update",
-            )
-            await startup._deliver(env.app, session_id, automatic)
-            assert env.conv_store.get_item(session_id, automatic.id).status == "incomplete"
-            await startup.cancel(session_id)
-            assert env.conv_store.get_item(session_id, automatic.id) is None
-            assert (
-                parse_automatic_expiry(env.conv_store.get_automatic_expiry(session_id)).count == 1
-            )
+            for features, expected_count in (("", 0), ("saved_message_delivery", 1), ("", 1)):
+                automatic = await startup.enqueue(
+                    session_id,
+                    _message_event("Submitted automatic update"),
+                    user_id=None,
+                    headers=Headers(),
+                    first=False,
+                    automatic="ticket_update",
+                )
+                await startup._deliver(env.app, session_id, automatic)
+                assert env.conv_store.get_item(session_id, automatic.id).status == "incomplete"
+                # A live switch after handover controls this Stop's count.
+                env.app.state.feature_flags = resolve_feature_flags(
+                    {"OMNIGENT_FEATURES": features}
+                )
+                await startup.cancel(session_id)
+                assert env.conv_store.get_item(session_id, automatic.id) is None
+                ledger = parse_automatic_expiry(env.conv_store.get_automatic_expiry(session_id))
+                assert ledger.count == expected_count
             return
         if repairing:
             peer_event = _message_event("Another agent's message")
@@ -1555,12 +1564,34 @@ async def test_stopped_startup_queue(
                 session_id, _INPUT["data"]["content"], stable_id=entry.id
             )
             pending_inputs.mark_interrupted(session_id, [pending_id])
-            if scenario == "repair_reconnect":
+            queued_after_stop = []
+            if scenario == "repair_with_post_stop_messages":
+                queued_after_stop = env.conv_store.append(
+                    session_id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id=PENDING_INPUT_RESPONSE_ID,
+                            status="in_progress",
+                            data=MessageData(
+                                role="user", content=[{"type": "input_text", "text": title}]
+                            ),
+                        )
+                        for title in ("Queued after Stop A", "Queued after Stop B")
+                    ],
+                )
+            if scenario in ("repair_reconnect", "repair_with_post_stop_messages"):
                 conv = env.conv_store.get_conversation(session_id)
                 assert conv is not None and conv.host_id is not None
                 await startup._recover_session(
                     env.app, session_id, _connect_host(env, conv.host_id)
                 )
+            for queued in queued_after_stop:
+                assert env.conv_store.get_item(session_id, queued.id).status == "in_progress"
+                await startup._deliver(env.app, session_id, queued)
+                assert env.conv_store.get_item(session_id, queued.id).status == "incomplete"
+                title = queued.data.model_dump()["content"][0]["text"]
+                assert sum(title in json.dumps(turn) for turn in forwarded) == 1
         else:
             if scenario in ("handed_over", "post_stop"):
                 await startup._deliver(env.app, session_id, entry)
