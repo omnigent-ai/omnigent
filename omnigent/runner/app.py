@@ -9963,12 +9963,12 @@ def create_runner_app(
                     turn_response_id = data.get("response_id") if isinstance(data, dict) else None
                     if not isinstance(turn_response_id, str):
                         turn_response_id = None
-                    # Claude's forwarder marks turns that began with a prompt; a turn
-                    # Claude resumed on its own reports the dispatch's newer result.
+                    # Only Claude's forwarder reports ``turn_prompted``; a turn it saw
+                    # Claude resume on its own reports the dispatch's newer result.
                     unprompted_turn = (
                         turn_completed is True
                         and isinstance(data, dict)
-                        and data.get("turn_prompted") is not True
+                        and data.get("turn_prompted") is False
                         and _session_harness_name(conversation_id) in (None, "claude-native")
                     )
                     # Only a confirmed turn-end (``turn_completed``) may correct an

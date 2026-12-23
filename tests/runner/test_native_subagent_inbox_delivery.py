@@ -729,7 +729,7 @@ async def test_self_resumed_native_turn_after_drain_reaches_parent(
         )
         inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
 
-        async def post_stop(response_id: str, output: str) -> None:
+        async def post_stop(response_id: str, output: str, *, turn_prompted: bool) -> None:
             response = await client.post(
                 f"/v1/sessions/{CHILD_SESSION_ID}/events",
                 json={
@@ -739,19 +739,26 @@ async def test_self_resumed_native_turn_after_drain_reaches_parent(
                         "output": output,
                         "response_id": response_id,
                         "turn_completed": True,
+                        "turn_prompted": turn_prompted,
                     },
                 },
             )
             assert response.status_code == 204, response.text
             await asyncio.sleep(0)
 
-        await post_stop("resp_round_one", "ROUND ONE: a background critique is still running.")
+        await post_stop(
+            "resp_round_one",
+            "ROUND ONE: a background critique is still running.",
+            turn_prompted=True,
+        )
         assert len(server.wakes) == 1
         first = inbox.get_nowait()
         assert first["output"] == "ROUND ONE: a background critique is still running."
         await _cleanup_drained_subagent_work(first, server_client=None)
 
-        await post_stop("resp_round_two", "ROUND TWO: open the PR at ba891ef?")
+        await post_stop(
+            "resp_round_two", "ROUND TWO: open the PR at ba891ef?", turn_prompted=False
+        )
 
     delivered = [inbox.get_nowait() for _ in range(inbox.qsize())]
     assert [item.get("output") for item in delivered] == ["ROUND TWO: open the PR at ba891ef?"], (
@@ -885,9 +892,23 @@ async def test_unprompted_turn_after_drain_wakes_parent_with_new_identity(
         pytest.param(
             [{"response_id": "resp_round_two", "output": "TWO"}],
             True,
+            None,
+            [],
+            id="unknown-harness-without-prompt-signal",
+        ),
+        pytest.param(
+            [{"response_id": "resp_round_two", "output": "TWO"}],
+            True,
+            "claude-native",
+            [],
+            id="forwarder-without-prompt-signal",
+        ),
+        pytest.param(
+            [{"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False}],
+            True,
             "qwen-native",
             [],
-            id="harness-without-prompt-signal",
+            id="non-claude-harness",
         ),
         pytest.param(
             [{"response_id": "resp_round_two", "output": "TWO", "turn_prompted": False}],
