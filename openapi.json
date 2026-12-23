@@ -9329,6 +9329,12 @@
             "title": "Scheduled Task Mcp Services",
             "type": "boolean"
           },
+          "scheduled_task_min_interval_minutes": {
+            "default": 10,
+            "format": "int64",
+            "title": "Scheduled Task Min Interval Minutes",
+            "type": "integer"
+          },
           "scheduled_task_notifications": {
             "default": true,
             "title": "Scheduled Task Notifications",
