@@ -128,10 +128,11 @@ class SocketBoard:
                 await self._close()
                 return False
             caller = await asyncio.to_thread(self._authorize)
-            authorizations[self._project_id] = caller
             if caller is None:
                 await self._close()
                 return False
+            # A disabled board gate says nothing about access to watched tickets.
+            authorizations[self._project_id] = caller
             self._owner = caller.project.user_id
             if not self._active:
                 self._active = True

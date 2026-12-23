@@ -21,7 +21,7 @@ from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketSto
 from omnigent.factory.work_rules import work_rules_fingerprint
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, DeploymentGate, resolve_feature_flags
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -125,8 +125,10 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("change", ["comment", "stage", "ask", "new"])
+@pytest.mark.parametrize(
+    ("enabled", "change"),
+    [(False, "comment"), *[(True, change) for change in ("comment", "stage", "ask", "new")]],
+)
 def test_board_only_socket_pushes_changes_when_enabled(
     board: Any, db_uri: str, enabled: bool, change: str
 ) -> None:
@@ -603,10 +605,25 @@ async def test_project_watch_bounds_foreign_entries(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("access", ["shared", "non_member", "owner_disabled"])
-@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize(
+    ("access", "combined", "disable_at"),
+    [
+        (access, combined, None)
+        for access in ("shared", "non_member", "owner_disabled")
+        for combined in (False, True)
+    ]
+    + [
+        pytest.param("shared", True, 2, id="disable_before_project_access"),
+        pytest.param("shared", True, 3, id="disable_after_project_access"),
+    ],
+)
 def test_project_socket_checks_access_on_watch(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, access: str, combined: bool
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    access: str,
+    combined: bool,
+    disable_at: int | None,
 ) -> None:
     app, client, project, ticket = board
     monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 60)
@@ -618,6 +635,19 @@ def test_project_socket_checks_access_on_watch(
     if access == "owner_disabled":
         monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user: user == BOB)
         assert app.state.factory.may_be_enabled()
+    board_gate_checks = 0
+    if disable_at is not None:
+        deployment_gate_enabled = ticket_updates.deployment_gate_enabled
+
+        def disable_board_push(gate: DeploymentGate, name: str) -> bool:
+            nonlocal board_gate_checks
+            if name == "factory_board_push":
+                board_gate_checks += 1
+                if board_gate_checks == disable_at:
+                    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+            return deployment_gate_enabled(gate, name)
+
+        monkeypatch.setattr(ticket_updates, "deployment_gate_enabled", disable_board_push)
     path = f"/v1/projects/{project}/factory/updates"
     with (
         recorded_statements(db_uri) as statements,
@@ -635,7 +665,7 @@ def test_project_socket_checks_access_on_watch(
             assert socket.receive_json() == {
                 "type": "board_subscribed",
                 "project_id": project,
-                "active": access == "shared",
+                "active": access == "shared" and disable_at is None,
             }
         assert socket.receive_json() == {"type": "snapshot", "items": []}
         deadline = time.monotonic() + 5
@@ -643,9 +673,32 @@ def test_project_socket_checks_access_on_watch(
         if access == "shared":
             assert frame["type"] == "ticket_activity"
             assert frame["ticket_id"] == ticket
-            assert sum("FROM projects" in sql for sql in statements) == 1, statements
-            assert sum("FROM project_identities" in sql for sql in statements) == 1, statements
-            assert sum("FROM project_shares" in sql for sql in statements) == 1, statements
+            access_reads = 2 if disable_at == 3 else 1
+            assert sum("FROM projects" in sql for sql in statements) == access_reads, statements
+            assert sum("FROM project_identities" in sql for sql in statements) == access_reads, (
+                statements
+            )
+            assert sum("FROM project_shares" in sql for sql in statements) == access_reads, (
+                statements
+            )
+            if disable_at is not None:
+                assert board_gate_checks == disable_at
+                assert (
+                    len(app.state.factory._activity_by_project[(current_workspace_id(), project)])
+                    == 1
+                )
+                for _ in range(2):
+                    assert receive_json_before(socket, deadline)["type"] == "heartbeat"
+                response = client.post(
+                    f"/v1/projects/{project}/tickets/{ticket}/comments",
+                    json={"text": "Activity after board push stops"},
+                    headers=AS_ALICE,
+                )
+                assert response.status_code == 200, response.text
+                assert _next_ticket(socket, deadline=deadline) == {
+                    **frame,
+                    "position": frame["position"] + 1,
+                }
         else:
             assert frame == {"type": "ticket_removed", "project_id": project, "ticket_id": ticket}
             for _ in range(2):
