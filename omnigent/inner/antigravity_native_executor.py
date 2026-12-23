@@ -594,10 +594,15 @@ class AntigravityNativeExecutor(Executor):
                     else:
                         idle_reads = idle_reads + 1 if started and not steer_unseen else 0
                     if idle_reads >= _QUIESCENT_TICKS_TO_CLOSE:
+                        candidate_deliveries = self._deliveries
                         steps = await _read_within(
                             deadline, self._read_agy_steps, status.cascade_id
                         )
-                        if steps is not None:
+                        if self._send_lock.locked() or self._deliveries != candidate_deliveries:
+                            # The outcome may predate a steer delivered during the read.
+                            idle_reads = 0
+                            outcome_unread_since = None
+                        elif steps is not None:
                             error = _turn_error(steps)
                             if error is None:
                                 return None
@@ -605,7 +610,7 @@ class AntigravityNativeExecutor(Executor):
                                 message=f"Antigravity native turn failed: {error}",
                                 preserve_session=True,
                             )
-                        if outcome_unread_since is None:
+                        elif outcome_unread_since is None:
                             outcome_unread_since = now
                         elif now - outcome_unread_since >= _TURN_UNREADABLE_TIMEOUT_S:
                             unreadable_s = _TURN_UNREADABLE_TIMEOUT_S

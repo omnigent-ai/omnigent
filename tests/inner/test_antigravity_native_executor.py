@@ -1170,6 +1170,105 @@ def test_run_turn_waits_for_the_first_turn_to_mint_its_cascade(
     assert isinstance(events[0], TurnComplete)
 
 
+@pytest.mark.parametrize("delivery", ["in-flight", "finished", "none"])
+def test_run_turn_rechecks_delivery_after_outcome_read(
+    tmp_path: Path,
+    agy_status: _AgyStatusScript,
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+) -> None:
+    """A stale outcome cannot complete a turn while a new steer is being delivered."""
+    _seed_state(tmp_path)
+    clock = [_TYPED_AT]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return clock[0]
+
+    monkeypatch.setattr(executor_mod, "datetime", _Clock)
+    steps_started = threading.Event()
+    release_steps = threading.Event()
+    typing_started = threading.Event()
+    release_typing = threading.Event()
+    status_after_outcome = threading.Event()
+    release_status = threading.Event()
+    old_status_checked = threading.Event()
+    release_recorded_status = threading.Event()
+    steer_input_at = (_TYPED_AT + timedelta(seconds=1, milliseconds=1)).isoformat()
+    agy_status.entries = (
+        [_summary("RUNNING")]
+        + [_summary("IDLE")] * 4
+        + [_summary("RUNNING", steer_input_at), _summary("IDLE", steer_input_at)]
+    )
+
+    def _before_read(index: int) -> None:
+        if delivery != "none" and index == 3:
+            status_after_outcome.set()
+            assert release_status.wait(timeout=10)
+        elif delivery != "none" and index == 5:
+            old_status_checked.set()
+            assert release_recorded_status.wait(timeout=10)
+
+    def _steps(_port: int, cascade_id: str) -> list[dict[str, object]]:
+        agy_status.step_reads.append(cascade_id)
+        if len(agy_status.step_reads) == 1:
+            steps_started.set()
+            assert release_steps.wait(timeout=10)
+        return [_turn_step("USER_INPUT"), _turn_step("PLANNER_RESPONSE")]
+
+    def _inject(_bridge_dir: Path, *, content: str, **_kw: object) -> None:
+        if content == "steer":
+            typing_started.set()
+            assert release_typing.wait(timeout=10)
+
+    agy_status.before_read = _before_read
+    monkeypatch.setattr(executor_mod, "get_trajectory_steps", _steps)
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", _inject)
+    executor = _executor(tmp_path)
+
+    async def _drive() -> list[ExecutorEvent]:
+        turn = asyncio.create_task(_run(executor, "initial input"))
+        try:
+            await poll_until_async(steps_started.is_set, timeout_s=10)
+            if delivery == "none":
+                release_steps.set()
+                return await asyncio.wait_for(turn, timeout=10)
+
+            clock[0] = _TYPED_AT + timedelta(seconds=1)
+            steer = asyncio.create_task(executor.enqueue_session_message("main", "steer"))
+            await poll_until_async(typing_started.is_set, timeout_s=10)
+            if delivery == "finished":
+                release_typing.set()
+                assert await asyncio.wait_for(steer, timeout=10)
+            release_steps.set()
+            await poll_until_async(
+                lambda: status_after_outcome.is_set() or turn.done(), timeout_s=10
+            )
+            assert not turn.done(), "turn completed on the outcome from before the steer"
+            if delivery == "in-flight":
+                assert executor._send_lock.locked()
+                release_typing.set()
+                assert await asyncio.wait_for(steer, timeout=10)
+            release_status.set()
+            await poll_until_async(
+                lambda: old_status_checked.is_set() or turn.done(), timeout_s=10
+            )
+            assert not turn.done(), "turn completed before agy recorded the steer"
+            release_recorded_status.set()
+            return await asyncio.wait_for(turn, timeout=10)
+        finally:
+            release_steps.set()
+            release_typing.set()
+            release_status.set()
+            release_recorded_status.set()
+
+    events = asyncio.run(_drive())
+    assert len(events) == 1
+    assert isinstance(events[0], TurnComplete)
+    assert len(agy_status.step_reads) == (1 if delivery == "none" else 2)
+
+
 @pytest.mark.parametrize(
     ("steer", "agy_records_steer", "expected"),
     [
