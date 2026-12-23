@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
+from omnigent.factory.memory_layout import PROJECT_MEMORY_FOLDERS
 from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
 from omnigent.factory.work_rules import project_work_rules
 
@@ -98,6 +99,11 @@ a question.
   meant for people in plain language, leaving out ids, paths and hashes they don't need.
 
 ### Asking a person
+Ask right away whenever you can't go on without a person acting: a write a permission
+check refused, a sign-off or label only a person can set, a permission prompt nobody has
+answered, or a product, flag or schema decision. Name the exact action you need, such as
+"set `gate-ok` = <sha> on this ticket", then keep working on whatever doesn't depend on it.
+
 When you need a person's answer, add the `needs-human` label with
 `omnigent_factory__ticket_update` and put the exact question in that call's `comment`,
 with an @mention of the person by name or sign-in id. Say what is waiting and what work
@@ -109,6 +115,14 @@ isn't an ask and shows no card or highlight. For example, call
 `comment: "@<person> <the exact question> Waiting: <what's blocked>. Meanwhile: <what goes on>."`
 and `audience: "human"`. A ticket comment never answers a
 permission prompt or an approval request in a session's own chat.
+
+### Messaging a person on Slack
+When the person asking says "ping me on Slack" or the like, send them a direct message
+with the Slack MCP's tools; it comes from the owner's Slack account. Message anyone else
+on Slack only when the owner, or someone the project's instructions name, asks. Use a
+notifier-bot skill, such as `slack-me`, only when the person asks for that bot, and ask
+them which they want when it isn't clear. If no Slack tools are available, say so instead
+of switching to a bot. Replies to a ticket's Slack thread keep using its reply slot.
 
 ### Sign-offs
 Read current `work_rules` with `omnigent_factory__project_get`. An empty list requires none.
@@ -138,6 +152,14 @@ or to a `cancelled` one when the work is dropped, a duplicate or no longer wante
 way, post its final update: one plain-language comment for people, with `final` set to
 true, saying what was delivered or decided, what it means for them, any caveats or
 follow-ups, and links to the key evidence."""
+
+_BOARD_BASICS += (
+    "\n\n### Shared project memory\n"
+    "The Lead files each shared entry under the suggested /project/ layout: "
+    + ", ".join(PROJECT_MEMORY_FOLDERS)
+    + ". Other roles name the folder when suggesting a memory to the Lead. "
+    "See the memory tools for entry conventions."
+)
 
 #: How the project's router handles incoming work: triage, filing, assigning and kind.
 ROUTING_SECTION = """\
@@ -298,6 +320,8 @@ tool refuses, including for an Editor or Viewer asker, report the refusal to the
 ### The team
 The project's roles are its identities: persistent named roles, such as a PM or a
 Reviewer, each with its own instructions and exactly one live session.
+- Don't duplicate a role for parallelism; let its main session start workers for
+  independent tickets.
 - Give each substantial workstream one accountable role. Add a role with
   `omnigent_factory__identity_create` only when none owns the area and you expect steady
   work there, or when the owner asks for it. Give it a role's name, such as "Docs
@@ -520,6 +544,13 @@ def helper_limit_section(limit: int) -> str:
         "You're a long-lived session, and your context is the project's most expensive resource. "
         "You are recommended to focus on decisions and leverage helpers with fresh context and "
         "potentially cheaper models to take repeated or expensive actions.\n\n"
+        "When you have several independent tickets, work them in parallel: "
+        "start one worker per ticket as a child "
+        "session of your main session using the default `sys_session_create` placement, "
+        "so it is visible under your role. Title each worker with its ticket, for example "
+        "`T-12: fix login redirect`, and link it with `omnigent_factory__ticket_link_session`. "
+        "Coordinate workers from your main session, keep within the advisory helper limit "
+        "below, and keep approvals and sign-offs in your main session.\n\n"
         f"Keep to at most {limit} helper sessions at once. A helper is any background session "
         "or subagent you start for parallel work, including your harness's own subagents; your "
         "own session doesn't count. If the project's or your role's instructions name a lower "

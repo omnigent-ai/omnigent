@@ -147,6 +147,9 @@ and reuse one that fits instead of adding another. A typical team is one
 engineer and a reviewer, plus a UI reviewer when the work is something people
 see.
 
+Don't duplicate a role for parallelism; let its main session start workers for
+independent tickets.
+
 This plan is the last question, asked as in section 2. Say the mandate is
 drafted, and that you'll show it with the team once they reply. Give a short
 plan: the scope, the first tickets you'd file, and each role you'd add or
