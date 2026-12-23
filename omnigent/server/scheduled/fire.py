@@ -3193,7 +3193,16 @@ async def _copy_source_session_for_run(
             raise _CannotLaunchScheduledFire(
                 exc.message, error_code="source_session_incompatible"
             ) from exc
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
     agent_changed = source is not None and source.agent_id != task.agent_id
+    if (
+        source is not None
+        and not agent_changed
+        and source.project_id == project_id
+        and PROJECT_IDENTITY_LABEL_KEY in source.labels
+    ):
+        labels = {**labels, PROJECT_IDENTITY_LABEL_KEY: source.labels[PROJECT_IDENTITY_LABEL_KEY]}
     dropped = run_copy_dropped_label_keys(
         source.labels if source is not None else {}, agent_changed=agent_changed
     )

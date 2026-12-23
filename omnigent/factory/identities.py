@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Agent, Project
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
 from omnigent.factory.agent_rules import (
@@ -104,12 +104,20 @@ def _identity_not_found() -> OmnigentError:
 class _RoleAgents:
     """One request's agent rows, including misses and host-specific default choices."""
 
-    def __init__(self, factory: FactoryRuntime, project: Project, request: Request | None):
+    def __init__(
+        self,
+        factory: FactoryRuntime,
+        project: Project,
+        request: Request | None,
+        *,
+        router_session: Conversation | None = None,
+    ):
         self.factory = factory
         self.project = project
         self.host_store = getattr(request.app.state, "host_store", None) if request else None
         self.hosts: dict[str, Host] | None = None
         self.request = request
+        self.router_session = router_session
         self.agents: dict[str, Agent | None] = {}
         self.by_name: dict[str, Agent | None] = {}
         self.defaults: dict[str | None, Agent | None] = {}
@@ -225,6 +233,7 @@ class _RoleAgents:
                 project=self.project,
                 configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
+                router_session=self.router_session,
             )
             self.defaults[host_id] = agent
             if agent:

@@ -339,8 +339,8 @@ the header menu), and each place is a separate entry point.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. While Factory is on, it reuses Project settings' Agent picker and
   supported Model, Effort and Default permission mode fields. Lead eligibility
-  waits for the role-mode catalog; an incompatible explicit mode blocks Create
-  until the user picks a supported mode. The owner can also enable or disable
+  waits for the role-mode catalog; picking an agent with another harness resets
+  Model, Effort and Default permission mode. The owner can also enable or disable
   the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
@@ -523,7 +523,8 @@ the header menu), and each place is a separate entry point.
 - `side-chat-quotes`: Ask in side chat adds selected parent text to the visible,
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
-  Live side chats accept pasted images in every reply text field.
+  Live side chats accept pasted images in every reply text field, except Codex
+  side chats, which take text only and refuse attachments.
 - `side-chat-anchors`: Behind the `side_chat_anchors` release flag (off by default), Side chat from here, in a response's hover actions, starts a
   side chat whose copied history ends at that response; other entry points copy the
   whole history and record no response. A side chat started from a response records it,
@@ -587,10 +588,14 @@ the header menu), and each place is a separate entry point.
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
   creating the project. Factory projects save the chosen agent and supported
-  model, effort and permission defaults before starting the Lead. The controls
+  model, effort and permission defaults before starting the first Lead. The owner’s
+  **Agent** picker saves an agent / harness default; **Clear** removes that choice.
+  Picking a different effective harness resets Model, Effort and Permission mode
+  to their defaults; another agent on the same harness keeps the current values
+  (see [role-placement](factory-rules.md#sub-features)). The controls
   match Project settings; empty model catalogs show a disabled picker with a
   host hint. Create waits for role-mode discovery, explains unsupported Lead
-  choices, and blocks an incompatible explicit permission mode until repaired.
+  choices, and keeps submission blocked while the permission catalog loads.
   Agent / harness default saves no permission override; Cursor and Devin need
   an explicit supported mode unless the server declares their role default.
   Pi offers Ask only when the server declares it. A Factory sandbox with a
@@ -746,7 +751,8 @@ the header menu), and each place is a separate entry point.
   progress after leaving Settings. Results list every session saved in the run as
   it is saved, failures stay visible with their reasons, and sessions with no
   history sit in a collapsed skipped notice. Retry re-runs the original selection.
-- `resume-imported`: an imported session can be resumed onto a chosen local host.
+- `resume-imported`: an imported session can be resumed onto a chosen local host,
+  or onto a new managed sandbox with a chosen sandbox profile.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
 - `recent-switcher`: the desktop app opens the five most recent sessions with
@@ -1829,7 +1835,8 @@ text and choose **Reply** to quote it in that chat's composer. Adding a quote
 keeps existing comments before that quote. Edit between quotes or after the last
 one, then send when ready. Paste an image into any reply text field after the
 side chat has started. The first question is text-only; an image paste there
-explains that the chat must be started first. Grid sessions use the same reply
+explains that the chat must be started first. Codex side chats take text only: they
+refuse attached files, and the server refuses them too. Grid sessions use the same reply
 composer and support interleaved comments and pasted images too. A viewer whose
 composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Ask in side chat** when selecting parent text.

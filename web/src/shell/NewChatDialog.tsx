@@ -14,7 +14,11 @@ import {
   HomeProjectSendButton,
 } from "./newSessionHome/HomeProjectControls";
 import { homeProjectFallbackMode, homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
-import { type HomeProjectRequest, useHomeProject } from "./newSessionHome/useHomeProject";
+import {
+  type HomeProjectIdea,
+  type HomeProjectRequest,
+  useHomeProject,
+} from "./newSessionHome/useHomeProject";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useStableCallback } from "@/hooks/useStableCallback";
@@ -3599,6 +3603,8 @@ function NewChatLandingContent({
       : (projectProfileIssue ?? projectSandboxProfiles.launchError);
   // A card click rings the composer briefly, so the eye follows the prompt up.
   const [homeProjectFlash, setHomeProjectFlash] = useState<number | null>(null);
+  // The prompt the last starter card put in the composer; Custom clears it while it's unchanged.
+  const cardPromptRef = useRef<string | null>(null);
   useEffect(() => {
     if (homeProjectFlash === null) return;
     const timer = window.setTimeout(() => setHomeProjectFlash(null), 700);
@@ -7791,13 +7797,15 @@ function NewChatLandingContent({
   const sendLabel = homeProjectDraft !== null ? "Create project" : "Start session";
   const placeholderText = siblingSourceId
     ? "What should this agent work on?"
-    : homeProjectDraft !== null
-      ? "Describe what this project should do…"
-      : isMobileViewport
-        ? "Describe a task..."
-        : selectedProject
-          ? `Start a new session in ${selectedProject}`
-          : "Describe a task to start a new session…";
+    : homeProjectDraft?.custom
+      ? "Describe what your factory should do…"
+      : homeProjectDraft !== null
+        ? "Describe what this project should do…"
+        : isMobileViewport
+          ? "Describe a task..."
+          : selectedProject
+            ? `Start a new session in ${selectedProject}`
+            : "Describe a task to start a new session…";
 
   const isCloudHostEntry = (host: Host) =>
     !!host.sandbox_provider || host.name.toLowerCase().includes("cloud");
@@ -8382,22 +8390,37 @@ function NewChatLandingContent({
   // The panel's prompt sits under the window's top edge, so suggestions open below it.
   const suggestionPlacement = floating ? "below" : "above";
 
+  // A starter option's text replaces the draft, and with it the tags and link it came with.
+  const replaceHomePrompt = (prompt: string) => {
+    setMessage(prompt);
+    resetTaggedMentionsRef.current();
+    linkSpaceRef.current = undefined;
+    keptLinkedRef.current = null;
+    forgetKeptLinkedPrompt(siblingSourceId, null);
+    syncsParkedDraftRef.current = true;
+  };
+  const chooseHomeIdea = (idea: HomeProjectIdea) => {
+    homeProject.enter(idea);
+    setHomeProjectFlash(performance.now());
+    textareaRef.current?.focus();
+    landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+  };
+
   const factoryIdeas = showFactoryIdeas && (
     <NewSessionFactory
       chosenTitle={homeProjectDraft?.ideaTitle ?? null}
       // A saved project whose setup failed keeps the composer until its retry succeeds.
       disabled={creating || homeProjectSaved}
       onChooseIdea={(idea) => {
-        setMessage(idea.prompt);
-        resetTaggedMentionsRef.current();
-        linkSpaceRef.current = undefined;
-        keptLinkedRef.current = null;
-        forgetKeptLinkedPrompt(siblingSourceId, null);
-        syncsParkedDraftRef.current = true;
-        homeProject.enter(idea);
-        setHomeProjectFlash(performance.now());
-        textareaRef.current?.focus();
-        landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+        replaceHomePrompt(idea.prompt);
+        cardPromptRef.current = idea.prompt;
+        chooseHomeIdea(idea);
+      }}
+      onChooseCustom={(idea) => {
+        // A card's prompt goes; text the person wrote stays, with its tags.
+        if (message === cardPromptRef.current) replaceHomePrompt("");
+        cardPromptRef.current = null;
+        chooseHomeIdea(idea);
       }}
     />
   );

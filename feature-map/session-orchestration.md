@@ -218,6 +218,12 @@ MCP independent creation.
 
 ## How to get to it (user POV)
 
+- `parent-questions`: with the live default-off `child_questions_to_parent` flag,
+  Claude SDK, Claude native and Codex native children send `child_question` to
+  their direct parent for 60 seconds. The parent uses `sys_session_answer_question`
+  to answer or pass up; expiry, interrupted delivery and unsupported peers keep
+  the original human card available.
+
 - Ask an agent in Chat or its native terminal to save its working state, call
   `sys_session_compact` directly, and finish its turn. The tool takes no arguments
   and cannot target another session. The existing compaction indicator appears

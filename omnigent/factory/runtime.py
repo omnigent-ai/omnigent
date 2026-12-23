@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
     from omnigent.stores.permission_store import PermissionStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -466,6 +467,7 @@ class FactoryRuntime:
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        scheduled_task_store: ScheduledTaskStore | None = None,
         artifact_store: ArtifactStore | None = None,
         file_store: FileStore | None = None,
         comment_store: CommentStore | None = None,
@@ -521,6 +523,7 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.scheduled_task_store = scheduled_task_store
         self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
