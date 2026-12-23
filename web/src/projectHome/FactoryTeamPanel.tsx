@@ -278,9 +278,10 @@ export function FactoryTeamPanel({
   }, []);
   const rows = useTeamCache(identities.data?.data, panelRows);
   const all = identities.data?.data ?? [];
-  const { data: hosts, isPending: hostsPending } = useHosts({
+  // Team only observes host metadata loaded elsewhere.
+  const { data: hosts } = useHosts({
     includeSandbox: true,
-    enabled: featureOn && all.some((identity) => !identity.retired && identity.active_session_id),
+    enabled: false,
   });
   const hostsById = useMemo(
     () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
@@ -358,7 +359,6 @@ export function FactoryTeamPanel({
                       identity={identity}
                       hasPinButton={featureOn}
                       hostsById={hostsById}
-                      hostsPending={hostsPending}
                       listed={
                         identity.active_session_id
                           ? rows.get(identity.active_session_id)
@@ -416,13 +416,11 @@ function environmentLabel(
     | null
     | undefined,
   hostsById: ReadonlyMap<string, Host>,
-  hostsPending: boolean,
 ) {
   if (!session) return "Unknown";
   if (!session.host_id && session.sandbox_status) return `Sandbox (${session.sandbox_status})`;
   if (session.host_id === undefined) return "Unknown";
   if (session.host_id && !hostsById.has(session.host_id)) {
-    if (hostsPending) return sessionLocationLabel(session, hostsById);
     return session.is_sandbox ? "Sandbox" : "Remote host";
   }
   if (session.is_sandbox && !session.host_id) return "Sandbox";
@@ -446,7 +444,6 @@ function TeamMemberRow({
   identity,
   hasPinButton,
   hostsById,
-  hostsPending,
   listed,
   onOpenInTeam,
   onOpenSession,
@@ -454,7 +451,6 @@ function TeamMemberRow({
   identity: ProjectIdentity;
   hasPinButton: boolean;
   hostsById: ReadonlyMap<string, Host>;
-  hostsPending: boolean;
   listed: Conversation | null | undefined;
   onOpenInTeam: () => void;
   onOpenSession: () => void;
@@ -489,7 +485,7 @@ function TeamMemberRow({
     formatStatusModelLabel(summary?.model ?? null) ??
     (summary?.model_uses_agent_default ? "Agent default" : null);
   const harnessDescription = modelLabel ? `${harnessLabel} · ${modelLabel}` : harnessLabel;
-  const environment = environmentLabel(session, hostsById, hostsPending);
+  const environment = environmentLabel(session, hostsById);
   const showMetadata = hasPinButton && !!sessionId;
   const state = row ? rowSessionState(row) : null;
   const statusId = useId();

@@ -975,19 +975,20 @@ it("shows accessible harness and environment icons on role rows, with no line fo
   expect(sessionReads).toEqual([]);
 });
 
-it.each([true, false])(
-  "labels row environments after the hosts read settles, succeeds: %s",
-  async (succeeds) => {
-    let finish!: (response: Response) => void;
-    const originalFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: string | Request) => {
-      const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
-      return url.pathname === "/v1/hosts"
-        ? new Promise<Response>((resolve) => {
-            finish = resolve;
-          })
-        : originalFetch(input);
-    });
+it.each([false, true])(
+  "observes hosts cache updates without a Team read, initially cached: %s",
+  async (cached) => {
+    const hostsKey = ["hosts", { includeSandbox: true }];
+    const hosts = [
+      {
+        host_id: "remote-host",
+        name: "Developer laptop",
+        sandbox_provider: null,
+        status: "online",
+      },
+      { host_id: "sandbox-host", name: "Build box", sandbox_provider: "modal", status: "online" },
+    ];
+    if (cached) client.setQueryData(hostsKey, hosts);
     setMembers(
       [false, true].map((sandbox) => ({
         ...REVIEWER,
@@ -1009,25 +1010,42 @@ it.each([true, false])(
     renderTeam(true);
     const remote = screen.getByRole("link", { name: "Remote role" });
     const sandbox = screen.getByRole("link", { name: "Sandbox role" });
-    expect(remote).toHaveAccessibleDescription("Harness: Unknown. Environment: remote-host. Idle");
-    expect(sandbox).toHaveAccessibleDescription(
-      "Harness: Unknown. Environment: sandbox-host. Idle",
+    expect(remote).toHaveAccessibleDescription(
+      `Harness: Unknown. Environment: ${cached ? "Developer laptop" : "Remote host"}. Idle`,
     );
+    expect(sandbox).toHaveAccessibleDescription(
+      `Harness: Unknown. Environment: ${cached ? "Modal Sandbox" : "Sandbox"}. Idle`,
+    );
+    expect(remote).not.toHaveTextContent("remote-host");
+    expect(sandbox).not.toHaveTextContent("sandbox-host");
+    expect(hostReads).toEqual([]);
     await act(async () => {
-      finish(
-        succeeds ? Response.json({ hosts: [] }) : new Response("Unavailable", { status: 503 }),
+      await client.invalidateQueries({ queryKey: ["hosts"] });
+    });
+    expect(hostReads).toEqual([]);
+    act(() => {
+      client.setQueryData(
+        hostsKey,
+        hosts.map((host) =>
+          host.host_id === "remote-host" ? { ...host, name: "Renamed laptop" } : host,
+        ),
       );
     });
     await waitFor(() => {
       expect(remote).toHaveAccessibleDescription(
-        "Harness: Unknown. Environment: Remote host. Idle",
+        "Harness: Unknown. Environment: Renamed laptop. Idle",
       );
-      expect(sandbox).toHaveAccessibleDescription("Harness: Unknown. Environment: Sandbox. Idle");
+      expect(sandbox).toHaveAccessibleDescription(
+        "Harness: Unknown. Environment: Modal Sandbox. Idle",
+      );
     });
-    expect(remote).not.toHaveTextContent("remote-host");
-    expect(sandbox).not.toHaveTextContent("sandbox-host");
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["hosts"] });
+    });
+    expect(hostReads).toEqual([]);
   },
 );
+
 it("names the live harness in its icon and tooltip without another read", async () => {
   initChatStore(client);
   let streamController!: ReadableStreamDefaultController<Uint8Array>;
