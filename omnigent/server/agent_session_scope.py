@@ -258,7 +258,7 @@ class AgentSessionScope:
     ) -> set[str]:
         """Classify project IDs once per request without granting project access."""
         if self._projects is None:
-            return project_ids if allow_missing else set()
+            return set()
         # Missing projects stay distinct for the fork-only unfiled fallback.
         cache: dict[str, bool | None] = (
             connection.scope.setdefault("agent_scope_ordinary_projects", {})
