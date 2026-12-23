@@ -354,6 +354,7 @@ const SHOWN: SettingsAvailability = {
   projectKanban: true,
   sessionTitleInstructions: true,
   proactiveAgent: true,
+  memory: true,
   pullRequestsV2: true,
   githubReadBudget: true,
 };

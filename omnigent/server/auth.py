@@ -262,6 +262,22 @@ def local_single_user_enabled() -> bool:
     return env_var_is_truthy(_LOCAL_SINGLE_USER_ENV)
 
 
+def canonical_owner(user_id: str | None) -> str | None:
+    """The owner a project's rows are kept under: its owner, or the local
+    user on a single-user server.
+
+    Creation and deletion both need the same person, and an owner-less
+    (local-server) project keeps its rows under the reserved local user,
+    never under nobody.
+
+    :param user_id: The project's owner, or ``None`` when it has none.
+    :returns: The owner to write and to look up rows by.
+    """
+    if user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return user_id
+
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
