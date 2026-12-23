@@ -766,7 +766,7 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     from omnigent.factory.asks import open_ask, route_ask
     from omnigent.factory.role_guidance import LEAD_SKILL, _kind_policy_applied, for_session
     from omnigent.factory.signoffs import pending_sign_offs
-    from omnigent.factory.work_rules import default_work_rules
+    from omnigent.factory.work_rules import default_work_rules, project_work_rules
 
     document = default_work_rules().document()
     labels = [{"key": "kind", "value": "feature"}, {"key": "risk"}]
@@ -796,6 +796,10 @@ def test_approval_rules_replace_implicit_requirements() -> None:
         labels[:1], **options, members={OWNER: LEVEL_MANAGE}, asker=None, question="Who can help?"
     )
     assert ordinary.reason == "question"
+    asked = [*labels, {"key": "needs-human", "value": "Please approve completion"}]
+    assert open_ask(asked, None, rules=project_work_rules(settings), **options) == open_ask(
+        asked, None, **options
+    )
     settings["work_rules"] = {"format": 99}
     assert pending_sign_offs(labels, **options) == ["owner-ok"]
     assert pending_sign_offs([*labels, {"key": "owner-ok", "value": "a" * 40}], **options) == []
@@ -810,6 +814,7 @@ def test_approval_rules_replace_implicit_requirements() -> None:
     assert routed.reason == "owner-ok" and routed.responders == (OWNER,)
     opened = open_ask(asked, None, **options)
     assert opened and opened.reason == "owner-ok" and opened.responders == (OWNER,)
+    assert open_ask(asked, None, rules=project_work_rules(settings), **options) == opened
     assert pending_sign_offs(labels, agent_ask=False, **options) == []
     for asker, question, responders in (
         (MANAGER, f"@{EDITOR} can you check this?", (EDITOR,)),

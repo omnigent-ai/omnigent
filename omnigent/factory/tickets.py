@@ -133,7 +133,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.factory.work_rules import project_work_rules
+from omnigent.factory.work_rules import InvalidWorkRules, WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -1892,6 +1892,7 @@ def _board_hit(
     selected: _BoardFilter,
     asks: dict[str, TicketEvent],
     settings: Mapping[str, Any],
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> dict[str, str] | None:
     if selected.needs is not None:
         ask = open_ask(
@@ -1901,6 +1902,7 @@ def _board_hit(
             stage_id=ticket.stage_id,
             owner=caller.project.user_id,
             settings=settings,
+            rules=rules,
         )
         if ask is None:
             return None
@@ -1930,6 +1932,7 @@ def _board_scan(
     including rows after a match cap. Sparse pages can be empty with a cursor.
     """
     settings = factory_settings(caller.project.config) if selected.needs is not None else {}
+    rules: WorkRules | InvalidWorkRules | None = None
     found: list[tuple[Ticket, dict[str, str]]] = []
     cursor, more = after, True
     while budget[0] > 1 and more:
@@ -1961,7 +1964,14 @@ def _board_scan(
                 continue
             if skip_number is not None and ticket.number == skip_number:
                 continue
-            hit = _board_hit(ticket, caller, selected, asks, settings)
+            if (
+                rules is None
+                and selected.needs is not None
+                and ticket.id not in asks
+                and needs_human(ticket.labels) is not None
+            ):
+                rules = project_work_rules(settings)
+            hit = _board_hit(ticket, caller, selected, asks, settings, rules)
             if hit is not None:
                 found.append((ticket, hit))
                 if len(found) == limit:

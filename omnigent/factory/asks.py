@@ -38,6 +38,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
+from omnigent.factory.work_rules import InvalidWorkRules, WorkRules
 from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
@@ -212,6 +213,7 @@ def open_ask(
     stage_id: str,
     previous_stage_id: str | None = None,
     settings: Mapping[str, Any] | None = None,
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> Ask | None:
     """The ticket's open ask: its latest ``ask`` event while ``needs-human`` is set.
 
@@ -229,6 +231,7 @@ def open_ask(
         stage_id=stage_id,
         previous_stage_id=previous_stage_id,
         settings=settings,
+        rules=rules,
     )
     reason = next(
         (
