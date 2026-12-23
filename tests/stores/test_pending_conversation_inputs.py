@@ -1314,8 +1314,13 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
                 .values(response_id=PENDING_INPUT_RESPONSE_ID, status=encode_item_status("failed"))
             )
     statements = []
+    anchor_statements = []
 
     def capture(connection, cursor, statement, parameters, context, executemany):
+        if path == "snapshot" and statement.startswith(
+            "SELECT conversation_items.id, conversation_items.position"
+        ):
+            anchor_statements.append(statement)
         if (
             statement.lstrip().upper().startswith("SELECT")
             and (
@@ -1357,6 +1362,8 @@ def test_pending_status_seeks_are_index_bounded(db_uri, path):
         event.remove(store._conv_engine, "before_cursor_execute", capture)
     assert statements
     if path == "snapshot":
+        [anchor] = anchor_statements
+        assert "(conversation_items.id, conversation_items.created_at) IN" in anchor, anchor
         assert len(statements) == 1, statements
         assert statements[0][0].upper().count("LIMIT") == 4, statements
     if path != "settle":

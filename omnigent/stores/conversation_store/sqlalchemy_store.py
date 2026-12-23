@@ -5001,7 +5001,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 anchors = session.execute(
                     select(SqlConversationItem.id, SqlConversationItem.position).where(
                         *scope,
-                        SqlConversationItem.id.in_([row.id for row in failures]),
+                        tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                            [(row.id, row.created_at) for row in failures]
+                        ),
                         SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                         SqlConversationItem.status == failed_status,
                     )
