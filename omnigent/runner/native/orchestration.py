@@ -7266,6 +7266,7 @@ async def _codex_discover_thread_and_forward(
                 # at startup, or the event stream ended before a thread was
                 # created. Stop forwarding (cleanup runs in ``finally``); any other
                 # error is a bug and propagates.
+                diag_instance = None
                 try:
                     diagnostics = collect_codex_startup_diagnostics(app_server)
                     # Capture the TUI's own exit status/output, not just the
@@ -7310,21 +7311,29 @@ async def _codex_discover_thread_and_forward(
                 # A timeout after the TUI already died is a symptom: attribute the
                 # exit itself rather than the generic TimeoutError.
                 exit_attribution: dict[str, object] = {}
+                exit_diagnosis = None
                 if isinstance(exc, _CodexTerminalExited) or diagnostics.get(
                     "terminal_exited_undetected"
                 ):
+                    from omnigent.inner.terminal import process_start_refused_recently
                     from omnigent.runner.launch_failure import classify_terminal_failure
 
                     exit_status = diagnostics.get("terminal_exit_status")
                     last_output = diagnostics.get("terminal_last_output")
-                    diagnosis = classify_terminal_failure(
+                    exit_diagnosis = classify_terminal_failure(
                         command="codex",
                         exit_status=exit_status if isinstance(exit_status, int) else None,
                         output=last_output if isinstance(last_output, str) else None,
+                        exit_signal=(
+                            diag_instance.last_exit_signal() if diag_instance is not None else None
+                        ),
+                        process_start_refused=process_start_refused_recently(),
                     )
                     exit_attribution["error_category"] = (
-                        diagnosis.category if diagnosis else ErrorCategory.RUNNER
+                        exit_diagnosis.category if exit_diagnosis else ErrorCategory.RUNNER
                     ).value
+                    if exit_diagnosis is not None and exit_diagnosis.error_code:
+                        exit_attribution["error_code"] = exit_diagnosis.error_code
                 failure_event = debug_event("codex_thread_start_failed", session_id=session_id)
                 failure_event["attributes"] = {
                     "harness": "codex-native",
@@ -7387,6 +7396,11 @@ async def _codex_discover_thread_and_forward(
                     )
                 if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
                     terminal_output = diagnostics.get("terminal_last_output")
+                    specific = (
+                        exit_diagnosis if exit_diagnosis and exit_diagnosis.error_code else None
+                    )
+                    if specific is not None:
+                        summary = f"{specific.title}: {specific.cause} {summary}"
                     write_bridge_startup_error(
                         bridge_dir,
                         f"{summary} Launch routing: {routing_summary}. "
@@ -7396,7 +7410,9 @@ async def _codex_discover_thread_and_forward(
                             if terminal_output
                             else ""
                         ),
-                        code="codex_thread_not_started",
+                        code=specific.error_code if specific else "codex_thread_not_started",
+                        title=specific.title if specific else None,
+                        remediation=specific.remediation if specific else None,
                     )
                 return
 
