@@ -456,11 +456,15 @@ export function InboxPage() {
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
     for (const item of interruptedToDismiss) dismissInterruptedRun(item);
-    const suggestionWork = proactiveInbox.canDismissAll
-      ? visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)
-      : unreadSuggestions.length > 0 ||
-        unloadedUnreadSuggestions > 0 ||
-        (showSuggestions && proactiveInbox.hasNextPage);
+    // A saved continuation counts as work even when nothing is listed and no
+    // page remains: the walk stopped partway and clicking resumes it.
+    const suggestionWork =
+      resumingMarkAll ||
+      (proactiveInbox.canDismissAll
+        ? visibleSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)
+        : unreadSuggestions.length > 0 ||
+          unloadedUnreadSuggestions > 0 ||
+          (showSuggestions && proactiveInbox.hasNextPage));
     if (suggestionWork) {
       setMarkingAll(true);
       void markSuggestionsRead().finally(() => setMarkingAll(false));

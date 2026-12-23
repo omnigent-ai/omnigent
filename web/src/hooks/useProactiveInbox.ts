@@ -56,13 +56,10 @@ interface ScopeState {
    */
   resolved: Set<string>;
   /**
-   * Where a Mark all as read run left off, keyed by scope (the posting agent's
-   * id, or ``""`` for every agent), when it stopped before the oldest item.
-   * Dismiss continuation is kept for every scope: the dismiss walk scans
-   * closed rows too, so a fresh pass from the newest would re-walk history the
-   * budget already spent. Mark-read continuation stays agent-scoped: its
-   * walk only ever reads unread rows, so previously marked rows never block
-   * progress and a fresh pass from the newest is always correct.
+   * Saved agent-scoped mark-read cursors; dismissal continuation lives in
+   * `markAllPasses`. The mark-read walk only ever reads unread rows, so
+   * previously marked rows never block progress and a fresh pass from the
+   * newest is always correct.
    */
   markAllCursors: Map<string, string>;
   /**

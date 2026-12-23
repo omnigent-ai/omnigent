@@ -122,14 +122,15 @@ describe("API calls", () => {
 });
 
 describe("applySuggestionUpdate", () => {
-  it("leaves a capped count as the server sent it", () => {
-    // An optimistic read must not turn the server's inexact "100+" into a
-    // smaller exact number.
+  it("is idempotent, so re-applying a pending update over fresh pages is safe", () => {
+    const pages = [page([item({ id: "a" })]), page([item({ id: "b", status: "read" })])];
+    const once = applySuggestionUpdate(pages, "a", { status: "read" });
+    expect(applySuggestionUpdate(once, "a", { status: "read" })).toEqual(once);
+    // The same re-application over an inexact "100+" total leaves it alone.
     const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
-    expect(applySuggestionUpdate(capped, "a", { status: "read" })[0]).toMatchObject({
-      unreadCount: 100,
-      unreadCountCapped: true,
-    });
+    const cappedOnce = applySuggestionUpdate(capped, "a", { status: "read" });
+    expect(cappedOnce[0]).toMatchObject({ unreadCount: 100, unreadCountCapped: true });
+    expect(applySuggestionUpdate(cappedOnce, "a", { status: "read" })).toEqual(cappedOnce);
   });
 });
 
@@ -150,19 +151,6 @@ describe("reconcileSuggestion", () => {
     expect(next[0].unreadCount).toBe(0);
   });
 
-  it("leaves a capped count as the server sent it", () => {
-    // The server stops counting at its cap; an optimistic read must not turn
-    // "100+" into a smaller exact number.
-    const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
-    const next = reconcileSuggestion(capped, {
-      item: item({ id: "a", status: "dismissed" }),
-      unreadCount: 100,
-      unreadCountCapped: true,
-    });
-    expect(next[0]).toMatchObject({ unreadCount: 100, unreadCountCapped: true });
-    expect(next[0].data).toEqual([]);
-  });
-
   it("drops a resolved item, and sets the total even where the cache lacks the item", () => {
     const pages = [page([item({ id: "a" })])];
     expect(
@@ -172,6 +160,15 @@ describe("reconcileSuggestion", () => {
     expect(
       reconcileSuggestion(pages, reply(item({ id: "z", status: "dismissed" }), 4))[0],
     ).toMatchObject({ data: pages[0].data, unreadCount: 4 });
+    // A capped total stays as the server sent it, capped metadata included.
+    const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
+    expect(
+      reconcileSuggestion(capped, {
+        item: item({ id: "a", status: "dismissed" }),
+        unreadCount: 100,
+        unreadCountCapped: true,
+      })[0],
+    ).toMatchObject({ data: [], unreadCount: 100, unreadCountCapped: true });
   });
 });
 

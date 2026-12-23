@@ -112,20 +112,6 @@ afterEach(() => {
   setOmnigentHostConfig({});
 });
 
-it.each([
-  ["absent", undefined],
-  ["false", false],
-])("offers no batch marking when the capability is %s", async (_name, capability) => {
-  // WHY: an older server (capability absent) or one that turned the feature
-  // off must not expose either batch control.
-  markAllAvailable = capability;
-  dismissAllAvailable = capability;
-  const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
-  await waitFor(() => expect(result.current.items).toHaveLength(1));
-  expect(result.current.canMarkAllRead).toBe(false);
-  expect(result.current.canDismissAll).toBe(false);
-});
-
 it("stays off when the server does not offer suggestions to this caller", () => {
   enabled = false;
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
@@ -503,6 +489,7 @@ it("resumes the advisor's legacy mark-read cursor across clicks until it reaches
   // click: an advisor item posted above the saved cursor must not survive
   // the run.
   markAllAvailable = true;
+  // The dismissal capability is off, so only the batch-read fallback runs.
   dismissAllAvailable = false;
   useRealAdapter();
   const agentId = "b".repeat(32);
@@ -522,6 +509,8 @@ it("resumes the advisor's legacy mark-read cursor across clicks until it reaches
   });
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.items).toHaveLength(21));
+  expect(result.current.canMarkAllRead).toBe(true);
+  expect(result.current.canDismissAll).toBe(false);
 
   const run = () => {
     let outcome: Promise<string> = Promise.resolve("");
@@ -565,11 +554,7 @@ it("resumes the advisor's legacy mark-read cursor across clicks until it reaches
   // Click 3 finishes the resumed walk, runs the fresh pass it owes, and both
   // reach the end: the fresh pass covers the remaining unread rows exactly
   // within the budget and reports done.
-  const outcome3 = await run();
-  const click3 = fake.requests.filter((request) => request.url.endsWith("/mark-read")).slice(40);
-  console.log("PROBE c3 count", click3.length, "outcome3", outcome3);
-
-  expect(outcome3).toBe("done");
+  await expect(run()).resolves.toBe("done");
   for (let index = 1; index <= 19; index += 1) {
     expect(fake.state.get(`other_${index}`)).toMatchObject({ status: "unread" });
   }

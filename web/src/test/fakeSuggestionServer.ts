@@ -24,7 +24,7 @@ export function fakeSuggestionServer(
   );
   const patches: { id: string; body: Record<string, unknown> }[] = [];
   const requests: FakeSuggestionRequest[] = [];
-  const failures = { list: 0, patch: 0, markRead: 0, markReadAfter: 0 };
+  const failures = { list: 0, patch: 0, markRead: 0 };
   /** Simulate an older replica rejecting the `dismiss` field with a 422. */
   const dismissRejected = { value: false };
   let holdingList = false;
@@ -48,13 +48,29 @@ export function fakeSuggestionServer(
       (a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
     );
   const cursorKey = (record: FakeSuggestionRecord) => `${record.createdAt}:${record.id}`;
-  const cursorStart = (cursor: string | null, all: FakeSuggestionRecord[]): number => {
-    if (cursor === null) return 0;
+  // A cursor names an immutable (createdAt, id) position and is compared as
+  // a key, whether or not the named row still exists: the walk covers rows
+  // strictly older than `after` (the first key below it) and rows strictly
+  // newer than `newer_than` (everything above the first key at or below it).
+  const cursorBounds = (cursor: string, all: FakeSuggestionRecord[]) => {
     const separator = cursor.indexOf(":");
     const createdAt = Number(cursor.slice(0, separator));
     const id = cursor.slice(separator + 1);
-    const index = all.findIndex((record) => record.createdAt === createdAt && record.id === id);
-    return index + 1;
+    // A cursor at or past the oldest row leaves nothing below it.
+    const firstIndex = (matches: (record: FakeSuggestionRecord) => boolean) => {
+      const index = all.findIndex(matches);
+      return index === -1 ? all.length : index;
+    };
+    return {
+      begin: firstIndex(
+        (record) =>
+          record.createdAt < createdAt || (record.createdAt === createdAt && record.id < id),
+      ),
+      endExclusive: firstIndex(
+        (record) =>
+          record.createdAt < createdAt || (record.createdAt === createdAt && record.id <= id),
+      ),
+    };
   };
 
   const wireItem = (record: FakeSuggestionRecord) => ({
@@ -80,7 +96,7 @@ export function fakeSuggestionServer(
     const statuses = wanted.length > 0 ? wanted : ["unread", "read"];
     const after = url.searchParams.get("after");
     const all = ordered();
-    const start = cursorStart(after, all);
+    const start = after === null ? 0 : cursorBounds(after, all).begin;
     const remaining = all.slice(start).filter((record) => statuses.includes(record.status));
     const data = remaining.slice(0, pageSize);
     const nextCursor = remaining.length > pageSize ? cursorKey(data[data.length - 1]) : null;
@@ -119,14 +135,6 @@ export function fakeSuggestionServer(
   };
 
   const markReadBatch = (body: Record<string, unknown>): FakeSuggestionResponse => {
-    try {
-      return markReadBatchInner(body);
-    } catch (error) {
-      console.log("FAKE batch THREW", (error as Error).message);
-      throw error;
-    }
-  };
-  const markReadBatchInner = (body: Record<string, unknown>): FakeSuggestionResponse => {
     const dismiss = body.dismiss === true;
     const all = ordered();
     const after = typeof body.after === "string" ? body.after : null;
@@ -136,8 +144,9 @@ export function fakeSuggestionServer(
     // walk covers rows strictly older than the `after` cursor and strictly
     // newer than the `newer_than` bound, then limits. The dismiss walk
     // advances over closed rows too, so a sparse page costs more batches.
-    const begin = cursorStart(after, all);
-    const endExclusive = newerThan !== null ? cursorStart(newerThan, all) - 1 : all.length;
+    const begin = after === null ? 0 : cursorBounds(after, all).begin;
+    const endExclusive =
+      newerThan === null ? all.length : cursorBounds(newerThan, all).endExclusive;
     const candidates = dismiss
       ? all.slice(begin, endExclusive)
       : all.slice(begin, endExclusive).filter((record) => record.status === "unread");
@@ -219,10 +228,7 @@ export function fakeSuggestionServer(
           422,
         );
       }
-      if (failures.markReadAfter > 0) {
-        // Let this batch succeed; the counter arms the failure for the next.
-        failures.markReadAfter -= 1;
-      } else if (failures.markRead > 0) {
+      if (failures.markRead > 0) {
         failures.markRead -= 1;
         throw new Error("mark-read failed");
       }

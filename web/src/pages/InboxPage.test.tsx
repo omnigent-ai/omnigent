@@ -1842,6 +1842,9 @@ describe("InboxPage mark all as read", () => {
   it("clears every unread kind in one click and leaves approvals and sessions alone", async () => {
     // WHY: each kind keeps its own read state; one click must reach all of them.
     // An unread session isn't listed, so its sidebar dot is not the Inbox's to clear.
+    // The suggestion and comment outcomes run real logic; the automation part
+    // is checked as a call on the automation hook's stand-in, not through the
+    // real automation marking.
     const unread = unreadConversation();
     const approval = conversation({ id: "sess_approval", title: "Approval Session" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(
@@ -2092,37 +2095,91 @@ describe("InboxPage mark all as read", () => {
     }
   });
 
-  it("reports a partial dismiss batch in one toast", async () => {
-    const toasts = toastRecorder();
-    useRealProactiveInbox();
-    const fake = renderWithSuggestions(
-      Array.from({ length: 22 }, (_, index) =>
+  // A capped run reports the stop once per click and keeps its continuation
+  // resumable — with cards still listed, and with an empty refetched list
+  // and no next page.
+  const partialCases = [
+    {
+      name: "with cards still listed",
+      records: Array.from({ length: 22 }, (_, index) =>
         suggestionItem({ id: `sug_${index + 1}`, createdAt: 100 - index }),
       ),
-      { inbox_dismiss_all: true },
-      { markReadLimit: 1 },
-    );
-    await screen.findAllByTestId("inbox-suggestion");
+      markReadLimit: 1,
+      async run(fake: FakeServer, toasts: string[]) {
+        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        await waitFor(() => expect(toasts).toHaveLength(1), { timeout: 4000 });
+        expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
+        expect(fake.state.get("sug_22")).toMatchObject({ status: "unread" });
+        await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
 
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        // The next click resumes the walk and completes it, closed history included.
+        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        await waitFor(() =>
+          expect(fake.state.get("sug_21")).toMatchObject({ status: "dismissed" }),
+        );
+        expect(fake.state.get("sug_22")).toMatchObject({ status: "dismissed" });
+        await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+        await waitFor(() =>
+          expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull(),
+        );
+      },
+    },
+    {
+      name: "with an empty refetched list and no next page",
+      // Only the newest few items are open; everything behind them is closed
+      // history, so the first click empties the list and runs out of budget
+      // far above the walk's end.
+      records: [
+        suggestionItem({ id: "sug_open_a", createdAt: 10_003 }),
+        suggestionItem({ id: "sug_open_b", createdAt: 10_002 }),
+        suggestionItem({ id: "sug_open_c", createdAt: 10_001 }),
+        ...Array.from({ length: 2_001 }, (_, index) =>
+          suggestionItem({
+            id: `sug_hist_${index + 1}`,
+            createdAt: 10_000 - index,
+            status: "dismissed" as const,
+          }),
+        ),
+      ],
+      markReadLimit: 50,
+      async run(fake: FakeServer, toasts: string[]) {
+        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        await waitFor(() => expect(toasts).toHaveLength(1), { timeout: 4000 });
+        for (const id of ["sug_open_a", "sug_open_b", "sug_open_c"]) {
+          expect(fake.state.get(id)).toMatchObject({ status: "dismissed", resolution: "not_now" });
+        }
+        // Nothing is listed and no page remains, but the saved continuation
+        // keeps the button up and the next click resumes the walk.
+        await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+        expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        await waitFor(() => expect(toasts).toHaveLength(2), { timeout: 4000 });
+        expect(screen.getByRole("button", { name: "Mark all as read" })).toBeInTheDocument();
 
-    await waitFor(
-      () =>
-        expect(toasts).toEqual([
-          "Stopped partway through your suggestions. Click Mark all as read again to continue.",
-        ]),
-      { timeout: 4000 },
-    );
-    expect(fake.state.get("sug_21")).toMatchObject({ status: "unread" });
-    expect(fake.state.get("sug_22")).toMatchObject({ status: "unread" });
-    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
-
-    // The next click resumes the walk and completes it, closed history included.
-    fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    await waitFor(() => expect(fake.state.get("sug_21")).toMatchObject({ status: "dismissed" }));
-    expect(fake.state.get("sug_22")).toMatchObject({ status: "dismissed" });
-    await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-  });
+        // The last click reaches the walk's end, reports done, and clears
+        // the continuation, so the button goes away.
+        fireEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+        await waitFor(
+          () => expect(screen.queryByRole("button", { name: "Mark all as read" })).toBeNull(),
+          { timeout: 4000 },
+        );
+      },
+    },
+  ];
+  it.each(partialCases)(
+    "$name, a partial dismiss reports one toast and stays resumable",
+    async (scenario) => {
+      const toasts = toastRecorder();
+      useRealProactiveInbox();
+      const fake = renderWithSuggestions(
+        scenario.records,
+        { inbox_dismiss_all: true },
+        { markReadLimit: scenario.markReadLimit },
+      );
+      await screen.findAllByTestId("inbox-suggestion");
+      await scenario.run(fake, toasts as string[]);
+    },
+  );
 
   it("keeps the resume action when a partial Advisor dismissal leaves only unloaded work", async () => {
     // WHY: a capped Advisor walk can stop where the tab lists nothing — the
@@ -2224,6 +2281,8 @@ describe("InboxPage mark all as read", () => {
     );
     await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
     expect([...fake.state.values()].every((record) => record.status === "unread")).toBe(true);
+    // No batch endpoint exists for this server: the fallback walked per item.
+    expect(fake.requests.some((request) => request.url.endsWith("/mark-read"))).toBe(false);
   });
 
   it("is offered only while the tab lists something unread", async () => {

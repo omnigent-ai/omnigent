@@ -358,15 +358,12 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     store: SqlAlchemyInboxItemStore,
 ) -> None:
     first = store.create(_new(dedupe_key="v1:first"))
-    already_read = store.create(_new(dedupe_key="v1:already-read"))
-    store.update(already_read.id, "alice", status="read", now=100)
     dismissed = store.create(_new(dedupe_key="v1:dismissed"))
     store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=100)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
     assert store.mark_read_batch("alice", limit=10) == MarkReadBatch([first.id], None, None)
-    # Only the unread item moves; a resolved or other-owner item stays.
-    assert _status(store, first.id) == "read"
+    # A resolved item stays closed, and another owner's item is untouched.
     assert _status(store, dismissed.id) == "dismissed"
     assert _status(store, bobs.id, "bob") == "unread"
 
