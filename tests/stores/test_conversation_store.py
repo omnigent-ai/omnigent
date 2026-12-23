@@ -12853,13 +12853,16 @@ def test_project_cleanup_requires_all_expected_members_archived(request, store_n
         assert detached.labels["cleanup-test-label"] == member.id
 
 
-@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
-def test_project_cleanup_holds_archive_lock_until_metadata_commit(request, store_name):
+@pytest.mark.parametrize("split_database", [False, True])
+def test_sqlite_project_cleanup_holds_archive_lock_until_metadata_commit(tmp_path, split_database):
     from sqlalchemy import create_engine, update
 
     from omnigent.db.db_models import SqlConversation, current_workspace_id
 
-    store = request.getfixturevalue(store_name)
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None,
+    )
     session = store.create_conversation(project_id="a" * 32)
     store.update_conversation(session.id, archived=True)
     store.set_labels(
