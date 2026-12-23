@@ -161,10 +161,27 @@ def test_each_new_role_gets_its_own_agent(board: Any) -> None:
 
 @pytest.mark.parametrize("selection", ["own", "default", "default-copy"])
 @pytest.mark.parametrize("project_harness", ["claude-native", "codex-native"])
+@pytest.mark.parametrize(
+    "role_overrides",
+    [
+        {},
+        {"harness": "claude-native"},
+        {"harness": "native-claude"},
+        {"harness": "codex-native", "model": "role-model", "effort": "low"},
+        {"harness": "claude-native", "model": "role-model"},
+        {"harness": "claude-native", "effort": "low"},
+    ],
+    ids=["inherited", "explicit", "alias", "own-model-and-effort", "own-model", "own-effort"],
+)
 def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
-    board: Any, db_uri: str, selection: str, project_harness: str
+    board: Any,
+    db_uri: str,
+    selection: str,
+    project_harness: str,
+    role_overrides: dict[str, str],
 ) -> None:
-    """Only an own native agent on a different harness drops project launch defaults."""
+    """Roles inherit model and effort defaults only for the project's harness."""
+    from omnigent.harness_aliases import canonicalize_harness
     from omnigent.server.launch_resolver import resolve_launch_harness
 
     factory, project_id, agents, artifacts, _default = board
@@ -185,6 +202,13 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
             agent_id=_agent(agents, artifacts, "chosen-agent") if selection == "own" else None,
         )
     assert identity is not None and "harness" not in identity.session_overrides
+    identity = factory.identities.update_identity(
+        project_id,
+        identity.id,
+        actor_user_id=OWNER,
+        session_overrides=role_overrides,
+    )
+    assert identity is not None
     initial = factory.project(project_id)
     assert initial is not None
     project = projects.update(
@@ -206,17 +230,29 @@ def test_project_harness_changes_preserve_an_own_agents_launch_defaults(
     assert start.fields == settings.fields
     assert agent is not None
     spec = factory.agent_cache.peek_spec(agent.id, agent.bundle_location)
-    different = selection == "own" and project_harness != "claude-native"
-    assert resolve_launch_harness(agent, start.fields.get("harness_override"), spec) == (
-        "claude-native" if different else project_harness
+    expected_harness = canonicalize_harness(role_overrides.get("harness")) or (
+        "claude-native" if selection == "own" else project_harness
     )
-    assert start.fields.get("model_override") == (None if different else "project-model")
-    assert start.fields.get("reasoning_effort") == (None if different else "high")
+    different = expected_harness != project_harness
+    assert (
+        resolve_launch_harness(agent, start.fields.get("harness_override"), spec)
+        == expected_harness
+    )
+    assert start.fields.get("model_override") == role_overrides.get(
+        "model", None if different else "project-model"
+    )
+    assert start.fields.get("reasoning_effort") == role_overrides.get(
+        "effort", None if different else "high"
+    )
     assert start.fields.get("permission_mode") == (
-        None if selection == "own" else project.config["permission_mode"]
+        None
+        if selection == "own" or "harness" in role_overrides
+        else project.config["permission_mode"]
     )
     stored = factory.identities.get_identity(project_id, identity.id)
-    assert stored is not None and "harness" not in stored.session_overrides
+    assert stored is not None and stored.session_overrides == role_overrides
+    view = identities.identity_view(stored, {}, None, owner=True)
+    assert view["session_overrides"] == role_overrides
 
 
 def test_a_chosen_agent_stays_by_reference(board: Any) -> None:

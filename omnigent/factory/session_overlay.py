@@ -90,12 +90,16 @@ def with_project_defaults(
         and project_harness != AUTO_HARNESS_SENTINEL
         and native.harness != project_harness
     ):
+        config = {key: value for key, value in config.items() if key != "harness"}
+    effective_harness = overrides.get("harness", config.get("harness")) or agent_harness
+    if (
+        project_harness
+        and project_harness != AUTO_HARNESS_SENTINEL
+        and isinstance(effective_harness, str)
+        and canonicalize_harness(effective_harness) != project_harness
+    ):
         # Model and effort defaults belong to the project's concrete harness.
-        config = {
-            key: value
-            for key, value in config.items()
-            if key not in {"harness", "model", "effort"}
-        }
+        config = {key: value for key, value in config.items() if key not in {"model", "effort"}}
     merged = {**config, **overrides}
     # A project mode travels only with the project's own agent and concrete harness.
     if "permission_mode" not in overrides and (
