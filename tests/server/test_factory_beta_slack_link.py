@@ -273,6 +273,7 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
     "scenario",
     [
         "project-over-default",
+        "native-harness-override",
         "prefer-codex",
         "native-order",
         "unsupported-default",
@@ -300,9 +301,10 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
     natives = (DEVIN_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT, CLAUDE_NATIVE_CODING_AGENT)
     for index, native in enumerate(natives, 1):
         agent_id = uuid.UUID(int=index).hex
-        bundle = build_agent_bundle(
-            native.agent_name, executor={"config": {"harness": native.harness}}
-        )
+        harness = native.harness
+        if scenario == "native-harness-override" and native == CLAUDE_NATIVE_CODING_AGENT:
+            harness = "claude-sdk"
+        bundle = build_agent_bundle(native.agent_name, executor={"config": {"harness": harness}})
         location = bundle_location(agent_id, bundle)
         app.state.factory.artifact_store.put(location, bundle)
         candidates.append(agents.create(agent_id, native.agent_name, location))
@@ -326,7 +328,8 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
         "devin-native": scenario
         in ("private", "project-outside-picker", "native-order", "project-over-default"),
         "codex-native": scenario in ("prefer-codex", "native-order", "unsupported-default"),
-        "claude-native": scenario != "blocked",
+        "claude-native": scenario not in ("blocked", "native-harness-override"),
+        "claude-sdk": scenario == "native-harness-override",
     }
     app.state.host_store.update_harness_readiness(
         host_id, {} if scenario == "unknown-host" else readiness

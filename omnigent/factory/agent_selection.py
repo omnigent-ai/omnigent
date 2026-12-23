@@ -5,42 +5,30 @@ from collections.abc import Callable, Collection, Mapping
 from omnigent.entities import Agent
 from omnigent.errors import OmnigentError
 from omnigent.harness_availability import harness_launch_availability
-from omnigent.native.native_coding_agents import (
-    NATIVE_CODING_AGENTS,
-    native_coding_agent_for_agent_name,
-)
+from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.runtime.agent_cache import AgentCache
 
 
-def host_compatible(
+def _harness_readiness(
     agent: Agent,
-    *,
     configured_harnesses: Mapping[str, object] | None,
     agent_cache: AgentCache | None,
-    require_ready: bool = False,
-) -> bool:
-    """Check the effective harness, loading a cold custom selection for strict readiness."""
+) -> bool | None:
     from omnigent.server.launch_resolver import resolve_launch_harness
 
     if not configured_harnesses:
-        return not require_ready
-    spec = agent_cache.peek_spec(agent.id, agent.bundle_location) if agent_cache else None
-    if (
-        spec is None
-        and require_ready
-        and (not agent.operator_authored or native_coding_agent_for_agent_name(agent.name) is None)
-    ):
-        if agent_cache is None:
-            return False
-        try:
-            spec = agent_cache.load_spec(
-                agent.id, agent.bundle_location, expand_env=agent.operator_authored
-            )
-        except (OmnigentError, KeyError, ValueError, ImportError, OSError):
-            return False
+        return None
+    if agent_cache is None:
+        return False
+    try:
+        spec = agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+    except (OmnigentError, KeyError, ValueError, ImportError, OSError):
+        return False
     harness = resolve_launch_harness(agent, None, spec)
-    available, _ = harness_launch_availability(harness, configured_harnesses)
-    return available is True if require_ready else available is not False
+    ready, _ = harness_launch_availability(harness, configured_harnesses)
+    return ready
 
 
 def resolve_fallback_agent(
@@ -65,48 +53,23 @@ def resolve_fallback_agent(
     if default_agent_name and listed(default_agent_name):
         agent = lookup(default_agent_name)
         if agent is not None and usable(agent):
-            if host_compatible(
-                agent,
-                configured_harnesses=configured_harnesses,
-                agent_cache=agent_cache,
-                require_ready=True,
-            ):
+            if _harness_readiness(agent, configured_harnesses, agent_cache) is True:
                 return agent, []
 
-    # Skip indexed lookups for incompatible natives unless failure needs a diagnostic.
     advisory_candidate = None
     for native in NATIVE_CODING_AGENTS:
         if not listed(native.agent_name):
             continue
-        ready, _ = harness_launch_availability(native.harness, configured_harnesses)
-        if ready is False or (require_ready and ready is not True):
-            blocked.append(native)
-            continue
         agent = lookup(native.agent_name)
-        if agent is not None and agent.operator_authored and usable(agent):
-            if host_compatible(
-                agent,
-                configured_harnesses=configured_harnesses,
-                agent_cache=agent_cache,
-                require_ready=require_ready or bool(configured_harnesses),
-            ):
+        if agent is None or not agent.operator_authored or not usable(agent):
+            continue
+        ready = _harness_readiness(agent, configured_harnesses, agent_cache)
+        if ready is True:
+            return agent, []
+        if ready is None and not require_ready:
+            if not configured_harnesses:
                 return agent, []
-            if (
-                not require_ready
-                and advisory_candidate is None
-                and host_compatible(
-                    agent, configured_harnesses=configured_harnesses, agent_cache=agent_cache
-                )
-            ):
-                # Interactive roles can attempt an advisory harness if no ready option exists.
+            if advisory_candidate is None:
                 advisory_candidate = agent
-            blocked.append(native)
-    if advisory_candidate is not None:
-        return advisory_candidate, []
-    return None, [
-        native.display_name
-        for native in blocked
-        if (agent := lookup(native.agent_name)) is not None
-        and agent.operator_authored
-        and usable(agent)
-    ]
+        blocked.append(native.display_name)
+    return (advisory_candidate, []) if advisory_candidate else (None, blocked)
