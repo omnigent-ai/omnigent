@@ -883,6 +883,10 @@ async def require_scoped_trigger_projects(request: Request, trigger: dict[str, A
         return
     own = {project for _, project in source.sessions if project is not None}
     projects = SessionTriggerConfig.model_validate(trigger).effective_project_ids()
+    if projects is not None and await asyncio.to_thread(
+        scope.ordinary_scope, request, source, *sorted(projects)
+    ):
+        return
     if source.unresolved or not own or projects is None or not projects <= own:
         raise OmnigentError(
             "A project-scoped agent's event trigger must set project_ids to its own projects",
