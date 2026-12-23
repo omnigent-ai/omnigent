@@ -657,6 +657,23 @@ jobs:
             fi
           fi
 
+      # Arca and arclets are Databricks-internal; the public docs never name
+      # them. The drafter's prompt says so too. This catches a draft that does
+      # anyway, before anything is pushed.
+      - name: Keep internal names out of drafted docs
+        if: steps.sitechanges.outputs.changed == 'true'
+        working-directory: omnigent-site
+        run: |
+          set -euo pipefail
+          found="$({ git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true
+                    git ls-files --others --exclude-standard -z | xargs -0 cat 2>/dev/null || true
+                  } | grep -inwE 'arca|arclets?' || true)"
+          if [ -n "$found" ]; then
+            printf '%s\n' "$found" | head -20
+            echo "::error::Drafted docs mention Arca or arclets, which stay out of the public docs — not opening a PR."
+            exit 1
+          fi
+
       # Mint the omnigent-site write-token ONLY now — after the drafter has run and
       # produced changes. It never coexists with the (PR-influenced) drafter.
       - name: Mint omnigent-site App token

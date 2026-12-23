@@ -232,6 +232,12 @@ prompt: |
   correcting wrong or outdated text. Never delete them, empty them or change
   their URLs. When you edit one, say so in `## Changes documented`.
 
+  Internal names: the public docs never mention Arca or arclets. They are
+  Databricks-internal. If a change only affects Arca or arclets, write no docs
+  for it and say so under `## Manual review needed`. If it also changes
+  something public, document only the public part, without naming Arca or
+  arclets. This holds even when the diff or an existing page names them.
+
   ## Step 3 — Write the edit (scoped, grounded, in-style)
   Make the change on the page Step 2 picked: edit it in place, or create the new
   page and add it to the nav. Keep the change scoped
