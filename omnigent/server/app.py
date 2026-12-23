@@ -4175,6 +4175,7 @@ def create_app(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,

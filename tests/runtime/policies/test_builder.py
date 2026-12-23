@@ -300,6 +300,14 @@ def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
     # full build where only the guard would.
     assert build_needed("edit") is (PolicyBuild.GUARDS if asks else PolicyBuild.NONE)
     assert build_needed("read") is PolicyBuild.NONE
+    assert build_needed("sys_scheduled_task_delete") is (
+        PolicyBuild.GUARDS if asks else PolicyBuild.NONE
+    )
+    for tool in (
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    ):
+        assert build_needed(tool) is PolicyBuild.FULL
     if asks:
         guard_engine = build_guard_policy_engine(
             spec=spec,
