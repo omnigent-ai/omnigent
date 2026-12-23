@@ -371,17 +371,20 @@ const LocalReviewCommentRendererContext =
 const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)/;
 
 /**
- * Whether the text ends inside a code fence. A closing fence repeats the opening
- * character at least as many times, with only whitespace after it.
+ * The code fence still open after *line*, given the one open before it. A closing
+ * fence repeats the opening character at least as many times, with only whitespace after it.
  */
+export function openCodeFenceAfter(open: string | null, line: string): string | null {
+  const [, fence, rest = ""] = FENCE_LINE.exec(line) ?? [];
+  if (fence === undefined) return open;
+  if (open === null) return fence;
+  return fence[0] === open[0] && fence.length >= open.length && rest.trim() === "" ? null : open;
+}
+
+/** Whether the text ends inside a code fence. */
 export function hasOpenCodeFence(text: string): boolean {
   let open: string | null = null;
-  for (const line of text.split("\n")) {
-    const [, fence, rest = ""] = FENCE_LINE.exec(line) ?? [];
-    if (fence === undefined) continue;
-    if (open === null) open = fence;
-    else if (fence[0] === open[0] && fence.length >= open.length && rest.trim() === "") open = null;
-  }
+  for (const line of text.split("\n")) open = openCodeFenceAfter(open, line);
   return open !== null;
 }
 

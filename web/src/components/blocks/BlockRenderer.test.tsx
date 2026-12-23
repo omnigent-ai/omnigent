@@ -2998,6 +2998,53 @@ describe("BlockRenderer dispatch", () => {
       expect(el!.textContent!.length).toBeLessThan(250_000);
     });
 
+    const reportSection = (index: number) =>
+      [
+        `### Finding ${index}: retry budget`,
+        "",
+        `The \`retry_budget\` for shard ${index} is spent before the queue drains.`,
+        "",
+        "| Shard | Attempts | Outcome |",
+        "|---|---|---|",
+        `| shard-${index} | 12 | exhausted after the backoff window |`,
+        "",
+        "```text",
+        `worker ${index} gave up after 12 attempts`,
+        "```",
+        "",
+      ].join("\n");
+    const renderReport = (text: string) =>
+      render(
+        <TestProviders queryClient={new QueryClient()} fileViewerContext={FILE_VIEWER_NOOP}>
+          <BlockRenderer
+            items={[{ kind: "text", itemId: "t1", text, final: true }]}
+            sessionStatus="idle"
+          />
+        </TestProviders>,
+      );
+
+    it("renders a report over 50K characters as markdown", () => {
+      const sections = Array.from({ length: 250 }, (_, index) => reportSection(index));
+      const text = sections.join("\n");
+      expect(text.length).toBeGreaterThan(50_000);
+      const { container } = renderReport(text);
+
+      expect(container.querySelector(".plain-text-fallback")).toBeNull();
+      expect(container.querySelectorAll("h3")).toHaveLength(sections.length);
+      expect(container.querySelectorAll("table")).toHaveLength(sections.length);
+    });
+
+    it("renders only the block with a long unbroken run as plain text", () => {
+      const wideBlock = `\`\`\`text\n${"=".repeat(6_000)}\n\`\`\`\n\n`;
+      const { container } = renderReport(`${reportSection(1)}\n${wideBlock}${reportSection(2)}`);
+
+      const fallbacks = container.querySelectorAll(".plain-text-fallback");
+      expect(fallbacks).toHaveLength(1);
+      expect(fallbacks[0].textContent).toBe(wideBlock);
+      expect(container.querySelectorAll("h3")).toHaveLength(2);
+      expect(container.querySelectorAll("table")).toHaveLength(2);
+    });
+
     // ~9K chars, percent-encoded, so the URL alone is one unbroken run past the limit.
     // `rawQueryUrl` is the same shape with the query's brackets and parens left unencoded.
     const longAlertUrl = `https://tool.example.com/alerts/backtest?alert_name=SomeAlert&expr=${"sum%28rate%28x%5B5m%5D%29%29%20%3E%200%20".repeat(220)}&for=2m&run=true`;

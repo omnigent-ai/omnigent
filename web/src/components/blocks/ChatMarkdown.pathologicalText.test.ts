@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { isPathologicalText } from "./ChatMarkdown";
+import { guardedTextPieces, isPathologicalText } from "./ChatMarkdown";
 
 // The renderer checks the text it is about to render, which has TeX delimiters rewritten to `$$`.
 const isPathological = (text: string) => isPathologicalText(normalizeExplicitMathDelimiters(text));
@@ -49,5 +49,66 @@ describe("isPathologicalText", () => {
     ["a long link beside 200 tiny ones (201 link tails)", `[x](${longUrl}) ${tinyLinks(200)}`],
   ])("falls back for %s", (_label, text) => {
     expect(isPathological(text)).toBe(true);
+  });
+});
+
+describe("guardedTextPieces", () => {
+  const pieces = (text: string) => guardedTextPieces(normalizeExplicitMathDelimiters(text));
+  const wideLine = "=".repeat(6_000);
+
+  it.each([
+    ["short prose", "Some **bold** prose."],
+    ["a message whose long URL only fills an href", `Alerts:\n\n1. [x](${longUrl})\n\nDone.`],
+  ])("renders %s as one document", (_label, text) => {
+    expect(pieces(text)).toBeNull();
+  });
+
+  it("splits a long report into markdown pieces within the size limit", () => {
+    const text =
+      `### Finding\n\n${"The retry budget is spent before the queue drains. ".repeat(20)}\n\n`.repeat(
+        120,
+      );
+    const result = pieces(text)!;
+
+    expect(result.length).toBeGreaterThan(1);
+    expect(result.every((piece) => !piece.plain && piece.text.length <= 50_000)).toBe(true);
+    expect(result.map((piece) => piece.text).join("")).toBe(text);
+  });
+
+  it("keeps only the block with a long unbroken run plain", () => {
+    const wideBlock = `\`\`\`text\n${wideLine}\n\`\`\`\n\n`;
+    expect(pieces(`### Before\n\nIntro.\n\n${wideBlock}### After`)).toEqual([
+      { text: "### Before\n\nIntro.\n\n", plain: false },
+      { text: wideBlock, plain: true },
+      { text: "### After", plain: false },
+    ]);
+  });
+
+  it.each([
+    ["a code fence", "```text\nfirst\n\nsecond\n```"],
+    ["$$ math", "$$\nx\n\ny\n$$"],
+    ["an indented list continuation", "1. item\n\n   continued"],
+  ])("does not cut inside %s", (_label, block) => {
+    expect(pieces(`${block}\n\n${wideLine}`)).toEqual([
+      { text: `${block}\n\n`, plain: false },
+      { text: wideLine, plain: true },
+    ]);
+  });
+
+  it("separates a long link from math it must not be parsed with", () => {
+    expect(pieces(`$$x$$\n\n[x](${longUrl})`)).toEqual([
+      { text: "$$x$$\n\n", plain: false },
+      { text: `[x](${longUrl})`, plain: false },
+    ]);
+  });
+
+  it("checks long runs only as far as one whole message would", () => {
+    const longLinks = Array.from({ length: 7 }, () => `[x](${longUrl})`).join("\n\n");
+    expect(pieces(longLinks)!.map((piece) => piece.plain)).toEqual([false, true, true]);
+  });
+
+  it("keeps a message over the display cap as one plain piece", () => {
+    const text = "word ".repeat(50_000);
+    expect(pieces(text)).toEqual([{ text, plain: true }]);
   });
 });

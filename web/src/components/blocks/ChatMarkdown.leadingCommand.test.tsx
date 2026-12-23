@@ -62,4 +62,13 @@ describe("FilePathAwareMessageResponse leadingCommand", () => {
     expect(tinted.html.replace(TINTED_TEAM, "/team")).toBe(untinted.html);
     expect(tinted.text).toContain(shown);
   });
+
+  it("tints only the opening command of a message rendered in pieces", () => {
+    const { html, text } = renderedResponse(
+      `/team first\n\n${"=".repeat(6_000)}\n\n/team again`,
+      "/team",
+    );
+    expect(html.split(TINTED_TEAM)).toHaveLength(2);
+    expect(text).toContain("/team again");
+  });
 });

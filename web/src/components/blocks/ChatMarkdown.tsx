@@ -31,7 +31,11 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
+import {
+  MessageResponse,
+  openCodeFenceAfter,
+  useIsStreamingText,
+} from "@/components/ai-elements/message";
 import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
@@ -1197,7 +1201,8 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 // jams the full markdown pipeline (Shiki/KaTeX/mermaid + rehype) on the main
 // thread AND forces the browser to lay out one ~50K-char line with no break
 // opportunities. Either heuristic below routes such a block to plain,
-// break-anywhere rendering that bypasses markdown entirely.
+// break-anywhere rendering that bypasses markdown entirely. A longer message
+// is checked block by block, so only its offending blocks lose markdown.
 //
 // `MAX_MARKDOWN_TEXT_LENGTH`: total size above which we never run markdown.
 // `MAX_UNBROKEN_TOKEN_LENGTH`: longest run of non-whitespace chars above which
@@ -1205,7 +1210,8 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 //   The `](url)` tail of an http(s) link is not counted: it only fills an
 //   href and is never laid out. Bare URLs, images and link text still count.
 // `MAX_PLAINTEXT_DISPLAY_LENGTH`: hard cap on what we paint even as plain text,
-//   so a multi-MB payload can't blow up the DOM; the rest is elided.
+//   so a multi-MB payload can't blow up the DOM; the rest is elided. A message
+//   over it is never split into blocks.
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
 const MAX_UNBROKEN_TOKEN_LENGTH = 5_000;
 const MAX_PLAINTEXT_DISPLAY_LENGTH = 200_000;
@@ -1233,6 +1239,32 @@ function longestUnbrokenRun(text: string): number {
   return max;
 }
 
+function hasLongRun(text: string): boolean {
+  return longestUnbrokenRun(text) > MAX_UNBROKEN_TOKEN_LENGTH;
+}
+
+interface ParsedShape {
+  math: boolean;
+  linkTails: number;
+  delimiters: number;
+}
+
+function parsedShape(text: string): ParsedShape {
+  return {
+    math: text.includes("$$"),
+    linkTails: text.match(/\]\(<?https?:\/\//gi)?.length ?? 0,
+    delimiters: text.match(/[[\]*_`~<|]/g)?.length ?? 0,
+  };
+}
+
+/** Whether text with a long run has a shape that is unsafe to parse. */
+function exceedsParsedShapeLimits(shape: ParsedShape): boolean {
+  // Math lays out its whole source unbroken, link syntax included.
+  if (shape.math) return true;
+  // Known parser-amplification shapes.
+  return shape.linkTails > MAX_PARSED_LINK_TAILS || shape.delimiters > MAX_PARSED_DELIMITERS;
+}
+
 /**
  * Whether `text` should bypass the markdown pipeline because rendering it
  * there would risk locking the tab. See the constants above for the why.
@@ -1241,12 +1273,8 @@ function longestUnbrokenRun(text: string): number {
  */
 export function isPathologicalText(text: string): boolean {
   if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
-  if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
-  // Math lays out its whole source unbroken, link syntax included.
-  if (text.includes("$$")) return true;
-  // Reject known parser-amplification shapes before parsing.
-  if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
-  if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  if (!hasLongRun(text)) return false;
+  if (exceedsParsedShapeLimits(parsedShape(text))) return true;
   // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
   const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
   if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
@@ -1255,6 +1283,91 @@ export function isPathologicalText(text: string): boolean {
   } catch {
     return true;
   }
+}
+
+interface MessagePiece {
+  text: string;
+  plain: boolean;
+}
+
+/**
+ * How the guard renders `text`: `null` when it renders as one markdown document,
+ * otherwise as markdown pieces and the blocks that must stay plain. It cuts only
+ * at a blank line followed by an unindented line, outside code fences and `$$`
+ * math. Each markdown piece stays within the limits `isPathologicalText` checks.
+ */
+export function guardedTextPieces(text: string): MessagePiece[] | null {
+  if (text.length > MAX_PLAINTEXT_DISPLAY_LENGTH) return [{ text, plain: true }];
+  if (text.length <= MAX_MARKDOWN_TEXT_LENGTH && !hasLongRun(text)) return null;
+  const pieces: MessagePiece[] = [];
+  let group = "";
+  // Counted only once the group holds a long run, the case those limits cover.
+  let groupShape: ParsedShape | null = null;
+  // Checks long runs only as far as one whole message would; later ones stay plain.
+  let longRunBudget = MAX_MARKDOWN_TEXT_LENGTH;
+  const flushGroup = () => {
+    if (group !== "") pieces.push({ text: group, plain: false });
+    group = "";
+    groupShape = null;
+  };
+  for (const block of splitAtTopLevelBlankLines(text)) {
+    const blockHasLongRun = hasLongRun(block);
+    if (blockHasLongRun) longRunBudget -= block.length;
+    if (
+      block.length > MAX_MARKDOWN_TEXT_LENGTH ||
+      (blockHasLongRun && (longRunBudget < 0 || isPathologicalText(block)))
+    ) {
+      flushGroup();
+      pieces.push({ text: block, plain: true });
+      continue;
+    }
+    if (group.length + block.length > MAX_MARKDOWN_TEXT_LENGTH) flushGroup();
+    if (groupShape !== null || blockHasLongRun) {
+      const blockShape = parsedShape(block);
+      const before: ParsedShape = groupShape ?? parsedShape(group);
+      const shape: ParsedShape = {
+        math: before.math || blockShape.math,
+        linkTails: before.linkTails + blockShape.linkTails,
+        delimiters: before.delimiters + blockShape.delimiters,
+      };
+      if (exceedsParsedShapeLimits(shape)) {
+        flushGroup();
+        if (blockHasLongRun) groupShape = blockShape;
+      } else {
+        groupShape = shape;
+      }
+    }
+    group += block;
+  }
+  flushGroup();
+  return pieces.length === 1 && !pieces[0].plain ? null : pieces;
+}
+
+function splitAtTopLevelBlankLines(text: string): string[] {
+  const blocks: string[] = [];
+  let fence: string | null = null;
+  let inMath = false;
+  let afterBlankLine = false;
+  let blockStart = 0;
+  let lineStart = 0;
+  for (const line of text.split("\n")) {
+    if (afterBlankLine && fence === null && !inMath && /^\S/.test(line)) {
+      blocks.push(text.slice(blockStart, lineStart));
+      blockStart = lineStart;
+    }
+    const togglesMath = line.includes("$$") && (line.split("$$").length - 1) % 2 === 1;
+    if (inMath) {
+      inMath = !togglesMath;
+    } else {
+      const wasInFence = fence !== null;
+      fence = openCodeFenceAfter(fence, line);
+      inMath = !wasInFence && fence === null && togglesMath;
+    }
+    afterBlankLine = !/\S/.test(line);
+    lineStart += line.length + 1;
+  }
+  blocks.push(text.slice(blockStart));
+  return blocks;
 }
 
 /** Exported only so tests can count parses. */
@@ -1567,6 +1680,14 @@ export function FilePathAwareMessageResponse({
         : undefined,
     [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
   );
+  // Only the piece that opens the message can start with its command.
+  const laterPieceRemarkPlugins = useMemo(
+    () =>
+      remarkPlugins?.filter(
+        (plugin) => !(Array.isArray(plugin) && plugin[0] === remarkLeadingCommand),
+      ),
+    [remarkPlugins],
+  );
   const finalRehypePlugins = useMemo(
     () => [
       ...(mentionForms.length > 0
@@ -1598,36 +1719,73 @@ export function FilePathAwareMessageResponse({
 
   // Defense-in-depth: a string child that is huge or carries a
   // giant unbroken token (e.g. a base64 data URL serialized into the text
-  // stream) would lock the tab in the markdown pipeline + layout. Render it as
-  // plain break-anywhere text instead. Both call sites (assistant text blocks
-  // and the user bubble) flow through here, so this one guard covers both.
-  // It checks the throttled text, the exact string the renderer gets, so its
-  // parse runs at most once per throttle window.
-  const pathological = useMemo(
-    () => isString && isPathologicalText(throttledText),
+  // stream) would lock the tab in the markdown pipeline + layout. Such a message
+  // renders block by block, with only the offending blocks as plain
+  // break-anywhere text; one over the display cap stays plain as a whole. Both
+  // call sites (assistant text blocks and the user bubble) flow through here,
+  // so this one guard covers both. It checks the throttled text, the exact
+  // string the renderer gets, so it parses each block at most once per throttle window.
+  const pieces = useMemo(
+    () => (isString ? guardedTextPieces(throttledText) : null),
     [isString, throttledText],
   );
-  if (pathological) {
+  if (pieces?.length === 1) {
     return <PlainTextFallback text={children as string} className={props.className} />;
   }
 
+  // Streamdown's memo ignores plugin changes, so a command published after
+  // the first render needs a fresh tree.
+  const responseKey = `${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`;
+  // The shown text can trail the latest by one interval after the stream ends.
+  const textIsStreaming = isStreaming || throttledText !== normalizedText;
+  const renderResponse = (
+    text: string | undefined,
+    key: string,
+    streaming: boolean,
+    plugins = remarkPlugins,
+  ) => (
+    <MessageResponse
+      key={key}
+      {...props}
+      components={components}
+      remarkPlugins={plugins}
+      rehypePluginsAfterSanitizing={finalRehypePlugins}
+      markFileLinks
+      isStreaming={streaming}
+    >
+      {text}
+    </MessageResponse>
+  );
+
+  // Keyed by where each piece starts, which stays put as the text grows.
+  let pieceStart = 0;
   return (
     <MessageVideoRowContext.Provider value={videoRow}>
       <div className="contents" onContextMenu={outputPathMenu.onContextMenu}>
-        <MessageResponse
-          // Streamdown's memo ignores plugin changes, so a command published after
-          // the first render needs a fresh tree.
-          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
-          {...props}
-          components={components}
-          remarkPlugins={remarkPlugins}
-          rehypePluginsAfterSanitizing={finalRehypePlugins}
-          markFileLinks
-          // The shown text can trail the latest by one interval after the stream ends.
-          isStreaming={isStreaming || throttledText !== normalizedText}
-        >
-          {isString ? throttledText : children}
-        </MessageResponse>
+        {pieces ? (
+          <div className="space-y-4">
+            {pieces.map((piece, index) => {
+              const start = pieceStart;
+              pieceStart += piece.text.length;
+              return piece.plain ? (
+                <PlainTextFallback
+                  key={`plain:${start}`}
+                  text={piece.text}
+                  className={props.className}
+                />
+              ) : (
+                renderResponse(
+                  piece.text,
+                  `${start}:${responseKey}`,
+                  textIsStreaming && index === pieces.length - 1,
+                  start === 0 ? remarkPlugins : laterPieceRemarkPlugins,
+                )
+              );
+            })}
+          </div>
+        ) : (
+          renderResponse(isString ? throttledText : children, responseKey, textIsStreaming)
+        )}
         {outputPathMenu.menu}
       </div>
       {/* Several videos scroll sideways instead of stacking. */}
