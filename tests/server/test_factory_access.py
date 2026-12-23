@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -1313,6 +1314,49 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
             common._session_status_cache.pop(remote_member.id, None)
         first.state.factory.close()
         second.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_available", [False, True])
+async def test_project_cleanup_worker_cold_schema_check_runs_off_event_loop(
+    db_uri: str, schema_available: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.project_session_cleanup import ProjectSessionCleanupWorker
+
+    store = SqlAlchemyProjectStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    if not schema_available:
+        SqlProjectSessionCleanupIntent.__table__.drop(engine)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            factory=SimpleNamespace(may_be_enabled=lambda: True), session_archive=lambda: None
+        )
+    )
+    worker = ProjectSessionCleanupWorker(
+        app=app,
+        project_store=store,
+        conversation_store=object(),
+        schema_ready=store.session_cleanup_intent_tables_ready,
+    )
+    event_loop_thread = threading.get_ident()
+    statements: list[tuple[str, int]] = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        statements.append((statement.lower(), threading.get_ident()))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        await worker.process_host("a" * 32, 0)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+    readiness = [(sql, thread) for sql, thread in statements if "pragma" in sql]
+    assert readiness and any("project_session_cleanup_intents" in sql for sql, _ in readiness)
+    assert all(thread != event_loop_thread for _, thread in statements)
+    intent_reads = [sql for sql, _ in statements if "from project_session_cleanup_intents" in sql]
+    assert bool(intent_reads) is schema_available
 
 
 @pytest.mark.asyncio

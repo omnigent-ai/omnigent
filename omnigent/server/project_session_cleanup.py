@@ -216,7 +216,7 @@ class ProjectSessionCleanupWorker:
             not self._background_enabled()
             or factory is None
             or not factory.may_be_enabled()
-            or not self._schema_ready()
+            or not await asyncio.to_thread(self._schema_ready)
             or not callable(getattr(self._project_store, "claim_session_cleanup_intent", None))
             or not callable(getattr(self._app.state, "session_archive", None))
         ):
