@@ -39,9 +39,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Remove the wakeup signal after consumers have stopped."""
-    if op.get_bind().dialect.name in ("sqlite", "cloudflare_d1"):
-        with op.batch_alter_table("hosts") as batch:
+    dialect = op.get_bind().dialect.name
+    with op.batch_alter_table("hosts") as batch:
+        if dialect in ("sqlite", "cloudflare_d1"):
             batch.drop_constraint(f"ck_hosts_{_COLUMN}_uuid", type_="check")
-            batch.drop_column(_COLUMN)
-    else:
-        op.drop_column("hosts", _COLUMN)
+        batch.drop_column(_COLUMN)
